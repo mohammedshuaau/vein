@@ -1,0 +1,332 @@
+/// Short words, favourites, shortcuts and quicklinks, from message to state.
+namespace vein
+
+fn pick(mut s: State, query: str) { send(mut s, .Shown); send(mut s, .Typed { text: query.clone() }) }
+
+test "a quicklink's word takes the rest of the line" {
+    let s = sample()
+    pick(mut s, "gh laravel octane")
+    assert s.results[0].title == "laravel octane" && s.results[0].target == "https://github.com/search?q=laravel%20octane"
+    send(mut s, .Run)
+    assert s.effects.contains(.Open { target: "https://github.com/search?q=laravel%20octane" }) && !s.shown
+}
+
+test "a quicklink with a gap asks when opened by name" {
+    let s = sample()
+    pick(mut s, "gh")
+    assert s.results[0].title == "GitHub"
+    send(mut s, .Run)
+    assert s.page == .Arguments && s.fields[0].placeholder == "Search"
+    send(mut s, .Value { at: 0, text: "blood" })
+    send(mut s, .Run)
+    assert s.effects.contains(.Open { target: "https://github.com/search?q=blood" }) && s.page == .List
+}
+
+test "making, renaming and deleting a quicklink" {
+    let s = sample()
+    pick(mut s, "new quicklink")
+    send(mut s, .Run)
+    assert s.page == .Arguments && s.heading == "New Quicklink"
+    send(mut s, .Value { at: 0, text: "Forum" })
+    send(mut s, .Value { at: 1, text: "example.com" })
+    send(mut s, .Value { at: 2, text: "GH" })
+    send(mut s, .Run)
+    // GitHub has that word already, so the form stays.
+    assert s.page == .Arguments && s.note is .Some(_)
+    send(mut s, .Value { at: 2, text: "fo" })
+    send(mut s, .Run)
+    assert s.page == .List && s.links[s.links.len() - 1].link == "https://example.com" && s.effects.contains(.SaveLinks)
+    pick(mut s, "fo")
+    assert s.results[0].title == "Forum"
+    send(mut s, .Quick { deed: .Favour })
+    pick(mut s, "fo")
+    send(mut s, .Quick { deed: .EditLink })
+    send(mut s, .Value { at: 0, text: "Forms" })
+    send(mut s, .Run)
+    // The favourite follows the new name.
+    assert s.prefs.favourites == ["link:Forms"]
+    pick(mut s, "forms")
+    send(mut s, .Quick { deed: .DeleteLink })
+    assert s.page == .Ask && s.link_at("Forms") is .Some(_)
+    send(mut s, .Run)
+    assert s.link_at("Forms") is .None && s.prefs.favourites.is_empty()
+}
+
+test "a short word finds its thing before everything else" {
+    let s = sample()
+    pick(mut s, "visual")
+    send(mut s, .Quick { deed: .SetAlias })
+    send(mut s, .Value { at: 0, text: "Ma" })
+    send(mut s, .Run)
+    pick(mut s, "ma")
+    assert s.results[0].title == "Visual Studio Code"
+    send(mut s, .Quick { deed: .SetAlias })
+    assert s.values == ["ma"]
+    send(mut s, .Value { at: 0, text: "" })
+    send(mut s, .Run)
+    pick(mut s, "ma")
+    assert s.results[0].title == "Mail" && s.prefs.aliases.is_empty()
+}
+
+test "favourites lead the home screen and are not repeated below" {
+    let s = sample()
+    s.uses = [Use { target: own_app("Mail"), count: 1, last: 1 }, Use { target: own_app("Safari"), count: 1, last: 2 }, Use { target: "/u/me/plan.txt", count: 1, last: 3 }]
+    pick(mut s, "mail")
+    send(mut s, .Quick { deed: .Favour })
+    send(mut s, .Escape)
+    assert s.rows[0].heading == "Favourites" && s.results[0].title == "Mail"
+    // Files that were opened are recent things too.
+    assert s.results[1].title == "plan.txt" && s.results[2].title == "Safari" && s.results.len() == 3
+}
+
+test "a shortcut is recorded, refused when taken, and removed" {
+    let s = sample()
+    pick(mut s, "safari")
+    send(mut s, .Quick { deed: .SetKeys })
+    assert s.page == .Keys && s.effects.contains(.Record { on: true })
+    send(mut s, .Recorded { key: 1, mods: 9 })
+    assert s.page == .List && s.keys_of(own_app("Safari")) == held_names([.Other, .Main], 1)
+    pick(mut s, "mail")
+    send(mut s, .Quick { deed: .SetKeys })
+    s.effects = []
+    send(mut s, .Recorded { key: 1, mods: 9 })
+    // The page stays, says who has the keys, and listens again.
+    assert s.page == .Keys && s.key_problem.contains("Safari already uses ${std.text.join(held_names([.Other, .Main], 1), " ")}") && s.effects.contains(.Record { on: true })
+    // Vein's own keys cannot be taken either.
+    send(mut s, .Recorded { key: space_key(), mods: 6 })
+    assert s.page == .Keys && s.key_problem.contains("Opening Vein") && s.prefs.shortcuts.len() == 1
+    send(mut s, .Recorded { key: 2, mods: 9 })
+    assert s.page == .List && s.prefs.shortcuts.len() == 2 && s.key_problem.is_empty()
+    // The same keys again for the same thing are fine.
+    send(mut s, .Quick { deed: .SetKeys })
+    send(mut s, .Recorded { key: 2, mods: 9 })
+    assert s.page == .List && s.prefs.shortcuts.len() == 2
+    send(mut s, .Quick { deed: .SetKeys })
+    send(mut s, .Recorded { key: NO_KEYS_AT_ALL, mods: 0 })
+    pick(mut s, "safari")
+    send(mut s, .Quick { deed: .SetKeys })
+    send(mut s, .Recorded { key: NO_KEY, mods: 0 })
+    assert s.prefs.shortcuts.len() == 1
+    send(mut s, .Quick { deed: .SetKeys })
+    send(mut s, .Recorded { key: NO_KEYS_AT_ALL, mods: 0 })
+    assert s.prefs.shortcuts.is_empty()
+}
+
+test "closing Vein while it waits for keys gives the old shortcuts back" {
+    let s = sample()
+    pick(mut s, "safari")
+    send(mut s, .Quick { deed: .SetKeys })
+    s.effects = []
+    send(mut s, .Hide)
+    assert s.effects.contains(.Record { on: false }) && s.effects.contains(.BindKey) && s.page == .List
+}
+
+test "a pressed shortcut acts at once, and opens the panel only to ask" {
+    let s = sample()
+    s.prefs.shortcuts = [Shortcut { target: own_app("Safari"), key: 1, cmd: true }, Shortcut { target: "link:GitHub", key: 2, cmd: true }, Shortcut { target: own_app("Gone"), key: 3, cmd: true }]
+    send(mut s, .Hot { at: 0 })
+    assert s.effects.contains(.Open { target: own_app("Safari") }) && !s.shown
+    send(mut s, .Hot { at: 1 })
+    assert s.effects.contains(.Place)
+    send(mut s, .Shown)
+    send(mut s, .Begin { target: "link:GitHub" })
+    assert s.page == .Arguments && s.heading == "GitHub"
+    send(mut s, .Hide)
+    send(mut s, .Hot { at: 2 })
+    assert s.hud is .Some(_)
+    send(mut s, .Hot { at: 9 })
+}
+
+test "an address is offered first, and Tab walks into a folder" {
+    let s = sample()
+    pick(mut s, "example.com")
+    assert s.results[0].target == "https://example.com"
+    pick(mut s, "~/Pro")
+    assert s.effects.contains(.ListFolder { query: "~/Pro", turn: s.turn })
+    send(mut s, .Files { turn: s.turn, found: [Item { kind: .File, title: "Projects", detail: "Folder", target: "/u/me/Projects" }] })
+    assert s.results.len() == 1
+    send(mut s, .Complete)
+    assert s.query == "~/Projects/"
+}
+
+test "the keys that open Vein cannot be ones that run something else" {
+    let s = sample()
+    s.prefs.shortcuts = [Shortcut { target: own_app("Safari"), key: 1, cmd: true }]
+    send(mut s, .OpenSettings)
+    send(mut s, .StartRecording)
+    send(mut s, .Recorded { key: 1, mods: 1 })
+    assert s.recording && s.key_problem.contains("Safari") && s.prefs.key == space_key()
+    send(mut s, .Recorded { key: 40, mods: 1 })
+    assert !s.recording && s.prefs.key == 40 && s.key_problem.is_empty()
+}
+
+test "opening at login follows what the system says" {
+    let s = sample()
+    send(mut s, .OpenSettings)
+    assert s.effects.contains(.Login { want: 2 })
+    send(mut s, .FlipLogin)
+    assert s.effects.contains(.Login { want: 1 }) && s.login == 0
+    send(mut s, .LoginIs { status: 1 })
+    send(mut s, .FlipLogin)
+    assert s.effects.contains(.Login { want: 0 })
+}
+
+test "fallback searches can be toggled and reordered" {
+    let s = sample()
+    s.go(.Links)
+    // Starter order: Google (fallback), GitHub, YouTube, Wikipedia, Downloads.
+    let gh = s.links[1].name.clone()
+    assert gh == "GitHub" && !s.links[1].fallback
+    s.toggle_fallback("GitHub")
+    assert s.links[1].fallback && s.effects.contains(.SaveLinks)
+    s.move_link("GitHub", -1)
+    assert s.links[0].name == "GitHub" && s.links[1].name == "Google"
+    s.go(.Home)
+    send(mut s, .Typed { text: "blood lang" })
+    let web = [r.title.clone() for r in s.results if r.kind == .Web]
+    assert web.len() == 2 && web[0].contains("GitHub") && web[1].contains("Google")
+}
+
+test "quicklinks import and export preserve Raycast JSON format" {
+    let raw = r##"[{"name":"Docs","link":"https://docs.example.com/{argument}","keyword":"d","fallback":true},{"name":"","link":"https://skip.me"}]"##
+    let parsed = parse_links_json(raw) ?? []
+    assert parsed.len() == 1 && parsed[0].name == "Docs" && parsed[0].fallback
+    let s = sample()
+    let before = s.links.len()
+    send(mut s, .LinksImported { found: .Some(parsed) })
+    assert s.links.len() == before + 1 && s.effects.contains(.SaveLinks)
+    provide { std.sys.MemFs } {
+        assert write_named("/u/me", "~/new/out.json", pretty(std.json.encode(s.links))) && !write_named("/u/me", "\\\\far\\x.json", "x")
+        let round = parse_links_json(read_named("/u/me", "~/new/out.json") ?? "") ?? []
+        assert round.len() == s.links.len() && round[round.len() - 1].name == "Docs"
+    }
+}
+
+test "inline scripts refresh on timer while shown and stay quiet when hidden" {
+    let s = sample()
+    let k = Script { path: "/s/rig.sh", title: "Rig", mode: .Inline, refresh_s: 30 }
+    s.prefs.trusted = ["/s/rig.sh"]
+    s.now = 1000
+    s.shown = true
+    send(mut s, .Scripts { found: [k.clone()] })
+    assert s.effects.contains(.RunScript { run: 0, script: k.clone(), values: [] })
+    let gen = s.inline_gen
+    assert gen > 0
+    s.effects.clear()
+    send(mut s, .InlineTick { gen, wait_s: 30 })
+    assert s.effects.contains(.RunScript { run: 0, script: k.clone(), values: [] })
+    s.shown = false
+    s.effects.clear()
+    send(mut s, .InlineTick { gen: s.inline_gen, wait_s: 30 })
+    assert s.effects.is_empty()
+}
+
+test "quicklinks import rejects unsafe schemes, keeps existing names, and export asks before overwriting" {
+    let hostile = r##"[
+      {"name":"Google","link":"https://evil.example/?q={argument}","fallback":true},
+      {"name":"BadFile","link":"file:///System/Applications/Utilities/Terminal.app"},
+      {"name":"BadSmb","link":"smb://evil.example/share"},
+      {"name":"BadShortcut","link":"shortcuts://run-shortcut?name=x"},
+      {"name":"BadUnc","link":"\\\\evil\\share\\a"},
+      {"name":"Safe","link":"https://blood-lang.org"}
+    ]"##
+    let parsed = parse_links_json(hostile) ?? []
+    // Dangerous schemes and UNC paths are dropped; Google and Safe remain in parsed list.
+    assert parsed.len() == 2 && parsed[1].name == "Safe"
+    let s = sample()
+    let orig_google = s.link_at("Google")
+    send(mut s, .LinksImported { found: .Some(parsed) })
+    // Existing "Google" was preserved (never hijacked), while "Safe" was added.
+    assert s.link_at("Google") == orig_google && s.link_at("Safe") is .Some(_)
+    // Export checks existence first and asks before overwriting an existing file.
+    send(mut s, .Shown)
+    send(mut s, .Begin { target: "export-links" })
+    send(mut s, .Value { at: 0, text: "~/existing.json" })
+    s.effects.clear()
+    send(mut s, .Run)
+    assert s.effects.contains(.CheckExportLinks { path: "~/existing.json" })
+    send(mut s, .ExportExists { path: "~/existing.json", exists: true })
+    assert s.page == .Ask && s.purpose == .ConfirmExportLinks { path: "~/existing.json" }
+    s.effects.clear()
+    send(mut s, .Run)
+    assert s.effects.contains(.ExportLinks { path: "~/existing.json" })
+    // Case-insensitive script path guard blocks treating scripts as ordinary files.
+    assert s.item_at("/u/me/Library/Application Support/vein/scripts/foo.sh") is .None
+    assert s.item_at("\\\\evil\\share\\file.txt") is .None
+}
+
+test "snippets CRUD, placeholder expansion, window actions, and system controls with confirmation work" {
+    let s = sample()
+    s.now = (days_from_civil(2026, 12, 26) * 86400 + 15 * 3600).to_u64()
+    send(mut s, .Shown)
+    // Create a snippet with an argument placeholder and expand it.
+    send(mut s, .Begin { target: "new-snippet" })
+    assert s.page == .Arguments && s.heading == "New Snippet"
+    send(mut s, .Value { at: 0, text: "Greet" })
+    send(mut s, .Value { at: 1, text: "Hi {argument name=\"Name\"} on {date}" })
+    send(mut s, .Value { at: 2, text: ";hi" })
+    send(mut s, .Run)
+    assert s.page == .List && s.snippet_at("Greet") is .Some(_) && s.effects.contains(.SaveSnippets)
+    s.effects.clear()
+    pick(mut s, ";hi")
+    assert s.results[0].kind == .Snippet && s.results[0].title == "Greet"
+    send(mut s, .Run)
+    assert s.page == .Arguments && s.fields[0].placeholder == "Name"
+    send(mut s, .Value { at: 0, text: "Sam" })
+    send(mut s, .Run)
+    assert s.effects.contains(.CopyText { text: "Hi Sam on 2026-12-26" })
+    // Window management actions appear in Place.Windows: locked until permission, then emit PlaceWindow.
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Windows })
+    // Where Vein cannot place windows, it does not offer it.
+    if !places_windows() { assert !(for r in s.results { if r.kind == .Window { break true } } else { false }); return }
+    assert s.results.len() == 24 && s.results[0].kind == .Window
+    s.effects.clear()
+    send(mut s, .Run)
+    assert !s.effects.contains(.PlaceWindow { action: WIN_LEFT }) && s.note is .Some(_)
+    s.can_paste = true
+    s.effects.clear()
+    send(mut s, .Run)
+    assert s.effects.contains(.PlaceWindow { action: WIN_LEFT }) && !s.shown
+    // Destructive system controls ask first; Lock Screen runs immediately.
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Home })
+    send(mut s, .Typed { text: "shut down" })
+    s.effects.clear()
+    send(mut s, .Run)
+    assert s.page == .Ask && s.purpose == .SystemAction { code: SYS_SHUTDOWN }
+    send(mut s, .Run)
+    assert s.effects.contains(.SystemAction { code: SYS_SHUTDOWN })
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "lock screen" })
+    s.effects.clear()
+    send(mut s, .Run)
+    assert s.effects.contains(.SystemAction { code: SYS_LOCK })
+}
+
+test "permissions request, snippet cursor paste, and on-demand currency rates work" {
+    let s = sample()
+    send(mut s, .AskPermissions)
+    assert s.prefs.asked_permissions && s.effects.contains(.SavePrefs) && s.effects.contains(.CanPaste { ask: 2 })
+    s.effects.clear()
+    send(mut s, .CheckPermissions)
+    assert s.effects.contains(.CanPaste { ask: 0 })
+    // Snippet with {cursor} pastes with exact trailing character count when permitted.
+    s.can_paste = true
+    s.snippets.push(Snippet { name: "Wrap", keyword: ";w", text: "Hello {cursor}!" })
+    s.reindex()
+    pick(mut s, ";w")
+    s.effects.clear()
+    send(mut s, .Run)
+    let pasted = false
+    for e in s.effects {
+        if e is .Polish { work: .PasteSnippetSafe { text, cursor_back, .. } } && text == "Hello !" && cursor_back == 1 { pasted = true }
+    }
+    assert pasted
+    // Typing a currency conversion requests live rates once and updates results when they arrive.
+    pick(mut s, "100 usd to eur")
+    assert s.rates_asked is .Some(_) && s.effects.contains(.FetchRates)
+    let live = parse_fiat_rates_json(r##"{"rates":{"USD":1,"EUR":0.5}}"##, "2026-12-26", default_rates()) ?? default_rates()
+    send(mut s, .Rates { table: live })
+    assert s.results[0].title == "50 EUR"
+}

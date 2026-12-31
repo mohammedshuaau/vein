@@ -1,0 +1,32 @@
+/// Which items fit a query, and how well.
+namespace vein
+
+struct Hit { item: Item, score: i64 }
+
+/// Everything in this place that fits. `guess` also takes names that are one letter off, and more when the setting is Loose.
+fn State.hits(mut s: State, query: str, guess: bool) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let needle = std.bytes.of_str(query)
+    let q = folded(query)
+    let packed = q.replace(" ", "")
+    let sens: u64 = if guess { s.prefs.search_sensitivity } else { 0 }
+    for i in 0..s.index.len() {
+        if !s.place.holds(s.index[i].item) { continue }
+        if s.place == .Home && s.prefs.hidden_targets.contains(s.index[i].item.target) { continue }
+        let alias = s.index[i].alias.clone()
+        let named = !alias.is_empty() && alias.starts_with(q)
+        if !named && !fits_level(q, packed, s.index[i].title, sens) && !(q.contains(" ") && s.prefs.search_sensitivity > 0 && all_words_match(q, s.index[i].title)) && !fits_words(q, s.index[i].words) { continue }
+        let item = s.index[i].item.clone()
+        let title = s.matcher.score_only(needle, std.bytes.of_str(item.title))
+        let words: Option<i64> = if item.words.is_empty() { .None } else { s.matcher.score_only(needle, std.bytes.of_str(item.words)) }
+        let score: i64 = title ?? -1
+        if named { score = (if score > 0 { score } else { 0 }) + if alias == q { ALIAS_FULL } else { ALIAS_PART } }
+        if !named && words is .Some(w) && w * 3 / 4 > score { score = w * 3 / 4 }
+        // Multi-word out-of-order or 1-edit typo matches still rank cleanly below exact/prefix hits.
+        if score < 0 { score = if q.contains(" ") { 40 } else { 20 } }
+        let (count, _) = s.use_of(item.target)
+        let boost: i64 = if s.prefs.rank_mode == "exact" { 0 } else { std.num.min<u64>(count, 12).to_i64() * 3 }
+        hits.push(Hit { item, score: score + boost })
+    }
+    hits
+}

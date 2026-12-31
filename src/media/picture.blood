@@ -1,0 +1,80 @@
+/// What happens to a picture, worked out from its size. The system or a program only carries out the numbers.
+namespace vein
+
+@derive(Copy, Eq) pub enum PictureTurn { None, Right, Half, Left, Mirror, Flip }
+
+/// What someone wants. An empty `to` keeps the kind of picture.
+@derive(Eq) pub struct PictureEdit {
+    size: Option<NewSize> = .None
+    shape: str = ""
+    area: Option<(Area, bool)> = .None
+    place: str = "middle"
+    turn: PictureTurn = .None
+    quality: u64 = 92
+    to: str = ""
+    strip: bool = false
+    /// A result that is not smaller is thrown away.
+    smaller: bool = false
+    /// Goes into the new name.
+    word: str = ""
+}
+
+/// What is known about a picture before it is changed. `count` is how many pictures are in the file.
+@derive(Eq) pub struct PictureFacts { w: u64 = 0, h: u64 = 0, count: u64 = 1, clear: bool = false, lines: Vec<(str, str)> = []
+    /// What else it holds that `lines` cannot say, by name.
+    also: Vec<str> = [] }
+
+/// The steps in numbers: cut `area` out of the upright picture, turn it, then draw it `w` by `h`.
+@derive(Copy, Eq) pub struct PicturePlan { area: Area, turn: PictureTurn, w: u64, h: u64, quality: u64, strip: bool }
+
+/// More than this does not fit in memory comfortably.
+const PIXELS_MAX: u64 = 400_000_000
+
+pub fn PictureEdit.plan(e: PictureEdit, f: PictureFacts) -> Result<PicturePlan, str> {
+    if f.w == 0 || f.h == 0 { return .Err("It could not be read as a picture") }
+    if f.count > 1 { return .Err("It holds ${f.count} pictures, and only one would be left") }
+    if f.w > PIXELS_MAX || f.h > PIXELS_MAX || f.w * f.h > PIXELS_MAX { return .Err("It is too large") }
+    let area = Area { w: f.w, h: f.h }
+    if e.area is .Some((a, placed)) { match fit_area(a, placed, e.place, f.w, f.h) { .Ok(good) => area = good, .Err(why) => return .Err(why) } }
+    else if !e.shape.is_empty() { match shape_area(e.shape, e.place, f.w, f.h) { .Some(good) => area = good, .None => return .Err("That shape is not clear") } }
+    let sideways = e.turn == .Right || e.turn == .Left
+    let (w, h) = if sideways { (area.h, area.w) } else { (area.w, area.h) }
+    if e.size is .Some(want) { let (a, b) = want.of(w, h); w = a; h = b }
+    if w * h > PIXELS_MAX { return .Err("It would become too large") }
+    .Ok(PicturePlan { area, turn: e.turn, w, h, quality: e.quality, strip: e.strip })
+}
+
+fn PictureTurn.code(t: PictureTurn) -> u64 { match t { .None => 0, .Right => 1, .Half => 2, .Left => 3, .Mirror => 4, .Flip => 5 } }
+
+/// For the system's own code: `x y w h turn width height quality strip`.
+pub fn PicturePlan.text(p: PicturePlan) -> str {
+    "${p.area.x} ${p.area.y} ${p.area.w} ${p.area.h} ${p.turn.code()} ${p.w} ${p.h} ${p.quality} ${if p.strip { "1" } else { "0" }}"
+}
+
+/// The ending of the new picture. What cannot be written becomes JPEG, or PNG when it has see-through parts.
+pub fn picture_end(want: str, now: str, clear: bool, can: Vec<str>) -> str {
+    let end = if want.is_empty() { now.clone() } else { want.clone() }
+    let same = match end { "jpeg" => "jpg", "tif" => "tiff", "heif" => "heic", _ => end.clone() }
+    if can.contains(same) { return end }
+    if clear && can.contains("png") { "png" } else { "jpg" }
+}
+
+/// Reads `size w h count clear` and lines of a label and a value, with tabs between.
+pub fn read_facts(raw: str) -> PictureFacts {
+    let out = PictureFacts {}
+    for line in raw.lines() {
+        let p = line.split("\t")
+        if p.len() == 5 && p[0] == "size" { out.w = whole(p[1]) ?? 0; out.h = whole(p[2]) ?? 0; out.count = whole(p[3]) ?? 1; out.clear = p[4] == "1" }
+        else if p.len() == 3 && p[0] == "fact" { out.lines.push((p[1].clone(), p[2].clone())) }
+    }
+    out
+}
+
+pub fn facts_text(name: str, bytes: u64, f: PictureFacts) -> str {
+    let lines: Vec<str> = ["Name       ${visible(name)}", "Pixels     ${f.w} × ${f.h}", "File size  ${format_bytes(bytes)}"]
+    if f.count > 1 { lines.push("Pictures   ${f.count}") }
+    if f.lines.is_empty() && f.also.is_empty() { lines.push(""); lines.push("It holds no details about the camera, the place or the time.") }
+    for l in f.lines { let label = l.0.clone(); while label.len() < 10 { label.push(" ") }; lines.push("$label ${visible(shorten(l.1, 200))}") }
+    if !f.also.is_empty() { lines.push("Also holds ${visible(shorten(std.text.join(f.also, ", "), 200))}") }
+    std.text.join(lines, "\n")
+}

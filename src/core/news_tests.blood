@@ -1,0 +1,297 @@
+/// News that arrives while the user looks at a list or has gone on, and answers that tell only half.
+namespace vein
+
+test "a job that worked for some files and not for others tells both" {
+    let s = with_media(["/a/x.png", "/a/y.png"])
+    open_tool(mut s, .Strip)
+    send(mut s, .Media { msg: .Done { run: s.media.runs, end: MediaEnd { made: [file("/a/b.png")], said: "Saved 1 of 2", problems: ["y: no"] } } })
+    assert s.page == .Output && s.output.contains("Saved 1 of 2") && s.output.contains("y: no") && !s.worked
+    s = with_media(["/a/x.png", "/a/y.png"])
+    open_tool(mut s, .Strip)
+    let run = s.media.runs
+    send(mut s, .Escape)
+    send(mut s, .Media { msg: .Done { run, end: MediaEnd { made: [file("/a/b.png")], said: "Saved 1 of 3", problems: ["y: no", "z: no"] } } })
+    assert note_of(s).contains("y: no") && note_of(s).contains("1 more problem") && !note_of(s).contains("Saved")
+}
+
+test "what is chosen stays chosen when news of the file tools comes" {
+    let s = with_media(["/a/x.png"])
+    s.sel = s.results.len() - 1
+    let chosen = s.results[s.sel].target.clone()
+    send(mut s, .Media { msg: .Ready { can: 0 } })
+    send(mut s, .Media { msg: .Ready { can: 4_294_967_295 } })
+    assert s.results.len() > 2 && (s.results[s.sel].target == chosen || !(for r in s.results { if r.target == chosen { break true } } else { false }))
+}
+
+test "copied files are not chosen for somebody who went on" {
+    let s = with_media([])
+    send(mut s, .Go { place: .Clipboard })
+    s.effects = []
+    send(mut s, .Media { msg: .Copied { paths: ["/new.png"] } })
+    assert s.effects.is_empty() && s.place == .Clipboard
+}
+
+test "a code with hidden signs is copied with a warning" {
+    let s = with_shots()
+    s.shot_said(.Codes, ShotEnd { text: "https://a.example\u{1b}[2K" })
+    assert said_shot(s).contains("hidden signs")
+    s.shot_said(.Codes, ShotEnd { text: "https://a.example" })
+    assert said_shot(s).contains("Copied what the code says")
+}
+
+test "an answer from before does not turn off a limit that came later" {
+    let s = watching()
+    s.prefs.limits = Limits { memory: 50 }
+    s.ask_check()
+    s.prefs.limits = Limits { memory: 50, storage: 90 }
+    s.monitor.new_limits = true
+    s.effects = []
+    send(mut s, .Monitor { msg: .Checked { now: Readings { memory: .Some(MemoryNow { total: 1000, used: 100 }) }, at: 1, offset: 0 } })
+    assert s.prefs.limits.storage == 90 && s.monitor.checking && s.effects.len() == 1
+    send(mut s, .Monitor { msg: .Checked { now: Readings { memory: .Some(MemoryNow { total: 1000, used: 100 }) }, at: 2, offset: 0 } })
+    assert s.prefs.limits == Limits { memory: 50 }
+}
+
+test "a machine goes only when the keychain has let go of its secret, and its tunnels close first" {
+    let s = travelling()
+    s.remote.book.machines[0].secret = "password"
+    s.remote.book.tunnels.push(Tunnel { name: "Films", machine: "attic", port: 6000, to: 80 })
+    s.remote.open = ["Films"]
+    let c = ui.Cmds.new<Msg>()
+    s.submit_remote(.DeleteMachine { name: "attic" }, mut c)
+    assert asked_there(s).contains(.DropSecret { name: "attic" }) && asked_there(s).contains(.CloseTunnel { name: "Films" }) && s.machine_named("attic") is .Some(_)
+    send(mut s, .Remote { msg: .SecretDropped { name: "attic", ok: false } })
+    assert s.machine_named("attic") is .Some(m) && m.secret == "password" && told(s).contains("still here")
+    s.submit_remote(.DeleteMachine { name: "attic" }, mut c)
+    send(mut s, .Remote { msg: .SecretDropped { name: "attic", ok: true } })
+    assert s.machine_named("attic") is .None && told(s).contains("deleted")
+}
+
+test "a failed copy does not take the page from somebody who is elsewhere" {
+    let s = travelling()
+    send(mut s, .Go { place: .Clipboard })
+    s.remote.copying = .Some(RemoteJob { run: 7, title: "x" })
+    let long = "It did not work. ".repeat(10)
+    send(mut s, .Remote { msg: .Copied { run: 7, said: long, ok: false } })
+    assert s.page == .List && s.place == .Clipboard && told(s).contains("did not work")
+}
+
+test "found sources stand in Home only for the words they answer" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "orchid" })
+    let own: Vec<Item> = [Item { kind: .Command, title: "Orchid care", detail: "", target: "vein://x" }]
+    send(mut s, .Polish { msg: .SourceExtsReplied { turn: s.turn + 1, items: own.clone() } })
+    assert s.ext_source_items.is_empty()
+    send(mut s, .Polish { msg: .SourceExtsReplied { turn: s.turn, items: own } })
+    assert s.ext_source_items.len() == 1 && (for r in s.results { if r.title == "Orchid care" { break true } } else { false })
+}
+
+test "a page further in Skins shows the look of that one" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Skins })
+    s.sel = 7
+    s.page_by(-1)
+    assert s.sel == 1 && s.skin.name == "Classic" && s.prefs.skin == "Liquid"
+}
+
+test "a queued copy that is pasted leaves the queue, and one that is gone is passed over" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.clips = [hold(Clip { id: 5, kind: "text", text: "five" })]
+    s.clip_queue = [4, 5, 6]
+    s.paste_next_queued()
+    assert s.clip_queue == [6u64] && !s.effects.is_empty()
+}
+
+test "the roots that hold what programs keep in memory are closed to AI" {
+    for p in ["/dev/disk0", "/proc/1/environ"] { assert is_private_place("/home/ada", p) }
+    assert !is_private_place("/home/ada", "/home/ada/devices/a.txt")
+}
+
+test "a sum from the history copies what was copied the first time" {
+    let list: Vec<CalcEntry> = []
+    record_calc_history(mut list, "today + 3 days", "Sunday, Jan 3, 2027", 1, "2027-01-03")
+    list.push(CalcEntry { expr: "1000 * 2", answer: "2,000", at: 1 })
+    let items = calc_history_items(list, 2)
+    assert items[0].target == "2027-01-03" && items[1].target == "2000"
+}
+
+test "many contacts come in at once, each in the place of its own number" {
+    let list: Vec<Contact> = [Contact { id: "a", name: "Zoe" }]
+    let kept = add_contacts(mut list, [Contact { id: "c$i", name: "Name $i" } for i in 0..CONTACTS_MAX])
+    assert kept == CONTACTS_MAX - 1 && list.len() == CONTACTS_MAX
+    assert add_contacts(mut list, [Contact { id: "a", name: "Ada" }]) == 1 && list[0].name == "Ada" && list.len() == CONTACTS_MAX
+}
+
+test "changing the provider in the form takes the model along" {
+    let s = with_ai("Chess", "chess.exe")
+    s.prefs.ai_providers = [AiProvider { id: "a", name: "A", model: "one" }, AiProvider { id: "b", name: "B", model: "two" }]
+    s.prefs.ai_active = "a"
+    let c = ui.Cmds.new<Msg>()
+    s.begin_ai_manage("ai:switch-model", mut c)
+    assert s.values == ["a", "one"]
+    s.choose(1)
+    assert s.values == ["b", "two"]
+}
+
+test "a command for what was copied sends nothing when that is not known" {
+    let s = with_ai("Chess", "chess.exe")
+    s.prefs.clipboard = false
+    s.effects = []
+    s.start_command_prompt(AiCommand { id: "x", title: "X", template: "Fix this: {clipboard}" }, [])
+    assert s.effects.is_empty() && told(s).contains("clipboard history")
+}
+
+test "an extension that only has something to say does not stay open" {
+    let s = with_ext(demo_ext())
+    s.prefs.trusted_extensions = [trust_key(demo_ext())]
+    send(mut s, .Run)
+    let asked = s.ext_req
+    send(mut s, .Ext { msg: .Replied { req: asked, name: "guide", line: "{\"jsonrpc\":\"2.0\",\"id\":$asked,\"result\":{\"message\":\"Lights are off\"}}", push: false } })
+    assert s.ext is .None && s.page == .List && told(s) == "Lights are off"
+}
+
+test "a party that goes past midnight is not over after an hour" {
+    let e = CalEvent { id: "1", title: "Party", date: "2027-01-02", start_hm: "22:00", end_hm: "02:00" }
+    assert !e.is_over("2027-01-02", "23:30") && e.is_over("2027-01-03", "00:30")
+}
+
+test "a line that is there only for now cannot become a favourite" {
+    let s = sample()
+    let names = [a.title.clone() for a in s.actions_for(Item { kind: .Window, title: "A", detail: "", target: "winopen:7" })]
+    assert !names.contains("Add to Favourites") && !names.contains("Set Shortcut")
+}
+
+test "the icon of a site goes when the link leads elsewhere" {
+    let s = sample()
+    s.links = [Link { name: "Hub", link: "https://hub.example/x", icon: "${SITE_ICON}hub.example" }]
+    let c = ui.Cmds.new<Msg>()
+    for (address, stays) in [("https://hub.example/y", true), ("https://lab.example/y", false)] {
+        s.edit_link(s.links[0].clone(), "Hub", mut c)
+        s.values[1] = address.clone()
+        s.save_link("Hub")
+        assert (s.links[0].site() is .Some(_)) == stays
+    }
+}
+
+test "after something new was made in My Day it is chosen" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Day })
+    let _ = s.keep_habit(Habit { name: "Meditate" })
+    let c = ui.Cmds.new<Msg>()
+    s.begin_day("day:view:habits", mut c)
+    send(mut s, .Typed { text: "new habit" })
+    assert s.results[s.sel].target == "day:new:habit"
+    s.begin_day("day:new:habit", mut c)
+    s.values[0] = "Run"
+    s.answer_day(.Habit { id: 0 }, mut c)
+    assert s.results.len() > 1 && s.results[s.sel].title == "Run"
+}
+
+test "what Vein copied itself is what was copied last, and a secret or a copy that is not kept is nothing" {
+    let s = sample()
+    s.prefs.clipboard = true
+    s.add_clip(Clip { id: 1, kind: "text", text: "older" }, "", "")
+    assert s.copied_now() == "older"
+    s.note_own_copy("1,299", .Judged)
+    assert s.copied_now() == "1,299"
+    send(mut s, .CopyNotKept)
+    assert s.copied_now().is_empty()
+    s.note_own_copy("open sesame", .Secret)
+    assert s.copied_now().is_empty()
+    s.use_clip(s.clips[0].clip.clone(), false)
+    assert s.copied_now() == "older"
+    s.note_own_copy("again", .Judged)
+    s.add_clip(Clip { id: 2, kind: "text", text: "newer" }, "", "")
+    assert s.copied_now() == "newer"
+    // While the history is off nobody hears what else is copied.
+    s.note_own_copy("A", .Judged)
+    s.set_clipboard(false)
+    s.set_clipboard(true)
+    assert s.copied_now().is_empty()
+    s.add_clip(Clip { id: 3, kind: "text", text: "newest" }, "", "")
+    assert s.copied_now() == "newest"
+    // A picture that is saved late says nothing about what is there by then.
+    s.add_clip(Clip { id: 1, kind: "image", at: 0 }, "", "")
+    s.prefs.clipboard = false
+    assert s.copied_now().is_empty()
+}
+
+test "the next question begins at its beginning" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.ask_about(.Polish { op: .DeleteEverything }, "Delete Everything")
+    s.review_offset = 400.0
+    s.page = .Busy
+    send(mut s, .Noted { note: Note { text: "x" } })
+    assert s.review_offset == 0.0
+    s.review_offset = 400.0
+    s.ask_about(.Polish { op: .DeleteEverything }, "Delete Everything")
+    assert s.review_offset == 0.0
+}
+
+test "a file that was put aside is named" {
+    let s = sample()
+    s.locked = ["notes.json", "calendar.json"]
+    send(mut s, .Polish { msg: .FilesOpened { names: ["notes.json", "calendar.json"], unopened: Unopened { broken: ["notes.json"] } } })
+    assert s.locked.is_empty() && s.hud is .Some(n) && n.text.contains("notes.json") && n.text.contains(".broken")
+}
+
+test "a new model takes its place in the open form, and thinking counts as output" {
+    let s = with_ai("Chess", "chess.exe")
+    let p = AiProvider { id: "a", name: "A", model: "llama3.2", base_url: "http://127.0.0.1:1/v1", models: ["llama3.2"] }
+    for x in ai_provider_presets() { if x.id == "ollama" { p = x.clone() } }
+    s.prefs.ai_providers = [p.clone()]
+    s.prefs.ai_active = p.id.clone()
+    let c = ui.Cmds.new<Msg>()
+    s.begin_ai_manage("ai:switch-model", mut c)
+    send(mut s, .Ai { msg: .ModelsFetched { provider: p, models: ["mistral:7b"] } })
+    assert s.values[1] == "mistral:7b"
+    let said = parse_chat_reply(.Gemini, r#"{"candidates":[{"content":{"parts":[{"text":"a"}]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"thoughtsTokenCount":40}}"#)
+    assert said.usage.output_tokens == 42
+}
+
+test "two damaged files are both told, once, and what is locked goes first" {
+    let s = sample()
+    s.awaited = ["link"]
+    for f in ["links.json", "notes.json", "links.json"] { send(mut s, .Polish { msg: .FilesOpened { names: [], unopened: Unopened { broken: [f.clone()] } } }) }
+    assert s.broken == ["notes.json", "links.json"] && s.hud is .Some(first) && first.text.starts_with("notes.json") && s.hud is .Some(n) && n.text.contains("1 more") && s.sync.unread == ["link", "note"]
+    s.hud = .None
+    send(mut s, .Polish { msg: .FilesOpened { names: [], unopened: Unopened { broken: ["links.json"] } } })
+    assert s.hud is .None
+    send(mut s, .Shown)
+    assert told(s).contains("damaged")
+    send(mut s, .Polish { msg: .FilesOpened { names: [], unopened: Unopened { locked: ["day.json"], broken: ["day.json"] } } })
+    assert s.hud is .Some(n) && n.text == LOCKED
+}
+
+test "a link that is used by its short word keeps its app, and never shows the mark of its icon" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.links = [Link { name: "Hub", link: "https://hub.example/?q={argument}", keyword: "hu", app: "Firefox", icon: "${SITE_ICON}hub.example" }]
+    s.reindex()
+    send(mut s, .Typed { text: "hu words" })
+    let at = for i in 0..s.results.len() { if s.results[i].link == "Hub" { break i } } else { 9999 }
+    assert s.results[at].emoji.is_empty() && s.results[at].symbol == "link"
+    s.effects = []
+    s.sel = at
+    send(mut s, .Run)
+    assert(for e in s.effects { if e is .Polish { work: .OpenWithApp { app, target } } { break app == "Firefox" && target.contains("words") } } else { false })
+    assert link_host(r#"https://{argument name="Shop"}.example.com/"#).is_empty() && link_host(r#"https://A.example/{argument}"#) == "a.example"
+}
+
+test "something new that the overview does not list leaves the first line chosen" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Day })
+    let c = ui.Cmds.new<Msg>()
+    send(mut s, .Typed { text: "new project" })
+    s.begin_day("day:new:project", mut c)
+    s.values[0] = "Site"
+    s.answer_day(.Project { id: 0 }, mut c)
+    assert s.sel == 0
+    assert convert("12 in in cm", 0, 0, RateTable {}) is .Some(x) && x.title.contains("30.48")
+}

@@ -1,0 +1,31 @@
+/// What is drawn without a window beside the ordinary previews: what a screen reader finds on them, and the app's icon.
+namespace vein
+
+/// Prints the tree of a screen, and what is wrong with it.
+fn print_heard(scene: ui.Scene<Msg>) -> u8 needs { std.sys.Stdio } {
+    let all = heard_in(scene)
+    let out: Vec<str> = []
+    for h in all { out.push("${h.depth}\t${h.role.name()}\t${h.name}\t${h.value}\t${h.flags}") }
+    let wrong = heard_problems(all)
+    for w in wrong { out.push("NOT  $w") }
+    let told = (try std.sys.Stdio.write_out("${std.text.join(out, "\n")}\n")) is .Ok
+    if told && wrong.is_empty() { 0 } else { 1 }
+}
+
+/// The app's icon, 1024 pixels wide, on a clear background.
+fn draw_app_icon(path: str) -> u8 needs { std.sys.Clock, ui.WindowHost, Native } {
+    let sh = ui.Window.open(512.0, 512.0, "icon", .Dark, .Headless {})
+    defer sh.close()
+    if !sh.is_open() { return 2 }; give_symbols(mut sh)
+    let scene = ui.Scene.open<Msg>(32, 512.0, 512.0)
+    scene.prefer(.Instant)
+    for i in 0..8u64 {
+        scene.pending = .Rebuild(.Msg)
+        let kind = scene.step_host_with(i, mut sh, { _, mut v =>
+            v.row("all", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => tile(mut v, "icon", "drop.fill", 412.0, 0xff6b78, 0xb81631) }
+        })
+        let _ = sh.present_offscreen(mut scene, kind, false)
+        std.sys.Clock.sleep(std.time.millis(60))
+    }
+    if sh.screenshot(path) { 0 } else { 3 }
+}

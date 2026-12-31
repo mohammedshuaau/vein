@@ -1,0 +1,107 @@
+/// More of what the dashboard keeps: expenses and sticky notes, deleting, and the actions of its lines.
+namespace vein
+
+fn State.keep_expense(mut s: State, e: Expense) -> Result<str, str> {
+    if e.what.is_empty() { return .Err("Write for what") }
+    for old in mut s.day.book.expenses { if old.id == e.id { old = e.clone(); s.save_day(); return .Ok("Saved") } }
+    if s.day.book.expenses.len() >= EXPENSES_MAX { return full("expenses", EXPENSES_MAX) }
+    let id = s.day.book.next_id()
+    s.day.book.expenses.push(Expense { id, ..e.clone() })
+    s.save_day()
+    .Ok("${money_words(e.cents, s.prefs.day.tidy().currency)} for ${shorten(e.what, 40)}")
+}
+
+fn State.keep_sticky(mut s: State, n: Sticky) -> Result<str, str> {
+    if n.text.trim().is_empty() { return .Err("Write something on it") }
+    for old in mut s.day.book.stickies { if old.id == n.id { old.text = n.text.clone(); old.colour = n.colour.clone(); s.save_day(); return .Ok("Saved") } }
+    if s.day.book.stickies.len() >= STICKIES_MAX { return full("sticky notes", STICKIES_MAX) }
+    let id = s.day.book.next_id()
+    s.day.book.stickies.push(Sticky { id, ..n.clone() })
+    s.save_day()
+    .Ok("It is on the screen. Drag it where you want it")
+}
+
+/// Takes away whatever has this number. The time of a project goes with it.
+fn State.delete_day_thing(mut s: State, id: u64) {
+    s.day.book.tasks.retain({ x => x.id != id })
+    s.day.book.reminders.retain({ x => x.id != id })
+    s.day.book.habits.retain({ x => x.id != id })
+    s.day.book.dates.retain({ x => x.id != id })
+    s.day.book.expenses.retain({ x => x.id != id })
+    s.day.book.stickies.retain({ x => x.id != id })
+    s.day.placed.retain({ p => p != id })
+    if s.project_name(id).is_empty() { return }
+    s.day.book.projects.retain({ x => x.id != id })
+    s.day.book.stretches.retain({ x => x.project != id })
+    s.forget_target("day:project:$id")
+}
+
+fn State.day_actions(s: State, item: Item) -> Vec<Action> {
+    let out: Vec<Action> = []
+    if item.target == "day:watch" && (s.day.book.watch.from > 0 || s.day.book.watch.kept > 0) {
+        if s.day.book.watch.from > 0 { out.push(action(.Day { deed: .Lap }, "Keep a Lap", "flag.fill", [])) }
+        out.push(action(.Day { deed: .Edit }, "Show Laps", "list.number", []))
+        out.push(action(.Day { deed: .Reset }, "Back to Zero", "arrow.counterclockwise", []))
+    }
+    let .Some((kind, id)) = day_thing(item.target) else { return out }
+    let due = for r in s.day.book.reminders { if r.id == id { break r.due } } else { false }
+    if kind == "reminder" && due { out.push(action(.Day { deed: .Snooze }, "Again in 10 Minutes", "clock.arrow.circlepath", [])) }
+    if kind == "habit" { out.push(action(.Day { deed: .Yesterday }, "Mark Yesterday", "calendar", [])) }
+    if kind == "project" { out.push(action(.Day { deed: .AddTime }, "Add Time by Hand", "plus.circle.fill", [])) }
+    if kind == "task" { out.push(action(.Day { deed: .Today }, "Do It Today", "sun.max.fill", [])) }
+    if kind != "app" { out.push(action(.Day { deed: .Edit }, "Edit", "pencil", [])) }
+    out.push(action(.Day { deed: .Delete }, "Delete", "trash.fill", []))
+    out
+}
+
+fn State.edit_day_thing(mut s: State, kind: str, id: u64, mut cmds: ui.Cmds<Msg>) {
+    let op: DayForm = match kind {
+        "task" => .Task { id }, "reminder" => .Reminder { id }, "habit" => .Habit { id }, "date" => .Date { id }, "project" => .Project { id }, "expense" => .Expense { id }, "sticky" => .Sticky { id }
+        _ => return
+    }
+    s.ask_day(op, mut cmds)
+}
+
+fn State.perform_day(mut s: State, deed: DayDeed, item: Item, mut cmds: ui.Cmds<Msg>) {
+    let (kind, id) = day_thing(item.target) ?? ("watch", 0)
+    match deed {
+        .Lap => s.at_moment(.Lap)
+        .Reset => { s.day.book.watch = Stopwatch {}; s.save_day(); s.effects.push(.ReadScheduleClock); s.renew_day() }
+        .Edit => if kind == "watch" { let text = s.day.book.watch.page(s.now); s.show_dev_output("Stopwatch", DevOut { ok: true, text: text.clone(), copy: text }) } else { s.edit_day_thing(kind, id, mut cmds) }
+        .Delete => s.ask_about(.Day { op: .Delete { id, name: item.title.clone() } }, item.title)
+        .Snooze => s.at_moment(.Snooze { id })
+        .AddTime => s.ask_day(.AddTime { project: id }, mut cmds)
+        .Today => { let day = s.today(); for t in mut s.day.book.tasks { if t.id == id { t.day = day } }; s.save_day(); s.effects.push(.ReadScheduleClock); s.renew_day() }
+        .Yesterday => s.turn_habit(id, s.today() - std.num.min<u64>(s.today(), 1))
+    }
+}
+
+pub fn State.day_verb(s: State, target: str) -> str {
+    let kind = match day_thing(target) { .Some((k, _)) => k, .None => "" }
+    let id = match day_thing(target) { .Some((_, n)) => n, .None => 0 }
+    match kind {
+        "task" => for t in s.day.book.tasks { if t.id == id { break if t.done > 0 { "Open Again" } else { "Done" } } } else { "Done" }
+        "reminder" => for r in s.day.book.reminders { if r.id == id { break if r.due { "Done" } else { "Edit" } } } else { "Edit" }
+        "habit" => for h in s.day.book.habits { if h.id == id { break if h.days.contains(s.today()) { "Not Done" } else { "Done" } } } else { "Done" }
+        "project" => if s.day.book.running() is .Some(r) && r.project == id { "Stop" } else { "Start" }
+        "sticky" => for n in s.day.book.stickies { if n.id == id { break if n.open { "Hide" } else { "Show" } } } else { "Show" }
+        "date" | "expense" => "Edit"
+        _ => if target.starts_with("day:add:") { "Add" } else if target == "day:pomodoro" { if s.day.book.pomodoro.phase.is_empty() { "Start" } else { "Stop" } }
+            else if target == "day:watch" { if s.day.book.watch.from > 0 { "Pause" } else { "Start" } } else if target == "day:untrack" { "Stop" }
+            else if target == "day:use:on" { "Turn On" } else if target == "day:use:off" { "Turn Off" } else if target == "day:clear" { "Clear" }
+            else if target == "day:use:delete" { "Delete" } else if target.starts_with("day:app:") { "Copy" } else { "Open" }
+    }
+}
+
+pub fn day_form_verb(op: DayForm) -> str {
+    match op { .Delete { .. } | .DeleteUse => "Delete", .ClearDone => "Clear", .Export { .. } => "Export", _ => "Save" }
+}
+
+/// What a question of the dashboard says: a symbol, the question, and what will go.
+pub fn State.day_question(s: State, op: DayForm) -> (str, str, str) {
+    match op {
+        .Delete { id, name } => ("trash.fill", "Delete “${shorten(name, 50)}”?", if s.project_name(id).is_empty() { "This cannot be undone." } else { "All of its counted time goes too. This cannot be undone." })
+        .ClearDone => ("trash.fill", "Clear all done tasks?", "Those still to do stay. This cannot be undone.")
+        _ => ("trash.fill", "Delete the use of apps?", "Everything that was counted on every day. This cannot be undone.")
+    }
+}

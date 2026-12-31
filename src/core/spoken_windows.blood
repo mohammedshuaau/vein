@@ -1,0 +1,37 @@
+/// What the windows beside the panel say of themselves to a screen reader: Settings, and the one for drawing on a picture.
+namespace vein
+
+/// The window beside the panel that has the keyboard. One that only stands open behind others says nothing about itself.
+pub fn State.side_in_use(s: State) -> Side {
+    if !s.aloof {
+        // A window that was closed never says that it lost the keyboard.
+        let open = match s.side { .Settings => s.settings, .Chat => s.ai.chat_open, .Notes => s.tools.notes_open, .Draw => s.shots.drawing is .Some(_), .None => false }
+        return if open { s.side } else { .None }
+    }
+    // In a test no window has the keyboard. The one that `--look` sends its keys to counts.
+    if s.settings { .Settings } else if s.ai.chat_open { .Chat } else if s.tools.notes_open { .Notes } else if s.shots.drawing is .Some(_) { .Draw } else { .None }
+}
+
+/// Where the last mark is, which the arrow keys move.
+fn Drawing.last_place(d: Drawing) -> str {
+    if d.marks.is_empty() || d.w <= 0.0 || d.h <= 0.0 { return "" }
+    let m = d.marks[d.marks.len() - 1]
+    if m.spots.is_empty() { return "" }
+    let (a, b) = (m.spots[0], m.spots[m.spots.len() - 1])
+    "the last one ${((a.x + b.x) * 50.0 / d.w).round().to_i64()} percent across and ${((a.y + b.y) * 50.0 / d.h).round().to_i64()} percent down"
+}
+
+/// Only what the names in the window do not tell: the shortcut being recorded, and the line that the arrow keys chose.
+fn State.speak_settings(s: State, mut out: Spoken) {
+    out.page = just("Vein Settings, ${settings_title(s.settings_tab)}")
+    if s.settings_tab == .General {
+        let icon = "Press the new keys. Delete removes them, Escape changes nothing"
+        out.choice = just(if s.recording { if s.recording_icon { icon } else { "Press the new keys, or Escape to keep the old ones" } }
+            else if !s.key_problem.is_empty() { s.key_problem } else { "Opens with ${key_words(s.own_keys())}${s.icon_said()}" })
+    } else if s.settings_tab == .Quick {
+        let ids = s.preview_tools()
+        if s.quick_row >= ids.len() { return }
+        let key = QUICK_KEYS[ids[s.quick_row]].clone()
+        out.choice = just(phrase([quick_title(ids[s.quick_row]), if s.prefs.quick_hidden.contains(key) { "Off" } else { "On" }, "${s.quick_row + 1} of ${ids.len()}"]))
+    }
+}

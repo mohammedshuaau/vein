@@ -1,0 +1,14 @@
+/// Self-tests for the Blood 0.0.22 Vein extension kit (`EXT-30`).
+namespace vein_ext
+
+test "Blood extension kit encodes list, grid, form, and done replies" {
+    let it = Item { id: "1", title: "Alpha", subtitle: "Sub", icon: "⚡", actions: [Action { title: "Copy", kind: "copy", target: "alpha" }] }
+    let l = reply_list(1, "Demo", [it.clone()])
+    assert l.contains("\"view\":\"list\"") && l.contains("\"do\":\"copy\"")
+    let g = reply_grid(2, "Cards", 3, [it])
+    assert g.contains("\"view\":\"grid\"") && g.contains("\"columns\":3")
+    let f = reply_form(3, "New", "Save", [Field { name: "body", title: "Body", required: true }], "note")
+    assert f.contains("\"form\":\"note\"") && f.contains("\"view\":\"form\"") && f.contains("\"submit_title\":\"Save\"")
+    let d = reply_done(4, "Saved", true, false)
+    assert d.contains("\"message\":\"Saved\"") && d.contains("\"close\":true")
+}

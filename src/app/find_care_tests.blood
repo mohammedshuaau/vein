@@ -1,0 +1,59 @@
+/// The file index and what looks into files, on a real disk.
+namespace vein
+
+test "equal files larger than their first page are found as duplicates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vein-dup")?
+        defer { let _ = try dir.close() }
+        let d = dir.path()
+        assert put(d, "a.bin", "x".repeat(20_000)) && put(d, "b.bin", "x".repeat(20_000)) && put(d, "c.bin", "${"x".repeat(19_999)}y")
+        let out = run_find_duplicates(d, build_find_index(d, [d.clone()], [], false, 1))
+        assert out.text.starts_with("Found 1 duplicate group") && out.text.contains("a.bin") && !out.text.contains("c.bin")
+    }
+}
+
+test "one large folder beside small ones is indexed to its end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vein-many")?
+        defer { let _ = try dir.close() }
+        let d = dir.path()
+        for k in ["a", "b", "c", "d", "e"] { std.sys.Fs.make_dir_all("$d/$k")? }
+        for i in 0..1_500u64 { assert put("$d/a", "f$i.txt", "") }
+        assert put("$d/e", "last.txt", "x")
+        let idx = build_find_index(d, [d.clone(), "$d/a"], [], false, 1)
+        assert idx.len() == 5 + 1_500 + 1
+        // Room for all threads together is given out in shares, and never more than there is.
+        let left = std.sync.Mutex.new<u64>(3)
+        let w = WalkShard {}
+        assert w.takes_one(left) && w.takes_one(left) && w.takes_one(left) && !w.takes_one(left)
+        let _ = std.sync.Mutex.into_inner(move left)
+    }
+}
+
+test "looking into files begins with the newest and says when it did not look at all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vein-look")?
+        defer { let _ = try dir.close() }
+        let d = dir.path()
+        for i in 0..5u64 { assert put(d, "f$i.txt", "orchid") }
+        let idx = build_find_index(d, [d.clone()], [], false, 1)
+        assert search_content_stream("$d/home", idx, "orchid").len() == 5
+        let out: Vec<Item> = []
+        look_inside(idx, newest_of(idx, "", 1_000, { _ => true }), 1_000, 0, mut out) { _ => "x" }
+        assert out.len() == 1 && out[0].title.contains("0 of 5")
+    }
+}
+
+test "a day in a file search begins at midnight here" {
+    provide { std.sys.Host } {
+        let now = 1_790_000_000
+        let midnight = moment_here((now + ahead_at(now)) / 86_400 * 86_400)
+        assert midnight <= now && now - midnight < 86_400 + 3_600
+        let q = find_query_here("modified:today", now.to_u64())
+        assert q.min_mtime == midnight
+        assert find_query_here("modified:yesterday", now.to_u64()).max_mtime == midnight
+        // A day in the other half of the year has the offset of its own.
+        let winter = find_query_here("after:2026-01-10", now.to_u64()).min_mtime
+        assert (winter + ahead_at(winter)) % 86_400 == 0
+    }
+}

@@ -1,0 +1,122 @@
+/// What Vein keeps for extensions: preferences (`EXT-18`), local storage (`EXT-19`) and logs (`EXT-43`), and asking sources for results (`EXT-24`).
+namespace vein
+
+fn ext_data_path(home: str, name: str, file: str) -> str { "${data_folder(home)}/extension-data/$name/$file" }
+
+/// Reads one of the files Vein keeps for an extension. What cannot be read counts as empty.
+fn read_ext_file(home: str, name: str, file: str) -> Vec<ExtKv> needs { std.sys.Fs } {
+    if !valid_safe_name(name) { return [] }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(ext_data_path(home, name, file), EXT_KV_MAX_BYTES)
+    let .Some(b) = raw else { return [] }
+    let txt: Option<str> = try b.to_str()
+    let .Some(t) = txt else { return [] }
+    match try std.json.decode<Vec<ExtKv>>(t) { .Ok(v) => v, .Err(_) => [] }
+}
+
+/// Preferences (`EXT-18`).
+fn read_ext_prefs(home: str, name: str) -> Vec<ExtKv> needs { std.sys.Fs } { read_ext_file(home, name, "prefs.json") }
+
+/// Saves extension preferences JSON atomically with `0600` (`EXT-18`). Or says why not.
+fn write_ext_prefs(home: str, name: str, values: Vec<ExtKv>) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.json.encode_pretty(values)
+    if text.len() > EXT_KV_MAX_BYTES { return .Err("There is more than ${format_bytes(EXT_KV_MAX_BYTES)} in them") }
+    let dir = "${data_folder(home)}/extension-data/$name"
+    if !valid_safe_name(name) || !ensure_private_dir(dir) || !keep_if_broken("$dir/prefs.json") || write_private_atomic("$dir/prefs.json", std.bytes.of_str(text)) is .Err {
+        return .Err("Check that the disk has free space")
+    }
+    .Ok(())
+}
+
+/// Local storage (`EXT-19`).
+fn read_ext_kv(home: str, name: str) -> Vec<ExtKv> needs { std.sys.Fs } { read_ext_file(home, name, "kv.json") }
+
+/// Applies bounded local storage mutations (`EXT-19`) to `<data>/extension-data/<name>/kv.json` (`0600`).
+fn apply_ext_storage_ops(home: str, name: str, ops: ExtStorageOps) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if ops.set.is_empty() && ops.del.is_empty() { return true }
+    if !valid_safe_name(name) { return false }
+    let dir = "${data_folder(home)}/extension-data/$name"
+    if !ensure_private_dir(dir) { return false }
+    let p = "$dir/kv.json"
+    if !keep_if_broken(p) { return false }
+    let next = merge_ext_storage(read_ext_kv(home, name), ops)
+    write_private_atomic(p, std.bytes.of_str(std.json.encode(next))) is .Ok
+}
+
+/// Moves a file that holds no list out of the way before it is written anew. False when that did not work.
+fn keep_if_broken(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(path) ?? true) { return true }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, EXT_KV_MAX_BYTES)
+    let text: Option<str> = match raw { .Some(b) => try b.to_str(), .None => .None }
+    let list: Option<Vec<ExtKv>> = match text { .Some(t) => try std.json.decode<Vec<ExtKv>>(t), .None => .None }
+    list is .Some(_) || keep_unreadable(path)
+}
+
+/// The last bytes of a file, or nothing when it is no ordinary one.
+fn read_end(path: str, most: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let os = std.path.OsPath.from_str(path)
+    let .Ok(st) = try std.sys.Fs.stat_os(os) else { return [] }
+    if st.kind != .File || st.len == 0 { return [] }
+    let .Ok(fd) = try std.sys.Fs.open_os(os, .ReadNonBlockNoFollow) else { return [] }
+    let size = std.num.min<u64>(st.len, most)
+    let got: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read_exact_at(fd, st.len - size, size)
+    std.sys.Fs.close_quiet(move fd)
+    match got { .Ok(b) => b, .Err(_) => [] }
+}
+
+/// What a crash leaves behind stands at the end.
+const LOG_SHOWN: u64 = 600
+
+/// Reads the tail of recent extension stderr logs for Developer Mode (`EXT-43`).
+fn read_ext_logs_tail(home: str) -> str needs { std.sys.Fs } {
+    let dir = "${data_folder(home)}/extensions-logs"
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let logs: Vec<(i64, str)> = []
+    for e in entries ?? [] {
+        if !e.name.ends_with(".log") { continue }
+        let found: Option<std.sys.Stat> = try std.sys.Fs.lstat("$dir/${e.name}")
+        if found is .Some(st) { logs.push((st.modified.ns, e.name.clone())) }
+    }
+    // The newest first, because somebody looks here after something went wrong.
+    logs.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<str> = []
+    for (_, name) in logs {
+        // A letter can be cut at its start.
+        let text = std.text.from_utf8_lossy(read_end("$dir/$name", LOG_SHOWN).view_of()).trim()
+        if !text.is_empty() { out.push("--- $name ---\n$text") }
+        if out.len() >= 5 { break }
+    }
+    std.text.join(out, "\n\n")
+}
+
+const SOURCES_TIMEOUT_NS: u64 = 1_500_000_000
+
+/// Queries trusted `"mode": "source"` extensions for live Home search items (`EXT-24`).
+fn query_source_exts_job(
+    home: str, path_list: str, env_vars: Vec<(str, str)>, turn: u64, query: str, exts: Vec<ExtManifest>, dark: bool,
+) -> Answer needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let out: Vec<Item> = []
+    // Search waits behind this, so a slow source is left out instead of holding everything up.
+    let deadline = std.sys.Clock.now() + SOURCES_TIMEOUT_NS
+    for ext in exts {
+        let now = std.sys.Clock.now()
+        if out.len() >= 12 || now >= deadline { break }
+        if ext.commands.is_empty() { continue }
+        let cmd_name = ext.commands[0].name.clone()
+        let payload = encode_query(1, cmd_name, query)
+        let (live_after, _, ans) = call_ext(.None, home, path_list, env_vars, ExtCall { req: 1, ext: ext.clone(), payload, push: false, dark, patience_ns: deadline - now, renews: false })
+        stop_ext(move live_after)
+        if ans is .ExtReplied { line, .. } {
+            if parse_reply(line) is .ShowView { view: .List { items, .. }, .. } {
+                for it in items {
+                    let (symbol, emoji) = ext_icon_parts(it.icon, "puzzlepiece.extension.fill")
+                    let tgt = if !it.actions.is_empty() && it.actions[0].kind == "open" && ext_allows_action(ext, it.actions[0]) is .Ok(()) {
+                        ext_result_target(ext.name, it.actions[0].target)
+                    } else { ext_target(ext.name, cmd_name) }
+                    out.push(Item { kind: .Extension, title: it.title.clone(), detail: if it.subtitle.is_empty() { ext.title.clone() } else { it.subtitle.clone() }, target: tgt, symbol, emoji })
+                    if out.len() >= 12 { break }
+                }
+            }
+        }
+    }
+    .SourceExtsReplied { turn, items: out }
+}

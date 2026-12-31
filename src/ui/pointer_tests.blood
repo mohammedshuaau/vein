@@ -1,0 +1,76 @@
+/// What the pointer reaches. Things that are dragged lie under what is drawn on them, so that a screen reader is not in their way.
+namespace vein
+
+fn takes(mut s: State, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { update(mut s, move m, mut c); c }
+
+fn draw_one(s: State, easel: bool, mut v: ui.View<Msg>) { if easel { draw_drawing_window(s, s.pal(), mut v) } else { draw_panel(s, false, mut v) } }
+
+/// Presses at one place, moves to another and lets go, in the launcher or in the window for drawing (`easel`).
+fn drags(mut s: State, wide: f32, high: f32, from: (f32, f32), to: (f32, f32), easel: bool) {
+    let scene = ui.Scene.open<Msg>(1024, wide, high)
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_one(s, easel, mut v) })
+    scene.input_with(mut s, ui.Input.Down { x: from.0, y: from.1 }, { s, mut v => draw_one(s, easel, mut v) }, { mut s, move m, move c => takes(mut s, move m, move c) })
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_one(s, easel, mut v) })
+    scene.input_with(mut s, ui.Input.Move { x: to.0, y: to.1 }, { s, mut v => draw_one(s, easel, mut v) }, { mut s, move m, move c => takes(mut s, move m, move c) })
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_one(s, easel, mut v) })
+    scene.input_with(mut s, ui.Input.Up { x: to.0, y: to.1 }, { s, mut v => draw_one(s, easel, mut v) }, { mut s, move m, move c => takes(mut s, move m, move c) })
+}
+
+fn panel_moves(from: (f32, f32), by: (f32, f32)) -> (f32, f32) {
+    let s = sample()
+    s.shown = true
+    drags(mut s, s.skin.width, s.window_h(), from, (from.0 + by.0, from.1 + by.1), false)
+    assert !s.panel_dragging
+    (s.panel_dx, s.panel_dy)
+}
+
+test "the panel moves by its header and its footer, but not by the list" {
+    let s = sample()
+    let w = s.skin.width
+    assert panel_moves((12.0, s.skin.head / 2.0), (100.0, 90.0)) == (100.0, 90.0)
+    assert panel_moves((w / 2.0, s.panel_h() - s.skin.foot / 2.0), (80.0, 60.0)) == (80.0, 60.0)
+    send(mut s, .Typed { text: "s" })
+    s.shown = true
+    let row = s.skin.head + LIST_PAD + HEAD_H + s.skin.row / 2.0
+    drags(mut s, w, s.window_h(), (w / 2.0, row), (w / 2.0 + 80.0, row + 60.0), false)
+    assert !s.rows.is_empty() && s.panel_dx == 0.0 && s.panel_dy == 0.0
+}
+
+test "a mark is drawn by dragging on the picture" {
+    let s = sample()
+    s.shots.drawing = .Some(Drawing { path: "/p.png", run: 1, image: .Some(ui.ImageId { raw: 3 }), w: 400.0, h: 300.0 })
+    drags(mut s, DRAW_W, DRAW_H, (DRAW_W / 2.0 - 50.0, DRAW_H / 2.0 - 40.0), (DRAW_W / 2.0 + 50.0, DRAW_H / 2.0 + 40.0), true)
+    assert s.shots.drawing is .Some(d) && d.marks.len() == 1
+}
+
+test "a click beside a field of a form goes into it" {
+    let s = sample()
+    s.fields = [Argument { placeholder: "One" }, Argument { placeholder: "Two" }]
+    s.values = ["", ""]
+    s.page = .Arguments
+    let at = (s.skin.width - 60.0, s.skin.head + FIELD_H * 1.5)
+    drags(mut s, s.skin.width, s.window_h(), at, at, false)
+    assert s.value_at == 1
+}
+
+test "in a named field the arrow keys and typing work as in any other" {
+    let s = sample()
+    s.fields = [Argument { placeholder: "City" }]
+    s.values = [""]
+    s.page = .Arguments
+    let scene = ui.Scene.open<Msg>(1024, s.skin.width, s.window_h())
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_one(s, false, mut v) })
+    for e in [ui.Input.Focus { id: value_id(0) }, .Commit { text: "a" }, .Commit { text: "c" }] {
+        scene.input_with(mut s, e, { s, mut v => draw_one(s, false, mut v) }, { mut s, move m, move c => takes(mut s, move m, move c) })
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_one(s, false, mut v) })
+    }
+    // What Left Arrow does in a window. It needs the text of the field, which its name must not hide.
+    let _ = ui.engine.step_caret_key(mut scene, .Grapheme, false, false)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_one(s, false, mut v) })
+    scene.input_with(mut s, .Commit { text: "b" }, { s, mut v => draw_one(s, false, mut v) }, { mut s, move m, move c => takes(mut s, move m, move c) })
+    assert s.values[0] == "abc"
+}

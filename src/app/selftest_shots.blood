@@ -1,0 +1,106 @@
+/// `--selftest-shots`: captures, names, history, drawing, reading and recording, with a picture of its own in place of the screen.
+namespace vein
+
+const SHOTS_STEP: u64 = 1910
+
+/// What the screen shows in the test: a QR code, which is also something to draw on. The video only has to be a file.
+fn seed_shots_test(home: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = ensure_private_dir(data_folder(home))
+    let _ = save(home, "settings.json", Prefs { asked_permissions: true, files: false, shots: ShotPrefs { name: "Shot {date}" } })
+    let .Some(qr) = qr_encode("https://example.org/orchid") else { return }
+    let (w, h, rgba) = qr_to_rgba(qr, 400)
+    if png_of(Pixels { w, h, rgba }) is .Some(png) { let _ = write_private_atomic("$home/screen.png", png.view_of()) }
+    let _ = write_private_atomic("$home/screen.mp4", std.bytes.of_str("not really a video"))
+}
+
+fn self_test_shots(home: str, mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, Native } {
+    let ok = true
+    let note = match s.note.clone() { .Some(n) => n.text, .None => match s.hud.clone() { .Some(n) => n.text, .None => "" } }
+    let can = s.shots.can ?? 0
+    let first = if s.shots.list.is_empty() { "" } else { s.shots.list[0].path.clone() }
+    let folder = "$home/Pictures/Screenshots"
+    match step - SHOTS_STEP {
+        1 => tell(mut r, mut s, .Summon)
+        6 => tell(mut r, mut s, .Typed { text: "shot:" })
+        9 => {
+            ok = check("shot: opens the captures, and the computer was asked what it can do", s.place == .Shots && s.shots.can is .Some(_) && s.shots.loaded)
+            if !ShotKind.Region.works(can) { step = LAST_STEP + 1; return 0 }
+            find_tool("capture a region", mut r, mut s)
+        }
+        14 => {
+            ok = check("the capture is saved with its name, and Vein opens on it", first.ends_with(".png") && s.shown && s.place == .Shots && first.starts_with("$folder/Shot 20")
+                && s.results[s.sel].target == first && note.starts_with("Saved Shot"))
+            find_tool("whole screen", mut r, mut s)
+        }
+        19 => {
+            ok = check("a name that is taken gets a number", s.shots.list.len() == 2 && first.ends_with("-2.png"))
+            // By now the saving thread has written it.
+            let kept = (try std.sys.Fs.lstat("${data_folder(home)}/shots.json")) is .Ok(st) && (!has_modes() || st.mode & 511 == ONLY_OWNER_FILE)
+            ok = ok && check("its size is known, and the history is on disk for its owner only", s.shots.list[0].w >= 100 && kept)
+            find_tool("qr code on", mut r, mut s)
+        }
+        24 => { ok = !ShotKind.Codes.works(can) || check("a code on the screen is read, copied and not opened", note.contains("https://example.org/orchid") && s.shots.list.len() == 2); tell(mut r, mut s, .Summon) }
+        28 => {
+            if can & SHOT_DRAW == 0 { step += 14; return 0 }
+            s.open_drawing(first)
+        }
+        34 => {
+            ok = check("the picture opens for drawing", r.is_open(.Draw) && s.shots.drawing is .Some(d) && d.image is .Some(_) && d.w >= 100.0)
+            tell(mut r, mut s, to_drawing(.Tool { tool: .Cover }))
+            tell(mut r, mut s, drag_to(.Start, 0.0, 0.0)); tell(mut r, mut s, drag_to(.Move, 0.7, 0.4)); tell(mut r, mut s, drag_to(.End, 1.5, 1.5))
+        }
+        37 => { ok = check("a drag past the edge ends at the edge, and is painted", s.shots.drawing is .Some(d) && d.painted == 1 && d.marks[0].spots[1].x == d.w); tell(mut r, mut s, to_drawing(.Save)) }
+        41 => {
+            ok = check("a copy with the drawing is saved beside the original", s.shots.drawing is .Some(d) && !d.changed && first.ends_with("-2-drawn.png") && s.shots.list.len() == 3)
+            let (a, b) = (codes_seen("$home/screen.png"), codes_seen(first))
+            ok = ok && (can & SHOT_CODES == 0 || check("what is covered cannot be read any more, and the original is untouched", !a.is_empty() && b.is_empty() && !codes_seen(s.shots.list[1].path).is_empty()))
+            tell(mut r, mut s, to_drawing(.Escape))
+        }
+        43 => { ok = check("Escape closes the window", !r.is_open(.Draw) && s.shots.drawing is .None); if !s.shown { tell(mut r, mut s, .Summon) } }
+        46 => { tell(mut r, mut s, .Go { place: .Shots }); if !ShotKind.Film.works(can) { step += 12; return 0 }; find_tool("record the screen", mut r, mut s) }
+        48 => { ok = check("a recording asks what and for how long", s.page == .Arguments && s.fields.len() == 2); tell(mut r, mut s, .Run) }
+        52 => { ok = check("it records, with Vein out of the way", s.shots.rolling && !s.shown); tell(mut r, mut s, .Summon) }
+        55 => { ok = check("opening Vein offers to stop it first", s.place == .Shots && s.results[s.sel].target == "shot:stop"); tell(mut r, mut s, .Run) }
+        60 => ok = check("the recording is saved", s.shots.taking is .None && !s.shots.rolling && s.shots.list[0].path.starts_with("$folder/Shot 20") && s.shots.list[0].path.ends_with(".mp4"))
+        62 => {
+            let left = for n in names_beside(folder) { if n.starts_with(".vein") { break n.clone() } } else { "" }
+            ok = check("nothing half made is left", left.is_empty() && names_beside(folder).len() == s.shots.list.len())
+            step = LAST_STEP + 1
+        }
+        _ => {}
+    }
+    if ok { 0 } else { 9 }
+}
+
+fn drag_to(step: DragStep, x: f32, y: f32) -> Msg { to_drawing(.Drag { step, x, y }) }
+
+fn codes_seen(path: str) -> str needs { Native } {
+    let buf: Vec<u8> = [0u8 for _ in 0..4096u64]
+    let got = Native.picture_codes(std.bytes.of_str(path), mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { "" } else { std.text.from_utf8_lossy(buf.view_of()[0..got]) }
+}
+
+/// Pictures of the captures for `--shot polish-shots*`.
+fn seed_shots_shot(name: str, mut s: State) {
+    let cmds = ui.Cmds.new<Msg>()
+    s.shots.can = .Some(if name.contains("bare") { SHOT_SCREEN } else { 1023 })
+    s.now = 1_798_545_605
+    if !name.contains("empty") && !name.contains("bare") {
+        let long = "/shots/A capture with a name that goes on for much longer than anyone would ever like to read.png"
+        s.shots.list = [
+            Shot { path: "/shots/Screenshot 2026-12-29 at 1.14.05 AM.png", at: 1_798_545_605, w: 2880, h: 1800, size: 1_240_000, words: "Orchid invoice 4821\nTotal due on Friday" }
+            Shot { path: "/shots/Recording 2026-12-29 at 1.02.10 AM.mp4", at: 1_798_544_000, size: 8_100_000 }, Shot { path: long, at: 1_798_500_000, w: 800, h: 600, size: 90_000 }
+        ]
+        s.shots.keys = [shot_key(o) for o in s.shots.list]
+    }
+    s.reindex()
+    s.go(.Shots)
+    if name.contains("found") { s.query = "friday"; s.refresh() }
+    else if name.contains("history") { for i in 0..s.results.len() { if s.results[i].kind == .File { s.sel = i; break } }; s.follow() }
+    else if name.contains("film") { s.ask_film(name.contains("gif"), mut cmds) }
+    else if name.contains("settings") { s.ask_shot_settings(mut cmds) }
+    else if name.contains("forget") { s.begin_shots("shot:forget", mut cmds) }
+    else if name.contains("rolling") { s.shots.taking = .Some(ShotJob { run: 1, kind: .Film, prefs: ShotPrefs {} }); s.refresh() }
+    else if name.contains("menu") { for i in 0..s.results.len() { if s.results[i].kind == .File { s.sel = i; break } }; s.open_menu() }
+    s.effects = []
+}

@@ -1,0 +1,297 @@
+/// Agent tool execution (`AI-29`..`AI-34`, `AI-39`), bounded file attachment loading (`AI-07`), and screen capture (`AI-08`).
+namespace vein
+
+const AI_ATTACH_IMG_MAX: u64 = 4_194_304
+
+/// The real place behind a path an AI tool named, when it may go there. Links are followed first, and the end is judged again.
+fn agent_path(home: str, raw: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(named) = validate_agent_file_path(home, raw) else { return .None }
+    let real: Option<str> = try std.sys.Fs.resolve(named)
+    let .Some(place) = real else { return .None }
+    let real_home: str = std.sys.Fs.resolve(home) ?? home.clone()
+    if validate_agent_file_path(home, place) is .None { return .None }
+    validate_agent_file_path(real_home, place)
+}
+
+/// Reads a local file attachment (`AI-07`): supports UTF-8 text/code, PDF (`src/find/pdf.blood`), and PNG/JPEG images.
+fn load_ai_attachment(home: str, raw_path: str) -> Option<AiAttachment> needs { std.sys.Fs } {
+    let .Some(path) = agent_path(home, raw_path) else { return .None }
+    let low = lower(path)
+    let name = path_name(path)
+    if low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".webp") {
+        let bytes_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, AI_ATTACH_IMG_MAX)
+        let .Some(b) = bytes_opt else { return .None }
+        let mime = if low.ends_with(".png") { "image/png" } else if low.ends_with(".webp") { "image/webp" } else { "image/jpeg" }
+        let b64 = std.enc.base64_str(b.view_of(), .Standard)
+        return .Some(AiAttachment { name, path, mime, is_image: true, excerpt: b64 })
+    }
+    if low.ends_with(".pdf") {
+        let bytes_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, AI_ATTACH_IMG_MAX)
+        let .Some(b) = bytes_opt else { return .None }
+        let text = read_pdf(b.view_of()).text
+        let clipped = cap_str(text, AI_ATTACH_TEXT_MAX)
+        return .Some(AiAttachment { name, path, mime: "application/pdf", is_image: false, excerpt: clipped })
+    }
+    let bytes_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, AI_ATTACH_TEXT_MAX)
+    let .Some(b) = bytes_opt else { return .None }
+    let text_opt: Option<str> = try b.to_str()
+    let .Some(text) = text_opt else { return .None }
+    .Some(AiAttachment { name, path, mime: "text/plain", is_image: false, excerpt: text })
+}
+
+/// Captures the screen as PNG (`AI-08`, ONLY after explicit every-time user confirmation) and deletes the temp file immediately.
+/// Or why there is none.
+fn capture_screen_attachment(home: str, path_list: str, env_vars: Vec<(str, str)>) -> Result<AiAttachment, str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let none = "The screen could not be captured. ${capture_request()}"
+    let (pid, nonce) = std.sys.Fs.temp_seed("ai-shot")
+    let dir = "${data_folder(home)}/tmp/screen-$pid-$nonce"
+    if !ensure_private_dir(dir) { return .Err("Vein cannot write in its folder") }
+    defer remove_dir_safe(dir)
+    let paths = tool_path(home, path_list)
+    // The same ways as for the user's own screenshots. The first one that gives a picture counts.
+    for call in shot_calls(.Screen, dir, "", env_value(env_vars, "XDG_CURRENT_DESKTOP")) {
+        if !ran_within(call, home, paths, env_vars, 5_000_000_000) { continue }
+        let whole = shot_files(dir)[0]
+        if !(std.sys.Fs.exists(whole) ?? false) { continue }
+        // A large display with a photo on it makes a large file. As a JPEG it is a small part of that.
+        for end in ["png", "jpg"] {
+            let bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(if end == "png" { whole.clone() } else { smaller_shot(home, paths, env_vars, dir, whole) }, AI_ATTACH_IMG_MAX)
+            if bytes is .Some(b) && !b.is_empty() {
+                return .Ok(AiAttachment { name: "screen.$end", path: "", mime: if end == "png" { "image/png" } else { "image/jpeg" }, is_image: true, excerpt: std.enc.base64_str(b.view_of(), .Standard) })
+            }
+        }
+        return .Err("The picture of the screen is larger than 4 MB, so it was not sent. Capture a part of it and attach that")
+    }
+    .Err(none)
+}
+
+fn smaller_shot(home: str, paths: str, env_vars: Vec<(str, str)>, dir: str, whole: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let unheard = std.sync.Channel.new<Answer>(0)
+    defer std.sync.Channel.release(move unheard)
+    as_kind(MediaRoom { home: home.clone(), paths: paths.clone(), env_vars: env_vars.clone(), only_in: "" }, dir, whole, "jpg", unheard)
+}
+
+fn ran_within(call: ShotCall, home: str, paths: str, env_vars: Vec<(str, str)>, most_ns: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let program = resolve_program(call.program, paths)
+    if program.is_empty() { return false }
+    let cmd = std.sys.command(program)
+    cmd.args = call.args.clone()
+    cmd.env = .Some(safe_child_env(paths, env_vars, all_of([["HOME=$home"], call.extra.clone()])))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false, detached: false }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else { return false }
+    let ended = try child.wait_within(most_ns)
+    child.abort()
+    ended is .Ok(.Some(.Code { code: 0 }))
+}
+
+/// How many files the index holds.
+fn indexed_files(find_idx: std.sync.Mutex<FindIndex>) -> u64 { find_idx.with { idx => idx.len() } }
+
+/// Runs one approved AI agent tool call (`AI-27`, `AI-29`, `AI-30`, `AI-31`, `AI-33`, `AI-34`, `AI-39`) and returns plain text output.
+fn execute_ai_tool(
+    home: str,
+    path_list: str,
+    env_vars: Vec<(str, str)>,
+    find_idx: std.sync.Mutex<FindIndex>,
+    scripts: Vec<Script>,
+    extensions: Vec<ExtManifest>,
+    mcp_servers: Vec<McpServer>,
+    call: AiToolCall,
+    answers: std.sync.Channel<Answer>,
+    stopped: |u64| -> bool,
+) -> str needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, Native, std.sys.Stdio } {
+    if call.name.starts_with("mcp_") {
+        return run_mcp_namespaced_tool(home, path_list, env_vars, mcp_servers, call)
+    }
+    if call.name.starts_with("script_") {
+        return run_script_ai_tool(home, path_list, env_vars, scripts, call, stopped)
+    }
+    match call.name {
+        "search_files" => {
+            let q = json_arg_str(call.args_json, "query")
+            let now_s = (std.sys.Clock.wall().ns / SECOND).to_u64()
+            if indexed_files(find_idx) == 0 { return "Fast File Index is currently off or empty." }
+            if parse_find_query(q, now_s).mode != .Names { return "This tool only searches names. Use search_file_contents to look inside files." }
+            let found = find_idx.with { idx => search_find_index(home, idx, q, now_s) }
+            let items = [it.clone() for it in found if !is_private_place(home, it.target)]
+            if items.is_empty() { return "No indexed files matched '$q'." }
+            let lines = ["${it.title} — ${it.target}" for it in items]
+            std.text.join(lines, "\n")
+        }
+        "search_file_contents" => {
+            let q = json_arg_str(call.args_json, "query")
+            if indexed_files(find_idx) == 0 { return "Fast File Index is currently off or empty." }
+            let found = find_idx.with { idx => search_find_index(home, idx, "in:$q", 0) }
+            let items = [it.clone() for it in found if agent_path(home, it.target) is .Some(_)]
+            if items.is_empty() { return "No file contents matched '$q'." }
+            let lines = ["${it.title} (${it.detail}) — ${it.target}" for it in items]
+            std.text.join(lines, "\n")
+        }
+        "list_directory" => {
+            let raw = json_arg_str(call.args_json, "path")
+            let .Some(dir) = agent_path(home, raw) else { return "Access denied or invalid path." }
+            let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+            let .Some(list) = entries else { return "Could not list folder $dir." }
+            let lines: Vec<str> = []
+            for e in list {
+                if lines.len() >= 100 { break }
+                lines.push("${if e.kind == .Dir { "[dir] " } else { "" }}${e.name}")
+            }
+            if lines.is_empty() { "(empty folder)" } else { std.text.join(lines, "\n") }
+        }
+        "read_text_file" => {
+            let raw = json_arg_str(call.args_json, "path")
+            let .Some(att) = load_ai_attachment(home, raw) else { return "Could not read file (denied, missing, or too large)." }
+            if att.is_image { "Binary image file (${att.name})" } else { att.excerpt }
+        }
+        "write_file" => {
+            let raw = json_arg_str(call.args_json, "path")
+            let body = json_arg_str(call.args_json, "content")
+            let .Some(path) = agent_path(home, raw) else { return "Access denied or invalid target path." }
+            if body.len() > 262_144 { return "Refused: content exceeds 256 KB limit." }
+            // A program stays one, and a file that others may read stays that way.
+            let mode = if (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == .File && has_modes() { (st.mode & 511).to_u32() } else { ONLY_OWNER_FILE }
+            if write_private_mode(path, std.bytes.of_str(body), mode) is .Ok { "Wrote ${body.len()} bytes to $path." }
+            else { "Failed to write $path." }
+        }
+        "move_file" => {
+            let a = json_arg_str(call.args_json, "from")
+            let b = json_arg_str(call.args_json, "to")
+            let .Some(src) = agent_path(home, a) else { return "Invalid source path." }
+            let .Some(dst) = agent_path(home, b) else { return "Invalid destination path." }
+            let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(src)
+            let .Ok(st) = st_res else { return "Source file does not exist." }
+            if st.kind != .File { return "Refused: move_file only moves regular files (not symlinks or folders)." }
+            if std.sys.Fs.exists(dst) ?? true { return "Refused: destination already exists." }
+            if (try std.sys.Fs.rename(src, dst)) is .Ok { "Moved $src to $dst." } else { "Could not move $src to $dst." }
+        }
+        "browser_search" => {
+            let q = json_arg_str(call.args_json, "query")
+            match ai_run_web_search(home, path_list, env_vars, q) { .Ok(hits) => format_web_hits(hits), .Err(why) => why }
+        }
+        "browser_fetch" => {
+            let url = json_arg_str(call.args_json, "url")
+            match ai_fetch_page_text(home, path_list, env_vars, url) { .Ok(words) => words, .Err(why) => why }
+        }
+        "browser_open" => {
+            let url = json_arg_str(call.args_json, "url")
+            let .Some(safe) = validate_web_fetch_url(url) else { return "Refused: only public http:// or https:// URLs may be opened." }
+            if Native.open(std.bytes.of_str(safe)) == 1 { "Opened $safe in browser." } else { "Could not open $safe." }
+        }
+        "run_extension" => run_extension_ai_tool(home, path_list, env_vars, extensions, call, answers)
+        "coding_agent" => {
+            let ag = json_arg_str(call.args_json, "agent")
+            let dir = json_arg_str(call.args_json, "folder")
+            let pr = json_arg_str(call.args_json, "prompt")
+            let (_, text) = run_coding_agent_cli(home, path_list, env_vars, ag, dir, pr, stopped)
+            text
+        }
+        "calendar_list_events" => ai_calendar_list(home)
+        "calendar_create_event" => ai_calendar_create(call.args_json, answers)
+        _ => "Unknown tool: ${call.name}"
+    }
+}
+
+fn ai_calendar_list(home: str) -> str needs { std.sys.Clock, std.sys.Fs, Native } {
+    let path = "${data_folder(home)}/calendar.json"
+    let events: Vec<CalEvent> = []
+    if std.sys.Fs.exists(path) ?? true {
+        let raw = read_vault_file(path, "calendar.json", DATA_FILE_MAX + 64)
+        let text: Option<str> = match raw { .Some(b) => try b.to_str(), .None => .None }
+        let .Some(t) = text else { return "The calendar could not be opened." }
+        let list: Option<Vec<CalEvent>> = try std.json.decode<Vec<CalEvent>>(t)
+        let .Some(found) = list else { return "The calendar could not be read." }
+        events = found
+    }
+    let now_s = (std.sys.Clock.wall().ns / SECOND).to_u64()
+    let tz: i64 = match try std.sys.Clock.zone_offset(std.sys.Clock.wall()) { .Ok(v) => v, .Err(_) => 0 }
+    format_calendar_view(events, local_iso_date(now_s, tz))
+}
+
+/// The loop owns the calendar, so the event is handed to it. Writing the file here could replace what is already there.
+fn ai_calendar_create(args_json: str, answers: std.sync.Channel<Answer>) -> str needs { std.sys.Clock, Native } {
+    let title = cap_str(json_arg_str(args_json, "title").trim(), 200)
+    let date = json_arg_str(args_json, "date").trim()
+    let time = json_arg_str(args_json, "start_hm").trim()
+    let loc = cap_str(json_arg_str(args_json, "location").trim(), 500)
+    if title.is_empty() || !is_valid_iso_date(date) { return "Invalid calendar event arguments (require title and YYYY-MM-DD date)." }
+    let .Some(hm) = if time.is_empty() { Option.Some("") } else { read_hm(time) } else { return "The time could not be read. Write it as HH:MM, or leave it out for all day." }
+    let event = CalEvent { id: "ai_ev_${std.sys.Clock.wall().ns}", title: title.clone(), date: date.clone(), start_hm: hm, location: loc }
+    if answers.send(.AiEvent { event }) is .Err { return "Could not add the event." }
+    Native.post(EV_WORK)
+    "“$title” on $date was handed to the calendar. The user sees whether it was kept."
+}
+
+fn run_script_ai_tool(home: str, path_list: str, env_vars: Vec<(str, str)>, scripts: Vec<Script>, call: AiToolCall, stopped: |u64| -> bool) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    for sc in scripts {
+        if script_is_ai_tool(sc) && script_tool_name(sc) == call.name {
+            if !unchanged_script(sc) { return SCRIPT_CHANGED }
+            let vals: Vec<str> = []
+            for i in 0..sc.arguments.len() { vals.push(json_arg_str(call.args_json, "arg${i + 1}")) }
+            let (_, out) = run_script(home, path_list, env_vars, true, sc, vals, stopped)
+            return if out.is_empty() { "(no output)" } else { out }
+        }
+    }
+    "Custom script tool not found: ${call.name}"
+}
+
+fn run_extension_ai_tool(home: str, path_list: str, env_vars: Vec<(str, str)>, extensions: Vec<ExtManifest>, call: AiToolCall, answers: std.sync.Channel<Answer>) -> str
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let want = lower(json_arg_str(call.args_json, "extension"))
+    let q = json_arg_str(call.args_json, "query")
+    for ext in extensions {
+        if lower(ext.name) == want || lower(ext.title) == want {
+            let cmd_name = if ext.commands.is_empty() { "default" } else { ext.commands[0].name.clone() }
+            if ext.run.is_empty() { return "Extension has no runnable command." }
+            // The same way as everywhere, so the checks and the limits are the same too.
+            let call_there = ExtCall { req: 1, ext: ext.clone(), payload: encode_query(1, cmd_name, q), push: false, dark: true, patience_ns: 5_000_000_000 }
+            let (live, _, answer) = call_ext(.None, home, path_list, env_vars, call_there)
+            stop_ext(move live)
+            let over: Vec<str> = match answer { .ExtReplied { ended, .. } | .ExtFailed { ended, .. } => ended.clone(), _ => [] }
+            for account in over { if answers.send(.Shelf { msg: .SignInEnded { account: account.clone() } }) is .Ok(_) { Native.post(EV_WORK) } }
+            return match answer { .ExtReplied { line, .. } => cap_str(line, 131_072), .ExtFailed { reason, .. } => reason, _ => "No output from extension ${ext.title}." }
+        }
+    }
+    "Extension not found: $want"
+}
+
+/// How long a coding agent may work before Vein ends it.
+const AGENT_NS: u64 = 1_200_000_000_000
+
+/// Runs a supported coding agent CLI (`AI-39`) safely without a shell. False when it did not end well by itself.
+fn run_coding_agent_cli(home: str, path_list: str, env_vars: Vec<(str, str)>, agent: str, folder: str, prompt: str, stopped: |u64| -> bool) -> (bool, str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let (prog, args) = match coding_agent_argv(agent, prompt) { .Ok(line) => line, .Err(why) => return (false, why) }
+    let .Some(cwd) = agent_path(home, folder) else {
+        return (false, "Invalid or restricted project folder path.")
+    }
+    let paths = tool_path(home, path_list)
+    let program = resolve_program(prog, paths)
+    if program.is_empty() { return (false, "“$prog” was not found. Install it, or check that it is in the PATH.") }
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.cwd = cwd
+    cmd.env = .Some(safe_child_env(paths, env_vars, ["HOME=$home"]))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false, detached: false }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else { return (false, "“$prog” did not start.") }
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + AGENT_NS
+    let why = ""
+    loop {
+        if stopped(buf.len()) { why = "Stopped"; break }
+        if std.sys.Clock.now() >= deadline { why = "Ended after ${AGENT_NS / 60_000_000_000} minutes"; break }
+        if buf.len() >= 1_048_576 { why = "Ended, because it wrote too much"; break }
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, 200_000_000)
+        match got { .Ok(0) => break, .Ok(_) => {}, .Err(e) => if e.kind != .TimedOut { why = "Vein lost its output"; break } }
+    }
+    let ended: Result<Option<std.sys.Exit>, std.sys.IoError> = if why.is_empty() { try child.wait_within(5_000_000_000) } else { .Ok(.None) }
+    child.abort()
+    let said = std.text.from_utf8_lossy(buf.view_of()).trim()
+    if !why.is_empty() { return (false, "$why. It may have changed files already, so look at ${visible(folder)}.\n\n$said") }
+    let good = ended is .Ok(.Some(.Code { code: 0 }))
+    (good, if !said.is_empty() { said } else if good { "$prog finished and said nothing." } else { "$prog ended with a problem and said nothing." })
+}

@@ -1,0 +1,58 @@
+/// Addresses of private Git repositories (`EXT-38`): over the user's own SSH, or over `https` with a token that waits in the keychain.
+namespace vein
+
+/// A server for which a token is kept. The token itself is only in the keychain.
+@derive(Eq, std.Json) pub struct GitHost { host: str = "", user: str = "" }
+
+pub const GIT_HOSTS_MAX: u64 = 20
+
+/// `git@host:path` or `ssh://name@host:22/path`, in plain letters only, so that nothing in it can be read as an option or a command.
+pub fn good_ssh_address(raw: str) -> bool {
+    let (who, path): (str, str) = if raw.starts_with("ssh://") {
+        let rest = raw[6..raw.len()].clone()
+        let .Ok(cut) = try rest.find("/") else { return false }
+        (rest[0..cut].clone(), rest[cut + 1..rest.len()].clone())
+    } else {
+        let .Ok(cut) = try raw.find(":") else { return false }
+        (raw[0..cut].clone(), raw[cut + 1..raw.len()].clone())
+    }
+    let parts = who.split("@")
+    if parts.len() != 2 || !plain_word(parts[0], "") { return false }
+    let place = parts[1].split(":")
+    if place.len() > 2 || !plain_word(place[0], "") { return false }
+    if place.len() == 2 { let .Some(port) = whole(place[1]) else { return false }; if !raw.starts_with("ssh://") || port == 0 || port > 65535 { return false } }
+    plain_word(path, "/~+") && !path.contains("..")
+}
+
+pub fn ssh_host(address: str) -> str {
+    let after_name = address.replace("ssh://", "").split("@")
+    if after_name.len() < 2 { return "" }
+    lower(after_name[1].split("/")[0].split(":")[0].clone())
+}
+
+/// The server of a typed `https` address or a bare name, or nothing when a token cannot be kept for it.
+pub fn token_host(typed: str) -> Option<str> {
+    let t = lower(typed.trim())
+    let host = if t.starts_with("https://") { t[8..t.len()].clone().split("/")[0].clone() } else { t }
+    if !plain_word(host, "") || !host.contains(".") || is_private_or_special_host(host) { return .None }
+    .Some(host)
+}
+
+/// The name under which a token is in the keychain.
+pub fn git_account(host: str) -> str { "vein.git.$host" }
+
+/// What Git gets when it asks for a name or a password. It has to ask in exactly these words for this server, so another one that Git was sent on to gets nothing.
+pub fn answers_git(prompt: str, user: str, host: str) -> Option<bool> {
+    let p = prompt.trim()
+    if p == "Username for 'https://$host':" { return .Some(false) }
+    if p == "Password for 'https://$user@$host':" { return .Some(true) }
+    .None
+}
+
+/// How Git reaches a server over SSH: with the user's keys, without questions, and only to a server that is known already. `own` are settings of a test.
+pub fn git_ssh_command(own: Vec<str>) -> str {
+    let words: Vec<str> = ["ssh"]
+    for w in own { words.push("'${w.replace("'", "")}'") }
+    for o in ["BatchMode=yes", "StrictHostKeyChecking=yes", "ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes", "PermitLocalCommand=no", "ConnectTimeout=10"] { words.push("-o"); words.push(o.clone()) }
+    std.text.join(words, " ")
+}

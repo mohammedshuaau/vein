@@ -1,0 +1,28 @@
+/// Windows Settings pages (`ms-settings:` URIs).
+namespace vein
+
+struct WinPage { title: str, uri: str, symbol: str, words: str }
+
+fn win_page(move p: WinPage) -> Item {
+    Item { kind: .Pane, title: p.title, detail: "", target: "ms-settings:${p.uri}", symbol: p.symbol, words: p.words }
+}
+
+pub fn win_settings_pages() -> Vec<Item> {
+    [
+        win_page(.{ title: "Wi-Fi", uri: "network-wifi", symbol: "wifi", words: "internet wireless network" })
+        win_page(.{ title: "Bluetooth", uri: "bluetooth", symbol: "wave.3.right", words: "headphones devices pair" })
+        win_page(.{ title: "Network & Internet", uri: "network-status", symbol: "network", words: "ethernet dns ip vpn" })
+        win_page(.{ title: "Notifications", uri: "notifications", symbol: "bell.badge.fill", words: "alerts banners focus" })
+        win_page(.{ title: "Sound", uri: "sound", symbol: "speaker.wave.3.fill", words: "volume audio output input microphone" })
+        win_page(.{ title: "Display", uri: "display", symbol: "display", words: "monitor screen resolution brightness night light" })
+        win_page(.{ title: "Personalization", uri: "personalization-colors", symbol: "circle.lefthalf.filled", words: "dark mode light theme accent colors" })
+        win_page(.{ title: "Accessibility", uri: "easeofaccess-display", symbol: "accessibility", words: "zoom narrator contrast" })
+        win_page(.{ title: "Battery & Power", uri: "powersleep", symbol: "battery.100", words: "power energy sleep" })
+        win_page(.{ title: "Privacy & Security", uri: "privacy", symbol: "hand.raised.fill", words: "permissions security defender" })
+        win_page(.{ title: "Apps & Features", uri: "appsfeatures", symbol: "square.grid.2x2.fill", words: "installed programs uninstall" })
+        win_page(.{ title: "Startup Apps", uri: "startupapps", symbol: "list.bullet.rectangle.fill", words: "login startup boot" })
+        win_page(.{ title: "Windows Update", uri: "windowsupdate", symbol: "arrow.triangle.2.circlepath", words: "upgrade update patches" })
+        win_page(.{ title: "Storage", uri: "storagesense", symbol: "internaldrive.fill", words: "disk space free" })
+        win_page(.{ title: "Date & Time", uri: "dateandtime", symbol: "clock.fill", words: "timezone clock" })
+    ]
+}

@@ -1,0 +1,192 @@
+/// `--selftest-sync`: joins another computer in a folder with its code, takes changes over, shares its own, does the same on a server of the test's own,
+/// and joins a team. The other computer is made up here. Secrets stay in the memory of the test.
+namespace vein
+
+const SYNC_STEP: u64 = 2410
+
+fn test_sync_key() -> Vec<u8> { [(i * 5 % 251).to_u8() for i in 0..32u64] }
+
+fn from_attic(key: str, value: str, n: u64) -> Record { Record { key: key.clone(), value: value.clone(), at: 1_000 + n, by: DEV_ATTIC, n, seen: [Tick { by: DEV_ATTIC, n }] } }
+
+const DEV_ATTIC: str = "bbbbbbbbbbbbbbbb"
+
+/// What the other computer wrote into the shared folder.
+fn write_attic(home: str, records: Vec<Record>) -> bool needs { std.sys.Fs } {
+    let nonce: Vec<u8> = [(records.len() % 200).to_u8() for _ in 0..12u64]
+    let text = sync_file_text(SyncFile { device: DEV_ATTIC, name: "Attic", saved: 1_000, records: records.clone() })
+    let .Some(sealed) = vault_seal(test_sync_key().view_of(), nonce.view_of(), SYNC_AAD, std.bytes.of_str(text)) else { return false }
+    let dir = "$home/Shared Things/$SYNC_FOLDER"
+    ensure_private_dir(dir) && write_private_atomic("$dir/$DEV_ATTIC.vault", sealed.view_of()) is .Ok
+}
+
+/// What the other computer copied, as its own Vein would write it.
+fn write_attic_clips(home: str, count: u64, clips: Vec<SharedClip>) -> bool needs { std.sys.Fs } {
+    let nonce: Vec<u8> = [(count % 200).to_u8() for _ in 0..12u64]
+    let name = clips_file_name(DEV_ATTIC)
+    let text = clips_file_text(ClipsFile { device: DEV_ATTIC, name: "Attic", count, clips: clips.clone() })
+    let .Some(sealed) = vault_seal(test_sync_key().view_of(), nonce.view_of(), clips_seal(name), std.bytes.of_str(text)) else { return false }
+    write_private_atomic("$home/Shared Things/$SYNC_FOLDER/$name", sealed.view_of()) is .Ok
+}
+
+/// What this computer tells the others about its clipboard, opened.
+fn own_clips(home: str, s: State) -> ClipsFile needs { std.sys.Fs } {
+    let name = clips_file_name(s.sync.setup.device)
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("$home/Shared Things/$SYNC_FOLDER/$name", SYNC_FILE_MAX)
+    let .Some(b) = raw else { return ClipsFile {} }
+    let .Some(plain) = vault_open(test_sync_key().view_of(), clips_seal(name), b.view_of()) else { return ClipsFile {} }
+    read_clips_file(std.text.from_utf8_lossy(plain.view_of()), s.sync.setup.device) ?? ClipsFile {}
+}
+
+fn attic_link(to: str, n: u64) -> Record { from_attic("link:From Attic", std.json.encode(Link { name: "From Attic", link: "https://$to" }), n) }
+
+fn attic_note(body: str, n: u64) -> Record { from_attic("note:n1", std.json.encode(NoteDoc { id: "n1", title: "Attic note", body: body.clone() }), n) }
+
+const HELLO_TEAM: str = r#"{"name":"hello","title":"Hello Team","version":"1.0","protocol":1,"run":["python3","main.py"],"commands":[{"name":"go"}]}"#
+
+fn seed_sync_test(home: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = ensure_private_dir(data_folder(home))
+    let _ = save(home, "settings.json", Prefs { asked_permissions: true, files: false, clipboard: true })
+    let ok = write_attic(home, [attic_link("one.example", 1), attic_note("from the attic", 1), from_attic("set:window_gap", "16", 1)])
+        && write_attic_clips(home, 1, [SharedClip { id: 1_798_000_000_000, kind: "text", text: "copied in the attic", app: "Notes" }])
+    let team = "$home/Team Files"
+    let made = ensure_private_dir("$team/extensions/hello")
+        && write_private_atomic("$team/team.json", std.bytes.of_str(team_file_text("Acme", "Ask Ada", Goods { kinds: ["link"], links: [Link { name: "Acme Wiki", link: "https://wiki.example" }] }))) is .Ok
+        && write_private_atomic("$team/extensions/hello/vein.json", std.bytes.of_str(HELLO_TEAM)) is .Ok
+        && write_private_atomic("$team/extensions/hello/main.py", std.bytes.of_str("print('hi')\n")) is .Ok
+    if !ok || !made { std.sys.Stdio.eprintln("Could not make the files for the sync test") }
+}
+
+/// The file that this computer wrote for the others, opened.
+fn own_records(home: str, s: State) -> Vec<Record> needs { std.sys.Fs } {
+    let name = sync_file_name(s.sync.setup.device, true)
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("$home/Shared Things/$SYNC_FOLDER/$name", SYNC_FILE_MAX)
+    let .Some(b) = raw else { return [] }
+    match open_sync_file(name, b.view_of(), .Some(test_sync_key())) { .Ok(text) => match read_sync_file(text) { .Some(f) => f.records, .None => [] }, .Err(_) => [] }
+}
+
+fn syncs_now(s: State) -> bool { s.sync.run != 0 || s.sync.clips.run != 0 || s.sync.beginning || s.sync.reading != 0 || s.ext_working || (s.sync.offer is .Some(o) && o.run != 0 && s.page != .Ask) }
+
+fn self_test_sync(home: str, mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost, Native } {
+    let ok = true
+    let note = match s.note.clone() { .Some(n) => n.text, .None => "" }
+    let names = [i.title.clone() for i in s.results]
+    let shared = "$home/Shared Things/$SYNC_FOLDER"
+    match step - SYNC_STEP {
+        1 => tell(mut r, mut s, .Summon)
+        5 => tell(mut r, mut s, .Typed { text: "sync:" })
+        8 => { ok = check("sync is off at first", names.contains("Sync Through a Folder") && !names.contains("Sync Now")); let _ = Native.copy(std.bytes.of_str("not a code")); begin_there("sync:folder", mut r, mut s) }
+        10 => fill_and_run(["~/Shared Things", "Desk", "new"], mut r, mut s)
+        12 => { ok = check("a second key is refused where files are closed already", s.page == .Arguments && note.contains("Copy the sync code there") && !s.sync.setup.on); fill_and_run(["~/Shared Things",
+            "Desk", "copied"], mut r, mut s) }
+        14 => { ok = check("without a code nothing opens",
+            s.page == .Arguments && note.contains("does not hold a sync code")); let _ = Native.copy(std.bytes.of_str(sync_code(test_sync_key().view_of()))); tell(mut r, mut s, .Run) }
+        17 => {
+            ok = check("with the code, what the other computer has comes in", s.sync.setup.on && s.link_at("From Attic") is .Some(_) && s.prefs.window_gap == 16 && names.contains("Attic"))
+            ok = ok && check("notes stay out until they are chosen", s.tools.notes.is_empty() && s.clips.is_empty())
+            ok = ok && check("it is saved here", text_of("${data_folder(home)}/links.json").contains("one.example") && text_of("${data_folder(home)}/settings.json").contains("\"window_gap\":16"))
+            let hex = sync_code(test_sync_key().view_of())
+            ok = ok && check("the code is in no file", !text_of("${data_folder(home)}/sync.json").contains(hex[10..40]) && !text_of("${data_folder(home)}/sync-book.json").contains(hex[10..40]))
+            begin_there("sync:kinds", mut r, mut s)
+        }
+        19 => fill_and_run(["yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes"], mut r, mut s)
+        22 => {
+            ok = check("chosen notes come in", s.tools.notes.len() == 1 && s.tools.notes[0].body == "from the attic")
+            ok = ok && check("what was copied on the other computer is in the history here", s.clips.len() == 1 && s.clips[0].clip.from == "Attic" && read_clips(home).len() == 1)
+            tell(mut r, mut s, .Copied { clip: Clip { id: 1_798_000_009_000, at: 1_798_000_009, app: "Mail", ..text_clip("copied at the desk") } })
+            s.links.push(Link { name: "From Desk", link: "https://desk.example" })
+            s.effects.push(.SaveLinks)
+        }
+        24 => { ok = check("a change here waits to go out", s.sync.waiting && s.sync.clips.waiting)
+            let (gen, clips) = (s.sync.gen, s.sync.clips.gen)
+            tell(mut r, mut s, .Sync { msg: .Due { gen } })
+            tell(mut r, mut s, .Sync { msg: .ClipsDue { gen: clips } })
+        }
+        27 => {
+            ok = check("it goes out, and only encrypted", (for x in own_records(home,
+                s) { if x.key == "link:From Desk" { break true } } else { false }) && !text_of("$shared/${s.sync.setup.device}.vault").contains("desk.example"))
+            let told = own_clips(home, s)
+            ok = ok && check("so does what was copied here, without what came from elsewhere", told.clips.len() == 1 && told.clips[0].text == "copied at the desk" && told.gone.is_empty())
+            if s.clip_at(clip_target(1_798_000_000_000)) is .Some(c) { s.delete_clip(c); let gen = s.sync.clips.gen; tell(mut r, mut s, .Sync { msg: .ClipsDue { gen } }) }
+            ok = ok && write_attic(home, [attic_link("two.example", 2), Record { gone: true, value: "", ..attic_note("", 2) }, from_attic("set:window_gap", "16", 1)])
+            begin_there("sync:now", mut r, mut s)
+        }
+        30 => {
+            ok = check("a change and a deletion come in", s.link_at("From Attic") is .Some(l) && l.link == "https://two.example" && s.tools.notes.is_empty() && note.contains("In step with 1 computer"))
+            ok = ok && check("an entry deleted here is told to the others, and does not come back", s.clips.len() == 1 && own_clips(home, s).gone.len() == 1)
+            begin_there("sync:report", mut r, mut s)
+        }
+        32 => { ok = check("what changed can be read", s.page == .Output && s.output.contains("From Attic") && s.output.contains("Attic note was deleted")); tell(mut r, mut s, .Escape) }
+        33 => begin_there("sync:off", mut r, mut s)
+        34 => tell(mut r, mut s, .Run)
+        // The answer comes over three threads and from the server, and nothing in the state says that it is on its way.
+        35 | 57 => if note != "Sync is off" { step -= 1 }
+        36 => {
+            let left = [e.name.clone() for e in std.sys.Fs.list(shared) ?? []]
+            ok = check("turning off takes this computer's file and its key away",
+                !s.sync.setup.on && left.len() == 2 && left.contains("$DEV_ATTIC.vault") && left.contains("$DEV_ATTIC.clips")
+                    && Native.secret_status(std.bytes.of_str(SYNC_KEY_ACCOUNT)) == 0 && s.link_at("From Attic") is .Some(_))
+            let _ = Native.copy(std.bytes.of_str("wrong"))
+            begin_there("sync:server", mut r, mut s)
+        }
+        38 => fill_and_run([std.sys.Env.var("VEIN_TEST_DAV") ?? "", "vein", "Desk"], mut r, mut s)
+        41 => { ok = check("a server that refuses the password says so", s.page == .Arguments && note.contains("refused")); let _ = Native.copy(std.bytes.of_str("open \"sesame\" \\ 1")); tell(mut r, mut s, .Run) }
+        44 => { ok = check("the right password opens it", s.page == .Arguments && s.purpose == .Sync { op: .Protect }); tell(mut r, mut s, .Run) }
+        49 => { ok = check("syncing through the server works", s.sync.setup.on && s.sync.trouble.is_empty() && note.contains("No other computer")); begin_there("sync:kinds", mut r, mut s) }
+        51 => fill_and_run(["yes", "yes", "yes", "yes", "no", "no", "no", "yes"], mut r, mut s)
+        52 => begin_there("sync:now", mut r, mut s)
+        55 => {
+            let there = match clips_book(home) { .Ok(b) => !b.said.is_empty() && b.count > 0, .Err(_) => false }
+            ok = check("copies go through the server too", there && s.sync.clips.trouble.is_empty() && s.clips.len() == 1)
+            ok = ok && check("and again, with the file that is there now", s.sync.trouble.is_empty() && s.sync.others.is_empty() && no_leftovers("${data_folder(home)}/tmp"))
+            begin_there("sync:off", mut r, mut s)
+        }
+        56 => tell(mut r, mut s, .Run)
+        58 => { ok = check("the server lets go of it", !s.sync.setup.on && note == "Sync is off"); begin_there("sync:join", mut r, mut s) }
+        60 => fill_and_run(["~/Team Files"], mut r, mut s)
+        63 => { ok = check("a team asks first, and shows what it brings", s.page == .Ask && s.link_at("Acme Wiki") is .None && s.sync_question(.TakeTeam).2.contains("https://wiki.example")); tell(mut r, mut s, .Run) }
+        66 => { ok = check("then its things are here", s.link_at("Acme Wiki") is .Some(_) && names.contains("Hello Team")); begin_there("sync:ext:acme/hello", mut r, mut s) }
+        70 => { ok = check("its extension is installed and not yet allowed", s.ext_manifest("hello") is .Some(_) && s.prefs.trusted_extensions.is_empty()); step = LAST_STEP + 1 }
+        _ => {}
+    }
+    if ok { 0 } else { std.sys.Stdio.eprintln("${s.output} | $note | ${s.sync.trouble} | ${std.text.join(names, ", ")}"); 9 }
+}
+
+/// Pictures of sync and teams for `--shot polish-sync*`.
+fn seed_sync_shot(name: str, mut s: State) {
+    let long = name.contains("-long")
+    s.shown = true
+    s.now = 1_798_500_000
+    s.place = .Sync
+    if !name.contains("-bare") {
+        s.sync.setup = SyncSetup { on: true, place: "/home/me/Dropbox", name: "Desk", device: "a", kinds: ["set", "link", "snip", "note", "clip"], last: s.now - 240 }
+        s.sync.others = [SyncOther { device: DEV_ATTIC, name: if long { "The old computer in the attic that nobody has switched on since the summer before last" } else { "Attic" }, saved: s.now - 7_200 }
+            SyncOther { device: "c", name: "Studio", trouble: "Cannot be opened with the code used here" }]
+        s.sync.teams = [Team { slug: "acme", name: "Acme", source: if long { "https://git.example.org/a-very-long-organisation-name/and-a-repository-with-an-even-longer-name.git" } else { "~/Shared/Acme" }
+            taken: [Taken { key: "link:Wiki", mark: "x" }], extensions: [TeamExt { name: "tickets", title: "Tickets", version: "1.2" }] }]
+        s.sync.report = "Quicklinks: Wiki"
+        s.sync.came = 1
+    }
+    if name.contains("-clips") {
+        s.place = .Clipboard
+        s.prefs.clipboard = true
+        let from = if long { "The old computer in the attic that nobody" } else { "Attic" }
+        let texts: [str; 5] = ["https://wiki.example.org/orchids", "Meet at the north gate, and bring the long ladder", "#ff8800", "let garden = plants.filter(open)", "Copied right here"]
+        for i in 0..5u64 {
+            let at = s.now - 90 - i * 4_000
+            s.clips.push(hold(Clip { id: at * 1000, at, app: if i == 1 { "" } else { "Browser" }, from: if i == 4 { "" } else { from.clone() }, ..text_clip(texts[i]) }))
+        }
+    }
+    if name.contains("-loss") { s.sync.losses = [Loss { kind: "note", lost: 9, had: 10 }]; s.sync.trouble = "Waiting for your answer" }
+    s.reindex()
+    s.refresh()
+    let c = ui.Cmds.new<Msg>()
+    if name.contains("-form") { s.begin_sync("sync:folder", mut c); s.values = ["~/Dropbox", "Desk", "copied"] }
+    if name.contains("-kinds") { s.begin_sync("sync:kinds", mut c) }
+    if name.contains("-team") {
+        let file = TeamFile { name: "Acme", links: [Link { name: "Wiki", link: "https://wiki.example.org/start" }, Link { name: "Tickets",
+            link: "https://tickets.example.org/search?q={argument name=\"Words\"}", app: "Firefox" }]
+            snippets: [Snippet { name: "Greeting", text: "Hello {argument name=\"Name\"},\nthank you for writing." }], settings: Prefs { window_gap: 8 } }
+        s.sync.offer = .Some(TeamOffer { run: 1, team: Team { name: "Acme", note: "Ask Ada before changing this" }, plan: plan_team(s.team_goods(), team_pieces(file), []) })
+        s.ask_about(.Sync { op: .TakeTeam }, "Team")
+    }
+}

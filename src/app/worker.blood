@@ -1,0 +1,142 @@
+/// Background worker threads for search, indexing, Dev Tools, Everyday Tools, Vault, and script execution.
+namespace vein
+
+/// Work that waits for the internet or for other programs. It has a thread of its own, because searches would wait behind it.
+fn is_errand(job: Job) -> bool {
+    match job {
+        .Trip { .. } | .Dev { .. } | .FetchRates { .. } | .Tools { work: .Translate { .. } } | .Tools { work: .TrackFlight { .. } } | .Polish { work: .FetchFavicon { .. } } => true
+        // A file that the user names can be on a network disk that does not answer.
+        .Polish { work: .ImportSettings { .. } } | .Tools { work: .ImportIcs { .. } } | .Tools { work: .ImportVcf { .. } } => true
+        _ => false
+    }
+}
+
+/// Hands on to `errands` what would hold up the searches, except in the thread that carries out errands.
+priv fn work(home: str, path_list: str, env_vars: Vec<(str, str)>, jobs: std.sync.Channel<Job>, errands: std.sync.Channel<Job>, runs_errands: bool,
+    answers: std.sync.Channel<Answer>, find_idx: std.sync.Mutex<FindIndex>, sample_apps: bool)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Native } {
+    defer Native.watch_file_end()
+    defer { let _ = Native.watch_network(0); let _ = Native.watch_battery(0); let _ = Native.watch_webhook(std.bytes.of_str(""), 0) }
+    let pictures = PictureShelf {}
+    let known = KnownCode {}
+    let store = StoreApps {}
+    loop {
+        let next: Option<Job> = try jobs.recv()
+        let .Some(job) = move next else { return }
+        if !runs_errands && is_errand(job) { if errands.send(move job) is .Err { return }; continue }
+        let answer: Answer = match move job {
+            .BatterySample { id } => .Recipes { msg: .BatteryReading { id, level: Native.battery_level() } }
+            .DeviceWatch { source, id, fingerprint } => {
+                let ok = match source {
+                    .Network => Native.watch_network(id) == 1
+                    .Battery => Native.watch_battery(id) == 1
+                    .Webhook => Native.watch_webhook(std.bytes.of_str(fingerprint), id) == 1
+                }
+                .Recipes { msg: .DeviceReady { id, ok } }
+            }
+            .WatchFile { id, path } => .Recipes { msg: .WatchReady { id, ok: Native.watch_file(std.bytes.of_str(path), id) == 1 } }
+            .Trip { trip } => .Told { msg: run_trip(home, move trip) }
+            .RecipeFolder => .RecipeFolder { folder: if recipe_directory(home) { recipe_folder(home) } else { "" } }
+            .Spaces => load_spaces(home)
+            .Day => load_day(home)
+            .Recipes { request, draft } => recipe_work(home, request, draft)
+            .Apps => .Apps { found: if sample_apps { [
+                Item { kind: .App, title: "Saffron", target: "sample:browser", detail: "Browser" }
+                Item { kind: .App, title: "Saffron Editor", target: "sample:editor", detail: "Editor" }
+            ] } else { all_apps(home, env_vars, mut store) } }
+            .KeepImage { clip } => .Kept { clip: keep_image(home, move clip) }
+            .Picture { id, side } => read_picture(home, id, side)
+            .Scripts { extra_dirs } => .Scripts { found: find_scripts(home, extra_dirs) }
+            .Exts => .Exts { found: find_extensions(home, mut known) }
+            .Skins => .Skins { found: read_skin_entries(home, mut known) }
+            .RunTheme { entry, dark, path_list: tp } => run_dynamic_theme(home, tp, dark, entry)
+            .FetchRates { today, current, path_list: tp } => match fetch_live_rates(home, tp, today, current) {
+                .Some(table) => .Rates { table }
+                .None => .Rates { table: default_rates() }
+            }
+            .Folder { query, turn } => .Files { turn, found: list_folder(home, query) }
+            .Files { query, turn } => .Files { turn, found: find_files(home, query) }
+            .Dev { run, tool, values } => run_dev_job(home, path_list, env_vars, run, tool, values)
+            .Find { work } => handle_find_work(home, find_idx, mut pictures, move work)
+            .Tools { work } => handle_tools_work(home, path_list, env_vars, move work)
+            .Polish { work } => handle_polish_work(home, path_list, env_vars, move work)
+        }
+        if answers.send(move answer) is .Err { return }
+        Native.post(EV_WORK)
+    }
+}
+
+/// The index is locked only while something is looked up or put in its place. Building one takes seconds, and AI looks files up meanwhile.
+fn handle_find_work(home: str, shared: std.sync.Mutex<FindIndex>, mut pictures: PictureShelf, move work: FindEffect) -> Answer
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Native } {
+    match move work {
+        .Load => { pictures.planned = false; put_index(shared, load_find_index(home)) }
+        .Rebuild { roots, excludes, gitignore, now_s } => rebuild_index(home, shared, mut pictures, roots, build_find_index(home, roots, excludes, gitignore, now_s))
+        .RefreshIfStale { roots, excludes, gitignore, now_s } => {
+            if indexed_files(shared) == 0 { let _ = put_index(shared, load_find_index(home)) }
+            let fresh = shared.with { idx => idx.len() > 0 && !find_index_needs_refresh(idx) }
+            if fresh { return .FindStats { stats: shared.with { idx => idx.stats() } } }
+            rebuild_index(home, shared, mut pictures, roots, build_find_index(home, roots, excludes, gitignore, now_s))
+        }
+        .Search { query, turn, now_s } => .Files { turn
+            found: if picture_query(query) is .Some(typed) { search_picture_words(home, pictures, typed) } else { shared.with { idx => search_find_index(home, idx, query, now_s) } } }
+        // What was not saved yet is read again later.
+        .Unload => { pictures = PictureShelf {}; let _ = put_index(shared, FindIndex.new()); .FindStats { stats: FindStats {} } }
+        .Delete => {
+            let _ = put_index(shared, FindIndex.new())
+            let words_gone = !(picture_work(home, FindIndex.new(), mut pictures, .Forget) is .Pictures { msg: .NotForgotten })
+            .FindDeleted { ok: delete_find_index_file(home) && words_gone }
+        }
+        .Pictures { work: about } => shared.with { idx => picture_work(home, idx, mut pictures, move about) }
+        // Comparing files takes seconds, so it works on a copy of the list.
+        .FindDuplicates { run } => { let list = shared.with { idx => idx.clone() }; .FindDuplicates { run, out: run_find_duplicates(home, list) } }
+    }
+}
+
+fn put_index(shared: std.sync.Mutex<FindIndex>, move next: FindIndex) -> Answer {
+    let stats = next.stats()
+    shared.with { mut idx => idx = next }
+    .FindStats { stats }
+}
+
+fn rebuild_index(home: str, shared: std.sync.Mutex<FindIndex>, mut pictures: PictureShelf, roots: Vec<str>, move next: FindIndex) -> Answer needs { std.sys.Fs, std.sys.Stdio, Native } {
+    save_find_index(home, mut next)
+    note_rebuilt(home, roots, mut pictures)
+    put_index(shared, move next)
+}
+
+fn run_scripts(home: str, path_list: str, env_vars: Vec<(str, str)>, runs: std.sync.Channel<Chore>, answers: std.sync.Channel<Answer>)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, Native } {
+    loop {
+        let next: Option<Chore> = try runs.recv()
+        let .Some(chore) = move next else { return }
+        // Nothing new begins while Vein quits.
+        if stopped() && !(chore is .Shelf { work, .. } && work.takes_away()) { continue }
+        let answer = match move chore {
+            .Pictures { targets } => fetch_app_pictures(targets)
+            .Script { run } => run_one_script(home, path_list, env_vars, run)
+            .Open { work } => match open_outside(home, work) { .Some(why) => Answer.Said { note: Note { text: why, ok: false } }, .None => continue }
+            .CopiedFiles => Answer.Media { msg: .Copied { paths: copied_paths() } }
+            .Control { code, asked } => control(code, asked)
+            .Install { run, sources, only_in } => { let (ok, detail) = install_all(home, path_list, env_vars, sources, only_in); Answer.ExtInstalled { run, ok, detail } }
+            .Shelf { work, only_in } => Answer.Shelf { msg: shelf_job(MediaRoom { home: home.clone(), paths: tool_path(home, path_list), env_vars: env_vars.clone(), only_in }, work) }
+            .Files { home: own, only_in, choice, paths, copied } =>
+                Answer.Media { msg: look_up_files(MediaRoom { home: own, paths: "", env_vars: [], only_in }, choice, paths, copied) }
+            .App { work, only_in } => Answer.Manage { msg: manager_job(MediaRoom { home: home.clone(), paths: tool_path(home, path_list), env_vars: env_vars.clone(), only_in }, work, answers) }
+            .Space { job } => space_job(home, path_list, env_vars, job)
+            .Update { run, updates, only_in } => update_extensions_job(home, path_list, env_vars, run, updates, only_in)
+        }
+        if answers.send(move answer) is .Err { return }
+        Native.post(EV_WORK)
+    }
+}
+
+fn run_one_script(home: str, path_list: str, env_vars: Vec<(str, str)>, job: Run) -> Answer needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let (ok, text) = if !unchanged_script(job.script) { (false, if job.recipe { "The script changed. Reload automations and review it again." } else { SCRIPT_CHANGED }) }
+        else { match with_passwords(job.script, job.values) {
+            .Ok(values) => run_script(home, path_list, env_vars, job.dark, job.script, values, { _ => stopped() })
+            .Err(why) => (false, why)
+        } }
+    if job.recipe { .Recipes { msg: .Finished { run: job.run, ok, text } } }
+        else { .Ran { run: job.run, path: job.script.path.clone(), text, ok } }
+}

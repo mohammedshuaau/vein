@@ -1,0 +1,126 @@
+/// What to ask the user's own programs, on systems that cannot do it themselves. They work in a folder of their own, in which the files
+/// have simple names, because some of these programs read a name as more than a name.
+namespace vein
+
+/// A program and its arguments. `out` is the file it leaves in the folder.
+@derive(Eq) pub struct ProgramCall { program: str, args: Vec<str>, out: str }
+
+/// The file with the kind it has to be in front. Without that ImageMagick looks into the file, and some kinds are small programs that read other files.
+fn magick_name(name: str) -> str {
+    let end = file_end(name)
+    let kind = match end { "jpg" | "jpeg" | "jpe" => "jpeg", "tif" => "tiff", "heif" => "heic", _ => end }
+    if kind.is_empty() { name.clone() } else { "$kind:$name" }
+}
+
+/// ImageMagick, for one picture. `from` and `to` are names in the working folder.
+pub fn magick_change(p: PicturePlan, from: str, to: str) -> ProgramCall {
+    let args: Vec<str> = [magick_name(from), "-auto-orient", "-crop", "${p.area.w}x${p.area.h}+${p.area.x}+${p.area.y}", "+repage"]
+    match p.turn {
+        .None => {}
+        .Right => { args.push("-rotate"); args.push("90") }
+        .Half => { args.push("-rotate"); args.push("180") }
+        .Left => { args.push("-rotate"); args.push("270") }
+        .Mirror => args.push("-flop")
+        .Flip => args.push("-flip")
+    }
+    let (w, h) = if p.turn == .Right || p.turn == .Left { (p.area.h, p.area.w) } else { (p.area.w, p.area.h) }
+    if (w, h) != (p.w, p.h) { args.push("-resize"); args.push("${p.w}x${p.h}!") }
+    if p.strip { args.push("-strip") }
+    args.push("-quality"); args.push("${p.quality}")
+    args.push(to.clone())
+    ProgramCall { program: "magick", args, out: to.clone() }
+}
+
+pub fn magick_question(from: str) -> ProgramCall {
+    let exif = ["%[EXIF:$k]" for k in ["Make", "Model", "DateTimeOriginal", "GPSLatitude", "GPSLatitudeRef", "GPSLongitude", "GPSLongitudeRef", "Software"]]
+    let form = "%w\t%h\t%n\t%A\t%[orientation]\t${std.text.join(exif, "\t")}\t%[profiles]\t%c\n"
+    ProgramCall { program: "magick", args: ["identify", "-quiet", "-format", form, magick_name(from)], out: "" }
+}
+
+pub fn read_magick(said: str) -> PictureFacts {
+    let lines = said.lines()
+    if lines.is_empty() { return PictureFacts {} }
+    let p = lines[0].split("\t")
+    if p.len() < 13 { return PictureFacts {} }
+    // Turned pictures are kept lying down, with a note that says so.
+    let lying = is_one_of(p[4], ["LeftTop", "RightTop", "RightBottom", "LeftBottom"])
+    let (w, h) = (whole(p[0]) ?? 0, whole(p[1]) ?? 0)
+    let out = PictureFacts { w: if lying { h } else { w }, h: if lying { w } else { h }, count: whole(p[2]) ?? 1, clear: p[3] != "False" && p[3] != "Undefined" }
+    let place = if p[8].trim().is_empty() { "" } else { "${p[8]} ${p[9]}, ${p[10]} ${p[11]}" }
+    for f in [("Camera", "${p[5]} ${p[6]}".trim()), ("Taken", p[7].trim()), ("Place", place), ("Made with", p[12].trim())] { if !f.1.is_empty() { out.lines.push((f.0.clone(), f.1.clone())) } }
+    // Whatever else it says about itself. The profile of its colours is about none of the user's.
+    if p.len() > 13 { for w in p[13].split(",") { if !is_one_of(lower(w.trim()), ["", "icc", "icm"]) { out.also.push("${w.trim()} details") } } }
+    if p.len() > 14 && !p[14].trim().is_empty() { out.also.push("a comment") }
+    out
+}
+
+fn office_setting(name: str, value: str) -> str {
+    "<item oor:path=\"/org.openoffice.Office.Common/Security/Scripting\"><prop oor:name=\"$name\" oor:op=\"fuse\"><value>$value</value></prop></item>"
+}
+
+/// LibreOffice's own settings for one conversion: nothing in a document may be fetched from elsewhere, and none of its programs may run.
+pub fn office_settings() -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><oor:items xmlns:oor=\"http://openoffice.org/2001/registry\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
+    out.push(office_setting("BlockUntrustedRefererLinks", "true"))
+    out.push(office_setting("DisableMacrosExecution", "true"))
+    out.push(office_setting("DisableActiveContent", "true"))
+    out.push("</oor:items>")
+    out
+}
+
+/// qpdf. Pages are counted from 0 here and from 1 there.
+pub fn qpdf_pages(from: str, pages: Vec<u64>, to: str) -> ProgramCall {
+    ProgramCall { program: "qpdf", args: [from.clone(), "--pages", ".", page_ranges(pages), "--", to.clone()], out: to.clone() }
+}
+
+pub fn qpdf_merge(from: Vec<str>, to: str) -> ProgramCall {
+    let args: Vec<str> = ["--empty", "--pages"]
+    for f in from { args.push(f.clone()) }
+    args.push("--"); args.push(to.clone())
+    ProgramCall { program: "qpdf", args, out: to.clone() }
+}
+
+/// `1-3,7`, counted from 1, in the given order.
+pub fn page_ranges(pages: Vec<u64>) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < pages.len() {
+        let j = i
+        while j + 1 < pages.len() && pages[j + 1] == pages[j] + 1 { j += 1 }
+        out.push(if i == j { "${pages[i] + 1}" } else { "${pages[i] + 1}-${pages[j] + 1}" })
+        i = j + 1
+    }
+    std.text.join(out, ",")
+}
+
+pub fn ghostscript_shrink(program: str, from: str, to: str) -> ProgramCall {
+    ProgramCall { program: program.clone(), args: ["-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", "-dPDFSETTINGS=/ebook", "-sOutputFile=$to", from.clone()], out: to.clone() }
+}
+
+/// A path as it stands in an address. Everything with a meaning there is written as a number, or LibreOffice would take another folder for its
+/// settings, one without what keeps documents from fetching things.
+fn in_address(path: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(path) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '-' || b == '.' || b == '_' || b == '~' || b == ':'
+        if plain && b < 128 { out.push_byte(b) } else { out.push("%"); out.push(hex_text([b])) }
+    }
+    out
+}
+
+/// What a picture is by its first bytes, as the ending it should have. Empty for anything else.
+pub fn picture_kind(head: [u8]) -> str {
+    if starts(head, 0, [0x89, 'P', 'N', 'G']) { "png" } else if starts(head, 0, [0xFF, 0xD8, 0xFF]) { "jpg" } else if starts(head, 0, ['G', 'I', 'F', '8']) { "gif" }
+    else if starts(head, 0, ['R', 'I', 'F', 'F']) && starts(head, 8, ['W', 'E', 'B', 'P']) { "webp" } else if starts(head, 0, ['I', 'I', 42, 0]) || starts(head, 0, ['M', 'M', 0, 42]) { "tif" }
+    else if starts(head, 0, ['B', 'M']) { "bmp" } else if starts(head, 4, ['f', 't', 'y', 'p', 'a', 'v', 'i']) { "avif" }
+    else if starts(head, 4, ['f', 't', 'y', 'p', 'h', 'e']) || starts(head, 4, ['f', 't', 'y', 'p', 'm', 'i', 'f']) { "heic" } else { "" }
+}
+
+fn starts(head: [u8], at: u64, want: [u8]) -> bool { head.len() >= at + want.len() && (for i in 0..want.len() { if head[at + i] != want[i] { break false } } else { true }) }
+
+pub fn office_convert(from: str, to: str, folder: str) -> ProgramCall {
+    let kind = if to == "txt" { "txt:Text (encoded):UTF8" } else { to.clone() }
+    let own = in_address(folder.replace("\\", "/"))
+    ProgramCall { program: "soffice", out: "${file_stem(from)}.$to"
+        args: ["--headless", "--norestore", "-env:UserInstallation=file://${if own.starts_with("/") { "" } else { "/" }}$own/profile", "--convert-to", kind, "--outdir", ".", from.clone()] }
+}

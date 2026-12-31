@@ -1,0 +1,90 @@
+/// Home prefix resolution and explicit suffix search.
+namespace vein
+
+test "indexed Home opens Extensions as soon as the colon arrives" {
+    let s = sample()
+    s.prefs.find_index = true
+    send(mut s, .Shown)
+    for part in ["e", "ex", "ext"] {
+        send(mut s, .Typed { text: part.clone() })
+        assert s.place == .Home && s.query == part
+    }
+    let old = s.turn
+    send(mut s, .Typed { text: "ext:" })
+    assert s.place == .Extensions && s.query.is_empty()
+    send(mut s, .Files { turn: old, found: [Item { kind: .File, title: "Late", target: "/late", detail: "" }] })
+    assert s.files.is_empty()
+    send(mut s, .Typed { text: "dmg" })
+    assert s.place == .Extensions && s.query == "dmg"
+}
+
+test "pasting a leading ext prefix matches typing while later filters still search files" {
+    let s = sample()
+    send(mut s, .Shown)
+    for enabled in [false, true] {
+        s.prefs.find_index = enabled
+        send(mut s, .Go { place: .Home })
+        send(mut s, .Typed { text: "  EXT:dmg Firefox" })
+        assert s.place == .Extensions && s.query == "dmg Firefox"
+    }
+    send(mut s, .Go { place: .Home })
+    for query in ["*.dmg firefox", "firefox ext:dmg"] {
+        send(mut s, .Typed { text: query.clone() })
+        assert s.place == .Home && s.query == query
+        assert s.effects.contains(.Find { work: .Search { query: query.clone(), turn: s.turn, now_s: s.now } })
+    }
+}
+
+test "explicit suffixes take precedence over file groups and combine with names and bounds" {
+    let idx = FindIndex.new()
+    let d = idx.add_dir("/work/Downloads", 100)
+    assert idx.add_entry(d, "VS Code.DMG", 105_000_000, 100, 0)
+    assert idx.add_entry(d, "VS Code.dmg.zip", 105_000_000, 100, 0)
+    assert idx.add_entry(d, "VS Code.py", 105_000_000, 100, 0)
+    assert idx.add_entry(d, "Other.dmg", 105_000_000, 100, 0)
+    assert idx.add_entry(d, "VS Code.dmg", 0, 100, FIND_FLAG_DIR)
+    for query in ["ext:dmg code", "CODE ext:.DmG", "*.dmg vs code", "vs *.DMG downloads >50mb", "code ext:pkg ext:dmg"] {
+        let hits = idx.search(parse_find_query(query, 100), 24)
+        assert hits.len() == 1 && hits[0].name == "VS Code.DMG"
+    }
+    assert idx.search(parse_find_query("*.dmg code <1mb", 100), 24).is_empty()
+}
+
+test "suffix filters explain opt-in without starting a scan" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "*.dmg firefox" })
+    assert !s.prefs.find_index && s.results.len() == 1 && s.results[0].target == "find-settings"
+    send(mut s, .Pause { turn: s.turn })
+    assert !s.effects.contains(.FindFiles { query: s.query.clone(), turn: s.turn })
+}
+
+test "Home accepts uppercase and spaced Extensions prefixes and leaves dedicated modes alone" {
+    let s = sample()
+    s.prefs.find_index = true
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "EXT:" })
+    assert s.place == .Extensions && s.query.is_empty()
+    send(mut s, .Go { place: .Home })
+    send(mut s, .Typed { text: "ext: " })
+    assert s.place == .Extensions && s.query.is_empty()
+    for q in ["", "*.", "ext:.", "free*.dmg", "ask *.dmg", "meaning: ext:dmg", "in: *.dmg", "regex: ext:dmg", "https://example.com/*.dmg"] {
+        assert !is_suffix_search(q)
+    }
+    send(mut s, .Go { place: .Home })
+    send(mut s, .Typed { text: "*.dmg" })
+    send(mut s, .Files { turn: s.turn, found: [Item { kind: .File, title: "old.dmg", target: "/old.dmg", detail: "" }] })
+    assert s.results.len() == 1 && s.results[0].title == "old.dmg"
+    send(mut s, .Typed { text: "*.dmg no-match" })
+    assert s.results.is_empty()
+    send(mut s, .Typed { text: "ext:" })
+    assert s.place == .Extensions
+}
+
+test "filter setup opens Search settings without changing preferences" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "files: *.dmg" })
+    send(mut s, .Run)
+    assert s.settings && s.settings_tab == .Search && !s.prefs.find_index
+}

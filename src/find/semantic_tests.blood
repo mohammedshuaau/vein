@@ -1,0 +1,44 @@
+/// Unit, SIMD accuracy, persistence, and security tests for `FIND-14` semantic search (`src/find/semantic.blood`).
+namespace vein
+
+test "SIMD f32x4 dot product matches scalar math across aligned and tail lengths" {
+    let a: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, -1.0, 0.5]
+    let b: Vec<f32> = [2.0, -1.0, 0.5, 1.0, 2.0, 3.0, 4.0]
+    let got = simd_dot_f32(a.view_of(), b.view_of())
+    let want: f32 = 1.0 * 2.0 + 2.0 * -1.0 + 3.0 * 0.5 + 4.0 * 1.0 + 5.0 * 2.0 + -1.0 * 3.0 + 0.5 * 4.0
+    assert((got - want).abs() < 0.001)
+}
+
+test "semantic index ranks closest vectors first and roundtrips via zstd" {
+    let idx = SemanticIndex { model: "nomic-embed-text" }
+    assert(idx.add(SemanticDoc { path: "/a/simd.blood", title: "simd.blood", snippet: "SIMD", mtime: 100 }, [0.9, 0.1, 0.0, 0.0, 0.0]))
+    assert(idx.add(SemanticDoc { path: "/a/bread.md", title: "bread.md", snippet: "Flour", mtime: 200 }, [0.0, 0.0, 0.9, 0.1, 0.0]))
+    let hits = idx.search([1.0, 0.0, 0.0, 0.0, 0.0], 5)
+    assert(hits.len() == 1 && hits[0].title == "simd.blood" && hits[0].score_milli > 900)
+
+    let blob = encode_semantic_index(idx)
+    assert(!blob.is_empty())
+    let loaded = decode_semantic_index(blob.view_of())
+    assert(loaded is .Some(_))
+    if loaded is .Some(back) {
+        assert(back.model == "nomic-embed-text" && back.dim == 5 && back.docs.len() == 2)
+        let h2 = back.search([0.0, 0.0, 1.0, 0.0, 0.0], 5)
+        assert(h2.len() == 1 && h2[0].title == "bread.md")
+    }
+}
+
+test "semantic codec rejects corrupt payloads and mismatched vector dimensions" {
+    assert(decode_semantic_index([]) is .None)
+    assert(decode_semantic_index(std.bytes.of_str("not valid zstd data")) is .None)
+    let idx = SemanticIndex { model: "m" }
+    assert(idx.add(SemanticDoc { path: "/a", title: "a" }, [1.0, 0.0, 0.0, 0.0]))
+    assert(!idx.add(SemanticDoc { path: "/b", title: "b" }, [1.0, 0.0]))
+    assert(idx.search([1.0, 0.0], 5).is_empty())
+}
+
+test "meaning and semantic query prefixes parse cleanly" {
+    assert(parse_semantic_query("meaning: tax receipts from march") == .Some("tax receipts from march"))
+    assert(parse_semantic_query("SEMANTIC: shader optimization") == .Some("shader optimization"))
+    assert(parse_semantic_query("meaning:   ") == .None)
+    assert(parse_semantic_query("normal filename") == .None)
+}

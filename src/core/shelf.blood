@@ -1,0 +1,330 @@
+/// Everything around extensions in the launcher: indexes, private repositories, signing, what runs in the background, and sign-ins.
+namespace vein
+
+/// Work for the app side.
+@derive(Eq) pub enum ShelfEffect {
+    /// `turn` comes back with the answer.
+    Load { turn: u64 }
+    /// `new` adds it. Otherwise only an index that is still there is renewed.
+    ReadIndex { run: u64, source: str, new: bool }, DropIndex { slug: str }
+    /// Which of these programs are missing on this computer.
+    LookFor { run: u64, programs: Vec<str> }
+    KeepToken { host: GitHost }, ForgetToken { host: str }, Sign { folder: str }
+    InstallSkin { run: u64, source: str, digest: str, replace: bool }, RemoveSkin { run: u64, name: str, place: str }
+    Background { req: u64, ext: ExtManifest, command: str, dark: bool }
+    MenuLines { gen: u32, text: str }
+    BeginSignIn { run: u64, service: ExtService }, PollSignIn { run: u64, ext: str, service: ExtService, device_code: str }, SignOut { account: str }
+}
+
+/// Whether it only takes something away on this computer. That is still done while Vein quits, because the user was told so.
+fn ShelfEffect.takes_away(e: ShelfEffect) -> bool { match e { .DropIndex { .. } | .RemoveSkin { .. } | .SignOut { .. } => true, _ => false } }
+
+/// How the service stands while the user types the code there. The token itself never comes here.
+@derive(Eq) pub enum SignInState { Wait, Slower, Done { account: str }, Failed { why: str } }
+
+pub enum ShelfMsg {
+    Loaded { turn: u64 = 0, indexes: Vec<ExtIndex>, hosts: Vec<GitHost>, signed_in: Vec<str>, broken: Vec<str> = [] }
+    IndexRead { run: u64, source: str, answer: Result<ExtIndex, str> }, LookedFor { run: u64, missing: Vec<str> }
+    TokenKept { host: GitHost, why: str }, TokenForgotten { host: str, why: str }, Signed { answer: Result<(str, str), str> }
+    Ran { req: u64, name: str, target: str, reply: Result<BackgroundReply, str>, now: u64, ms: u64, bytes: u64, memory: u64 = 0, ended: Vec<str> = [] }, SignInEnded { account: str }
+    MenuPicked { tag: u32 }, SkinDone { run: u64, source: str, end: SkinEnd }, SkinRemoved { run: u64, name: str, why: str }
+    CodeReady { run: u64, answer: Result<DeviceCode, str> }, PollDue { run: u64 }, Polled { run: u64, state: SignInState }, SignedOut { account: str, why: str }
+}
+
+@derive(Eq) pub enum ShelfForm { AddIndex, Install { source: str }, RemoveIndex { slug: str }, Token, ForgetToken { host: str }, Sign, Background { target: str }, SignIn { account: str }, Code, SignOut { account: str }
+    Skin { source: str }, ReplaceSkin { source: str }, RemoveSkin { name: str } }
+
+@derive(Copy, Eq) pub enum ShelfDeed { Refresh, RemoveIndex, CopyAddress, Background, SignIn { at: u64 }, RemoveSkin }
+
+/// A sign-in on its way.
+pub struct SignInNow {
+    run: u64, account: str, ext: str, service: ExtService
+    code: Option<DeviceCode> = .None
+    /// The page was opened, so leaving the panel does not end it.
+    opened: bool = false
+    /// A question is with the service.
+    asking: bool = false
+    waited: u64 = 0
+}
+
+pub struct Shelf {
+    /// Counts what was changed here, so that an older reading of the files does not undo it.
+    changes: u64 = 0
+    indexes: Vec<ExtIndex> = []
+    hosts: Vec<GitHost> = []
+    /// `extension/service` for each that is signed in.
+    signed_in: Vec<str> = []
+    runs: u64 = 0
+    /// Short work that was sent and has not answered: a signature, a token, a sign-out.
+    sent: u64 = 0
+    /// The index that is being read, or 0, and the addresses that wait.
+    reading: u64 = 0
+    waiting: Vec<str> = []
+    /// The one being read is new.
+    adding: bool = false
+    /// Names of what the indexes hold, in small letters, so that typing does not make them again each time.
+    names: Vec<EntryName> = [], skin_names: Vec<EntryName> = []
+    /// A skin that is being installed or removed, or 0, and one that has just arrived.
+    skin_run: u64 = 0
+    fresh: str = ""
+    /// The entry that a question is about, as it was read.
+    asked: Option<SkinOffer> = .None
+    /// What the question about installing is about.
+    plan: Option<InstallPlan> = .None
+    looking: u64 = 0
+    absent: Vec<str> = []
+    back: Vec<BackgroundRun> = []
+    /// The background command that runs now, or 0, and its number.
+    busy: u64 = 0
+    delay: Option<u64> = .None
+    /// The lines in Vein's menu now, with a number that a click brings back.
+    menu_gen: u32 = 0
+    menu_text: str = ""
+    menu_lines: Vec<(str, MenuLine)> = []
+    sign: Option<SignInNow> = .None
+}
+
+fn State.send_shelf(mut s: State, work: ShelfEffect) { s.shelf.sent += 1; s.effects.push(.Shelf { work: work.clone() }) }
+
+/// Where an entry stands, and what finds it.
+struct EntryName { index: u64, entry: u64, title: str, words: str }
+
+fn shelf_item(title: str, detail: str, k: LineLook) -> Item { place_line("shelf", title, detail, k) }
+
+fn State.index_at(s: State, slug: str) -> Option<ExtIndex> { for x in s.shelf.indexes { if x.slug == slug { return .Some(x.clone()) } }; .None }
+
+/// What can be started, also from Home.
+fn State.shelf_items(s: State) -> Vec<Item> {
+    let out: Vec<Item> = [
+        shelf_item("Add an Extension Index", "A folder or Git repository that lists extensions and skins", LineLook { key: "add", symbol: "books.vertical.fill"
+            words: "extension skin theme index store browse catalogue git" })
+        shelf_item("Save a Git Token", "For private repositories over https. Copy the token first", LineLook { key: "token", symbol: "key.fill", words: "extension private repository git github gitlab login" })
+        shelf_item("Sign an Extension", "Shows others that its files come from you", LineLook { key: "sign", symbol: "signature", words: "extension signature key author publish" })
+    ]
+    if !s.shelf.indexes.is_empty() {
+        out.push(shelf_item("Refresh the Extension Indexes", if s.shelf.reading != 0 { "Reading…" } else { how_many(s.shelf.indexes.len(), "index", "indexes") },
+            LineLook { key: "refresh", symbol: "arrow.triangle.2.circlepath", words: "extension skin theme index update" }))
+    }
+    for h in s.shelf.hosts { out.push(shelf_item("Forget the Git Token for ${h.host}", "Kept in the keychain", LineLook { key: "forget:${h.host}", symbol: "key.slash.fill",
+        words: "extension private repository delete" })) }
+    for account in s.shelf.signed_in { if s.service_at(account) is .None { out.push(shelf_item("Sign Out of ${kind_after_slash(account)}",
+        "Its extension ${account.split("/")[0]} is not here any more", LineLook { key: "out:$account", symbol: "person.crop.circle.badge.xmark", words: "extension account" })) } }
+    if s.shelf.sign is .Some(n) && n.opened { out.push(shelf_item("Stop Signing In to ${n.service.title}", "Vein waits for the code to be typed there", LineLook { key: "stop",
+        symbol: "xmark.circle.fill", words: "extension cancel sign in" })) }
+    for x in s.shelf.indexes { out.push(s.index_item(x)) }
+    out
+}
+
+fn State.index_item(s: State, x: ExtIndex) -> Item {
+    let left = if x.left_out == 0 { "" } else { " · ${x.left_out} left out because of mistakes" }
+    let when = if s.now == 0 || x.read == 0 { "" } else { " · read ${ago(s.now, x.read)}" }
+    shelf_item(x.name, "${index_holds(x)}$when$left", LineLook { key: "index:${x.slug}", symbol: "books.vertical.fill", words: "extension index refresh" })
+}
+
+/// Skins are named only where there are some.
+fn index_holds(x: ExtIndex) -> str {
+    let skins = how_many(x.skins.len(), "skin", "skins")
+    if x.skins.is_empty() { how_many(x.entries.len(), "extension", "extensions") } else if x.entries.is_empty() { skins } else { "${how_many(x.entries.len(), "extension", "extensions")} · $skins" }
+}
+
+/// An extension of an index, unless it is here in the same version already.
+fn State.entry_item(s: State, slug: str, e: IndexEntry) -> Option<Item> {
+    let version = if e.version.is_empty() { "" } else { " · ${e.version}" }
+    let detail = match s.ext_manifest(e.name) {
+        .Some(m) => if m.source != index_address(slug, e.name) || m.version == e.version { return .None } else { "Update from ${if m.version.is_empty() { "the version you have" } else { m.version }} to ${e.version}" }
+        .None => if e.description.is_empty() { "By ${if e.author.is_empty() { "someone" } else { e.author.clone() }}$version" } else { "${e.description}$version" }
+    }
+    .Some(shelf_item(e.title, detail, LineLook { key: "get:$slug/${e.name}", symbol: "arrow.down.circle.fill", words: "${e.name} ${e.author} ${std.text.join(e.keywords, " ")}" }))
+}
+
+/// More would only be scrolled past. Typing looks through all of them.
+const ENTRIES_SHOWN: u64 = 60
+
+fn State.browse_indexes(mut s: State, listed: Vec<u64>) {
+    let found: Vec<Vec<Item>> = [[] for _ in s.shelf.indexes]
+    for at in listed {
+        let n = s.shelf.names[at].clone()
+        if found[n.index].len() >= ENTRIES_SHOWN { continue }
+        if s.entry_item(s.shelf.indexes[n.index].slug, s.shelf.indexes[n.index].entries[n.entry]) is .Some(i) { found[n.index].push(i) }
+    }
+    for i in 0..found.len() { let name = s.shelf.indexes[i].name.clone(); s.section("From $name", found[i].clone()) }
+}
+
+/// Where the names that fit stand in the list of this place. When there are some, a slip of the finger is not guessed at.
+pub fn State.found_in_indexes(s: State, query: str) -> Vec<u64> {
+    match s.place { .Extensions => names_that_fit(s.shelf.names, lower(query)), .Skins => names_that_fit(s.shelf.skin_names, lower(query)), _ => [] }
+}
+
+/// Looks only at names. Lines are made for the few that show.
+fn names_that_fit(names: Vec<EntryName>, q: str) -> Vec<u64> {
+    let packed = q.replace(" ", "")
+    let out: Vec<u64> = []
+    let (last, count): (u64, u64) = (0, 0)
+    for i in 0..names.len() {
+        if names[i].index != last { last = names[i].index; count = 0 }
+        // Some are left out later because they are here already.
+        if count >= ENTRIES_SHOWN * 2 { continue }
+        if q.is_empty() || fits_level(q, packed, names[i].title, 0) || fits_words(q, names[i].words) { out.push(i); count += 1 }
+    }
+    out
+}
+
+fn entry_names(indexes: Vec<ExtIndex>) -> Vec<EntryName> {
+    let out: Vec<EntryName> = []
+    for i in 0..indexes.len() {
+        for j in 0..indexes[i].entries.len() {
+            let e = indexes[i].entries[j].clone()
+            out.push(EntryName { index: i, entry: j, title: lower(e.title), words: lower("${e.name} ${e.author} ${std.text.join(e.keywords, " ")}") })
+        }
+    }
+    out
+}
+
+/// Extensions that run by themselves or could, and services to sign in to. Shown while nothing is typed.
+fn State.browse_background(mut s: State) {
+    let lines: Vec<Item> = []
+    for target in s.lone_targets() { if s.background_command(target) is .Some((ext, c)) { lines.push(s.background_item(target, ext, c)) } }
+    s.section("Running by themselves", lines)
+}
+
+/// Whether this command may run by itself, on the terms it has now.
+pub fn State.runs_alone(s: State, target: str) -> bool { match s.background_command(target) { .Some((_, c)) => s.prefs.background_commands.contains(background_terms(target, c)), .None => false } }
+
+fn State.lone_targets(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for terms in s.prefs.background_commands { let target = terms.split("|")[0].clone(); if s.runs_alone(target) { out.push(target) } }
+    out
+}
+
+fn State.background_command(s: State, target: str) -> Option<(ExtManifest, ExtCommand)> {
+    let .Some((name, command)) = parse_ext_target(target) else { return .None }
+    let .Some(ext) = s.ext_manifest(name) else { return .None }
+    for c in ext.commands { if c.name == command && read_every(c.every) > 0 { return .Some((ext.clone(), c.clone())) } }
+    .None
+}
+
+fn State.background_item(s: State, target: str, ext: ExtManifest, c: ExtCommand) -> Item {
+    let often = "Runs ${every_words(read_every(c.every))}"
+    let state = if !s.prefs.trusted_extensions.contains(trust_key(ext)) { "Waits. Open it once to allow the new version" } else {
+        match s.back_at(target) {
+            .Some(b) => if b.rests() { "Stopped after $BACKGROUND_TRIES failures: ${b.why}" } else if !b.why.is_empty() { "Failed: ${b.why}" }
+                else if b.last == 0 || s.now < b.last { often } else { "$often · last ${ago(s.now, b.last)}" }
+            .None => often
+        }
+    }
+    shelf_item("${ext.title}: ${c.title}", state, LineLook { key: "back:$target", symbol: "clock.arrow.2.circlepath" })
+}
+
+fn State.back_at(s: State, target: str) -> Option<BackgroundRun> { for b in s.shelf.back { if b.target == target { return .Some(b.clone()) } }; .None }
+
+pub fn is_passing_shelf(target: str) -> bool {
+    for start in ["shelf:get:", SKIN_LINE, "shelf:back:", "shelf:forget:", "shelf:out:"] { if target.starts_with(start) { return true } }
+    target == "shelf:stop"
+}
+
+fn shelf_action(deed: ShelfDeed, title: str, symbol: str) -> Action { action(.Shelf { deed }, title, symbol, []) }
+
+/// What the menu of an extension's command, an index or a background line offers.
+fn State.shelf_actions(s: State, item: Item) -> Vec<Action> {
+    let out: Vec<Action> = []
+    if after(item.target, "shelf:index:") is .Some(_) {
+        out.push(shelf_action(.CopyAddress, "Copy Its Address", "doc.on.doc.fill"))
+        out.push(shelf_action(.RemoveIndex, "Remove This Index", "trash.fill"))
+    }
+    let target = after(item.target, "shelf:back:") ?? item.target
+    if s.background_command(target) is .Some(_) {
+        out.push(if s.runs_alone(target) { shelf_action(.Background, "Stop Running by Itself", "stop.circle.fill") }
+            else { shelf_action(.Background, "Run by Itself", "clock.arrow.2.circlepath") })
+    }
+    if parse_ext_target(target) is .Some((name, _)) && s.ext_manifest(name) is .Some(ext) {
+        for i in 0..ext.sign_in.len() {
+            let x = ext.sign_in[i].clone()
+            out.push(if s.shelf.signed_in.contains("${ext.name}/${x.name}") { shelf_action(.SignIn { at: i }, "Sign Out of ${x.title}", "person.crop.circle.badge.xmark") }
+                else { shelf_action(.SignIn { at: i }, "Sign In to ${x.title}", "person.crop.circle.badge.checkmark") })
+        }
+    }
+    out
+}
+
+pub fn State.shelf_verb(s: State, target: str) -> str {
+    if after(target, "shelf:get:") is .Some(rest) { return if s.ext_manifest(kind_after_slash(rest)) is .Some(_) { "Update" } else { "Install" } }
+    if s.offer_at(target) is .Some((_, o)) { return if s.skin_like(o.name) is .Some(_) { "Update" } else { "Install" } }
+    if target.starts_with("shelf:index:") || target == "shelf:refresh" { return "Refresh" }
+    if target.starts_with("shelf:forget:") { return "Forget" }
+    if target.starts_with("shelf:out:") { return "Sign Out" }
+    if target == "shelf:stop" { return "Stop" }
+    "Open"
+}
+
+pub fn shelf_form_verb(op: ShelfForm) -> str {
+    match op {
+        .AddIndex => "Add", .Install { .. } => "Install", .RemoveIndex { .. } => "Remove", .Token => "Save", .ForgetToken { .. } => "Forget", .Sign => "Sign", .Background { .. } => "Turn On"
+        .SignIn { .. } => "Sign In", .Code => "Copy and Open", .SignOut { .. } => "Sign Out"
+        .Skin { .. } => "Install", .ReplaceSkin { .. } => "Replace", .RemoveSkin { .. } => "Move to ${trash_name()}"
+    }
+}
+
+/// The question, one line of advice, and everything it is about.
+fn State.shelf_question(s: State, op: ShelfForm) -> (str, str, str) {
+    match op {
+        .Install { source } => s.install_question(source)
+        .RemoveIndex { slug } => { let name = match s.index_at(slug) { .Some(x) => x.name, .None => "this index" }
+        ("Remove $name?", "What you installed from it stays.", "What came from it then has no place for updates until you add it again.") }
+        .ForgetToken { host } => ("Forget the token for $host?", "It is taken out of the keychain.", "Private repositories there cannot be fetched without it. The token itself stays valid until you end it on $host.")
+        .Background { target } => match s.background_command(target) {
+            .Some((ext, c)) => {
+                let lines: Vec<str> = ["${ext.title} then starts ${every_words(read_every(c.every))} while Vein is open, also when you do not see it."]
+                if c.menu && !menu_text_place().is_empty() { lines.push("It can put up to $MENU_LINES_MAX lines and a short text into Vein's menu.") }
+                if ext.permissions.contains("notify") { lines.push("It can show you a brief message.") }
+                lines.push("If an update changes how often it runs, Vein asks again.")
+                lines.push("It keeps what you allowed it, and nothing more. You can stop it in its actions.")
+                ("Let “${shorten(c.title, 40)}” run by itself?", "It stops when its files change, until you allow them again.", std.text.join(lines, "\n\n"))
+            }
+            .None => ("", "", "")
+        }
+        .SignIn { account } => match s.service_at(account) {
+            .Some((ext, x)) => ("Sign in to ${x.title} for ${shorten(ext.title, 40)}?", "You sign in on the page of ${x.title}. Vein sees no password.",
+                "${ext.title} gets a token for what is listed here. It is kept in the keychain.\n\nService: ${visible(url_host(x.token_url))}\n${scope_words(x)}")
+            .None => ("", "", "")
+        }
+        .Code => match s.shelf.sign { .Some(n) => match n.code { .Some(c) => ("Your code is ${c.user_code}", "Return copies it and opens the page. Type it there, and only there.",
+            "Page: ${c.verification_uri}\n\nVein waits up to ${c.expires_in / 60} minutes and tells you when it worked. Escape ends it."), .None => ("", "", "") }, .None => ("", "", "") }
+        .SignOut { account } => match s.service_at(account) { .Some((ext, x)) => ("Sign out of ${x.title}?", "${ext.title} cannot use it any more.",
+            "The token is taken out of the keychain. To end it for good, also remove it on the page of ${x.title}."), .None => ("Sign out?", "The token is taken out of the keychain.",
+            "To end it for good, also remove it on the page of the service.") }
+        _ => s.skin_question(op)
+    }
+}
+
+fn scope_words(x: ExtService) -> str { if x.scopes.is_empty() { "It asks for nothing special." } else { "It asks for: ${visible(std.text.join(x.scopes, ", "))}" } }
+
+fn State.service_at(s: State, account: str) -> Option<(ExtManifest, ExtService)> {
+    let parts = account.split("/")
+    if parts.len() != 2 { return .None }
+    let .Some(ext) = s.ext_manifest(parts[0]) else { return .None }
+    for x in ext.sign_in { if x.name == parts[1] { return .Some((ext.clone(), x.clone())) } }
+    .None
+}
+
+fn State.install_question(s: State, source: str) -> (str, str, str) {
+    let (Option.Some(e), Option.Some(plan)) = (entry_in(s.shelf.indexes, source), s.shelf.plan.clone()) else { return ("", "", "") }
+    // What would keep it from working comes first, because the rest can need scrolling.
+    let lines: Vec<str> = []
+    if !s.shelf.absent.is_empty() { lines.push("Not on this computer, but needed: ${std.text.join(s.shelf.absent, ", ")}") }
+    if !plan.missing.is_empty() { lines.push("Not in the index, but needed: ${std.text.join(plan.missing, ", ")}") }
+    if !lines.is_empty() { lines.push("") }
+    if !e.description.is_empty() { lines.push(e.description.clone()) }
+    if !e.author.is_empty() { lines.push("By: ${e.author}") }
+    lines.push(if e.key.is_empty() { "Not signed. Only the index says that these are the right files." } else { "Signed with the key ${short_key(e.key)}" })
+    if !e.source.is_empty() { lines.push("From: ${visible(e.source)}") }
+    lines.push("")
+    let sorted = sorted_permissions_for_display(e.permissions)
+    lines.push(if sorted.is_empty() { "It asks for nothing special." } else { "It will ask to:" })
+    for p in sorted { lines.push("• ${visible(describe_permission(p))}") }
+    if plan.entries.len() > 1 { lines.push(""); lines.push("Installed with it, because it uses them:"); for i in 0..plan.entries.len() - 1 {
+        let x = plan.entries[i].clone()
+        let asks = [visible(describe_permission(p)) for p in sorted_permissions_for_display(x.permissions)]
+        lines.push("• ${x.title} (${x.name}). ${if asks.is_empty() { "Asks for nothing special" } else { "Asks to: ${std.text.join(asks, "; ")}" }}")
+    } }
+    ("Install “${shorten(e.title, 40)}”${if e.version.is_empty() { "" } else { " ${e.version}" }}?", "Nothing of it runs yet. Vein asks again when you first open it.", std.text.join(lines, "\n"))
+}

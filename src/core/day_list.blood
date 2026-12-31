@@ -1,0 +1,275 @@
+/// What the dashboard lists: the overview of today, the lists behind it, and what typing offers to add.
+namespace vein
+
+/// A longer name would push what follows it off the line.
+const DAY_TITLE: u64 = 48
+
+struct DayLook { target: str, symbol: str, words: str = "" }
+
+fn day_item(title: str, detail: str, look: DayLook) -> Item {
+    Item { kind: .Command, title: title.clone(), detail: detail.clone(), target: "day:${look.target}", symbol: look.symbol.clone(), words: look.words.clone() }
+}
+
+/// The kind and number in a target such as `day:task:12`.
+pub fn day_thing(target: str) -> Option<(str, u64)> {
+    let parts = target.split(":")
+    if parts.len() != 3 || parts[0] != "day" { return .None }
+    match amount(parts[2]) { .Some(id) => .Some((parts[1].clone(), id)), .None => .None }
+}
+
+/// Lines of the moment cannot be a favourite or have a shortcut. Projects can.
+pub fn is_passing_day(target: str) -> bool {
+    target.starts_with("day:add:") || target.starts_with("day:app:") || (day_thing(target) is .Some((kind, _)) && kind != "project")
+}
+
+/// What can be found from Home. Tasks, notes and sums stay in their own place.
+fn State.day_items(s: State) -> Vec<Item> {
+    let out = s.day_lines()
+    let spent = s.week_spent()
+    for p in s.day.book.projects { out.push(s.project_item(p, spent)) }
+    out
+}
+
+fn State.day_lines(s: State) -> Vec<Item> {
+    let out: Vec<Item> = [day_item("My Day", "Tasks, reminders, timers and habits of today", DayLook { target: "home", symbol: "sun.max.fill", words: "dashboard agenda today day plan" })]
+    out.push(s.pomodoro_item())
+    out.push(s.watch_item_of_day())
+    if s.day.book.running() is .Some(r) { out.push(day_item("Stop ${s.project_name(r.project)}", "Ends the time that is being counted",
+        DayLook { target: "untrack", symbol: "stop.circle.fill", words: "stop project timer time tracking" })) }
+    out.push(day_item("New Task", "Something to do, with a day if you like", DayLook { target: "new:task", symbol: "plus.circle.fill", words: "add todo to-do task" }))
+    out.push(day_item("New Reminder", "Vein tells you at that moment", DayLook { target: "new:reminder", symbol: "bell.badge.fill", words: "add remind me alarm reminder" }))
+    out.push(day_item("New Sticky Note", "Stays on the screen above other windows", DayLook { target: "new:sticky", symbol: "note.text.badge.plus", words: "add sticky note postit" }))
+    out.push(day_item("Write Down an Expense", "What you paid, for what", DayLook { target: "new:expense", symbol: "creditcard.fill", words: "add spend money cost expense" }))
+    for i in s.day_views() { out.push(i.clone()) }
+    out.push(day_item("Month Calendar", "This month with everything planned on it", DayLook { target: "calendar", symbol: "calendar", words: "calendar month dates" }))
+    for i in s.day_choices() { out.push(i.clone()) }
+    out
+}
+
+fn State.day_views(s: State) -> Vec<Item> {
+    let (b, today) = (s.day.book.clone(), s.today())
+    let open: u64 = 0
+    for t in b.tasks { if t.done == 0 { open += 1 } }
+    let out: Vec<Item> = [
+        day_item("To-do List", if open == 0 { "Nothing to do" } else { "$open to do" }, DayLook { target: "view:tasks", symbol: "checklist", words: "todo tasks list" })
+        day_item("Reminders", if b.reminders.is_empty() { "None yet" } else { how_many(b.reminders.len(), "reminder", "reminders") }, DayLook { target: "view:reminders", symbol: "bell.fill", words: "remind alarm" })
+        day_item("Habits", if b.habits.is_empty() { "Something to do every day" } else { "${s.habits_done(today)} of ${b.habits.len()} today" },
+            DayLook { target: "view:habits", symbol: "flame.fill", words: "habit streak routine" })
+        day_item("Time Tracking", "Count the time of your projects", DayLook { target: "view:time", symbol: "timer", words: "time tracking project timers hours work" })
+        day_item("Countdowns", "Days until what matters", DayLook { target: "view:dates", symbol: "hourglass", words: "countdown birthday days until" })
+        day_item("Expenses", "What you paid this month", DayLook { target: "view:expenses", symbol: "banknote.fill", words: "money spending budget expense" })
+        day_item("Sticky Notes", if b.stickies.is_empty() { "Notes that stay on the screen" } else { how_many(b.stickies.len(), "note", "notes") },
+            DayLook { target: "view:stickies", symbol: "note.text", words: "sticky notes postit" })
+    ]
+    if tells_front_app() { out.push(day_item("App Use", if s.prefs.day.app_use { "How long each app was in front" } else { "Off. Nothing is counted" },
+        DayLook { target: "view:apps", symbol: "chart.bar.fill", words: "screen time app use statistics" })) }
+    out
+}
+
+fn State.day_choices(s: State) -> Vec<Item> {
+    let p = s.prefs.day.tidy()
+    let out: Vec<Item> = [day_item("My Day Settings", "Work ${p.work} min, break ${p.rest} min", DayLook { target: "settings", symbol: "slider.horizontal.3", words: "pomodoro length currency settings" })]
+    if !menu_text_place().is_empty() { out.push(day_item("Menu Bar Widgets"
+        if s.icon_stands() { "Show a timer, what comes next, or tasks ${menu_text_place()}" } else { "Vein's icon is hidden, so they do not show now" }
+        DayLook { target: "menu", symbol: "menubar.rectangle", words: "menu bar widget timer" })) }
+    out
+}
+
+fn State.habits_done(s: State, today: u64) -> u64 { let n: u64 = 0; for h in s.day.book.habits { if h.days.contains(today) { n += 1 } }; n }
+
+fn State.pomodoro_item(s: State) -> Item {
+    let (m, p) = (s.day.book.pomodoro.clone(), s.prefs.day.tidy())
+    let rounds = if m.day == s.today() { m.rounds } else { 0 }
+    let left = clock_span(m.ends - std.num.min<u64>(s.now, m.ends))
+    let look = DayLook { target: "pomodoro", symbol: if m.phase.is_empty() { "play.circle.fill" } else { "stop.circle.fill" }, words: "pomodoro work timer break focus" }
+    match m.phase {
+        "work" => day_item("Stop Pomodoro", "Work, $left left", look)
+        "rest" => day_item("Stop Pomodoro", "Break, $left left", look)
+        _ => day_item("Start Pomodoro", "${p.work} minutes of work, then a break${if rounds > 0 { " · $rounds done today" } else { "" }}", look)
+    }
+}
+
+fn State.watch_item_of_day(s: State) -> Item {
+    let w = s.day.book.watch.clone()
+    let laps = if w.laps.is_empty() { "" } else { " · ${how_many(w.laps.len(), "lap", "laps")}" }
+    let detail = if w.from == 0 && w.kept == 0 { "Counts up from zero" } else { "${clock_span(w.total(s.now))}$laps" }
+    day_item(if w.from > 0 { "Pause Stopwatch" } else if w.kept > 0 { "Go On with Stopwatch" } else { "Start Stopwatch" }, detail, DayLook { target: "watch", symbol: "stopwatch.fill", words: "stopwatch timer lap" })
+}
+
+/// The seconds of this week for each project, in one look at all that was counted.
+fn State.week_spent(s: State) -> Map<u64, u64> {
+    let first = week_start(s.today())
+    let zone = s.zone()
+    let (from, to) = (zone.day_start(first), zone.day_start(first + 7))
+    let out: Map<u64, u64> = Map.new()
+    for x in s.day.book.stretches {
+        let part = x.inside(from, to, s.now)
+        if part > 0 { out.insert(x.project, (out.get_cloned(x.project) ?? 0) + part) }
+    }
+    out
+}
+
+fn State.project_item(s: State, p: Project, week: Map<u64, u64>) -> Item {
+    let spent = week.get_cloned(p.id) ?? 0
+    let goal = if p.goal > 0 { " of ${p.goal} h" } else { "" }
+    let on = s.day.book.running() is .Some(r) && r.project == p.id
+    let now = if on && s.day.book.running() is .Some(r) { "Running for ${clock_span(s.now - std.num.min<u64>(r.from, s.now))} · " } else { "" }
+    day_item(shorten(p.name, DAY_TITLE), "$now${span_words(spent)}$goal this week", DayLook { target: "project:${p.id}", symbol: if on { "stop.circle.fill" } else { "play.circle.fill" }, words: "project timer time" })
+}
+
+fn State.task_item(s: State, t: DayTask) -> Item {
+    let today = s.today()
+    let detail = if t.done > 0 { "Done ${on_day_inside(local_seconds(t.done, s.tz_offset) / 86_400, today)}" } else if t.day == 0 { "To do" } else if t.day >= today { on_day(t.day, today) }
+        else { "Late, was for ${on_day_inside(t.day, today)}" }
+    day_item(shorten(t.text, DAY_TITLE), detail, DayLook { target: "task:${t.id}", symbol: if t.done > 0 { "checkmark.circle.fill" } else { "circle" }, words: t.text.clone() })
+}
+
+fn State.reminder_item(s: State, r: Reminder) -> Item {
+    let when = "${on_day(r.day, s.today())}, ${minute_words(r.minute)}${if r.repeat.is_empty() { "" } else { " · ${repeat_words(r.repeat)}" }}"
+    day_item(shorten(r.text, DAY_TITLE), if r.due { "Due since ${minute_words(r.minute)} ${on_day_inside(r.day, s.today())}" } else { when },
+        DayLook { target: "reminder:${r.id}", symbol: if r.due { "bell.badge.fill" } else { "bell.fill" } })
+}
+
+fn State.habit_item(s: State, h: Habit) -> Item {
+    let streak = h.streak(s.today())
+    day_item(shorten(h.name, DAY_TITLE), "${h.week(s.today())}  ${if streak > 0 { "${how_many(streak, "day", "days")} in a row" } else { "Not yet today" }}",
+        DayLook { target: "habit:${h.id}", symbol: if h.days.contains(s.today()) { "checkmark.circle.fill" } else { "circle" } })
+}
+
+fn State.date_item(s: State, d: BigDay) -> Item {
+    let left = d.left(s.today())
+    let day = (s.today().to_i64() + left).to_u64()
+    day_item(shorten(d.name, DAY_TITLE), "${left_words(left)}${if left > 1 || left < -1 { " · ${on_day(day, s.today())}" } else { "" }}", DayLook { target: "date:${d.id}", symbol: "hourglass" })
+}
+
+fn State.expense_item(s: State, e: Expense) -> Item {
+    day_item(shorten(e.what, DAY_TITLE), "${money_words(e.cents, s.prefs.day.tidy().currency)} · ${on_day(e.day, s.today())}${if e.tag.is_empty() { "" } else { " · ${e.tag}" }}",
+        DayLook { target: "expense:${e.id}", symbol: "banknote.fill" })
+}
+
+fn sticky_item(n: Sticky) -> Item { day_item(shorten(first_line(n.text), 60), if n.open { "On the screen" } else { "Hidden" }, DayLook { target: "sticky:${n.id}", symbol: "note.text" }) }
+
+fn State.due_items(s: State) -> Vec<Item> { [s.reminder_item(r) for r in s.day.book.reminders if r.due] }
+
+/// Open tasks, those with a day first, then in the order they were written down.
+fn State.open_tasks(s: State) -> Vec<DayTask> {
+    let out: Vec<DayTask> = [t.clone() for t in s.day.book.tasks if t.done == 0]
+    out.sort_by { a, b => if (a.day == 0) != (b.day == 0) { if a.day == 0 { .Greater } else { .Less } } else if a.day != b.day { a.day.cmp(b.day) } else { a.id.cmp(b.id) } }
+    out
+}
+
+/// Today in the order it comes: what has a time, then the rest.
+fn State.agenda(s: State) -> Vec<Item> {
+    let (today, timed): (u64, Vec<(u64, Item)>) = (s.today(), [])
+    for r in s.day.book.reminders { if r.day == today && !r.due { timed.push((r.minute + 1, s.reminder_item(r))) } }
+    let iso = iso_day(today)
+    for e in s.tools.events {
+        if e.date != iso { continue }
+        let detail = "${format_hm_12h(e.start_hm)}${if !e.meeting_url.is_empty() { " · Join Meeting" } else if e.location.is_empty() { "" } else { " · ${e.location}" }}"
+        timed.push((match parse_hm_minutes(e.start_hm) { .Some(m) => m + 1, .None => 0 }, Item { kind: .Tool, title: e.title.clone(), detail, target: "tool:event:${e.id}", symbol: "calendar" }))
+    }
+    timed.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<Item> = [t.1.clone() for t in timed]
+    for d in s.day.book.dates { if d.left(today) == 0 { out.push(s.date_item(d)) } }
+    for t in s.open_tasks() { if t.day > 0 && t.day <= today { out.push(s.task_item(t)) } }
+    out
+}
+
+const OVERVIEW_TASKS: u64 = 5
+const DONE_SHOWN: u64 = 30
+
+fn new_thing(title: str, target: str) -> Item { day_item(title, "", DayLook { target: "new:$target", symbol: "plus.circle.fill" }) }
+
+fn time_report() -> Item { day_item("Time This Week", "By project and day", DayLook { target: "report:time", symbol: "chart.bar.fill" }) }
+
+fn money_report() -> Item { day_item("Month in Numbers", "By kind, the arrows go to other months", DayLook { target: "report:money", symbol: "chart.bar.fill" }) }
+
+fn export_line(money: bool) -> Item {
+    day_item(if money { "Export Expenses as CSV" } else { "Export Time as CSV" }, "For a spreadsheet", DayLook { target: if money { "export:money" } else { "export:time" }, symbol: "square.and.arrow.up.fill" })
+}
+
+/// Everything that can be found by typing inside the place, also what only stands in one of its lists.
+fn State.day_commands(s: State) -> Vec<Item> {
+    let out: Vec<Item> = [i.clone() for i in s.day_lines() if i.target != "day:home"]
+    for i in [new_thing("New Habit", "habit"), new_thing("New Countdown", "date"), new_thing("New Project", "project"), time_report(), money_report(), export_line(false), export_line(true)] { out.push(i.clone()) }
+    out
+}
+
+fn State.browse_day(mut s: State, query: str) {
+    if !query.is_empty() { s.search_day(query); return }
+    let (b, today) = (s.day.book.clone(), s.today())
+    match s.day.view {
+        .Overview => {
+            s.section("Due", s.due_items())
+            let running: Vec<Item> = []
+            if !b.pomodoro.phase.is_empty() { running.push(s.pomodoro_item()) }
+            if b.watch.from > 0 || b.watch.kept > 0 { running.push(s.watch_item_of_day()) }
+            for p in b.projects { if b.running() is .Some(r) && r.project == p.id { running.push(s.project_item(p, s.week_spent())) } }
+            s.section("Running", running)
+            s.section("Today", s.agenda())
+            let later = [t.clone() for t in s.open_tasks() if t.day == 0 || t.day > today]
+            s.section("To do", [s.task_item(later[i]) for i in 0..std.num.min<u64>(later.len(), OVERVIEW_TASKS)])
+            s.section("Habits", [s.habit_item(h) for h in b.habits])
+            s.section("Start", [i.clone() for i in [s.pomodoro_item(), s.watch_item_of_day()] if !(for r in running { if r.target == i.target { break true } } else { false })])
+            s.section("Everything", s.day_views())
+            s.section("Look", [day_item("Month Calendar", "This month with everything planned on it", DayLook { target: "calendar", symbol: "calendar" })])
+            s.section("Manage", s.day_choices())
+        }
+        .Tasks => {
+            s.section("To do", [s.task_item(t) for t in s.open_tasks()])
+            let done = [t.clone() for t in b.tasks if t.done > 0]
+            done.sort_by { a, b => b.done.cmp(a.done) }
+            s.section("Done", [s.task_item(done[i]) for i in 0..std.num.min<u64>(done.len(), DONE_SHOWN)])
+            s.section("Manage", if done.is_empty() { [new_thing("New Task", "task")] } else { [new_thing("New Task", "task"),
+                day_item("Clear Done Tasks", how_many(done.len(), "task", "tasks"), DayLook { target: "clear", symbol: "trash.fill" })] })
+        }
+        .Reminders => {
+            s.section("Due", s.due_items())
+            let next = [r.clone() for r in b.reminders if !r.due]
+            next.sort_by { a, b => a.at().cmp(b.at()) }
+            s.section("Coming", [s.reminder_item(r) for r in next])
+            s.section("Manage", [new_thing("New Reminder", "reminder")])
+        }
+        .Habits => { s.section("Today", [s.habit_item(h) for h in b.habits]); s.section("Manage", [new_thing("New Habit", "habit")]) }
+        .Time => {
+            let week = s.week_spent()
+            s.section("Projects", [s.project_item(p, week) for p in b.projects])
+            s.section("Manage", [new_thing("New Project", "project"), time_report(),
+                export_line(false)])
+        }
+        .Dates => {
+            let list = b.dates.clone()
+            list.sort_by { a, b => let (x, y) = (a.left(today), b.left(today)); if (x < 0) != (y < 0) { if x < 0 { .Greater } else { .Less } } else { x.cmp(y) } }
+            s.section("Countdowns", [s.date_item(d) for d in list])
+            s.section("Manage", [new_thing("New Countdown", "date")])
+        }
+        .Expenses => {
+            let list = b.expenses.clone()
+            list.sort_by { a, b => if a.day == b.day { b.id.cmp(a.id) } else { b.day.cmp(a.day) } }
+            s.section("Manage", [new_thing("Write Down an Expense", "expense"), money_report(), export_line(true)])
+            s.section("Last expenses", [s.expense_item(list[i]) for i in 0..std.num.min<u64>(list.len(), 100)])
+        }
+        .Apps => s.browse_app_use()
+        .Stickies => { s.section("Sticky notes", [sticky_item(n) for n in b.stickies]); s.section("Manage", [new_thing("New Sticky Note", "sticky")]) }
+    }
+}
+
+fn State.browse_app_use(mut s: State) {
+    if !s.prefs.day.app_use {
+        s.section("Counts which app is in front, on this computer only", [day_item("Turn On App Use", "Only names and times, never what is in a window", DayLook { target: "use:on", symbol: "chart.bar.fill" })])
+    } else {
+        // What is in front now belongs to today, without being kept yet.
+        let list = s.day.use.clone()
+        if !s.day.front.is_empty() { add_app_time(mut list, s.day.front, local_seconds(s.day.front_from, s.tz_offset), local_seconds(s.now, s.tz_offset)) }
+        for (heading, days) in [("Today", 1u64), ("Last 7 days", 7)] {
+            let all = app_totals(list, s.today(), days)
+            let sum: u64 = 0
+            for a in all { sum += a.seconds }
+            s.section("$heading · ${span_words(sum)}", [day_item(all[i].name, "${span_words(all[i].seconds)} · ${all[i].seconds * 100 / std.num.max<u64>(sum, 1)}%",
+                DayLook { target: "app:$days:${all[i].name}", symbol: "app.fill" }) for i in 0..std.num.min<u64>(all.len(), 12)])
+        }
+    }
+    let manage: Vec<Item> = if s.prefs.day.app_use { [day_item("Turn Off App Use", "Keeps what was counted", DayLook { target: "use:off", symbol: "nosign" })] } else { [] }
+    if !s.day.use.is_empty() { manage.push(day_item("Delete App Use", "Everything that was counted", DayLook { target: "use:delete", symbol: "trash.fill" })) }
+    s.section("Manage", manage)
+}

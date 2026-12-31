@@ -1,0 +1,17 @@
+/// The action menu over an extension.
+namespace vein
+
+/// The actions of an extension that the open menu shows, and the item they are for.
+pub struct HeldMenu { actions: Vec<ExtAction> = [], item: str = "" }
+
+/// Takes the actions as they are now. The list below can change while the menu is open, and the menu still means what was chosen.
+fn State.hold_ext_menu(mut s: State) { let (_, actions, id) = s.ext_current_actions(); s.ext_menu = HeldMenu { actions, item: id } }
+
+fn menu_of(actions: Vec<ExtAction>) -> Vec<Action> {
+    let out: Vec<Action> = []
+    for i in 0..actions.len() {
+        let a = actions[i].clone()
+        out.push(action(.ExtAct { index: i }, a.title, action_symbol(a), if i == 0 { ["↩"] } else { [] }))
+    }
+    out
+}

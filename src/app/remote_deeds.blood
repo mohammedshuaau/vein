@@ -1,0 +1,120 @@
+/// What changes something on another machine or here: commands, containers and services, and copying both ways. One at a time in each
+/// thread, and each can be stopped.
+namespace vein
+
+fn run_deeds(room: MediaRoom, deeds: std.sync.Channel<RemoteEffect>, cut: std.sync.Mutex<Vec<u64>>, answers: std.sync.Channel<Answer>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    loop {
+        let next: Option<RemoteEffect> = try deeds.recv()
+        let .Some(work) = move next else { return }
+        let msg: RemoteMsg = match move work {
+            .Run { run, machine, title, command } => {
+                let end = talk(room, Talk { machine: machine.clone(), command }, { _ => was_stopped(cut, run) })
+                .Did { run, title: "$title on ${machine.name}", out: command_answer(end, machine) }
+            }
+            .Change { run, machine, service, name, verb } => change_there(room, run, machine, service, name, verb, cut)
+            .Fetch { run, machine, from, folder, size } => fetch_there(room, run, machine, from, folder, size, cut, answers)
+            .Send { run, machine, from, folder } => send_file_there(room, run, machine, from, folder, cut)
+            _ => continue
+        }
+        if !tell_remote(move msg, answers) { return }
+    }
+}
+
+/// `ssh` ends with 255 when it could not connect. Every other number is from the command itself.
+fn command_answer(end: TalkEnd, m: Machine) -> DevOut {
+    if end.stopped { return DevOut { ok: false, text: "Stopped. What it began on ${m.name} may still go on there.", copy: "" } }
+    if !end.why.is_empty() { return DevOut { ok: false, text: end.why.clone(), copy: "" } }
+    let said = std.text.join([visible(l.replace("\t", "    ")) for l in end.text.lines()], "\n")
+    if end.code == 255 { return DevOut { ok: false, text: explain_ssh(end.text, m), copy: said } }
+    let text = if said.trim().is_empty() { "It said nothing." } else { said.clone() }
+    if end.ok { DevOut { ok: true, text, copy: said } } else { DevOut { ok: false, text: "It ended with the number ${end.code}, which means a problem.\n\n$text", copy: said } }
+}
+
+fn change_there(room: MediaRoom, run: u64, m: Machine, service: bool, name: str, verb: str, cut: std.sync.Mutex<Vec<u64>>) -> RemoteMsg needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if (service && !valid_service(name)) || (!service && space_container(name) is .Err(_)) { return .Changed { run, said: "That name cannot be used", ok: false } }
+    let end = talk(room, Talk { machine: m.clone(), command: if service { service_script(verb) } else { container_script(verb) }, said: "$name\n", patience_ns: 120_000_000_000 }, { _ => was_stopped(cut, run) })
+    let only_looks = verb == "logs" || verb == "status"
+    let said = match script_answer(end, m) {
+        .Ok(text) => text
+        .Err(why) => return if only_looks { .Did { run, title: name.clone(), out: DevOut { ok: false, text: why, copy: "" } } } else { .Changed { run, said: why, ok: false } }
+    }
+    let words = said_words(said)
+    let ok = has_mark(said, "end")
+    if only_looks { return .Did { run, title: name.clone(), out: DevOut { ok, text: if words.is_empty() { "It said nothing." } else { words.clone() }, copy: words } } }
+    if ok { return .Changed { run, said: "$name ${match verb { "start" => "was started", "stop" => "was stopped", _ => "was restarted" }}", ok: true } }
+    let low = lower(words)
+    if low.contains("sudo:") { return .Changed { run, said: "${m.name} wants a password for this. Do it in a terminal", ok: false } }
+    .Changed { run, said: if words.is_empty() { "${m.name} did not do it" } else { shorten(last_line(words), 300) }, ok: false }
+}
+
+fn size_now(path: str) -> u64 needs { std.sys.Fs } { match try std.sys.Fs.lstat(path) { .Ok(st) => st.len, .Err(_) => 0 } }
+
+/// A name that can also stand here. Other systems allow marks in names that this one may not.
+fn name_for_here(name: str) -> str { if valid_file_name(name) { name.clone() } else {
+    let plain = visible(name)
+    for mark in ["/", "\\", "|", ":", "*", "?", "\"", "<", ">"] { plain = plain.replace(mark, "-") }
+    if valid_file_name(plain.trim()) { plain.trim() } else { "file" }
+} }
+
+/// Copies into a hidden folder beside the others first, so that nothing half done is taken for a whole file.
+fn fetch_there(room: MediaRoom, run: u64, m: Machine, from: str, folder: bool, size: u64, cut: std.sync.Mutex<Vec<u64>>, answers: std.sync.Channel<Answer>) -> RemoteMsg
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let to = own_folder(room.home, .Downloads)
+    if (try std.sys.Fs.make_dir_all(to)) is .Err { return .Copied { run, said: "There is no Downloads folder to copy to", ok: false } }
+    let work = match work_folder(to) { .Ok(dir) => dir, .Err(why) => return .Copied { run, said: why, ok: false } }
+    defer clear_work(work)
+    let name = name_for_here(file_name_there(from))
+    let made = inside(work, name)
+    let steps = match fetch_steps(from, made, folder) { .Ok(t) => t, .Err(why) => return .Copied { run, said: why, ok: false } }
+    let told: u64 = 0
+    let end = talk(room, Talk { machine: m.clone(), files: true, said: steps, grows: if size == 0 { "" } else { made.clone() } }, { now =>
+        let part = if size == 0 { 0 } else { std.num.min<u64>(99, now / std.num.max<u64>(1, size / 100)) }
+        if part >= told + 2 { told = part; let _ = answers.send(.Remote { msg: .Progress { run, part } }) }
+        was_stopped(cut, run)
+    })
+    if !end.ok { return .Copied { run, said: if end.why.is_empty() { sftp_trouble(end.text, m) } else { end.why }, ok: false } }
+    let done: Vec<MediaFile> = []
+    let is_dir = is_folder(made)
+    if land(made, NewName { folder: to, stem: if is_dir { name.clone() } else { file_stem(name) } }, mut done) is .Some(why) { return .Copied { run, said: why, ok: false } }
+    .Copied { run, said: "${visible(shorten(file_name(done[0].path), 50))} is in Downloads", ok: true }
+}
+
+fn file_name_there(path: str) -> str { let parts = path.split("/"); parts[parts.len() - 1].clone() }
+
+fn send_file_there(room: MediaRoom, run: u64, m: Machine, typed: str, folder: str, cut: std.sync.Mutex<Vec<u64>>) -> RemoteMsg needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    // Without a slash at its end, or its name would not be found there.
+    let from = whole_path(room, typed) ?? expand(room.home, typed)
+    let name = file_name(from)
+    let short = visible(shorten(name, 40))
+    if !may_open(from, room.only_in) || is_unc_path(from) { return .Copied { run, said: "$short was not found", ok: false } }
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(from))
+    let .Ok(st) = found else { return .Copied { run, said: "$short was not found", ok: false } }
+    if st.kind != .File && st.kind != .Dir { return .Copied { run, said: "$short is not a file or folder", ok: false } }
+    // Looked at first, so that a long copy is not made for nothing.
+    // Asked now, because nothing new is started once Vein quits, and an unfinished copy still has to be taken away then.
+    let at: Option<Reach> = if m.secret.is_empty() { .None } else { .Some(reach_of(room, m)) }
+    let steps = match list_steps(folder) { .Ok(t) => t, .Err(why) => return .Copied { run, said: why, ok: false } }
+    let seen = talk(room, Talk { machine: m.clone(), files: true, lists: true, at: at.clone(), said: steps, patience_ns: LOOK_NS }, { _ => was_stopped(cut, run) })
+    if !seen.ok { return .Copied { run, said: if seen.why.is_empty() { sftp_trouble(seen.text, m) } else { seen.why }, ok: false } }
+    let (place, files) = read_listing(seen.text)
+    for f in files { if f.name == name { return .Copied { run, said: "$short is already there. Nothing was replaced", ok: false } } }
+    let base = if place.is_empty() { folder.clone() } else { place }
+    let (pid, nonce) = std.sys.Fs.temp_seed("vein-upload")
+    let hidden = remote_inside(base, ".vein-upload-$pid-$nonce")
+    let copy = match send_steps(from, hidden, remote_inside(base, name), st.kind == .Dir) { .Ok(t) => t, .Err(why) => return .Copied { run, said: why, ok: false } }
+    let end = talk(room, Talk { machine: m.clone(), files: true, at: at.clone(), said: copy }, { _ => was_stopped(cut, run) })
+    if end.ok { return .Copied { run, said: "$short is on ${m.name}", ok: true } }
+    let why = if end.why.is_empty() { sftp_trouble(end.text, m) } else { end.why.clone() }
+    .Copied { run, said: "$why${clear_upload(room, m, at, hidden, st.kind == .Dir)}", ok: false }
+}
+
+/// Vein waits for this when it quits.
+const CLEAR_NS: u64 = 8_000_000_000
+
+/// Takes the unfinished copy away again. `sftp` cannot remove a folder with files in it, so that is told instead.
+fn clear_upload(room: MediaRoom, m: Machine, at: Option<Reach>, hidden: str, folder: bool) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let .Ok(word) = sftp_word(hidden) else { return "" }
+    if !folder { if talk(room, Talk { machine: m.clone(), files: true, at: at.clone(), said: "rm $word\n", patience_ns: CLEAR_NS, last: true }, { _ => false }).ok { return "" } }
+    let look = talk(room, Talk { machine: m.clone(), files: true, at: at.clone(), said: "ls -1 $word\n", patience_ns: CLEAR_NS, last: true }, { _ => false })
+    if look.why.is_empty() && !look.ok && look.code != 255 { "" } else { ". An unfinished copy may be left there, called ${file_name_there(hidden)}" }
+}

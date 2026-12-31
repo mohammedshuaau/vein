@@ -1,0 +1,152 @@
+/// Encrypted files in the open `age` format (c2sp.org/age), with a password. Any program that knows `age` can open them, so nobody
+/// needs Vein to get a file back. This file has the format. Reading and writing files is in src/app/media_lock.blood.
+namespace vein
+
+pub const AGE_CHUNK: u64 = 65_536
+pub const AGE_SEALED: u64 = 65_552
+pub const AGE_HEADER_MAX: u64 = 4096
+const AGE_LINE: str = "age-encryption.org/v1"
+/// 128 MB of memory for a moment, which makes guessing passwords slow. Files that ask for more than 1 GB are refused.
+pub const AGE_WORK: u8 = 17
+const AGE_WORK_MAX: u64 = 20
+const AGE_MEMORY_MAX: u64 = 1_100_000_000
+
+/// Why a file cannot be opened.
+@derive(Copy, Eq) pub enum AgeProblem { NotAge, NotPassword, WrongPassword, TooHard, Damaged }
+
+pub fn AgeProblem.words(p: AgeProblem) -> str {
+    match p {
+        .NotAge => "It is not an age file"
+        .NotPassword => "It was encrypted for a key and not with a password"
+        .WrongPassword => "The copied password does not open it"
+        .TooHard => "Opening it needs more memory than Vein allows"
+        .Damaged => "It is damaged or was changed, so nothing was saved"
+    }
+}
+
+fn b64(data: [u8]) -> str { std.enc.base64_str(data, .StandardNoPad) }
+
+/// Only the one correct spelling is accepted.
+fn unb64(text: str) -> Option<Vec<u8>> {
+    let got: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(text), .StandardNoPad)
+    let .Some(v) = got else { return .None }
+    if b64(v) == text { .Some(v) } else { .None }
+}
+
+fn wipe(mut b: Vec<u8>) { for x in mut b { x = 0 } }
+
+fn key32(v: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { if i < v.len() { out[i] = v[i] } }
+    out
+}
+
+fn derive(secret: [u8], salt: [u8], info: str) -> [u8; 32] {
+    // HKDF for one block, which leaves nothing that can fail.
+    let said: Vec<u8> = [b for b in std.bytes.of_str(info)]
+    said.push(1)
+    std.crypto.hmac_sha256(std.crypto.hkdf_sha256_extract(salt, secret), said)
+}
+
+fn wrap_key(password: str, salt: [u8], work: u8) -> Option<[u8; 32]> {
+    let limits: Option<std.crypto.ScryptParams> = try std.crypto.ScryptParams.new(work, 8, 1, AGE_MEMORY_MAX)
+    let .Some(params) = limits else { return .None }
+    let full: Vec<u8> = []
+    for b in std.bytes.of_str("$AGE_LINE/scrypt") { full.push(b) }
+    for b in salt { full.push(b) }
+    let got: Option<Vec<u8>> = try std.crypto.scrypt(std.bytes.of_str(password), full, params, 32)
+    let .Some(raw) = got else { return .None }
+    let out = key32(raw)
+    wipe(mut raw)
+    .Some(out)
+}
+
+/// The start of an encrypted file. `file_key` and `salt` are 16 random bytes each, never used before.
+pub fn age_header(password: str, file_key: [u8], salt: [u8], work: u8) -> Option<str> {
+    if file_key.len() != 16 || salt.len() != 16 || password.is_empty() { return .None }
+    let .Some(wrap) = wrap_key(password, salt, work) else { return .None }
+    let zero: [u8; 12] = [0u8; 12]
+    let none: [u8; 0] = []
+    let body = std.bytes.Bytes.new()
+    if (try std.crypto.chacha20_poly1305_seal(wrap, zero, none, file_key, mut body)) is .Err { return .None }
+    let head = "$AGE_LINE\n-> scrypt ${b64(salt)} $work\n${b64(body.view_of())}\n---"
+    let mac = std.crypto.hmac_sha256(derive(file_key, none, "header"), std.bytes.of_str(head))
+    .Some("$head ${b64(mac)}\n")
+}
+
+/// The key of the file and the length of its header.
+pub fn age_open_header(start: [u8], password: str) -> Result<(Vec<u8>, u64), AgeProblem> {
+    // The header is text, and what follows it is not.
+    let lines: Vec<str> = []
+    let (at, begin): (u64, u64) = (0, 0)
+    while at < start.len() && at < AGE_HEADER_MAX && lines.len() < 60 {
+        if start[at] == '\n' {
+            let line: Option<str> = try std.text.from_utf8_slice(start[begin..at])
+            let .Some(text) = line else { return .Err(if lines.is_empty() { .NotAge } else { .Damaged }) }
+            let ends = text.starts_with("---")
+            lines.push(text)
+            begin = at + 1
+            if ends { break }
+        }
+        at += 1
+        if lines.is_empty() && at > AGE_LINE.len() { return .Err(.NotAge) }
+    }
+    if lines.is_empty() || lines[0] != AGE_LINE { return .Err(.NotAge) }
+    if lines.len() < 2 || !lines[1].starts_with("-> ") { return .Err(.Damaged) }
+    let parts = lines[1].split(" ")
+    if parts[1] != "scrypt" { return .Err(.NotPassword) }
+    // A password has to stand alone, with one line of its own.
+    if lines.len() != 4 || parts.len() != 4 || !lines[3].starts_with("--- ") { return .Err(.Damaged) }
+    let .Some(salt) = unb64(parts[2]) else { return .Err(.Damaged) }
+    let .Some(body) = unb64(lines[2]) else { return .Err(.Damaged) }
+    let .Some(mac) = unb64(lines[3][4..lines[3].len()].clone()) else { return .Err(.Damaged) }
+    let .Some(work) = whole(parts[3]) else { return .Err(.Damaged) }
+    if salt.len() != 16 || body.len() != 32 || mac.len() != 32 || work == 0 || parts[3] != "$work" { return .Err(.Damaged) }
+    if work > AGE_WORK_MAX { return .Err(.TooHard) }
+    let .Some(wrap) = wrap_key(password, salt, work.to_u8()) else { return .Err(.TooHard) }
+    let zero: [u8; 12] = [0u8; 12]
+    let none: [u8; 0] = []
+    let key = std.bytes.Bytes.new()
+    if (try std.crypto.chacha20_poly1305_open(wrap, zero, none, body, mut key)) is .Err { return .Err(.WrongPassword) }
+    let file_key: Vec<u8> = [b for b in key.view_of()]
+    let signed = "${lines[0]}\n${lines[1]}\n${lines[2]}\n---"
+    if !std.crypto.hmac_sha256_verify(derive(file_key, none, "header"), std.bytes.of_str(signed), mac) { return .Err(.Damaged) }
+    .Ok((file_key, begin))
+}
+
+/// The key for the contents. `nonce` is 16 random bytes that stand after the header.
+pub fn age_payload_key(file_key: [u8], nonce: [u8]) -> [u8; 32] { derive(file_key, nonce, "payload") }
+
+fn chunk_nonce(n: u64, last: bool) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0..8u64 { out[10 - i] = (n >> (i * 8) & 255).to_u8() }
+    if last { out[11] = 1 }
+    out
+}
+
+pub fn age_seal(key: [u8; 32], n: u64, last: bool, plain: [u8], mut out: std.bytes.Bytes) -> bool {
+    let none: [u8; 0] = []
+    (try std.crypto.chacha20_poly1305_seal(key, chunk_nonce(n, last), none, plain, mut out)) is .Ok
+}
+
+/// Only the last chunk may be marked as last, so a file that was cut short does not open.
+pub fn age_open(key: [u8; 32], n: u64, last: bool, sealed: [u8], mut out: std.bytes.Bytes) -> bool {
+    let none: [u8; 0] = []
+    if sealed.len() < 16 || (sealed.len() == 16 && n > 0) { return false }
+    (try std.crypto.chacha20_poly1305_open(key, chunk_nonce(n, last), none, sealed, mut out)) is .Ok
+}
+
+/// A password that was copied, as someone would have it.
+pub fn usable_password(copied: str) -> Result<str, str> {
+    let text = copied.clone()
+    while text.ends_with("\n") || text.ends_with("\r") { text = text[0..text.len() - 1].clone() }
+    if text.is_empty() { return .Err("Copy the password first") }
+    if text.contains("\n") || text.len() > 512 { return .Err("What you copied does not look like a password") }
+    .Ok(text)
+}
+
+/// One for something new. Too short a one protects nothing, but what others chose has to open all the same.
+pub fn good_password(copied: str) -> Result<str, str> {
+    let text = usable_password(copied)?
+    if text.len() < 8 { .Err("The copied password is shorter than 8 characters") } else { .Ok(text) }
+}

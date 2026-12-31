@@ -1,0 +1,318 @@
+/// The clipboard between computers, from the launcher: when it looks, what it takes in, and what it leaves alone.
+namespace vein
+
+fn sharing_clips() -> State {
+    let s = sharing()
+    s.sync.setup.kinds.push(CLIPS_KIND.clone())
+    s.prefs.clipboard = true
+    s.now = 1_000
+    send(mut s, .Clips { found: [] })
+    s.sync.clips = ClipShare { ready: true }
+    s.effects = []
+    s
+}
+
+fn looks(s: State) -> u64 { [1u64 for w in sync_asked(s) if w is .LookAtClips { .. }].len() }
+
+/// What another computer copied, as it arrives.
+fn attic_copy(id: u64, text: str) -> CameClip {
+    let shared = SharedClip { id, text: text.clone(), app: "Safari", app_id: "com.apple.Safari" }
+    CameClip { clip: Arriving { device: DEV_B, name: "Attic", shared }.as_clip(id, 1_000_000) }
+}
+
+fn meets(mut s: State, move came: Vec<CameClip>, move gone: Vec<GoneClip>) {
+    s.start_clips(true)
+    s.effects = []
+    send(mut s, .Sync { msg: .ClipsMet { run: s.sync.clips.run, came, gone } })
+}
+
+fn clip_texts(s: State) -> Vec<str> { [h.clip.text.clone() for h in s.clips] }
+
+test "copies travel only when they were chosen, encrypted, and are kept at all" {
+    let s = sharing_clips()
+    assert s.shares_clips()
+    s.sync.setup.sealed = false
+    assert !s.shares_clips()
+    s.sync.setup.sealed = true
+    s.prefs.clipboard = false
+    assert !s.shares_clips()
+    s.prefs.clipboard = true
+    s.sync.setup.kinds = ["note"]
+    assert !s.shares_clips()
+    s.start_clips(true)
+    assert looks(s) == 0
+}
+
+test "the clipboard takes no part in the round for everything else" {
+    let s = sharing_clips()
+    assert !s.goods().kinds.contains(CLIPS_KIND)
+}
+
+test "opening Vein looks for copies, but not again and again, and never before the history was read" {
+    let s = sharing_clips()
+    s.sync.clips.ready = false
+    send(mut s, .Clock { now: 1_000 })
+    assert looks(s) == 0
+    send(mut s, .Clips { found: [] })
+    assert looks(s) == 1
+    send(mut s, .Sync { msg: .ClipsKept { run: s.sync.clips.run, why: "" } })
+    send(mut s, .Clock { now: 1_002 })
+    assert looks(s) == 1
+    send(mut s, .Clock { now: 1_006 })
+    assert looks(s) == 2
+}
+
+test "going to the clipboard looks too, because Vein can have been open for a while" {
+    let s = sharing_clips()
+    s.go(.Clipboard)
+    assert s.effects.contains(.ReadClock)
+    s.sync.setup.on = false
+    s.effects = []
+    s.go(.Clipboard)
+    assert !s.effects.contains(.ReadClock)
+}
+
+test "nothing is taken while copies are paused, and what waited comes afterwards" {
+    let s = sharing_clips()
+    s.clip_paused_until = 2_000
+    s.start_clips(true)
+    assert looks(s) == 0
+    s.clip_paused_until = 0
+    s.start_clips(true)
+    assert looks(s) == 1
+    s.clip_paused_until = 2_000
+    let picture = Clip { id: 5, kind: "image", width: 1, height: 1 }
+    s.effects = []
+    send(mut s, .Sync { msg: .ClipsMet { run: s.sync.clips.run, came: [attic_copy(900_000, "hello"), CameClip { clip: picture }], gone: [] } })
+    // Without the answer that it was kept, this computer does not remember having it.
+    assert s.clips.is_empty() && s.effects == [Effect.DropClip { id: 5 }] && s.sync.clips.run == 0
+    s.clip_paused_until = 0
+    meets(mut s, [attic_copy(900_000, "hello")], [])
+    assert clip_texts(s) == ["hello"]
+}
+
+test "a copy from another computer is saved, says where it is from, and is found by that" {
+    let s = sharing_clips()
+    s.go(.Clipboard)
+    meets(mut s, [attic_copy(900_000, "hello")], [])
+    assert clip_texts(s) == ["hello"] && s.results[0].detail.contains("Safari on Attic")
+    let saved = [1u64 for e in s.effects if e is .SaveClip { .. }].len()
+    assert saved == 1 && sync_asked(s) == [.KeepClips { run: s.sync.clips.run, mine: [], encrypt: false }]
+    send(mut s, .Typed { text: "attic" })
+    assert s.results.len() == 1 && s.results[0].kind == .Clip
+}
+
+test "the same text is one entry, and the newer copy stays with its pin and tags" {
+    let s = sharing_clips()
+    send(mut s, .Copied { clip: Clip { id: 800_000, at: 800, ..text_clip("hello") } })
+    s.clips[0].clip.pinned = true
+    s.clips[0].clip.tags = ["work"]
+    meets(mut s, [attic_copy(700_000, "hello")], [])
+    assert s.clips.len() == 1 && s.clips[0].clip.from.is_empty()
+    meets(mut s, [attic_copy(900_000, "hello")], [])
+    assert s.clips.len() == 1 && s.clips[0].clip.from == "Attic" && s.clips[0].clip.pinned && s.clips[0].clip.tags == ["work"]
+}
+
+test "two copies with one number both find a place" {
+    let s = sharing_clips()
+    send(mut s, .Copied { clip: Clip { id: 900_000, at: 900, ..text_clip("mine") } })
+    meets(mut s, [attic_copy(900_000, "theirs")], [])
+    assert s.clips.len() == 2 && s.clips[0].clip.id != s.clips[1].clip.id
+}
+
+test "apps that are left out here are left out of what comes too" {
+    let s = sharing_clips()
+    s.prefs.clip_ignored = ["com.apple.safari"]
+    meets(mut s, [attic_copy(900_000, "hello")], [])
+    assert s.clips.is_empty()
+}
+
+test "what was deleted elsewhere goes here too, but not what is pinned here" {
+    let s = sharing_clips()
+    send(mut s, .Copied { clip: Clip { id: 800_000, at: 800, ..text_clip("one") } })
+    send(mut s, .Copied { clip: Clip { id: 810_000, at: 810, ..text_clip("two") } })
+    let gone: Vec<GoneClip> = [gone_clip(s.clips[0].clip), gone_clip(s.clips[1].clip)]
+    s.pin_clip(810_000)
+    meets(mut s, [], move gone)
+    assert clip_texts(s) == ["two"] && s.effects.contains(.DropClip { id: 800_000 })
+}
+
+fn told_gone(s: State) -> u64 { [1u64 for w in sync_asked(s) if w is .TellGone { .. }].len() }
+
+test "deleting one entry tells the others, and clearing, age and another copy do not" {
+    let s = sharing_clips()
+    send(mut s, .Copied { clip: Clip { id: 800_000, at: 800, ..text_clip("one") } })
+    let one = s.clips[0].clip.clone()
+    s.effects = []
+    s.delete_clip(one)
+    assert sync_asked(s).contains(.TellGone { gone: [gone_clip(one)], encrypt: false }) && told(s).contains("other computers")
+    send(mut s, .Copied { clip: Clip { id: 800_000, at: 800, ..text_clip("one") } })
+    s.effects = []
+    send(mut s, .Copied { clip: Clip { id: 820_000, at: 820, ..text_clip("one") } })
+    s.clear_clips()
+    assert s.clips.is_empty() && told_gone(s) == 0
+    s.prefs.clip_days = 1
+    send(mut s, .Copied { clip: Clip { id: 830_000, at: 830, ..text_clip("old") } })
+    s.now = 830 + 2 * DAY
+    s.tidy_clips()
+    assert s.clips.is_empty() && told_gone(s) == 0
+    let card = Clip { id: 830_000, at: 830, sensitive: "Email", ..text_clip("ada@example.org") }
+    s.clips = [hold(card.clone())]
+    s.delete_clip(card)
+    assert told_gone(s) == 0 && told(s) == "Deleted"
+}
+
+test "an answer for an older look, or after it was switched off, changes nothing" {
+    let s = sharing_clips()
+    s.start_clips(true)
+    let run = s.sync.clips.run
+    s.set_clipboard(false)
+    assert sync_asked(s).contains(.WithdrawClips { setup: s.sync.setup.clone() }) && s.sync.clips.run == 0
+    s.effects = []
+    send(mut s, .Sync { msg: .ClipsMet { run, came: [attic_copy(900_000, "hello")], gone: [] } })
+    assert s.clips.is_empty() && s.effects.is_empty()
+}
+
+test "a change during a look begins another one after it" {
+    let s = sharing_clips()
+    s.start_clips(true)
+    s.start_clips(true)
+    assert looks(s) == 1 && s.sync.clips.again
+    send(mut s, .Sync { msg: .ClipsKept { run: s.sync.clips.run, why: "" } })
+    assert looks(s) == 2 && !s.sync.clips.again
+}
+
+test "a look that fails says so where sync is shown, and the next one can work" {
+    let s = sharing_clips()
+    s.start_clips(true)
+    send(mut s, .Sync { msg: .ClipsKept { run: s.sync.clips.run, why: "The disk is full" } })
+    assert s.sync_state_line() == "Clipboard: The disk is full"
+    s.start_clips(true)
+    send(mut s, .Sync { msg: .ClipsKept { run: s.sync.clips.run, why: "" } })
+    assert !s.sync_state_line().contains("Clipboard")
+}
+
+test "choosing it says when the history itself is off, and taking it back takes the files away" {
+    let s = sharing_clips()
+    sync_line(mut s, "sync:kinds")
+    let last = s.values.len() - 1
+    assert s.fields[last].placeholder == "Clipboard history" && s.values[last] == "yes"
+    s.values[last] = "no"
+    send(mut s, .Run)
+    assert !s.sync.setup.kinds.contains(CLIPS_KIND) && (for w in sync_asked(s) { if w is .WithdrawClips { .. } { break true } } else { false })
+    s.prefs.clipboard = false
+    sync_line(mut s, "sync:kinds")
+    s.values[last] = "yes"
+    send(mut s, .Run)
+    assert told(s).contains("Turn on Clipboard History")
+}
+
+test "the words about where copies stay are true" {
+    let s = sharing_clips()
+    assert s.clips_stay_words().starts_with("Shared with your computers") && s.clear_words().contains("your other computers have")
+    // Also before the history is switched on, because it is shared from then on.
+    s.prefs.clipboard = false
+    assert s.clip_switch(false).detail.starts_with("Shared with your computers")
+    s.sync.setup.on = false
+    assert s.clips_stay_words().starts_with("Stays on this computer") && !s.clear_words().contains("computers")
+}
+
+test "what {clipboard} stands for is on the clipboard of this computer, not on another's" {
+    let s = sharing_clips()
+    send(mut s, .Copied { clip: Clip { id: 800_000, at: 800, ..text_clip("here") } })
+    meets(mut s, [attic_copy(900_000, "there")], [])
+    assert s.clips[0].clip.text == "there" && s.copied_now() == "here"
+    // Once it was used, it is on this clipboard.
+    let other = s.clips[0].clip.clone()
+    s.use_clip(other, false)
+    assert s.copied_now() == "there"
+    // After a restart nobody knows what was copied meanwhile.
+    s.copied = .Unknown
+    assert s.copied_now().is_empty()
+    s.clips = []
+    assert s.copied_now().is_empty()
+}
+
+test "a picture that is here already is not taken twice, also from a computer that begins anew" {
+    let s = sharing_clips()
+    s.clips = [hold(Clip { id: 700_000, at: 700, kind: "image", width: 3, height: 2 })]
+    s.start_clips(true)
+    if sync_asked(s)[0] is .LookAtClips { have, .. } { assert have == ["image-700000-3-2"] } else { assert false }
+    s.effects = []
+    let again = CameClip { clip: Clip { id: 700_001, at: 700, born: 700_000, from: "Desk", kind: "image", width: 3, height: 2 } }
+    send(mut s, .Sync { msg: .ClipsMet { run: s.sync.clips.run, came: [again], gone: [] } })
+    assert s.clips.len() == 1 && s.effects.contains(.DropClip { id: 700_001 })
+}
+
+test "many copies come in a few at a time, and are told as had only at the end" {
+    let s = sharing_clips()
+    meets(mut s, [attic_copy(900_000 + i, "copy $i") for i in 0..20u64], [])
+    let run = s.sync.clips.run
+    assert s.clips.len() == 8 && sync_asked(s).is_empty()
+    send(mut s, .Sync { msg: .ClipsMore { run } })
+    send(mut s, .Sync { msg: .ClipsMore { run: run + 1 } })
+    assert s.clips.len() == 16 && sync_asked(s).is_empty()
+    send(mut s, .Sync { msg: .ClipsMore { run } })
+    assert s.clips.len() == 20 && sync_asked(s).len() == 1 && sync_asked(s)[0] is .KeepClips { .. }
+}
+
+test "a history that is partly locked is not told as all there is" {
+    let s = sharing_clips()
+    send(mut s, .Clips { found: [], whole: false })
+    s.start_clips(true)
+    assert looks(s) == 0 && s.sync.clips.trouble.contains("locked")
+}
+
+test "pinning, tags and using an entry are no news, and a copy here does not fetch from the others at once" {
+    let s = sharing_clips()
+    s.start_clips(true)
+    send(mut s, .Sync { msg: .ClipsKept { run: s.sync.clips.run, why: "" } })
+    s.effects = []
+    send(mut s, .Copied { clip: Clip { id: 800_000, at: 800, ..text_clip("one") } })
+    assert sync_asked(s) == [.ClipNews]
+    s.effects = []
+    s.pin_clip(800_000)
+    s.save_clip_tags(800_000, "", "work")
+    let one = s.clips[0].clip.clone()
+    s.use_clip(one, false)
+    assert sync_asked(s).is_empty()
+    send(mut s, .Sync { msg: .ClipsChanged })
+    send(mut s, .Sync { msg: .ClipsDue { gen: s.sync.clips.gen } })
+    if sync_asked(s)[0] is .LookAtClips { read, .. } { assert !read } else { assert false }
+}
+
+test "a waiting paste keeps its place when the same comes from another computer" {
+    let s = sharing_clips()
+    send(mut s, .Copied { clip: Clip { id: 800_000, at: 800, ..text_clip("one") } })
+    s.clip_queue = [800_000]
+    meets(mut s, [attic_copy(900_000, "one")], [])
+    assert s.clip_queue == [s.clips[0].clip.id] && s.clips[0].clip.from == "Attic"
+}
+
+test "switching the history off says nothing about sharing when it was never chosen" {
+    let s = sharing_clips()
+    s.sync.setup.kinds = ["note"]
+    s.set_clipboard(false)
+    assert sync_asked(s).is_empty()
+}
+
+test "clearing the history ends what is coming in, and it comes again later" {
+    let s = sharing_clips()
+    send(mut s, .Clock { now: 5_000 })
+    let run = s.sync.clips.run
+    assert run != 0
+    s.clear_clips()
+    assert s.sync.clips.run == 0
+    s.effects.clear()
+    send(mut s, .Sync { msg: .ClipsMet { run, came: [CameClip { clip: Clip { id: 77, at: 4, kind: "image", from: "Attic" } }], gone: [] } })
+    assert s.clips.is_empty() && s.effects.contains(.DropClip { id: 77 })
+}
+
+test "when copies could not be saved, no more come in until Vein starts again" {
+    let s = sharing_clips()
+    send(mut s, .Clock { now: 5_000 })
+    send(mut s, .Sync { msg: .ClipsLost { run: s.sync.clips.run } })
+    let before = looks(s)
+    send(mut s, .Clock { now: 9_000 })
+    assert looks(s) == before && !s.sync.clips.trouble.is_empty()
+}

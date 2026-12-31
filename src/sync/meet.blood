@@ -1,0 +1,110 @@
+/// One round of syncing without a computer around it: what changed here, what the others have, and what follows for both.
+namespace vein
+
+/// What to do when so much is gone here that it looks like an accident.
+@derive(Copy, Eq) pub enum LossAnswer { Ask, Delete, BringBack }
+
+/// `alone` says that nobody else has written here yet, so what this computer has counts from now on.
+pub struct Round { goods: Goods, me: str, now: u64, alone: bool = false, chosen: Vec<str> = [], losses: LossAnswer = .Ask }
+
+/// `next` is what this computer should have, and `book` what it then knows.
+pub struct Met { next: Goods, book: SyncBook, news: Vec<str>, copies: Vec<str> }
+
+pub enum RoundEnd { Asks { losses: Vec<Loss> }, Done { met: Met } }
+
+fn Goods.takes(g: Goods, key: str) -> bool {
+    let kind = kind_of(key)
+    if !g.kinds.contains(kind) { return false }
+    // Keys on the keyboard belong to one kind of system.
+    let parts = key.split("@")
+    kind != "set" || parts.len() < 2 || parts[1] == os_name()
+}
+
+pub fn meet(book: SyncBook, theirs: Vec<Vec<Record>>, r: Round) -> RoundEnd {
+    // Nothing of a kind that is not chosen here is kept, so it cannot be read here either. Choosing it later begins anew.
+    let kept: Vec<Kept> = [k.clone() for k in book.kept if r.chosen.contains(kind_of(k.rec.key))]
+    let pieces = r.goods.pieces()
+    // A file that could not be read says nothing about what was in it, so the others know better.
+    for i in 0..kept.len() { if r.goods.unread.contains(kind_of(kept[i].rec.key)) { kept[i].here = ""; kept[i].base = [] } }
+    match r.losses {
+        .Ask => { let losses = big_losses(kept, pieces, { key => r.goods.takes(key) }); if !losses.is_empty() { return .Asks { losses } } }
+        .BringBack => {
+            // Only what was asked about. One link deleted on purpose stays deleted.
+            let asked = [l.kind.clone() for l in big_losses(kept, pieces, { key => r.goods.takes(key) })]
+            bring_back(mut kept, pieces, { key => asked.contains(kind_of(key)) && r.goods.takes(key) })
+        }
+        .Delete => {}
+    }
+    let lost: Vec<Record> = []
+    let shared: Vec<str> = []
+    for list in theirs {
+        // A kind that is held back now, such as notes while one is being typed, waits for a later round.
+        let fitting = [x.clone() for x in list if r.goods.takes(x.key)]
+        for x in fitting { if !shared.contains(kind_of(x.key)) { shared.push(kind_of(x.key)) } }
+        for x in merge_records(mut kept, fitting) { lost.push(x.clone()) }
+    }
+    let joining: Vec<str> = if r.alone { [] } else { [k.clone() for k in r.goods.kinds if !book.kinds.contains(k)] }
+    let starters: Vec<Piece> = [p.clone() for p in starter_pieces() if shared.contains(kind_of(p.key))]
+    for x in notice_changes(mut kept, pieces, { key => r.goods.takes(key) }, starters, Notice { me: r.me.clone(), now: r.now, joining, unread: r.goods.unread.clone() }) { lost.push(x.clone()) }
+    let copies = keep_copies(mut kept, lost, r.goods)
+    let changes = arrivals(kept, r.goods)
+    let next = if changes.is_empty() { r.goods.clone() } else { r.goods.with(changes) }
+    let after = next.pieces()
+    let now_here: Map<str, str> = Map.new()
+    for p in after { now_here.insert(p.key.clone(), mark_of(p.value)) }
+    for i in 0..kept.len() {
+        if !r.goods.takes(kept[i].rec.key) { continue }
+        let here = now_here.get_cloned(kept[i].rec.key) ?? ""
+        // What was refused leaves the older thing here, which still rests on what was known then.
+        let took = kept[i].rec.gone || here != kept[i].here || here == mark_of(kept[i].rec.value)
+        if took { kept[i].base = kept[i].rec.seen.clone() }
+        kept[i].here = here
+        kept[i].tried = mark_of(kept[i].rec.value)
+    }
+    forget_old_deletions(mut kept, SYNC_DELETIONS_MAX)
+    let kinds = [k.clone() for k in r.chosen if book.kinds.contains(k) || r.goods.kinds.contains(k)]
+    .Done { met: Met { news: news_of(pieces, after), next, book: SyncBook { kinds, written: book.written.clone(), before: book.before.clone(), kept }, copies } }
+}
+
+/// Gives every version that lost a place of its own, once.
+fn keep_copies(mut book: Vec<Kept>, lost: Vec<Record>, g: Goods) -> Vec<str> {
+    let told: Vec<str> = []
+    if lost.is_empty() { return told }
+    let known: Map<str, u64> = Map.new()
+    for k in book { known.insert(k.rec.key.clone(), 1) }
+    for r in lost {
+        let .Some(copy) = copy_of_lost(r) else { continue }
+        if known.get_cloned(copy.key) is .Some(_) { continue }
+        known.insert(copy.key.clone(), 1)
+        if g.takes(copy.key) { told.push("${goods_title(kind_of(copy.key))}: ${record_title(copy.key, copy.value)}") }
+        book.push(Kept { rec: copy })
+    }
+    told
+}
+
+/// What has to change here so that it is as the book says. A version that was tried before and did not fit is not tried again, unless nothing is here.
+fn arrivals(book: Vec<Kept>, g: Goods) -> Vec<Arrival> {
+    let out: Vec<Arrival> = []
+    for k in book {
+        if !g.takes(k.rec.key) { continue }
+        if k.rec.gone { if !k.here.is_empty() { out.push(Arrival { key: k.rec.key.clone(), value: .None }) }; continue }
+        let mark = mark_of(k.rec.value)
+        if mark != k.here && (k.here.is_empty() || mark != k.tried) { out.push(Arrival { key: k.rec.key.clone(), value: .Some(k.rec.value.clone()) }) }
+    }
+    out
+}
+
+/// What really became different, in words.
+fn news_of(before: Vec<Piece>, after: Vec<Piece>) -> Vec<str> {
+    let news: Vec<str> = []
+    let (old, new): (Map<str, str>, Map<str, str>) = (Map.new(), Map.new())
+    for p in before { old.insert(p.key.clone(), p.value.clone()) }
+    for p in after { new.insert(p.key.clone(), p.value.clone()) }
+    for p in after { if old.get_cloned(p.key) != .Some(p.value.clone()) { news.push("${goods_title(kind_of(p.key))}: ${record_title(p.key, p.value)}") } }
+    for p in before {
+        if new.get_view(p.key) is .Some(_) { continue }
+        let title = goods_title(kind_of(p.key))
+        news.push(if title == "Settings" { "$title: ${record_title(p.key, "")} is back to its default" } else { "$title: ${record_title(p.key, p.value)} was deleted" })
+    }
+    news
+}

@@ -1,0 +1,296 @@
+/// The text of a PDF (`FIND-07`), read from the file itself, so that it works the same on every system. Pages name their fonts, and a font can bring a table
+/// that says which letter each of its numbers is. Everything has a limit, because a PDF can come from anywhere.
+namespace vein
+
+/// A step this wide, in thousandths of the size of the letters, is a space between words.
+const PDF_WORD_GAP: u64 = 180
+const PDF_OBJECTS_MAX: u64 = 50_000
+/// One part unpacked, and all of them together.
+const PDF_PART_MAX: u64 = 4_194_304
+const PDF_UNPACKED_MAX: u64 = 33_554_432
+const PDF_TEXT_MAX: u64 = 524_288
+const PDF_DEPTH_MAX: u64 = 12
+/// Bytes looked at for one file, however often. A crafted one can point to the same large part a million times. Real ones stay far below.
+const PDF_WORK_MAX: u64 = 268_435_456
+
+/// What came out. `unread` means that there are letters which nothing in the file explains.
+pub struct PdfText { text: str = "", unread: bool = false }
+
+/// Where an object stands: in the file (0) or in an unpacked part. `since` is how far down the file it was written, because the last one counts.
+@derive(Copy) struct PdfPlace { part: u64, from: u64, to: u64, since: u64 = 0 }
+
+/// How the numbers of a font become letters. Without a table they are those of western fonts, unless `wide`: then nobody knows.
+struct PdfFont { wide: bool = false, letters: Map<u64, str> = Map.new(), rows: Vec<LetterRow> = [], told: bool = false
+    /// Its numbers from 128 on are those of the old Mac, as in PDFs that a Mac writes.
+    mac: bool = false }
+
+/// Many letters whose numbers follow each other. One line of a table can stand for 65,536 of them, so long rows are not written out.
+struct LetterRow { from: u64, to: u64, bytes: u64, first: Vec<u8> }
+
+struct PdfFile { parts: Vec<Vec<u8>> = [], objects: Map<u64, PdfPlace> = Map.new(), fonts: Map<u64, PdfFont> = Map.new(), unpacked: u64 = 0, unread: bool = false, work: u64 = 0 }
+
+fn PdfFile.tired(f: PdfFile) -> bool { f.work >= PDF_WORK_MAX || f.unpacked >= PDF_UNPACKED_MAX }
+
+fn PdfFile.place(mut f: PdfFile, n: u64, at: PdfPlace) {
+    if f.objects.get_cloned(n) is .Some(old) && old.since > at.since { return }
+    f.objects.insert(n, at)
+}
+
+pub fn read_pdf(raw: [u8]) -> PdfText {
+    if raw.len() < 8 || !starts_bytes(raw, 0, "%PDF-") { return PdfText {} }
+    let f = PdfFile {}
+    f.parts.push(raw.to_vec())
+    f.find_objects()
+    let out = std.bytes.Bytes.new()
+    let numbers = f.objects.keys()
+    numbers.sort()
+    let pages: u64 = 0
+    for n in numbers {
+        if out.len() >= PDF_TEXT_MAX || f.tired() { break }
+        let .Some(at) = f.objects.get_cloned(n) else { continue }
+        let kind = f.name_at(at, "/Type")
+        // A page, or a drawing that a page puts somewhere, which can hold words as well.
+        if kind == "/Page" { pages += 1; f.read_page(at, mut out) } else if f.name_at(at, "/Subtype") == "/Form" { let fonts = f.fonts_of(at, 0); f.read_marks(f.unpack(at), fonts, mut out) }
+    }
+    // A damaged file can still hold its words.
+    if pages == 0 {
+        let none: Map<str, u64> = Map.new()
+        for n in numbers {
+            let .Some(at) = f.objects.get_cloned(n) else { continue }
+            if f.tired() || !f.name_at(at, "/Subtype").is_empty() || !f.name_at(at, "/Length1").is_empty() { continue }
+            let data = f.unpack(at)
+            f.read_marks(data, none, mut out)
+        }
+        if numbers.is_empty() { f.read_marks(raw.to_vec(), none, mut out) }
+    }
+    PdfText { text: std.text.from_utf8_lossy(out.view_of()), unread: f.unread }
+}
+
+/// Lists every `12 0 obj`, also those that are packed together. A later one with the same number replaces an earlier one.
+fn PdfFile.find_objects(mut f: PdfFile) {
+    let packed: Vec<PdfPlace> = []
+    let pos: u64 = 0
+    while f.objects.len() < PDF_OBJECTS_MAX {
+        let .Some(at) = find_bytes(f.parts[0].view_of(), pos, " obj") else { break }
+        pos = at + 4
+        let raw = f.parts[0].view_of()
+        // Backwards over the number of the version and the space before it.
+        let i = at
+        while i > 0 && is_digit(raw[i - 1]) { i -= 1 }
+        if i == at || i == 0 || raw[i - 1] != ' ' { continue }
+        let end = i - 1
+        let from = end
+        while from > 0 && end - from < 10 && is_digit(raw[from - 1]) { from -= 1 }
+        if from == end { continue }
+        let close = find_bytes(raw, at + 4, "endobj") ?? raw.len()
+        let place = PdfPlace { part: 0, from: at + 4, to: close, since: at }
+        f.place(number_in(raw, from, end), place)
+        if f.name_at(place, "/Type") == "/ObjStm" { packed.push(place) }
+        pos = close
+    }
+    for one in packed { f.open_packed(one) }
+}
+
+/// Objects that are packed together: pairs of a number and a place, and then the objects themselves.
+fn PdfFile.open_packed(mut f: PdfFile, at: PdfPlace) {
+    let (count, first) = (f.number_at(at, "/N"), f.number_at(at, "/First"))
+    let data = f.unpack(at)
+    if data.is_empty() || first > data.len() || count > PDF_OBJECTS_MAX { return }
+    let heads: Vec<u64> = []
+    let i: u64 = 0
+    while i < first && heads.len() < count * 2 {
+        while i < first && !is_digit(data[i]) { i += 1 }
+        let from = i
+        while i < first && is_digit(data[i]) { i += 1 }
+        if i > from { heads.push(number_in(data.view_of(), from, i)) }
+    }
+    let part = f.parts.len()
+    for k in 0..heads.len() / 2 {
+        let from = first + heads[k * 2 + 1]
+        let to = if k * 2 + 3 < heads.len() { first + heads[k * 2 + 3] } else { data.len() }
+        if from < to && to <= data.len() && f.objects.len() < PDF_OBJECTS_MAX { f.place(heads[k * 2], PdfPlace { part, from, to, since: at.from }) }
+    }
+    f.parts.push(data)
+}
+
+fn number_in(raw: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { if is_digit(raw[i]) && n < 1_000_000_000_000 { n = n * 10 + (raw[i] - '0').to_u64() } }
+    n
+}
+
+/// Ends a name such as `/Type`.
+fn ends_name(b: u8) -> bool { b <= 32 || b == '/' || b == '<' || b == '>' || b == '[' || b == ']' || b == '(' || b == ')' || b == '%' }
+
+/// What stands behind `key` in the first level of a dictionary: where it begins and ends.
+fn PdfFile.entry(mut f: PdfFile, at: PdfPlace, key: str) -> Option<PdfPlace> {
+    if f.tired() { return .None }
+    let end = at.from
+    let found = dictionary_entry(f.parts[at.part].view_of(), at, key, mut end)
+    f.work += end - at.from + 1
+    found
+}
+
+/// `end` learns how far it had to look.
+fn dictionary_entry(raw: [u8], at: PdfPlace, key: str, mut end: u64) -> Option<PdfPlace> {
+    let i = at.from
+    defer end = std.num.min<u64>(i, raw.len())
+    while i < at.to && raw[i] <= 32 { i += 1 }
+    if i + 1 >= at.to || raw[i] != '<' || raw[i + 1] != '<' { return .None }
+    i += 2
+    let want = std.bytes.of_str(key)
+    while i < at.to {
+        while i < at.to && raw[i] <= 32 { i += 1 }
+        if i >= at.to || raw[i] != '/' { return .None }
+        let from = i
+        i += 1
+        while i < at.to && !ends_name(raw[i]) { i += 1 }
+        let same = i - from == want.len() && starts_bytes(raw, from, key)
+        while i < at.to && raw[i] <= 32 { i += 1 }
+        let begin = i
+        i = value_end(raw, i, at.to)
+        if same { return .Some(PdfPlace { part: at.part, from: begin, to: i }) }
+        if i == begin { return .None }
+    }
+    .None
+}
+
+/// Where a value ends: a name, a number, `12 0 R`, a text, a list, or another dictionary.
+fn value_end(raw: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    if i >= to { return to }
+    if raw[i] == '<' || raw[i] == '[' || raw[i] == '(' {
+        let (depth, text): (u64, u64) = (0, 0)
+        while i < to {
+            let b = raw[i]
+            if text > 0 { if b == '\\' { i += 1 } else if b == '(' { text += 1 } else if b == ')' { text -= 1 } }
+            else if b == '(' { text = 1 }
+            else if b == '<' || b == '[' { depth += 1 }
+            else if (b == '>' || b == ']') && depth > 0 { depth -= 1 }
+            i += 1
+            if depth == 0 && text == 0 { return std.num.min<u64>(i, to) }
+        }
+        return to
+    }
+    // `12 0 R` ends at the next name or the end of the dictionary, as every simple value does.
+    if raw[i] == '/' { i += 1; while i < to && !ends_name(raw[i]) { i += 1 }; return i }
+    while i < to && raw[i] != '/' && raw[i] != '>' && raw[i] != ']' { i += 1 }
+    i
+}
+
+fn PdfFile.name_at(mut f: PdfFile, at: PdfPlace, key: str) -> str {
+    let .Some(v) = f.entry(at, key) else { return "" }
+    if v.to - v.from > 60 { return "" }
+    std.text.from_utf8_lossy(f.parts[v.part].view_of()[v.from..v.to]).trim()
+}
+
+fn PdfFile.number_at(mut f: PdfFile, at: PdfPlace, key: str) -> u64 { let .Some(v) = f.follow_entry(at, key) else { return 0 }; number_in(f.parts[v.part].view_of(), v.from, v.to) }
+
+/// The objects that a value points to, in their order.
+fn PdfFile.targets(mut f: PdfFile, v: PdfPlace) -> Vec<u64> {
+    if f.tired() { return [] }
+    f.work += v.to - v.from
+    let raw = f.parts[v.part].view_of()
+    let (out, numbers): (Vec<u64>, Vec<u64>) = ([], [])
+    let i = v.from
+    while i < v.to && out.len() < 1000 {
+        if is_digit(raw[i]) { let from = i; while i < v.to && is_digit(raw[i]) { i += 1 }; numbers.push(number_in(raw, from, i)); continue }
+        if raw[i] == 'R' && numbers.len() >= 2 { out.push(numbers[numbers.len() - 2]) }
+        i += 1
+    }
+    out
+}
+
+/// The value itself, also when it stands somewhere else.
+fn PdfFile.follow(mut f: PdfFile, v: PdfPlace) -> PdfPlace {
+    if v.from < v.to && is_digit(f.parts[v.part][v.from]) { for n in f.targets(v) { if f.objects.get_cloned(n) is .Some(at) { return at } } }
+    v
+}
+
+fn PdfFile.follow_entry(mut f: PdfFile, at: PdfPlace, key: str) -> Option<PdfPlace> { let .Some(v) = f.entry(at, key) else { return .None }; .Some(f.follow(v)) }
+
+/// What an object holds, unpacked. Pictures and fonts are never asked for. Empty when it is packed in a way that is not known here.
+fn PdfFile.unpack(mut f: PdfFile, at: PdfPlace) -> Vec<u8> {
+    if f.tired() { return [] }
+    f.work += at.to - at.from
+    let packing = f.entry(at, "/Filter")
+    let raw = f.parts[at.part].view_of()
+    let .Some(word) = find_bytes(raw[at.from..at.to], 0, "stream") else { return [] }
+    let start = at.from + word + 6
+    if start < at.to && raw[start] == '\r' { start += 1 }
+    if start < at.to && raw[start] == '\n' { start += 1 }
+    let end = at.to
+    // The last one: the word can also stand in what is packed.
+    while end > start + 9 && !starts_bytes(raw, end - 9, "endstream") { end -= 1 }
+    end = if end > start + 9 { end - 9 } else { at.to }
+    let filter = match packing { .Some(v) => std.text.from_utf8_lossy(raw[v.from..v.to]), .None => "" }
+    if start >= end { return [] }
+    if filter.is_empty() { let plain = raw[start..std.num.min<u64>(end, start + PDF_PART_MAX)].to_vec(); f.unpacked += plain.len(); return plain }
+    if !filter.contains("FlateDecode") || filter.contains("85") || filter.contains("LZW") { return [] }
+    while end > start && (raw[end - 1] == '\n' || raw[end - 1] == '\r') { end -= 1 }
+    let opts = std.compress.deflate.Options { max_out: PDF_PART_MAX, max_blocks: 65_536 }
+    let done: Vec<u8> = match try std.compress.deflate.inflate_zlib(raw[start..end], opts) { .Ok(b) => b, .Err(_) => [] }
+    // One that is too large was unpacked as far as it may be, and then thrown away.
+    f.unpacked += if done.is_empty() { PDF_PART_MAX } else { done.len() }
+    done
+}
+
+fn PdfFile.read_page(mut f: PdfFile, at: PdfPlace, mut out: std.bytes.Bytes) {
+    let fonts = f.fonts_of(at, 0)
+    let .Some(v) = f.entry(at, "/Contents") else { return }
+    // One content can be a list that stands in an object of its own.
+    let list = f.targets(v)
+    if list.len() == 1 && f.objects.get_cloned(list[0]) is .Some(one) {
+        let raw = f.parts[one.part].view_of()
+        let i = one.from
+        while i < one.to && raw[i] <= 32 { i += 1 }
+        if i < one.to && raw[i] == '[' { list = f.targets(one) }
+    }
+    let whole: Vec<u8> = []
+    for n in list { if f.objects.get_cloned(n) is .Some(part) { for b in f.unpack(part) { whole.push(b) }; whole.push(' ') } }
+    f.read_marks(whole, fonts, mut out)
+    out.push_byte('\n')
+}
+
+/// The names of the fonts that a page uses, and their objects. A page can leave them to the group that it belongs to.
+fn PdfFile.fonts_of(mut f: PdfFile, at: PdfPlace, depth: u64) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    let .Some(all) = f.follow_entry(at, "/Resources") else {
+        if depth < PDF_DEPTH_MAX && f.follow_entry(at, "/Parent") is .Some(up) { return f.fonts_of(up, depth + 1) }
+        return out
+    }
+    let .Some(list) = f.follow_entry(all, "/Font") else { return out }
+    let raw = f.parts[list.part].view_of()
+    let i = list.from
+    while i < list.to && out.len() < 500 {
+        if raw[i] != '/' { i += 1; continue }
+        let from = i
+        i += 1
+        while i < list.to && !ends_name(raw[i]) { i += 1 }
+        let name = std.text.from_utf8_lossy(raw[from..i])
+        while i < list.to && raw[i] <= 32 { i += 1 }
+        let begin = i
+        i = value_end(raw, i, list.to)
+        let to = f.targets(PdfPlace { part: list.part, from: begin, to: i })
+        if !to.is_empty() { out.insert(name, to[0]) }
+        if i == begin { i += 1 }
+    }
+    let wanted = [out.get_cloned(k) ?? 0 for k in out.keys()]
+    for n in wanted { if f.fonts.get_view(n) is .None && f.fonts.len() < 1000 { let font = f.read_font(n); f.fonts.insert(n, font) } }
+    out
+}
+
+fn PdfFile.read_font(mut f: PdfFile, n: u64) -> PdfFont {
+    let .Some(at) = f.objects.get_cloned(n) else { return PdfFont {} }
+    let font = PdfFont { wide: f.name_at(at, "/Subtype") == "/Type0" }
+    // Said by name, or as what the font begins with before it puts letters of its own in some places.
+    let named = f.name_at(at, "/Encoding")
+    if !named.starts_with("/") && f.follow_entry(at, "/Encoding") is .Some(own) { named = f.name_at(own, "/BaseEncoding") }
+    font.mac = named == "/MacRomanEncoding"
+    let .Some(table) = f.follow_entry(at, "/ToUnicode") else { return font }
+    let data = f.unpack(table)
+    if data.is_empty() { return font }
+    font.told = true
+    font.read_letters(data.view_of())
+    font
+}

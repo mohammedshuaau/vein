@@ -1,0 +1,89 @@
+/// Programs a workspace starts: containers through a stand-in for Docker, scripts, and what a test may open.
+namespace vein
+
+test "containers start one by one, and each that fails is named" {
+    provide { std.sys.Host, Native } {
+        // The stand-in is a script without an ending, which only runs where files can be marked as programs.
+        if !has_modes() { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-docker")?
+        defer { let _ = try dir.close() }
+        let docker = "${dir.path()}/docker"
+        let log = "${dir.path()}/log"
+        assert write_private_mode(docker, std.bytes.of_str("#!/bin/sh\necho \"$$#:$$1:$$2\" >> '$log'\n[ \"$$2\" != broken ]\n"), ONLY_OWNER) is .Ok(_)
+        let bad: Vec<str> = []
+        run_containers(docker, "/usr/bin:/bin", [], "start", ["db", "broken", "--rm", "cache"], mut bad)
+        assert std.sys.Fs.read_text(log)? == "2:start:db\n2:start:broken\n2:start:cache\n"
+        assert bad.len() == 2 && bad[0].contains("broken") && bad[1].contains("--rm")
+        run_containers("${dir.path()}/nowhere", "", [], "stop", ["a", "b"], mut bad)
+        assert bad.len() == 3 && bad[2].contains("Docker")
+    }
+}
+
+test "the script of a workspace runs only as it was allowed" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-space-script")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let (path, made) = ("$home/begin.sh", "$home/made")
+        let src = "#!/bin/sh\n# @vein.title Begin\ntouch '$made'\n"
+        std.sys.write_text(path, src)?
+        let k = parse_script(path, src) ?? Script { path: "", title: "" }
+        let bad: Vec<str> = []
+        run_space_script(home, few_paths(), [], true, .Some(k.clone()), mut bad)
+        assert bad.is_empty() && std.sys.Fs.exists(made)?
+        std.sys.Fs.remove(made)?
+        std.sys.write_text(path, "#!/bin/sh\n# @vein.title Begin\ntouch '$made'; exit 1\n")?
+        run_space_script(home, few_paths(), [], true, .Some(k), mut bad)
+        assert bad.len() == 1 && bad[0].contains("changed") && !(std.sys.Fs.exists(made)?)
+        run_space_script(home, few_paths(), [], true, .None, mut bad)
+        assert bad.len() == 1
+    }
+}
+
+test "a program that fails is noticed, and one that stays open is left running" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-starts")?
+        defer { let _ = try dir.close() }
+        let here = dir.path()
+        assert start_briefly("/bin/sh", ["-c", "pwd > where"], here, few_paths(), [], []) && std.sys.Fs.read_text("$here/where")?.trim().ends_with(path_name(here))
+        assert !start_briefly("/bin/sh", ["-c", "exit 3"], here, few_paths(), [], []) && !start_briefly("$here/none", [], here, few_paths(), [], [])
+        // An app that stays needs the words of the user's session, such as where Java is.
+        assert start_briefly("/bin/sh", ["-c", "echo $$JAVA_HOME $$ONE > words"], here, few_paths(), [("JAVA_HOME", "/j"), ("PATH", "/none")], ["ONE=1"])
+        assert std.sys.Fs.read_text("$here/words")?.trim() == "/j 1"
+        // The numbers of that shell are its own on Windows, so they cannot be looked up there.
+        if !has_modes() { return }
+        assert start_briefly("/bin/sh", ["-c", "echo $$$$ > pid; exec sleep 4"], here, few_paths(), [], [])
+        assert start_briefly("/bin/kill", ["-0", std.sys.Fs.read_text("$here/pid")?.trim()], here, few_paths(), [], [])
+    }
+}
+
+test "a folder behind a link is a folder, whatever it is called" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-folder")?
+        defer { let _ = try dir.close() }
+        let real = "${dir.path()}/chart.js"
+        std.sys.Fs.make_dir_all(real)?
+        if !may_link(dir.path()) { return }
+        std.sys.Fs.symlink(real, "${dir.path()}/link")?
+        std.sys.write_text("${dir.path()}/run.sh", "x")?
+        assert is_folder(real) && is_folder("${dir.path()}/link") && !is_folder("${dir.path()}/run.sh") && !is_folder("${dir.path()}/none")
+        assert runs_when_opened(real) && space_place(real) is .Ok(_)
+    }
+}
+
+test "what was written by hand and cannot be used is kept beside the file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-by-hand")?
+        defer { let _ = try dir.close() }
+        let path = "${dir.path()}/workspaces.json"
+        std.sys.write_text(path, "one")?
+        assert keep_copy(path) && std.sys.Fs.read_text("$path.broken")? == "one" && std.sys.Fs.read_text(path)? == "one"
+        std.sys.write_text(path, "two")?
+        assert keep_copy(path) && std.sys.Fs.read_text("$path.broken")? == "one" && std.sys.Fs.read_text("$path.broken-2")? == "two"
+        assert !keep_copy("${dir.path()}/none")
+    }
+}
+
+test "a test opens only what is in its own folder" {
+    assert may_open("/any/App.app", "") && may_open("/t/home/App.app", "/t/home") && !may_open("/any/App.app", "/t/home") && !may_open("/t/home-2/x", "/t/home")
+}

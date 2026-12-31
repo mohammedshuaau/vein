@@ -1,0 +1,188 @@
+/// Instant unit, storage, currency, crypto, base, time-zone, date and colour conversions.
+namespace vein
+
+/// One conversion answer ready to show in the Calculator section.
+@derive(Eq) pub struct ConvResult {
+    title: str
+    detail: str
+    copy: str
+    /// Optional `#RRGGBB` hex for live colour swatch previews.
+    swatch: str = ""
+}
+
+/// Evaluates any conversion query using live/cached `rates` for currency and cryptocurrency (`CALC-12`, `CALC-13`).
+/// `tz_offset` is what the user's clock is ahead of UTC, in seconds, because a date is the one on their calendar.
+pub fn convert(query: str, now_s: u64, tz_offset: i64, rates: RateTable) -> Option<ConvResult> {
+    let q = query.trim()
+    if q.is_empty() { return .None }
+    if convert_colour(q) is .Some(c) { return .Some(c) }
+    if convert_time(q, now_s) is .Some(t) { return .Some(t) }
+    if convert_date(q, on_calendar(now_s, tz_offset)) is .Some(d) { return .Some(d) }
+    if convert_base(q) is .Some(b) { return .Some(b) }
+    convert_units(q, rates)
+}
+
+/// The user's own clock. 0 stays 0, because then the time is not known yet.
+fn on_calendar(now_s: u64, tz_offset: i64) -> u64 {
+    let local = now_s.to_i64() + tz_offset
+    if now_s == 0 || local < 0 { now_s } else { local.to_u64() }
+}
+
+fn convert_base(query: str) -> Option<ConvResult> {
+    let low = lower(query)
+    let sep = if low.contains(" to ") { " to " } else if low.contains(" in ") { " in " } else { return .None }
+    let .Ok(cut) = try low.find(sep) else { return .None }
+    let left = low[0..cut].trim()
+    let right = low[cut + sep.len()..low.len()].trim()
+    let target_base: u64 = if right == "hex" || right == "base 16" { 16 }
+        else if right == "bin" || right == "binary" || right == "base 2" { 2 }
+        else if right == "oct" || right == "octal" || right == "base 8" { 8 }
+        else if right == "dec" || right == "decimal" || right == "base 10" { 10 }
+        else if right.starts_with("base ") {
+            let bo: Option<u64> = try std.num.parse_u64(right[5..right.len()].trim())
+            let .Some(b) = bo else { return .None }
+            if b < 2 || b > 36 { return .None }
+            b
+        } else { return .None }
+    let .Some(val) = parse_int_any_base(left) else { return .None }
+    let formatted = format_base(val, target_base)
+    let prefix = match target_base { 16 => "0x", 2 => "0b", 8 => "0o", _ => "" }
+    let shown = "$prefix$formatted"
+    .Some(ConvResult { title: shown.clone(), detail: "$left in base $target_base", copy: shown })
+}
+
+fn parse_int_any_base(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let (radix, digits): (u64, str) = if s.starts_with("0x") { (16, s[2..s.len()].clone()) }
+        else if s.starts_with("0b") { (2, s[2..s.len()].clone()) }
+        else if s.starts_with("0o") { (8, s[2..s.len()].clone()) }
+        else { (10, s.clone()) }
+    if digits.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u64() }
+            else { return .None }
+        if d >= radix || acc > 1_000_000_000_000_000 { return .None }
+        acc = acc * radix + d
+    }
+    .Some(acc)
+}
+
+fn format_base(n_in: u64, base: u64) -> str {
+    if n_in == 0 { return "0" }
+    let alpha = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let rev: Vec<u64> = []
+    let n = n_in
+    while n > 0 { rev.push(n % base); n = n / base }
+    let out = ""
+    let i = rev.len()
+    while i > 0 { i -= 1; let d = rev[i]; out.push(alpha[d..d + 1]) }
+    out
+}
+
+fn convert_units(query: str, rates: RateTable) -> Option<ConvResult> {
+    let .Some(low) = without_groups(lower(query)) else { return .None }
+    let sep = if low.contains(" to ") { " to " } else if low.contains(" in ") { " in " } else { return .None }
+    // The last one counts, because "12 in in cm" speaks of inches first.
+    let cut: u64 = 0
+    for i in 0..low.len() - sep.len() + 1 { if low.byte(i) == ' ' && low[i..low.len()].starts_with(sep) { cut = i } }
+    let left = low[0..cut].trim()
+    let dst = low[cut + sep.len()..low.len()].trim()
+    let .Some((amount, src)) = split_num_unit(left) else { return .None }
+    if convert_temp(amount, src, dst) is .Some(t) { return .Some(t) }
+    let sc = currency_code(src)
+    let dc = currency_code(dst)
+    if !sc.is_empty() && !dc.is_empty() {
+        let .Some(sf) = rates.usd_of(sc) else { return .None }
+        let .Some(df) = rates.usd_of(dc) else { return .None }
+        let res = amount * sf / df
+        if !std.f64.is_finite(res) { return .None }
+        let shown = show_number(res)
+        let tag = rates.age_words(sc, dc)
+        return .Some(ConvResult { title: "$shown $dc", detail: "${show_number(amount)} $sc → $dc ($tag)", copy: "$shown $dc" })
+    }
+    if unit_factor(src) is .Some((sk, sf, sn)) && unit_factor(dst) is .Some((dk, df, dn)) {
+        if sk != dk { return .None }
+        let res = amount * sf / df
+        if !std.f64.is_finite(res) { return .None }
+        let shown = show_number(res)
+        return .Some(ConvResult { title: "$shown $dn", detail: "${show_number(amount)} $sn → $dn", copy: "$shown $dn" })
+    }
+    .None
+}
+
+fn split_num_unit(s: str) -> Option<(f64, str)> {
+    let i: u64 = 0
+    if i < s.len() && (s.byte(i) == '-' || s.byte(i) == '+') { i += 1 }
+    let saw_digit = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { saw_digit = true; i += 1 }
+        else if b == '.' { i += 1 }
+        else { break }
+    }
+    if !saw_digit || i >= s.len() { return .None }
+    let .Some(v) = read_number(s[0..i].clone()) else { return .None }
+    let unit = s[i..s.len()].trim()
+    if unit.is_empty() { return .None }
+    .Some((v, unit))
+}
+
+fn convert_temp(amount: f64, src: str, dst: str) -> Option<ConvResult> {
+    let s = temp_code(src)
+    let d = temp_code(dst)
+    if s.is_empty() || d.is_empty() { return .None }
+    let c = match s { "C" => amount, "F" => (amount - 32.0) * 5.0 / 9.0, _ => amount - 273.15 }
+    let out = match d { "C" => c, "F" => c * 9.0 / 5.0 + 32.0, _ => c + 273.15 }
+    let shown = show_number(out)
+    let sym = if d == "K" { "K" } else { "°$d" }
+    let src_sym = if s == "K" { "K" } else { "°$s" }
+    .Some(ConvResult { title: "$shown $sym", detail: "${show_number(amount)} $src_sym → $sym", copy: "$shown $sym" })
+}
+
+fn temp_code(u: str) -> str {
+    match u {
+        "c" | "°c" | "celsius" | "degc" => "C"
+        "f" | "°f" | "fahrenheit" | "degf" => "F"
+        "k" | "kelvin" => "K"
+        _ => ""
+    }
+}
+
+/// Returns `(category, factor_to_base, display_label)`. Categories: 1=length(m), 2=mass(g), 3=storage(B).
+fn unit_factor(u: str) -> Option<(u64, f64, str)> {
+    match u {
+        // Length (base: metres)
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => .Some((1, 0.001, "mm"))
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => .Some((1, 0.01, "cm"))
+        "m" | "meter" | "meters" | "metre" | "metres" => .Some((1, 1.0, "m"))
+        "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" => .Some((1, 1000.0, "km"))
+        "in" | "inch" | "inches" => .Some((1, 0.0254, "in"))
+        "ft" | "foot" | "feet" => .Some((1, 0.3048, "ft"))
+        "yd" | "yard" | "yards" => .Some((1, 0.9144, "yd"))
+        "mi" | "mile" | "miles" => .Some((1, 1609.344, "mi"))
+        "nmi" => .Some((1, 1852.0, "nmi"))
+        // Weight / mass (base: grams)
+        "mg" | "milligram" | "milligrams" => .Some((2, 0.001, "mg"))
+        "g" | "gram" | "grams" => .Some((2, 1.0, "g"))
+        "kg" | "kilogram" | "kilograms" | "kilo" | "kilos" => .Some((2, 1000.0, "kg"))
+        "t" | "tonne" | "tonnes" => .Some((2, 1_000_000.0, "t"))
+        "oz" | "ounce" | "ounces" => .Some((2, 28.349523125, "oz"))
+        "lb" | "lbs" | "pound" | "pounds" => .Some((2, 453.59237, "lb"))
+        "st" | "stone" | "stones" => .Some((2, 6350.29318, "st"))
+        // Storage sizes (base: bytes)
+        "b" | "byte" | "bytes" => .Some((3, 1.0, "B"))
+        "kb" => .Some((3, 1000.0, "KB"))
+        "mb" => .Some((3, 1_000_000.0, "MB"))
+        "gb" => .Some((3, 1_000_000_000.0, "GB"))
+        "tb" => .Some((3, 1_000_000_000_000.0, "TB"))
+        "pb" => .Some((3, 1_000_000_000_000_000.0, "PB"))
+        "kib" => .Some((3, 1024.0, "KiB"))
+        "mib" => .Some((3, 1_048_576.0, "MiB"))
+        "gib" => .Some((3, 1_073_741_824.0, "GiB"))
+        "tib" => .Some((3, 1_099_511_627_776.0, "TiB"))
+        _ => .None
+    }
+}

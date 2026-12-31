@@ -1,0 +1,89 @@
+/// Installed apps on Linux: XDG `.desktop` entry parser and scanner (`REL-14`).
+namespace vein
+
+const DESKTOP_MAX: u64 = 65536
+/// So many folders the desktop may name. Those of the system come on top.
+const NAMED_MAX: u64 = 16
+
+/// The folders for apps, the first ones before the others: what the desktop names, and where they are when it names none.
+pub fn linux_app_folders(home: str, own: str, shared: str) -> Vec<str> {
+    let bases: Vec<str> = [if own.starts_with("/") { own.clone() } else { "$home/.local/share" }, "$home/.local/share", "$home/.local/share/flatpak/exports/share"]
+    for part in shared.split(":") { if part.starts_with("/") && bases.len() < 3 + NAMED_MAX { bases.push(part.clone()) } }
+    for b in ["/var/lib/flatpak/exports/share", "/usr/local/share", "/usr/share", "/var/lib/snapd/desktop"] { bases.push(b.clone()) }
+    let out: Vec<str> = []
+    for b in bases {
+        let end = b.len()
+        while end > 1 && b.byte(end - 1) == '/' { end -= 1 }
+        let folder = "${b[0..end]}/applications"
+        if !out.contains(folder) { out.push(folder) }
+    }
+    out
+}
+
+/// Parses one XDG `.desktop` file into an `.App` item, skipping hidden, `NoDisplay`, and non-Application entries.
+pub fn parse_desktop_entry(path: str, text: str) -> Option<Item> {
+    let in_entry = false
+    let kind = ""
+    let name = ""
+    let comment = ""
+    let keywords = ""
+    let hidden = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            in_entry = line == "[Desktop Entry]"
+            continue
+        }
+        if !in_entry { continue }
+        let .Ok(eq) = try line.find("=") else { continue }
+        let k = line[0..eq].trim()
+        let v = line[eq + 1..line.len()].trim()
+        match k {
+            "Type" => kind = v
+            "Name" => if name.is_empty() { name = v }
+            "Comment" | "GenericName" => if comment.is_empty() { comment = v }
+            "Keywords" => keywords = v.replace(";", " ")
+            "NoDisplay" | "Hidden" => if lower(v) == "true" { hidden = true }
+            _ => {}
+        }
+    }
+    if hidden || kind != "Application" || name.is_empty() { return .None }
+    .Some(Item { kind: .App, title: name, detail: comment, target: path.clone(), words: keywords })
+}
+
+/// Scans standard XDG application directories for `.desktop` apps.
+pub fn linux_find_apps(home: str, vars: Vec<(str, str)>) -> Vec<Item> needs { std.sys.Fs } {
+    let (own, shared) = ("", "")
+    for v in vars { if v.0 == "XDG_DATA_HOME" { own = v.1.clone() } else if v.0 == "XDG_DATA_DIRS" { shared = v.1.clone() } }
+    apps_in(linux_app_folders(home, own, shared))
+}
+
+/// The apps in these folders. Of two files with one name the first counts, also when it says that its app is not to be shown.
+fn apps_in(folders: Vec<str>) -> Vec<Item> needs { std.sys.Fs } {
+    let out: Vec<Item> = []
+    let seen: Vec<str> = []
+    let files: Vec<str> = []
+    for dir in folders {
+        let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+        for e in entries ?? [] {
+            if e.name.starts_with(".") || !e.name.ends_with(".desktop") { continue }
+            let full = "$dir/${e.name}"
+            let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(full, DESKTOP_MAX)
+            let .Some(b) = raw else { continue }
+            let text: Option<str> = try b.to_str()
+            let .Some(src) = text else { continue }
+            if files.contains(e.name) { continue }
+            files.push(e.name.clone())
+            if parse_desktop_entry(full, src) is .Some(item) {
+                let key = lower(item.title)
+                if !seen.contains(key) {
+                    seen.push(key)
+                    out.push(item)
+                }
+            }
+        }
+    }
+    out.sort_by { a, b => lower(a.title).cmp(lower(b.title)) }
+    out
+}

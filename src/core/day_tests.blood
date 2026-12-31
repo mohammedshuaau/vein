@@ -1,0 +1,303 @@
+/// Tests of the dashboard in the launcher: adding by typing, what is due, timers, questions, limits and what stays private.
+namespace vein
+
+/// Wednesday, December 30, 2026, 2:30 PM where the user is, five hours ahead of UTC.
+const HERE: i64 = 18_000
+
+fn day_state() -> (State, ui.Cmds<Msg>) {
+    let s = State.new(Prefs {}, [])
+    s.shown = true
+    s.now = (at(14, 30).to_i64() - HERE).to_u64()
+    s.tz_offset = HERE
+    s.go(.Day)
+    s.effects = []
+    (s, ui.Cmds.new<Msg>())
+}
+
+fn day_titles(s: State) -> str { std.text.join([i.title.clone() for i in s.results], "|") }
+
+fn choose_line(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) -> bool {
+    for i in 0..s.results.len() { if s.results[i].target == target { s.sel = i; update(mut s, .Run, mut cmds); return true } }
+    false
+}
+
+/// Return, and the clock that its answer waits for.
+fn press_return(mut s: State, mut cmds: ui.Cmds<Msg>) { update(mut s, .Run, mut cmds); give_time(mut s, 0, mut cmds) }
+
+/// Answers every wish for the time, as the app side does.
+fn give_time(mut s: State, later: u64, mut cmds: ui.Cmds<Msg>) {
+    let now = s.now + later
+    let todo = s.effects.clone()
+    s.effects = [e.clone() for e in todo if !(e is .Day { work: .At { .. } })]
+    for e in todo { if e is .Day { work: .At { moment } } { update(mut s, .Day { msg: .Now { moment, now, offset: HERE } }, mut cmds) } }
+}
+
+test "typing in the dashboard adds a task, a reminder or an expense" {
+    let (s, cmds) = day_state()
+    update(mut s, .Typed { text: "buy milk" }, mut cmds)
+    assert s.results.len() == 1 && s.results[0].title == "Add task: buy milk"
+    press_return(mut s, mut cmds)
+    assert s.day.book.tasks.len() == 1 && s.query.is_empty() && s.effects.contains(.Day { work: .Save })
+    update(mut s, .Typed { text: "call mum tomorrow 5pm" }, mut cmds)
+    assert s.results[0].title == "Remind me: call mum" && s.results[0].detail == "Tomorrow, 5:00 PM"
+    press_return(mut s, mut cmds)
+    assert s.day.book.reminders[0].day == WED + 1 && s.day.book.reminders[0].minute == 1020 && s.effects.contains(.ReadScheduleClock)
+    update(mut s, .Typed { text: "12.50 lunch #food" }, mut cmds)
+    press_return(mut s, mut cmds)
+    assert s.day.book.expenses[0].cents == 1250 && s.day.book.expenses[0].day == WED
+    // A command that has this name comes before a new task of that name.
+    update(mut s, .Typed { text: "habits" }, mut cmds)
+    assert s.results[0].target == "day:view:habits"
+    update(mut s, .Typed { text: "month in" }, mut cmds)
+    assert s.results[0].target == "day:report:money"
+}
+
+test "blank, huge and strange text adds nothing or a short task, and never stops Vein" {
+    let (s, cmds) = day_state()
+    update(mut s, .Typed { text: "   " }, mut cmds)
+    assert !day_titles(s).contains("Add task")
+    for text in ["ކޮފީ ".repeat(400), "🎉".repeat(200), "in in in", "99999999999999999999 x", "::", "day:task:1"] {
+        update(mut s, .Typed { text: text.clone() }, mut cmds)
+        press_return(mut s, mut cmds)
+    }
+    for t in s.day.book.tasks { assert t.text.len() <= DAY_TEXT_MAX && !t.text.is_empty() }
+}
+
+test "a task is ticked off, opened again, and cleared only after a yes" {
+    let (s, cmds) = day_state()
+    assert s.keep_task(DayTask { text: "one" }) is .Ok(_)
+    s.show_day(.Tasks, mut cmds)
+    s.effects = []
+    let target = "day:task:${s.day.book.tasks[0].id}"
+    assert choose_line(mut s, target, mut cmds)
+    give_time(mut s, 60, mut cmds)
+    assert s.day.book.tasks[0].done > 0 && s.day_verb(target) == "Open Again"
+    assert choose_line(mut s, "day:clear", mut cmds) && s.page == .Ask && s.day.book.tasks.len() == 1
+    update(mut s, .Escape, mut cmds)
+    assert s.day.book.tasks.len() == 1 && choose_line(mut s, "day:clear", mut cmds)
+    press_return(mut s, mut cmds)
+    assert s.day.book.tasks.is_empty() && s.page == .List && s.day.view == .Tasks
+}
+
+test "a reminder is told once, waits on Home until it is done, and can come again" {
+    let (s, cmds) = day_state()
+    assert s.keep_reminder(Reminder { text: "tea", day: WED, minute: 880 }) is .Ok(_) && s.keep_reminder(Reminder { text: "stretch", day: WED, minute: 881, repeat: "daily" }) is .Ok(_)
+    let now = s.now
+    update(mut s, .ScheduleClock { now, offset: HERE }, mut cmds)
+    assert s.hud is .None && s.day.delay == .Some(600)
+    update(mut s, .Hide, mut cmds)
+    update(mut s, .ScheduleClock { now: now + 700, offset: HERE }, mut cmds)
+    assert s.hud is .Some(n) && s.tile is .None && n.text == "Reminder: tea · stretch" && n.long && !s.shown
+    s.hud = .None
+    update(mut s, .ScheduleClock { now: now + 760, offset: HERE }, mut cmds)
+    assert s.hud is .None
+    s.shown = true
+    s.go(.Home)
+    assert s.results[0].title == "tea" && s.day_verb(s.results[0].target) == "Done"
+    s.effects = []
+    let first = s.day.book.reminders[0].id
+    s.at_moment(.Snooze { id: first })
+    give_time(mut s, 0, mut cmds)
+    let again = s.day.book.reminders[1].clone()
+    assert s.day.book.reminders.len() == 2 && again.text == "tea" && again.minute == 893 && !again.due
+    s.at_moment(.Finish { id: s.day.book.reminders[0].id })
+    give_time(mut s, 0, mut cmds)
+    assert s.day.book.reminders[0].text == "stretch" && s.day.book.reminders[0].day == WED + 1 && !s.day.book.reminders[0].due
+}
+
+test "the reminder form stays on what is wrong, and does not take a moment that has passed" {
+    let (s, cmds) = day_state()
+    s.ask_day(.Reminder { id: 0 }, mut cmds)
+    s.values = ["tea", "someday", "3pm", ""]
+    press_return(mut s, mut cmds)
+    assert s.page == .Arguments && s.value_at == 1 && s.note is .Some(n) && !n.ok
+    s.values = ["tea", "today", "25:00", ""]
+    press_return(mut s, mut cmds)
+    assert s.value_at == 2 && s.day.book.reminders.is_empty()
+    s.values = ["tea", "today", "9:00 AM", ""]
+    press_return(mut s, mut cmds)
+    assert s.note is .Some(n) && n.text == "That moment has passed"
+    s.values = ["tea", "today", "3 pm", "weekly"]
+    press_return(mut s, mut cmds)
+    assert s.page == .List && s.day.book.reminders[0].minute == 900 && s.day.book.reminders[0].repeat == "weekly"
+}
+
+test "a pomodoro tells of its break, and nothing ticks when nothing runs" {
+    let (s, cmds) = day_state()
+    let now = s.now
+    update(mut s, .ScheduleClock { now, offset: HERE }, mut cmds)
+    assert s.day.delay is .None && !s.watches_day()
+    s.at_moment(.Work)
+    give_time(mut s, 0, mut cmds)
+    assert s.watches_day()
+    update(mut s, .ScheduleClock { now, offset: HERE }, mut cmds)
+    assert s.day.delay == .Some(1500)
+    update(mut s, .Hide, mut cmds)
+    assert !s.watches_day()
+    update(mut s, .ScheduleClock { now: now + 1500, offset: HERE }, mut cmds)
+    assert s.hud is .Some(n) && n.text.contains("break") && s.day.delay == .Some(300)
+    update(mut s, .ScheduleClock { now: now + 1800, offset: HERE }, mut cmds)
+    assert s.day.book.pomodoro.phase.is_empty() && s.day.delay is .None
+}
+
+test "the menu bar shows only what was chosen, and is asked again when it changes" {
+    let (s, cmds) = day_state()
+    let now = s.now
+    assert s.keep_task(DayTask { text: "a", day: WED }) is .Ok(_) && s.keep_task(DayTask { text: "b", day: WED + 1 }) is .Ok(_) && s.keep_reminder(Reminder { text: "tea", day: WED, minute: 900 }) is .Ok(_)
+    update(mut s, .ScheduleClock { now, offset: HERE }, mut cmds)
+    assert s.day.menu.is_empty()
+    s.prefs.day.menu_timer = true
+    s.prefs.day.menu_next = true
+    s.prefs.day.menu_tasks = true
+    s.day.book.pomodoro.start(25, now, WED)
+    s.effects = []
+    update(mut s, .ScheduleClock { now, offset: HERE }, mut cmds)
+    assert s.day.menu == "25 min · 3:00 PM tea · 1 to do" && s.effects.contains(.Day { work: .MenuText { text: s.day.menu.clone() } }) && s.day.delay == .Some(60)
+}
+
+test "projects count one at a time, and deleting one takes its time only after a yes" {
+    let (s, cmds) = day_state()
+    assert s.keep_project(Project { name: "Site" }) is .Ok(_) && s.keep_project(Project { name: "Book" }) is .Ok(_) && s.keep_project(Project { name: "site" }) is .Err(_)
+    s.effects = []
+    let (site, book) = (s.day.book.projects[0].id, s.day.book.projects[1].id)
+    s.at_moment(.Track { project: site })
+    give_time(mut s, 0, mut cmds)
+    s.at_moment(.Track { project: book })
+    give_time(mut s, 600, mut cmds)
+    assert s.day.book.stretches.len() == 2 && s.day.book.stretches[0].to > 0 && (s.day.book.running() ?? Stretch {}).project == book
+    s.perform_day(.Delete, s.project_item(s.day.book.projects[0], s.week_spent()), mut cmds)
+    assert s.page == .Ask && s.day.book.projects.len() == 2
+    press_return(mut s, mut cmds)
+    assert s.day.book.projects.len() == 1 && s.day.book.stretches.len() == 1
+}
+
+test "what the user keeps in the dashboard is not in the search from Home" {
+    let (s, cmds) = day_state()
+    assert s.keep_task(DayTask { text: "secret surprise" }) is .Ok(_) && s.keep_expense(Expense { cents: 5, what: "secret surprise", day: WED }) is .Ok(_)
+    s.reindex()
+    s.go(.Home)
+    update(mut s, .Typed { text: "secret surprise" }, mut cmds)
+    for i in s.results { assert !i.target.starts_with("day:") }
+    update(mut s, .Typed { text: "stopwatch" }, mut cmds)
+    assert s.results[0].target == "day:watch"
+}
+
+test "app use is off at first, counts only while it is on, and an import cannot switch it on" {
+    let (s, cmds) = day_state()
+    update(mut s, .Day { msg: .Front { name: "Editor", now: s.now, offset: HERE } }, mut cmds)
+    update(mut s, .Day { msg: .Front { name: "Mail", now: s.now + 60, offset: HERE } }, mut cmds)
+    assert s.day.use.is_empty()
+    s.prefs.day.app_use = true
+    update(mut s, .Day { msg: .Front { name: "Editor", now: s.now, offset: HERE } }, mut cmds)
+    update(mut s, .Day { msg: .Front { name: "", now: s.now + 90, offset: HERE } }, mut cmds)
+    update(mut s, .Day { msg: .Front { name: "Mail", now: s.now + 900, offset: HERE } }, mut cmds)
+    assert app_totals(s.day.use, WED, 1).len() == 1 && app_totals(s.day.use, WED, 1)[0].seconds == 90
+    assert !keep_own_safeguards(Prefs { day: DayPrefs { app_use: true } }, Prefs {}).day.app_use
+    // A desktop that does not tell switches it off and says so.
+    update(mut s, .Day { msg: .NoFront }, mut cmds)
+    assert !s.prefs.day.app_use && s.note is .Some(_)
+}
+
+test "sticky notes open, move, hide and have a limit" {
+    let (s, _) = day_state()
+    let cmds = ui.Cmds.new<Msg>()
+    for i in 0..STICKIES_MAX { assert s.keep_sticky(Sticky { text: "note $i" }) is .Ok(_) }
+    assert s.keep_sticky(Sticky { text: "one too many" }) is .Err(_) && s.keep_sticky(Sticky { text: "  " }) is .Err(_)
+    let id = s.day.book.stickies[0].id
+    update(mut s, .Day { msg: .Drag { id, dx: 12.4, dy: -3.0 } }, mut cmds)
+    assert s.day.book.stickies[0].x == 12 && s.effects.contains(.Day { work: .PlaceSticky { id, x: 12, y: -3 } })
+    update(mut s, .Day { msg: .Placed { id } }, mut cmds)
+    update(mut s, .Day { msg: .CloseSticky { id } }, mut cmds)
+    assert !s.day.book.stickies[0].open && !s.day.placed.contains(id) && s.day.book.stickies.len() == STICKIES_MAX
+}
+
+test "the month page goes back and forth, and Escape goes from a list to the overview, then Home" {
+    let (s, cmds) = day_state()
+    assert s.keep_date(BigDay { name: "Party", day: WED + 10 }) is .Ok(_)
+    assert choose_line(mut s, "day:calendar", mut cmds) && s.page == .Output && s.output.contains("[30]")
+    update(mut s, .Step { by: 1 }, mut cmds)
+    assert s.output.contains("Jan 2027") && s.output.contains("Party")
+    update(mut s, .Escape, mut cmds)
+    assert s.page == .List && s.day.month is .None && s.place == .Day
+    assert choose_line(mut s, "day:view:dates", mut cmds) && s.day.view == .Dates
+    update(mut s, .Escape, mut cmds)
+    assert s.place == .Day && s.day.view == .Overview
+    update(mut s, .Escape, mut cmds)
+    assert s.place == .Home
+}
+
+test "a clock on the screen runs, and after midnight the list is that of the new day" {
+    let (s, cmds) = day_state()
+    assert s.keep_habit(Habit { name: "Run", days: [WED] }) is .Ok(_)
+    s.at_moment(.Work)
+    give_time(mut s, 0, mut cmds)
+    let now = s.now
+    update(mut s, .Clock { now: now + 5, tz_offset: HERE }, mut cmds)
+    assert (for i in s.results { if i.target == "day:pomodoro" { break i.detail.contains("24:55") } } else { false })
+    update(mut s, .Clock { now: now + 86_400, tz_offset: HERE }, mut cmds)
+    assert (for i in s.results { if i.target.starts_with("day:habit:") { break i.symbol == "circle" } } else { false })
+}
+
+test "a reminder and a form count from the moment of Return, not from when Vein was opened" {
+    let (s, cmds) = day_state()
+    update(mut s, .Typed { text: "tea in 20 minutes" }, mut cmds)
+    update(mut s, .Run, mut cmds)
+    assert s.day.book.reminders.is_empty()
+    give_time(mut s, 600, mut cmds)
+    assert s.day.book.reminders[0].minute == 900
+    s.ask_day(.Reminder { id: 0 }, mut cmds)
+    s.values = ["late", "today", "2:45 PM", ""]
+    update(mut s, .Run, mut cmds)
+    give_time(mut s, 600, mut cmds)
+    assert s.page == .Arguments && s.day.book.reminders.len() == 1
+}
+
+test "a due reminder is chosen when Vein opens, also above a favourite" {
+    let (s, cmds) = day_state()
+    s.prefs.favourites = ["day:home"]
+    s.go(.Home)
+    assert s.results.len() == 1 && s.keep_reminder(Reminder { text: "tea", day: WED, minute: 871 }) is .Ok(_)
+    s.shown = false
+    update(mut s, .ScheduleClock { now: s.now + 120, offset: HERE }, mut cmds)
+    assert s.sel == 0 && s.results[0].title == "tea" && s.results.len() == 2
+}
+
+test "a calendar event reaches the menu bar once it is known" {
+    let (s, cmds) = day_state()
+    s.prefs.day.menu_next = true
+    update(mut s, .Tools { msg: .Loaded { notes: [], focus: FocusConfig {}, events: [CalEvent { id: "e", title: "Standup", date: iso_day(WED), start_hm: "16:00" }], contacts: [] } }, mut cmds)
+    assert s.effects.contains(.ReadScheduleClock)
+    update(mut s, .ScheduleClock { now: s.now, offset: HERE }, mut cmds)
+    assert s.day.menu == "4:00 PM Standup"
+}
+
+test "time by hand stays inside its day, and a full record refuses more instead of forgetting" {
+    let (s, cmds) = day_state()
+    assert s.keep_project(Project { name: "Site" }) is .Ok(_)
+    let id = s.day.book.projects[0].id
+    s.ask_day(.AddTime { project: id }, mut cmds)
+    s.values = ["900", "yesterday", ""]
+    press_return(mut s, mut cmds)
+    assert s.day.book.spent(id, fixed_zone(HERE).day_start(WED - 1), fixed_zone(HERE).day_start(WED), s.now) == 54_000
+    s.ask_day(.AddTime { project: id }, mut cmds)
+    s.values = ["1000", "today", ""]
+    press_return(mut s, mut cmds)
+    assert s.page == .Arguments && s.day.book.stretches.len() == 1
+    s.day.book.stretches = [Stretch { project: id, from: i + 1, to: i + 2 } for i in 0..STRETCHES_MAX]
+    s.at_moment(.Track { project: id })
+    give_time(mut s, 0, mut cmds)
+    assert s.day.book.running() is .None && s.day.book.stretches[0].from == 1 && s.day.book.stretches.len() == STRETCHES_MAX
+}
+
+test "an export that fails keeps the form, and editing a note never takes a form that is open" {
+    let (s, cmds) = day_state()
+    s.ask_day(.Export { money: true }, mut cmds)
+    press_return(mut s, mut cmds)
+    assert s.page == .Arguments
+    update(mut s, .Day { msg: .Exported { path: "~/a.csv", why: "There is already a file" } }, mut cmds)
+    assert s.page == .Arguments && s.note is .Some(n) && !n.ok
+    update(mut s, .Day { msg: .EditSticky { id: 1 } }, mut cmds)
+    assert s.purpose is .Day { op: .Export { .. } } && s.page == .Arguments
+    update(mut s, .Day { msg: .Exported { path: "~/a.csv", why: "" } }, mut cmds)
+    assert s.page == .List
+}

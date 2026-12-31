@@ -1,0 +1,165 @@
+/// What each system calls its own things. Shared code asks here, so that no text in it names one system.
+namespace vein
+
+/// "Show in" the system's file manager.
+pub fn show_in_files() -> str {
+    match std.os.target() { .MacOs => "Show in Finder", .Windows => "Show in Explorer", _ => "Show in Files" }
+}
+
+/// A held key and a letter in a sentence. Signs stand close together, words need something between.
+pub fn together(k: HeldKey, letter: str) -> str { if std.os.target() is .MacOs { "${held(k)}$letter" } else { "${held(k)}+$letter" } }
+
+/// Why the clipboard cannot be read, and what to do: 1 the system asks each time, 3 it refuses.
+pub fn clipboard_advice(access: u32) -> str {
+    if !(std.os.target() is .MacOs) { return "" }
+    match access {
+        3 => "macOS refuses it. Allow Vein in Privacy & Security, Paste from Other Apps"
+        1 => "macOS will ask each time. Allow Vein in Privacy & Security to stop that"
+        _ => ""
+    }
+}
+
+/// Cross-platform explanation of Accessibility / direct-pasting permission status.
+pub fn permission_summary(allowed: bool) -> str {
+    match std.os.target() {
+        .MacOs => if allowed { "Allowed — window management, direct pasting, and {cursor} placement are ready" }
+            else { "Needed for window management, direct pasting, and {cursor} placement" }
+        .Windows => "Granted automatically on Windows (admin windows need Vein run as administrator)"
+        _ => if allowed { "Ready in this X11 session" }
+            else { "Under X11 pasting needs the program xdotool, and windows need wmctrl. Wayland lets no program do this" }
+    }
+}
+
+/// Whether this OS has an interactive permission prompt/settings page Vein can open.
+pub fn permission_can_prompt() -> bool { std.os.target() is .MacOs }
+
+/// Button text for opening the OS permission dialog/settings.
+pub fn permission_action_label() -> str {
+    match std.os.target() { .MacOs => "Allow in System Settings", _ => "Check again" }
+}
+
+/// Short badge text on features disabled until the OS grants permission (or unsupported on the session).
+pub fn permission_locked_label() -> str {
+    match std.os.target() { .MacOs => "Permission needed", .Windows => "", _ => "Not supported here" }
+}
+
+/// Asks for the permission that a feature needs, in this system's words. `reason` follows "to".
+pub fn permission_request(reason: str) -> str {
+    match std.os.target() {
+        .MacOs => "Allow Accessibility in System Settings to $reason"
+        .Windows => "Run Vein as administrator to $reason"
+        _ => "To $reason, Vein needs X11 and the program xdotool"
+    }
+}
+
+/// The list of open windows is empty.
+pub fn no_windows_words() -> str { if std.os.target() is .Linux { "No other open windows were found. Vein needs the program wmctrl to see them" } else { "No other open windows found" } }
+
+/// The same for controlling another program, which only the Mac asks about.
+pub fn automation_request(what: str) -> str { "“$what” needs a permission. Allow it for Vein in System Settings, under Privacy & Security and Automation" }
+
+/// What to install when a control has no program that does it. Only Linux leaves that to programs of the user.
+pub fn missing_program_words(code: u32, label: str) -> str {
+    let name = match code {
+        SYS_MEDIA_PLAY | SYS_MEDIA_NEXT | SYS_MEDIA_PREV => "playerctl"
+        SYS_VOL_UP | SYS_VOL_DOWN | SYS_VOL_MUTE | SYS_MIC_MUTE => "wpctl, which comes with WirePlumber"
+        SYS_WIFI_TOGGLE => "nmcli, which comes with NetworkManager"
+        SYS_DISPLAY_OFF => "xset"
+        SYS_DARK_MODE | SYS_DARK_ON | SYS_DARK_OFF | SYS_HIDDEN_FILES => "gsettings"
+        SYS_SHOW_DESKTOP | SYS_QUIT_FRONT => "wmctrl"
+        SYS_HIDE_FRONT => "xdotool"
+        _ => ""
+    }
+    if name.is_empty() { "A program that “$label” needs is not installed" } else { "“$label” needs the program $name" }
+}
+
+/// The heading over that permission in Settings.
+pub fn permission_title() -> str { if std.os.target() is .MacOs { "Accessibility" } else { "Windows & pasting" } }
+
+/// The system's own settings app.
+pub fn system_settings_name() -> str { if std.os.target() is .Windows { "Windows Settings" } else { "System Settings" } }
+
+/// How someone proves who they are here.
+pub fn proof_name() -> str {
+    match std.os.target() { .MacOs => "Touch ID or your password", .Windows => "your Windows password", _ => "your password" }
+}
+
+/// Where deleted files wait.
+pub fn trash_name() -> str { if std.os.target() is .Windows { "Recycle Bin" } else { "Trash" } }
+
+/// What is in the way of opening at login: 2 the system waits for approval, 3 it is not possible here.
+pub fn login_advice(status: u32) -> str {
+    match std.os.target() {
+        .MacOs => if status == 2 { "Allow Vein in System Settings, under Login Items" } else { "This works only for Vein.app, kept in one place" }
+        .Windows => "Allow Vein under Startup apps in Windows Settings"
+        _ => if status == 2 { "It is switched off among the startup apps of your desktop" } else { "Your desktop did not accept it" }
+    }
+}
+
+/// Files that a file manager leaves in folders by itself.
+pub fn file_manager_litter() -> Vec<str> {
+    match std.os.target() { .MacOs => [".DS_Store", "Icon\r"], .Windows => ["Thumbs.db", "desktop.ini"], _ => [".directory"] }
+}
+
+/// What any system's file manager leaves behind, for what has to be the same on all of them.
+pub fn any_litter() -> Vec<str> { [".DS_Store", "Thumbs.db", "desktop.ini", ".directory"] }
+
+/// Why keys that should work everywhere were not given.
+pub fn keys_refused() -> str {
+    if supports_global_keys() { "Another app is using these keys. Pick different ones." } else { "Apps get no shortcuts here. Give one to the command “vein” in the system's keyboard settings." }
+}
+
+/// The program for a kind of script that only this system has, and what it needs to hear before the path.
+pub fn system_script_program(path: str) -> Vec<str> {
+    match std.os.target() {
+        .MacOs => if path.ends_with(".applescript") { ["osascript"] } else { [] }
+        // Vein asked for this script already. Without the third word Windows refuses every script on most computers.
+        .Windows => if path.ends_with(".ps1") { ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"] } else { [] }
+        _ => []
+    }
+}
+
+/// The end of a new script's name: a language that every computer with this system has.
+pub fn new_script_end() -> str { if std.os.target() is .Windows { ".ps1" } else { ".sh" } }
+
+/// What to do when the screen may not be captured.
+pub fn capture_request() -> str {
+    match std.os.target() {
+        .MacOs => "Allow Vein to record the screen in System Settings, Privacy & Security. Then reopen Vein"
+        _ => "This desktop did not let Vein capture the screen"
+    }
+}
+
+/// Where Vein can show a short text all the time. Empty where it has no icon.
+pub fn menu_text_place() -> str { match std.os.target() { .MacOs => "beside its icon in the menu bar", .Windows => "when the pointer rests on its icon", _ => "" } }
+
+/// Whether the system says which app is in front.
+pub fn tells_front_app() -> bool { std.os.target() is .MacOs || std.os.target() is .Windows }
+
+/// Where Vein's own icon stands. Empty where it has none.
+pub fn icon_place() -> str { match std.os.target() { .MacOs => "in the menu bar", .Windows => "in the taskbar, near the clock", _ => "" } }
+
+/// What that icon is for.
+pub fn icon_use() -> str { if std.os.target() is .Windows { "Click it to open Vein. The other button has more" } else { "Click it to open Vein, its settings, or to quit" } }
+
+/// What has to be allowed before keywords can be watched for.
+pub fn watch_permission() -> str {
+    if std.os.target() is .MacOs { "Allow Vein under Input Monitoring in System Settings, then open Vein again" } else { "Windows does not let Vein see what is typed, so snippets do not unfold" }
+}
+
+/// Why nothing is written down, by the numbers of `Native.dictate`.
+pub fn dictation_trouble(status: i32) -> str {
+    match status {
+        -1 => match std.os.target() {
+            .MacOs => "Allow Microphone and Speech Recognition for Vein in System Settings"
+            .Windows => "There is no microphone, or Windows does not let Vein use it"
+            _ => "The microphone did not answer"
+        }
+        -2 => if std.os.target() is .Linux { "Dictation needs whisper.cpp with a model, and pw-record, parecord or arecord" } else { "Speech is not possible here" }
+        -3 => if std.os.target() is .MacOs { "Your language is not on this Mac yet. Switch on Dictation in System Settings, under Keyboard, to fetch it" } else { "Speech recognition for your language is not installed" }
+        _ => "Listening did not begin. Try again"
+    }
+}
+
+/// Said when browsers did not tell their tabs.
+pub fn tabs_refused(names: str) -> str { "Allow Vein to control $names in System Settings, under Automation, to save their tabs too" }

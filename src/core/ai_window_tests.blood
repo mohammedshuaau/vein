@@ -1,0 +1,83 @@
+/// Window answers stream into a transient view and commit once.
+namespace vein
+
+fn window_sample() -> State {
+    let s = State.new(Prefs { ai_providers: [ai_provider_presets()[0].clone()] }, [])
+    s.ai.chat_open = true
+    s.ai.chat_draft = "first"
+    s.send_chat_window_turn()
+    s
+}
+
+test "the separate chat window displays partial text before the provider finishes" {
+    let s = window_sample()
+    let cmds = ui.Cmds.new<Msg>()
+    let id = s.ai.active_chat_id.clone()
+    let run = s.ai.window_run
+    s.update_ai(.Progress { run, chat_id: id, text: "hello" }, mut cmds)
+    assert s.ai.chat_busy && s.ai.window_partial == "hello" && s.ai.chat_status.is_empty()
+    assert s.ai.chats[0].turns.len() == 1 && s.output.is_empty()
+}
+
+fn mock_window_reply(mut s: State, run: u64, id: str, text: str, ok: bool) {
+    let cmds = ui.Cmds.new<Msg>()
+    s.update_ai(.Replied {
+        run, chat_id: id.clone(), in_window: true, text: text.clone(), ok, usage: AiTokenUsage {}, provider: ai_provider_presets()[0].clone()
+    }, mut cmds)
+}
+
+test "chat progress replaces the preview and commits a single complete response" {
+    let s = window_sample()
+    let id = s.ai.active_chat_id.clone()
+    let run = s.ai.window_run
+    s.receive_ai_progress(run, "wrong chat", "wrong")
+    assert s.ai.window_partial.is_empty()
+    s.receive_ai_progress(run, id, "a")
+    s.receive_ai_progress(run, id, "a second chunk")
+    assert s.ai.window_partial == "a second chunk"
+    assert s.ai.chats[0].turns.len() == 1
+    mock_window_reply(mut s, run, id, "a second chunk!", true)
+    mock_window_reply(mut s, run, id, "duplicate", true)
+    s.receive_ai_progress(run, id, "late")
+    assert !s.ai.chat_busy && s.ai.window_partial.is_empty() && s.ai.chat_status.is_empty()
+    assert s.ai.chats[0].turns.len() == 2 && s.ai.chats[0].turns[1].text == "a second chunk!"
+}
+
+test "stopping a window stream rejects late output and permits another prompt" {
+    let s = window_sample()
+    let id = s.ai.active_chat_id.clone()
+    let run = s.ai.window_run
+    let cmds = ui.Cmds.new<Msg>()
+    s.effects = []
+    s.receive_ai_progress(run, id, "half")
+    s.ai.chat_draft = "next"
+    s.update_ai(.ChatStop, mut cmds)
+    assert s.effects.len() == 1 && s.effects[0] is .CancelAi { run: stopped } && stopped == run
+    assert s.ai.window_partial.is_empty() && !s.ai.chat_busy
+    s.send_chat_window_turn()
+    let next = s.ai.window_run
+    mock_window_reply(mut s, run, id, "late", true)
+    assert s.ai.chat_busy && s.ai.chats[0].turns.len() == 2
+    s.receive_ai_progress(next, id, "partial")
+    mock_window_reply(mut s, next, id, "interrupted", false)
+    assert s.ai.window_partial.is_empty() && s.ai.chat_status == "interrupted"
+    s.ai.chat_draft = "retry"
+    s.send_chat_window_turn()
+    let retry = s.ai.window_run
+    mock_window_reply(mut s, retry, id, "ordinary JSON", true)
+    assert s.ai.chats[0].turns.len() == 4 && s.ai.chats[0].turns[3].text == "ordinary JSON"
+}
+
+test "switching or closing chats cancels a stream without transferring partial text" {
+    let cmds = ui.Cmds.new<Msg>()
+    for close in [true, false] {
+        let s = window_sample()
+        let id = s.ai.active_chat_id.clone()
+        let run = s.ai.window_run
+        s.receive_ai_progress(run, id, "half")
+        if close { s.update_ai(.CloseChatWindow, mut cmds) } else { s.update_ai(.NewChat, mut cmds) }
+        mock_window_reply(mut s, run, id, "late", true)
+        assert !s.ai.chat_busy && s.ai.window_partial.is_empty()
+        for c in s.ai.chats { assert c.turns.len() <= 1 }
+    }
+}

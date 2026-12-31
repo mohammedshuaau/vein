@@ -1,0 +1,36 @@
+/// Reads what the app in front shows, for a question about it (`AI-37`): its window, what is selected, and the open file when that is a text.
+namespace vein
+
+/// A text that is longer is not one that somebody reads. What is sent of it is cut far shorter.
+const OPEN_TEXT_MAX: u64 = 1_000_000
+
+fn look_around(room: MediaRoom, run: u64, app: FrontApp) -> MomentMsg needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let files = family_of(app) == .Files
+    let parts = (READ_WINDOW | if files { READ_FILES } else { READ_TEXT }) & moment_powers()
+    let said = if room.only_in.is_empty() { ask_native(app.at, parts) } else { "" }
+    if room.only_in.is_empty() && said.is_empty() { return .Trouble { run, why: "${app.name} does not answer any more" } }
+    let seen = if room.only_in.is_empty() { read_moment(said) } else { read_test_moment(room.home) }
+    if seen.denied { return .Denied { run } }
+    if files && room.only_in.is_empty() && chosen_files_command(app.at) is .Some((program, args, extra)) {
+        let chosen = read_moment(ask_file_manager(room, program, args, extra))
+        seen.files = chosen.files
+        seen.count = chosen.count
+        seen.trouble = chosen.trouble
+    }
+    let names = [path_name(p) for p in seen.files]
+    .Around { run, around: Around {
+        app: app.name.clone(), title: seen.title.clone(), place: place_to_tell(seen.doc), text: seen.text.clone()
+        count: std.num.max<u64>(seen.count, names.len()), names, written: open_text(room.home, seen.doc), slow: seen.trouble == "slow", tabs: seen.trouble == "tabs"
+    } }
+}
+
+/// What a text or PDF says. Nothing for a picture, and nothing from private places such as those of keys.
+fn open_text(home: str, doc: str) -> str needs { std.sys.Fs } {
+    if !is_abs_path(doc) { return "" }
+    if lower(doc).ends_with(".pdf") { return match load_ai_attachment(home, doc) { .Some(a) => a.excerpt, .None => "" } }
+    let .Some(path) = agent_path(home, doc) else { return "" }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, OPEN_TEXT_MAX)
+    let .Some(b) = raw else { return "" }
+    let text: Option<str> = try b.to_str()
+    match text { .Some(t) => if t.contains("\0") { "" } else { t }, .None => "" }
+}

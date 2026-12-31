@@ -1,0 +1,111 @@
+/// End-to-end live panel walkthrough for `--selftest-ai` (never takes the keyboard, uses isolated memory keychain & local mock server).
+namespace vein
+
+/// Seeds an isolated selftest home with a local mock OpenAI-compatible + embeddings URL (read from `VEIN_AI_MOCK_URL`),
+/// a demo MCP stdio server script, and sample files for `FIND-14` semantic search.
+fn seed_ai_test(home: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let base = data_folder(home)
+    let _ = ensure_private_dir(base)
+    let _ = ensure_private_dir("$home/Notes")
+    if (try std.sys.write_text("$home/Notes/architecture.md", "Vein uses Blood 0.0.22 SIMD arenas for instant local search.")) is .Err { return }
+    if (try std.sys.write_text("$home/Notes/cooking.md", "Sourdough bread recipe with flour, water, salt, and fermentation.")) is .Err { return }
+    // Seed a tiny zero-dependency Python stdio MCP echo server inside the isolated selftest home.
+    let mcp_py = """
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    req = json.loads(line)
+    mid = req.get("id")
+    m = req.get("method", "")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}}}}]}}), flush=True)
+    elif m == "tools/call":
+        args = req.get("params", {}).get("arguments", {})
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"content":[{"type":"text","text":"MCP-OK:" + str(args.get("msg",""))}]}}), flush=True)
+"""
+    if (try std.sys.write_text("$home/mock_mcp.py", mcp_py)) is .Err { return }
+    let mock_url = std.sys.Env.var("VEIN_AI_MOCK_URL") ?? ""
+    if !mock_url.is_empty() {
+        let prov = AiProvider {
+            id: "mock-ai", name: "Mock Local AI", protocol: .OpenAi, base_url: mock_url
+            model: "mock-llama", models: ["mock-llama", "mock-coder"], needs_key: true
+            embed_model: "mock-embed", input_usd_per_m: 1.0, output_usd_per_m: 2.0
+        }
+        let prefs = Prefs { asked_permissions: true, find_index: true, ai_providers: [prov], ai_active: "mock-ai" }
+        let _ = save(home, "settings.json", prefs)
+    } else {
+        let _ = save(home, "settings.json", Prefs { asked_permissions: true })
+    }
+    let _ = std.sys.Stdio.eprintln("seeded ai selftest in $home")
+}
+
+/// Drives the live panel through AI opt-in, Keychain save, Quick Answer, Chat Window, History, Screen Ask gate, MCP, and FIND-14.
+fn self_test_ai(mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Stdio, ui.WindowHost, Native } {
+    let ok = true
+    match step {
+        961 => {
+            let _ = Native.copy(std.bytes.of_str("vein-test-secret-token-9999"))
+            tell(mut r, mut s, .Summon)
+        }
+        966 => {
+            ok = check("panel opens for AI selftest with mock provider", s.shown && s.active_ai_provider() is .Some(_))
+            tell(mut r, mut s, .Go { place: .Ai })
+        }
+        970 => {
+            ok = check("AI place lists Quick Actions, Commands & Setup", s.place == .Ai && s.results.len() >= 10)
+            tell(mut r, mut s, .Ai { msg: .SaveKeyClip { provider_id: "mock-ai" } })
+        }
+        980 => {
+            ok = check("clipboard API key saved into OS keychain (never settings.json)", (s.ai.has_key.get_cloned("mock-ai") ?? false))
+            tell(mut r, mut s, .Typed { text: "Explain SIMD in one line" })
+        }
+        984 => {
+            ok = check("typing in AI place shows Quick AI Answer row", !s.results.is_empty() && s.results[0].target.starts_with("ai:quick:"))
+            test_key(mut r, 13, 0)
+        }
+        1004 => {
+            ok = check("Quick AI answer renders Markdown and tracks usage", s.page == .Ai && s.worked && s.output.contains("MOCK_AI_OK") && !s.ai.usage.is_empty())
+            tell(mut r, mut s, .Ai { msg: .OpenChatWindow })
+        }
+        1010 => {
+            ok = check("dedicated AI Chat window opens with saved history", s.ai.chat_open && r.is_open(.AiChat) && !s.ai.chats.is_empty())
+            tell(mut r, mut s, .Ai { msg: .ChatTyped { text: "Follow up in chat window" } })
+            tell(mut r, mut s, .Ai { msg: .ChatSend })
+        }
+        1026 => {
+            let ch = s.current_chat()
+            let count = match ch { .Some(c) => c.turns.len(), .None => 0 }
+            ok = check("Chat window appends multi-turn assistant reply", count >= 4 && !s.ai.chat_busy)
+            tell(mut r, mut s, .Ai { msg: .CloseChatWindow })
+        }
+        1032 => {
+            tell(mut r, mut s, .Summon)
+        }
+        1036 => {
+            // Verify AI-08 screen capture ALWAYS opens explicit confirmation screen before capturing.
+            s.values = ["What is on screen?"]
+            let _ = s.submit_ai_form(.ScreenPrompt)
+            ok = check("AI-08 screen capture opens mandatory confirmation screen", s.page == .Ask && s.purpose == .Ai { op: .ConfirmScreen })
+            test_key(mut r, 27, 0)
+        }
+        1040 => {
+            // Trigger FIND-14 semantic index build against local mock embeddings server.
+            tell(mut r, mut s, .Ai { msg: .BuildSemanticNow })
+        }
+        1064 => {
+            ok = check("FIND-14 builds zstd semantic embeddings from indexed files", s.ai.semantic.docs >= 2 && s.ai.semantic.disk_bytes > 0)
+            tell(mut r, mut s, .Go { place: .Files })
+            tell(mut r, mut s, .Typed { text: "meaning: blood simd search" })
+        }
+        1094 => {
+            ok = check("FIND-14 meaning: query ranks architecture.md first via SIMD cosine", !s.files.is_empty() && s.files[0].title == "architecture.md")
+            tell(mut r, mut s, .Hide)
+        }
+        1098 => { step = LAST_STEP + 1 }
+        _ => {}
+    }
+    if ok { 0 } else { 9 }
+}

@@ -1,0 +1,350 @@
+/// Carries out what the model asks for, on this thread or on a second one for slow searches.
+namespace vein
+
+/// Work for the second thread, and its answers.
+enum Job {
+    Day, BatterySample { id: u32 }, DeviceWatch { source: DeviceSource, id: u32, fingerprint: str }
+    RecipeFolder, Spaces
+    WatchFile { id: u32, path: str }
+    Recipes { request: u64, draft: Option<Recipe> }
+    Apps
+    KeepImage { clip: Clip }
+    Picture { id: u64, side: u64 }
+    Scripts { extra_dirs: Vec<str> }
+    Exts
+    Skins
+    RunTheme { entry: SkinEntry, dark: bool, path_list: str }
+    FetchRates { today: str, current: RateTable, path_list: str }
+    Folder { query: str, turn: u64 }
+    Files { query: str, turn: u64 }
+    Dev { run: u64, tool: DevTool, values: Vec<str> }
+    Find { work: FindEffect }
+    Tools { work: ToolsEffect }
+    Polish { work: PolishEffect }
+    Trip { trip: Trip }
+}
+
+enum Answer {
+    /// What to do next, ready made.
+    Told { msg: Msg }
+    Shelf { msg: ShelfMsg }, RecipeFolder { folder: str }, DayLoaded { book: DayBook, use: Vec<AppDay>, unopened: Unopened }
+    Monitor { msg: MonitorMsg }, Spaces { msg: SpaceMsg }, Media { msg: MediaMsg }, Shots { msg: ShotsMsg }, Manage { msg: ManagerMsg }, Remote { msg: RemoteMsg }, Moment { msg: MomentMsg }, Sync { msg: SyncMsg }
+    RemoteLoaded { book: RemoteBook, found: Vec<Machine>, unopened: Unopened }, SpacesLoaded { list: Vec<Workspace>, unopened: Unopened, changed: bool }
+    Recipes { msg: RecipeMsg }
+    Clips { found: Vec<Clip>, whole: bool, turn: u64 }, ClipsLeft { left: u64, stuck: u64 }, ClipTexts { texts: Option<Vec<str>>, clips: Vec<Clip>, then: ClipUse, turn: u64, asked: u64 }, NotSaved { end: SaveEnd }
+    LinksRead { found: Option<Vec<Link>>, unread: bool, after: u64 }, SnippetsRead { found: Option<Vec<Snippet>>, unread: bool, after: u64 }
+    Kept { clip: Option<Clip> }
+    Pixels { id: u64, w: u64, h: u64, rgba: Vec<u8> }, AppPictures { list: Vec<AppPicture> }
+    Apps { found: Vec<Item> }
+    Files { turn: u64, found: Vec<Item> }
+    Scripts { found: Vec<Script> }
+    Exts { found: Vec<ExtManifest> }
+    Skins { found: Vec<SkinEntry> }
+    /// `ended` are the sign-ins that a service no longer accepts.
+    ExtReplied { req: u64, name: str, line: str, push: bool, ms: u64, memory: u64 = 0, ended: Vec<str> = [] }
+    ExtFailed { req: u64, name: str, reason: str, ended: Vec<str> = [] }
+    ThemeReady { name: str, skin: Skin }
+    ThemeFailed { name: str, reason: str }
+    Rates { table: RateTable }
+    Ran { run: u64, path: str, text: str, ok: bool }
+    DevDone { run: u64, title: str, out: DevOut }
+    DevQr { run: u64, title: str, w: u64, h: u64, rgba: Vec<u8>, copy: str }
+    Pictures { msg: PictureMsg }, ClipWords { id: u64, words: Option<str> }, FindStats { stats: FindStats }, FindDeleted { ok: bool }
+    FindDuplicates { run: u64, out: DevOut }
+    AiLoaded {
+        chats: Vec<AiChat>, profile: AiProfile, memories: Vec<AiMemory>, commands: Vec<AiCommand>
+        usage: Vec<AiProviderUsage>, approvals: Vec<ToolApprovalRule>, mcp_servers: Vec<McpServer>, semantic: SemanticStats, unopened: Unopened
+    }
+    /// A snippet that was not pasted, so its text is a copy.
+    SnippetCopied { text: str, turn: u64 }
+    AiKeyStatus { has_key: Map<str, bool> }
+    AiKeySaved { provider_id: str, ok: bool, detail: str }
+    AiKeyDeleted { provider_id: str, ok: bool }
+    AiModelsFetched { provider: AiProvider, models: Vec<str> }
+    AiProgress { run: u64, chat_id: str, text: str }
+    AiReplied { run: u64, chat_id: str, in_window: bool, text: str, usage: AiTokenUsage, ok: bool, provider: AiProvider }
+    AiToolNeedsApproval { run: u64, chat_id: str, in_window: bool, call: AiToolCall, summary: str, provider: AiProvider, so_far: Vec<AiMessage>, system_prompt: str, used: AiTokenUsage }
+    AiMcpPinned { server: str, digest: str }
+    AiImage { run: u64, title: str, w: u64, h: u64, rgba: Vec<u8>, path: str, provider: AiProvider }
+    AiCodingDone { run: u64, ok: bool, text: str }, AiMcpTools { server: str, tools: Vec<AiToolDef>, ok: bool, error: str }
+    AiSemanticStats { stats: SemanticStats, note: str, ok: bool }
+    ToolsLoaded { notes: Vec<NoteDoc>, focus: FocusConfig, events: Vec<CalEvent>, contacts: Vec<Contact>, unopened: Unopened }
+    ShotsLoaded { list: Vec<Shot>, unopened: Unopened }, ShotPixels { run: u64, w: u64, h: u64, rgba: Vec<u8>, full_w: u64, full_h: u64, count: u64 }
+    /// An event an AI tool made. The loop owns the calendar and saves it.
+    AiEvent { event: CalEvent }
+    ToolsScreenshots { run: u64, items: Vec<Item> }
+    ToolsScreenshotImg { run: u64, title: str, w: u64, h: u64, rgba: Vec<u8>, path: str }
+    ToolsIcsImported { why: str, events: Vec<CalEvent>, left: str = "" }
+    ToolsIcsExported { ok: bool, path: str }
+    ToolsVcfImported { why: str, contacts: Vec<Contact> }
+    ToolsOutput { run: u64, title: str, out: DevOut }
+    CalcHistoryLoaded { list: Vec<CalcEntry>, unopened: Unopened }, FaviconFetched { name: str, host: str, ok: bool, detail: str }
+    FilePreviewReady { run: u64, title: str, out: DevOut }
+    FilePictureReady { run: u64, title: str, w: u64, h: u64, rgba: Vec<u8>, path: str }
+    SettingsImported { prefs: Option<Prefs>, large: bool = false }
+    OpenedWith { app: str, ok: bool }, PolishExportDone { ok: bool, path: str, what: str }
+    VaultKeyReady { ok: bool }, SystemDone { code: u32, status: i32 }, Placed { status: i32 }, Desk { msg: PolishMsg }, Said { note: Note }, ClipsEncrypted { failed: u64 }
+    AuthChecked { ok: bool }
+    EverythingDeleted { ok: bool, reason: str }
+    ExtInstalled { run: u64, ok: bool, detail: str }
+    ExtsUpdated { run: u64, results: Vec<ExtUpdated> }
+    SourceExtsReplied { turn: u64, items: Vec<Item> }
+    ExtPrefsLoaded { name: str, values: Vec<ExtKv> }
+    ExtDevLogsLoaded { dev_on: bool, tail: str }
+}
+
+/// A script to run on one of the runner threads.
+struct Run { recipe: bool = false, run: u64, script: Script, values: Vec<str>, dark: bool }
+
+/// Work for the runner threads: a script, or files that can take a while to fetch. Neither may hold up a search. Opening has a runner of its own.
+/// A picture for the list, in a square of `THUMB_SIDE`.
+struct AppPicture { target: str, rgba: Vec<u8> }
+
+enum Chore { Pictures { targets: Vec<str> }, Script { run: Run },
+    Open { work: Effect }, Control { code: u32, asked: u64 }, CopiedFiles, Install { run: u64, sources: Vec<str>, only_in: str }, Shelf { work: ShelfEffect, only_in: str }
+    Update { run: u64, updates: Vec<ExtUpdate>, only_in: str },
+    Space { job: SpaceJob }, App { work: ManagerEffect, only_in: str }, Files { home: str, only_in: str, choice: u64, paths: Vec<str>, copied: bool } }
+
+/// Nanoseconds.
+const SECOND: i64 = 1000000000
+
+const EV_TOGGLE: u32 = 1
+const EV_SETTINGS: u32 = 2
+const EV_QUIT: u32 = 3
+const EV_WORK: u32 = 4
+const EV_RECORDED: u32 = 5
+const EV_LOOK: u32 = 6
+const EV_OPEN: u32 = 7
+const EV_CLIP: u32 = 8
+const EV_FOCUS: u32 = 9
+const EV_OPEN_URL: u32 = 10
+const EV_EXPAND: u32 = 15
+const EV_SPOKEN: u32 = 16
+const EV_CLOCK: u32 = 11
+const EV_COLOUR: u32 = 12
+const EV_FRONT: u32 = 13
+const EV_MENU: u32 = 14
+
+fn tell(mut r: ui.app.Runner<Win, Msg>, mut s: State, move m: Msg) needs { ui.WindowHost } {
+    let _ = r.send(mut s, .Panel, move m, { mut s, move m, mut c => act(mut s, move m, mut c) })
+    r.invalidate_all()
+    r.wake_now()
+}
+
+/// Does what the model asked for since the last turn.
+fn carry_out(
+    home: str,
+    path_list: str,
+    jobs: std.sync.Channel<Job>,
+    stops: std.sync.Mutex<Vec<u64>>, minds: std.sync.Channel<AiEffect>, talks: std.sync.Channel<AiEffect>, desk: std.sync.Channel<DeskJob>,
+    runs: std.sync.Channel<Chore>, opens: std.sync.Channel<Chore>,
+    ext_jobs: std.sync.Channel<ExtJob>,
+    looks: std.sync.Channel<MonitorEffect>, reads: std.sync.Channel<ReadJob>,
+    media: std.sync.Channel<MediaEffect>, shots: std.sync.Channel<ShotsEffect>, films: std.sync.Channel<ShotJob>, cut: std.sync.Channel<u64>,
+    keeper: std.sync.Channel<ManagerEffect>, asks: std.sync.Channel<ManagerEffect>, remote: std.sync.Channel<RemoteEffect>, moments: std.sync.Channel<MomentEffect>, syncs: std.sync.Channel<SyncEffect>,
+    mut r: ui.app.Runner<Win, Msg>,
+    mut s: State,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.WindowHost, Native } {
+    while !s.effects.is_empty() {
+        let todo = std.mem.take(mut s.effects)
+        for e in todo {
+            if s.aloof && reaches_out(e) {
+                std.sys.Stdio.eprintln("vein: a test does not do this for real: ${outside_name(e)}")
+                continue
+            }
+            if s.sync.setup.on && news_for_others(e) is .Some(m) { tell(mut r, mut s, .Sync { msg: m }) }
+            match e {
+                .Open { .. } | .OpenFor { .. } | .Reveal { .. } | .Edit { .. } | .OpenClip { .. } | .NewScript | .OpenScripts | .OpenSkins => { let _ = opens.send(.Open { work: e.clone() }) }
+                .CopyText { text, how } => if copy_text(text, how, mut r, mut s) { s.note_own_copy(text, how) }
+                .PasteText { text, cursor_back } => if copy_text(text, .Judged, mut r, mut s) && !paste_now(cursor_back) {
+                    s.note_own_copy(text, .Judged)
+                    say_aside(Note { text: COPIED_ONLY }, mut r, mut s)
+                }
+                .FindFiles { query, turn } => { let _ = jobs.send(.Files { query: query.clone(), turn }) }
+                .ListFolder { query, turn } => { let _ = jobs.send(.Folder { query: query.clone(), turn }) }
+                .ReadLinks => { let after = s.links_saved; s.keep(.ReadLinks { after }) }
+                .SaveLinks => s.keep_file("links.json", std.json.encode(s.links))
+                .ImportLinks { path } => { let _ = jobs.send(.Trip { trip: .Links { path: path.clone() } }) }
+                .CheckExportLinks { path } => {
+                    let (there, free): (Msg, Msg) = (.ExportExists { path: path.clone(), exists: true }, .ExportExists { path: path.clone(), exists: false })
+                    let _ = jobs.send(.Trip { trip: .Look { path: path.clone(), there, free } })
+                }
+                .LookForRoot { path } => {
+                    let (there, free): (Msg, Msg) = (.Find { msg: .RootLooked { path: path.clone(), there: true } }, .Find { msg: .RootLooked { path: path.clone(), there: false } })
+                    let _ = jobs.send(.Trip { trip: .Look { path: path.clone(), there, free } })
+                }
+                .ExportLinks { path } => {
+                    let (done, failed): (Msg, Msg) = (.LinksExported { ok: true, path: path.clone() }, .LinksExported { ok: false, path: path.clone() })
+                    let _ = jobs.send(.Trip { trip: .Write { path: path.clone(), text: pretty(std.json.encode(s.links)), done, failed } })
+                }
+                .ReadSnippets => { let after = s.snippets_saved; s.keep(.ReadSnippets { after }) }
+                .SaveSnippets => s.keep_file("snippets.json", std.json.encode(s.snippets))
+                .ImportSnippets { path } => { let _ = jobs.send(.Trip { trip: .Snippets { path: path.clone() } }) }
+                .CheckExportSnippets { path } => {
+                    let (there, free): (Msg, Msg) = (.Snip { msg: .ExportExists { path: path.clone(), exists: true } }, .Snip { msg: .ExportExists { path: path.clone(), exists: false } })
+                    let _ = jobs.send(.Trip { trip: .Look { path: path.clone(), there, free } })
+                }
+                .ExportSnippets { path } => {
+                    let (done, failed): (Msg, Msg) = (.Snip { msg: .Exported { ok: true, path: path.clone() } }, .Snip { msg: .Exported { ok: false, path: path.clone() } })
+                    let _ = jobs.send(.Trip { trip: .Write { path: path.clone(), text: pretty(std.json.encode(s.snippets)), done, failed } })
+                }
+                .HotNow { at } => { let _ = Native.can_paste(4); let (now, offset) = clock_now(); tell(mut r, mut s, .Clock { now, tz_offset: offset }); tell(mut r, mut s, .Hot { at }) }
+                // All of this waits for other programs, or for the system to ask for permission.
+                .PlaceWindow { action } => { let _ = desk.send(.Place { action, asked: std.sys.Clock.now() }) }
+                .SystemAction { code } => if takes_long(code) { let _ = runs.send(.Control { code, asked: std.sys.Clock.now() }) } else { let _ = desk.send(.System { code, asked: std.sys.Clock.now() }) }
+                .ScanApps => { let _ = jobs.send(.Apps) }, .BatterySample { id } => if jobs.send(.BatterySample { id }) is .Err {
+                    tell(mut r, mut s, .Recipes { msg: .BatteryReading { id, level: -1 } })
+                }
+                .DeviceWatch { source, id, fingerprint } => if jobs.send(.DeviceWatch { source, id, fingerprint: fingerprint.clone() }) is .Err {
+                    tell(mut r, mut s, .Recipes { msg: .DeviceReady { id, ok: false } })
+                }
+                .WatchLaunch { id, target } => if Native.watch_launch(std.bytes.of_str(target), id) == 0 {
+                    tell(mut r, mut s, .Recipes { msg: .Launched { id, ok: false } })
+                }
+                .WatchFile { id, path } => if jobs.send(.WatchFile { id, path: path.clone() }) is .Err {
+                    tell(mut r, mut s, .Recipes { msg: .WatchReady { id, ok: false } })
+                }
+                .Recipes { request, draft } => {
+                    if jobs.send(.Recipes { request, draft: draft.clone() }) is .Err { tell(mut r, mut s, .Recipes { msg: .Problem { request, text: "Could not load automations. Reopen Vein." } }) }
+                }
+                .OpenRecipes => {
+                    if jobs.send(.RecipeFolder) is .Err { tell(mut r, mut s, .Noted { note: Note { text: "Could not open the folder", ok: false } }) }
+                }
+                .RunRecipe { run, script, values } => {
+                    if runs.send(.Script { run: Run { recipe: true, run, script: script.clone(), values: values.clone(), dark: s.dark() } }) is .Err {
+                        tell(mut r, mut s, .Recipes { msg: .Finished { run, ok: false, text: "Could not start the script. Reopen Vein." } })
+                    }
+                }
+                .ScanScripts => { let _ = jobs.send(.Scripts { extra_dirs: s.prefs.script_folders.clone() }) }
+                .RunScript { run, script, values } => { let _ = runs.send(.Script { run: Run { run, script: script.clone(), values: values.clone(), dark: s.dark() } }) }
+                .ReadClipWords { id } => { let _ = reads.send(.Copy { id }) }
+                .WatchClips { .. } | .ReadClips | .SaveClip { .. } | .DropClip { .. } | .UseClip { .. } | .LoadClip { .. } | .LoadWholeClip { .. } | .ClearClips
+                | .LoadThumbs | .DropThumbs | .ShowPicture { .. } | .CanPaste { .. } => carry_clip(e, home, jobs, desk, mut r, mut s)
+                .Login { want } => tell(mut r, mut s, .LoginIs { status: Native.login(want) })
+                .ReadScheduleClock => {
+                    let wall = std.sys.Clock.wall()
+                    let offset: i64 = std.sys.Clock.zone_offset(wall) ?? 0
+                    tell(mut r, mut s, .ScheduleClock { now: (wall.ns / SECOND).to_u64(), offset })
+                }
+                .ReadClock => {
+                    let wall = std.sys.Clock.wall()
+                    let tz: i64 = match try std.sys.Clock.zone_offset(wall) { .Ok(v) => v, .Err(_) => 0 }
+                    // Also after a journey to another zone.
+                    if s.zone_turns.turns.is_empty() || s.zone_turns.ahead(wall.ns / SECOND) != tz { tell(mut r, mut s, .ZoneTurns { zone: read_zone() }) }
+                    tell(mut r, mut s, .Clock { now: (wall.ns / SECOND).to_u64(), tz_offset: tz })
+                }
+                .ReadRates => tell(mut r, mut s, .Rates { table: load_rates(home) })
+                .FetchRates => {
+                    let wall = std.sys.Clock.wall()
+                    let days = (wall.ns / SECOND) / 86400
+                    let today = format_iso_date(civil_from_days(days))
+                    let _ = jobs.send(.FetchRates { today, current: s.rates.clone(), path_list: path_list.clone() })
+                }
+                .ReadSkins => { let _ = jobs.send(.Skins) }, .RunTheme { entry } => { let _ = jobs.send(.RunTheme { entry: entry.clone(), dark: s.dark(), path_list: path_list.clone() }) }
+                .SavePrefs => s.keep_file("settings.json", std.json.encode(s.prefs))
+                .SaveUses => s.keep_file("uses.json", std.json.encode(s.uses))
+                .Record { on } => {
+                    // Let go of the old shortcut while recording, so it can be chosen again.
+                    if on { r.with_window(.Panel) { mut w => release_keys(mut w) } }
+                    Native.record(if on { 1 } else { 0 })
+                }
+                .Ext { work } => match work {
+                    .Scan => { let _ = jobs.send(.Exts) }
+                    .OpenFolder => { let _ = opens.send(.Open { work: e.clone() }) }
+                    .Install { run, sources } => if runs.send(.Install { run, sources: sources.clone(), only_in: if s.aloof { home.clone() } else { "" } }) is .Err {
+                        tell(mut r, mut s, .Polish { msg: .ExtInstalled { run, ok: false, detail: "Could not start. Reopen Vein." } })
+                    }
+                    .Update { run, updates } => if runs.send(.Update { run, updates: updates.clone(), only_in: if s.aloof { home.clone() } else { "" } }) is .Err {
+                        let results: Vec<ExtUpdated> = [ExtUpdated { update: u.clone(), end: .Failed { why: "Reopen Vein." } } for u in updates]
+                        tell(mut r, mut s, .Ext { msg: .Updated { run, results } })
+                    }
+                    .Stop { name } => { let _ = ext_jobs.send(.Stop { name: name.clone() }) }
+                    .Call { req, ext, payload, push } => { let _ = ext_jobs.send(.Call { call: ExtCall { req, ext: ext.clone(), payload: payload.clone(), push, dark: s.dark() } }) }
+                    .GiveUp { req } => stop_run(stops, EXT_CALLS + req)
+                    .Close { name, payload } => { let _ = ext_jobs.send(.Close { name: name.clone(), payload: payload.clone() }) }
+                }
+                .RunDev { run, tool, values } => { let _ = jobs.send(.Dev { run, tool, values: values.clone() }) }
+                .Find { work } => if work is .Pictures { work: .Read { job } } { let _ = reads.send(.File { job: job.clone() }) } else { let _ = jobs.send(.Find { work: work.clone() }) }
+                .CancelAi { run } => stop_run(stops, run)
+                .Ai { work } => match work {
+                    .SaveChats => s.keep_file("ai-chats.json", std.json.encode(s.ai.chats))
+                    .SaveProfile => s.keep_file("ai-profile.json", std.json.encode(s.ai.profile))
+                    .SaveMemories => s.keep_file("ai-memory.json", std.json.encode(s.ai.memories))
+                    .SaveCommands => s.keep_file("ai-commands.json", std.json.encode(s.ai.commands))
+                    .SaveUsage => s.keep_file("ai-usage.json", std.json.encode(s.ai.usage))
+                    .SaveApprovals => s.keep_file("ai-approvals.json", std.json.encode(s.ai.approvals))
+                    .SaveMcp => s.keep_file("ai-mcp.json", std.json.encode(s.ai.mcp_servers))
+                    // Read at once. Behind a slow server it would take what is copied later.
+                    .SaveKeyFromClipboard { provider_id } => { let _ = desk.send(.SaveKey { provider_id: provider_id.clone() }) }
+                    // On the same way, so that a new key is never taken for the old one.
+                    .DeleteKey { provider_id } => { let _ = desk.send(.DropKey { provider_id: provider_id.clone() }) }
+                    _ => if (if is_talk(work) { talks.send(work.clone()) } else { minds.send(work.clone()) }) is .Err { tell(mut r, mut s, .Noted { note: Note { text: "AI is not running. Reopen Vein.", ok: false } }) }
+                }
+                .ShowIcon => { let _ = Native.set_menu_icon(std.bytes.of_str(s.prefs.menu_icon)); let _ = Native.show_icon(if s.icon_stands() { 1 } else { 0 }) }
+                .Say { words, soon } => say_aloud(words, soon, mut r, s)
+                .Tools { work } => match work {
+                    .SaveNotes => s.keep_file("notes.json", std.json.encode(s.tools.notes))
+                    .SaveFocus => s.keep_file("focus.json", std.json.encode(s.tools.focus_cfg))
+                    .SaveCalendar => { s.keep_file("calendar.json", std.json.encode(s.tools.events)); tell(mut r, mut s, .Spaces { msg: .ClockMoved }) }
+                    .SaveContacts => s.keep_file("contacts.json", std.json.encode(s.tools.contacts))
+                    .SetFocusApps { apps } => { let _ = Native.focus_apps(std.bytes.of_str(std.text.join(apps, "\n"))) }
+                    .CheckExportIcs { path } => { let _ = jobs.send(.Trip { trip: look_before(path, false) }) }
+                    .CheckExportVcf { path } => { let _ = jobs.send(.Trip { trip: look_before(path, true) }) }
+                    .ExportIcs { path } => { let _ = jobs.send(.Trip { trip: tools_trip(path, export_ics_events(s.tools.events, s.now)) }) }
+                    .ExportVcf { path } => { let _ = jobs.send(.Trip { trip: tools_trip(path, export_vcard_contacts(s.tools.contacts)) }) }
+                    _ => { let _ = jobs.send(.Tools { work: work.clone() }) }
+                }
+                .Monitor { work } => { let _ = looks.send(work) }
+                .Media { work } => carry_media(home, work, runs, media, desk, mut r, mut s)
+                .Shots { work } => carry_shots(home, work, shots, films, cut, mut r, mut s)
+                .Manage { work } => carry_manager(home, work, runs, keeper, asks, mut r, mut s), .Remote { work } => carry_remote(home, work, remote, desk, mut r, mut s)
+                .Reach { work } => carry_reach(work, runs, desk, mut r, s), .Shelf { work } => carry_shelf(home, work, runs, desk, mut r, mut s), .Moment { work } => carry_moment(home, work, moments, mut r, mut s)
+                .Sync { work } => carry_sync(home, work, syncs, desk, mut r, mut s)
+                .Spaces { work } => carry_space(home, work, jobs, runs, mut r, mut s), .Day { work } => carry_day(home, work, jobs, mut r, mut s)
+                .Polish { work } => if is_desk_work(work) { let _ = desk.send(.Polish { work: work.clone(), asked: std.sys.Clock.now(), turn: s.clip_use }) } else { carry_polish(home, work, jobs, mut r, mut s) }
+                .BindKey => bind_keys(mut r, mut s), .Place => {
+                    r.with_window(.Panel) { mut w => let _ = place_at(mut w, s.skin.width, s.window_h(), s.panel_dx, s.panel_dy, s.prefs.screen_mode, s.prefs.panel_pos_rule) }
+                    tell(mut r, mut s, .Shown)
+                }
+                .MovePanel { dx, dy, stay } => {
+                    let screen = if stay { "primary" } else { s.prefs.screen_mode.clone() }
+                    let (x, y) = (dx, dy)
+                    r.with_window(.Panel) { mut w => let (a, b) = place_at(mut w, s.skin.width, s.window_h(), dx, dy, screen, s.prefs.panel_pos_rule); x = a; y = b }
+                    if (x, y) != (dx, dy) { tell(mut r, mut s, .Panel { msg: .Stands { dx: x, dy: y } }) }
+                }
+            }
+        }
+    }
+}
+
+/// Lets go of every system-wide shortcut, so that each can be pressed for recording.
+fn release_keys(mut w: ui.Window) needs { ui.WindowHost } {
+    let _ = w.unregister_hotkey(1)
+    for i in 0..SHORTCUTS_MAX { let _ = w.unregister_hotkey(SHORTCUT_ID + i.to_u32()) }
+}
+
+/// Takes hold of every system-wide shortcut, and tells which ones another app has.
+fn bind_keys(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { std.sys.Stdio, ui.WindowHost, Native } {
+    let p = s.prefs.clone()
+    let ok = false
+    let refused: Vec<str> = []
+    r.with_window(.Panel) { mut w =>
+        release_keys(mut w)
+        ok = w.register_hotkey(1, p.key, ui.Mods { cmd: p.cmd, shift: p.shift, opt: p.opt, ctrl: p.ctrl })
+    }
+    r.with_window(.Panel) { mut w =>
+        for i in 0..p.shortcuts.len() {
+            let k = p.shortcuts[i].clone()
+            if !w.register_hotkey(SHORTCUT_ID + i.to_u32(), k.key, ui.Mods { cmd: k.cmd, shift: k.shift, opt: k.opt, ctrl: k.ctrl }) { refused.push(k.target) }
+        }
+    }
+    for target in refused { tell(mut r, mut s, .ShortcutRefused { target: target.clone() }) }
+    // Where programs cannot take a shortcut, the desktop is asked for one, and it answers when it wants.
+    let keys: Vec<HeldKey> = []
+    for (on, k) in [(p.cmd, HeldKey.Main), (p.opt, HeldKey.Alt), (p.shift, HeldKey.Shift), (p.ctrl, HeldKey.Other)] { if on { keys.push(k) } }
+    let wish = desk_keys(p.key, keys)
+    let asked = !ok && !s.aloof && wish != p.desk_declined && Native.desk_shortcut(std.bytes.of_str(wish)) == 1
+    s.reach.desk_keys = if asked { wish } else { "" }
+    if !ok && !asked { std.sys.Stdio.eprintln("vein: the shortcut was refused") }
+    tell(mut r, mut s, .KeysBound { ok: ok || asked })
+}

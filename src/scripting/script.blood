@@ -1,0 +1,194 @@
+/// Script commands: any script, in any language, with a few comment lines that say what it is.
+/// The header is Raycast's, under either name, so scripts written for it work here.
+namespace vein
+
+/// How a script's output is shown: a page, a line in the panel, a brief message, or beside its name.
+@derive(Copy, Eq) pub enum Mode { Full, Compact, Silent, Inline }
+
+@derive(Eq, std.Json) pub struct Choice { title: str = "", value: str = "" }
+
+/// Something a script asks for before it runs.
+@derive(Eq, std.Json) pub struct Argument {
+    @std.Json(rename: "type") kind: str = "text"
+    placeholder: str = ""
+    optional: bool = false
+    @std.Json(rename: "percentEncoded") encoded: bool = false
+    data: Vec<Choice> = []
+}
+
+pub fn Argument.is_password(a: Argument) -> bool { a.kind == "password" }
+
+/// Whether the system has to ask for something before it runs, which only works for somebody who sits in front of it.
+pub fn Script.asks_password(k: Script) -> bool { for a in k.arguments { if a.is_password() { return true } }; false }
+
+/// An extra entry for a script in the action menu: it runs the script with these values.
+@derive(Eq, std.Json) pub struct OwnAction { title: str = "", values: Vec<str> = [] }
+
+@derive(Eq) pub struct Script {
+    path: str
+    title: str
+    mode: Mode = .Compact
+    icon: str = ""
+    detail: str = ""
+    words: str = ""
+    arguments: Vec<Argument> = []
+    actions: Vec<OwnAction> = []
+    confirm: bool = false
+    /// Where it runs; empty means its own folder.
+    folder: str = ""
+    /// Refresh interval in seconds for `Mode.Inline` (`@vein.refreshTime` / `@raycast.refreshTime`). 0 = on open only.
+    refresh_s: u64 = 0
+    /// Whether this 1-argument script appears in Home fallback commands (`EXT-10`).
+    fallback: bool = false
+    /// The program that runs it, with its arguments; empty runs the file itself.
+    exec: Vec<str> = []
+    /// SHA-256 hex digest of the script file contents when loaded from disk.
+    hash: str = ""
+}
+
+/// Reads a script's header, or `.None` when the file has no title line and so is not a command.
+pub fn parse_script(path: str, text: str) -> Option<Script> {
+    let s = Script { path: path.clone(), title: "", exec: interpreter(path, text), hash: sha256_hex(std.bytes.of_str(text)) }
+    let numbered: [Option<Argument>; 3] = [.None, .None, .None]
+    let seen: u64 = 0
+    for line in text.lines() {
+        seen += 1
+        if seen > 100 { break }
+        let .Some((key, value)) = header(line) else { continue }
+        match key {
+            "title" => s.title = value
+            "mode" => s.mode = match value { "fullOutput" | "full" => .Full, "silent" => .Silent, "inline" => .Inline, _ => .Compact }
+            "icon" => s.icon = value
+            "description" => s.detail = value
+            "packageName" => { if s.detail.is_empty() { s.detail = value.clone() }; s.words.push(" $value") }
+            "keywords" => s.words.push(" $value")
+            "needsConfirmation" => s.confirm = value == "true"
+            "fallback" => s.fallback = value == "true"
+            "currentDirectoryPath" => s.folder = value
+            "refreshTime" => s.refresh_s = parse_refresh(value)
+            "exec" => { let list: Option<Vec<str>> = try std.json.decode<Vec<str>>(value); if list is .Some(l) { s.exec = l } }
+            "argument1" => numbered[0] = argument(value)
+            "argument2" => numbered[1] = argument(value)
+            "argument3" => numbered[2] = argument(value)
+            _ => if key.starts_with("action") {
+                let own: Option<OwnAction> = try std.json.decode<OwnAction>(value)
+                if own is .Some(a) && !a.title.is_empty() { s.actions.push(a) }
+            }
+        }
+    }
+    if s.title.is_empty() { return .None }
+    for a in numbered { if a is .Some(x) { s.arguments.push(x.clone()) } }
+    .Some(s)
+}
+
+/// Parses `@vein.refreshTime` / `@raycast.refreshTime` (`"10s"`, `"5m"`, `"2h"`, `"1d"`, or plain seconds).
+/// Clamps non-zero intervals to `[10, 86400]` seconds so scripts cannot spin the CPU.
+pub fn parse_refresh(text: str) -> u64 {
+    let t = lower(text.trim())
+    if t.is_empty() { return 0 }
+    let last = t.byte(t.len() - 1)
+    let (digits, mult): (str, u64) = match last {
+        's' => (t[0..t.len() - 1].clone(), 1)
+        'm' => (t[0..t.len() - 1].clone(), 60)
+        'h' => (t[0..t.len() - 1].clone(), 3600)
+        'd' => (t[0..t.len() - 1].clone(), 86400)
+        _ => (t, 1)
+    }
+    if digits.is_empty() { return 0 }
+    let n: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' { return 0 }
+        n = n * 10 + (b - '0').to_u64()
+        if n > 86400 { return 86400 }
+    }
+    if n == 0 { return 0 }
+    let secs = n * mult
+    if secs < 10 { 10 } else if secs > 86400 { 86400 } else { secs }
+}
+
+fn argument(text: str) -> Option<Argument> {
+    let a: Option<Argument> = try std.json.decode<Argument>(text)
+    a
+}
+
+/// `# @vein.title Flush DNS` gives `title` and `Flush DNS`. Only comment marks may come first.
+fn header(line: str) -> Option<(str, str)> {
+    let t = line.trim()
+    for mark in ["@vein.", "@raycast."] {
+        let at: Option<u64> = try t.find(mark)
+        let .Some(i) = at else { continue }
+        for b in 0..i { if !comment_mark(t.byte(b)) { return .None } }
+        let rest = t[i + mark.len()..t.len()].clone()
+        let cut: Option<u64> = try rest.find(" ")
+        let .Some(c) = cut else { return .Some((rest, "")) }
+        return .Some((rest[0..c].clone(), rest[c..rest.len()].trim()))
+    }
+    .None
+}
+
+fn comment_mark(b: u8) -> bool { b == '#' || b == '/' || b == '-' || b == '*' || b == ';' || b == '%' || b == '"' || b == ' ' || b == 9 }
+
+/// The program for a script: its `#!` line, or what its name suggests. So nobody needs `chmod`.
+fn interpreter(path: str, text: str) -> Vec<str> {
+    if text.starts_with("#!") {
+        let line = first_line(text)
+        let rest = line[2..line.len()].clone()
+        return [w.trim() for w in rest.split(" ") if !w.trim().is_empty()]
+    }
+    for (end, program) in [(".py", "python3"), (".js", "node"), (".mjs", "node"), (".ts", "node"), (".rb", "ruby"), (".php", "php"), (".pl", "perl"), (".lua", "lua"),
+        (".swift", "swift"), (".sh", "bash"), (".zsh", "zsh"), (".fish", "fish")] {
+        if path.ends_with(end) { return ["/usr/bin/env", program.clone()] }
+    }
+    let own = system_script_program(path)
+    if !own.is_empty() { let out: Vec<str> = ["/usr/bin/env"]; for word in own { out.push(word.clone()) }; return out }
+    []
+}
+
+/// Trust fingerprint for a script: binds path and content hash so edits re-prompt.
+pub fn script_trust_key(s: Script) -> str {
+    if s.hash.is_empty() { s.path.clone() } else { "${s.path}|${s.hash}" }
+}
+
+/// Resolves `(program, args)` directly without `/usr/bin/env`, peeling leading `env` wrappers safely.
+pub fn script_exec_parts(s: Script, values: Vec<str>) -> Option<(str, Vec<str>)> {
+    let words = s.exec.clone()
+    let start: u64 = 0
+    if !words.is_empty() && (words[0] == "/usr/bin/env" || words[0] == "env") {
+        start = 1
+        while start < words.len() {
+            let w = words[start].clone()
+            if w == "--" { start += 1; break }
+            if w.starts_with("-") || w.contains("=") { return .None }
+            break
+        }
+    }
+    let program = if start < words.len() { words[start].clone() } else { s.path.clone() }
+    if program.trim().is_empty() || program.starts_with("-") { return .None }
+    let args: Vec<str> = []
+    if start < words.len() {
+        for i in start + 1..words.len() { args.push(words[i].clone()) }
+        args.push(s.path.clone())
+    }
+    for v in values { args.push(v.clone()) }
+    .Some((program, args))
+}
+
+/// A script as something to find.
+pub fn script_item(s: Script, inline: str) -> Item {
+    let (symbol, emoji) = if s.icon.is_empty() { ("terminal.fill", "") }
+        else if s.icon.byte(0) >= 128 { ("", s.icon.clone()) }
+        else if is_picture(s.icon) { ("terminal.fill", "") }
+        else { (s.icon.clone(), "") }
+    Item {
+        kind: .Script, title: s.title.clone(), detail: if inline.is_empty() { s.detail.clone() } else { inline.clone() }
+        target: s.path.clone(), symbol, emoji, words: "${s.words} ${s.detail} script"
+    }
+}
+
+fn is_picture(icon: str) -> bool {
+    if icon.contains("/") { return true }
+    let low = lower(icon)
+    for end in [".png", ".jpg", ".jpeg", ".svg", ".icns", ".gif", ".webp"] { if low.ends_with(end) { return true } }
+    false
+}

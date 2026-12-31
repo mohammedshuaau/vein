@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "name": "Count and repeat",
+  "steps": [
+    {"script": "Echo Text", "inputs": ["{iteration}"], "repeat": 2},
+    {"script": "Echo Text", "after": "2", "inputs": ["{previous}"]}
+  ]
+}

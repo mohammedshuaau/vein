@@ -1,0 +1,137 @@
+/// On-demand streaming text/code search (`FIND-06`), regex content matching (`FIND-10`), and duplicate size grouping (`FIND-17`).
+namespace vein
+
+/// Returns true if `name` has an extension commonly holding UTF-8 source code, docs, or config text.
+pub fn is_searchable_text_name(name: str) -> bool {
+    let low = lower(name)
+    let dot: Option<u64> = .None
+    for i in 0..low.len() { if low.byte(i) == '.' { dot = .Some(i) } }
+    let .Some(pos) = dot else {
+        return low == "makefile" || low == "dockerfile" || low == "readme" || low == "license"
+    }
+    match low[pos..low.len()].clone() {
+        ".blood" | ".rs" | ".ts" | ".tsx" | ".js" | ".jsx" | ".mjs" | ".cjs" | ".py" | ".go"
+        | ".c" | ".cc" | ".cpp" | ".h" | ".hpp" | ".m" | ".mm" | ".swift" | ".java" | ".kt" | ".rb"
+        | ".php" | ".sh" | ".zsh" | ".bash" | ".ps1" | ".bat" | ".lua" | ".zig" | ".sql"
+        | ".md" | ".txt" | ".json" | ".toml" | ".yaml" | ".yml" | ".xml" | ".html" | ".css" | ".scss"
+        | ".csv" | ".ini" | ".conf" | ".env" | ".gitignore" | ".dockerfile" => true
+        _ => false
+    }
+}
+
+/// Fast binary detector: checks the first 512 bytes for a NUL byte.
+pub fn looks_binary(raw: [u8]) -> bool {
+    let limit = if raw.len() < 512 { raw.len() } else { 512 }
+    for i in 0..limit { if raw[i] == 0 { return true } }
+    false
+}
+
+/// Finds up to `max_hits` lines in `raw` matching `needle_lo` (case-insensitive via SIMD lowercase + SIMD scan).
+pub fn search_text_lines(raw: [u8], needle_lo: [u8], max_hits: u64) -> Vec<(u64, str)> {
+    let hits: Vec<(u64, str)> = []
+    if raw.is_empty() || needle_lo.is_empty() || max_hits == 0 || looks_binary(raw) { return hits }
+    if !is_plain(needle_lo) { return search_folded_lines(raw, std.text.from_utf8_lossy(needle_lo), max_hits) }
+    let lo: Vec<u8> = Vec.with_capacity(raw.len())
+    push_lower_simd(raw, mut lo)
+    let lo_v = lo.view_of()
+    let pos: u64 = 0
+    let line_no: u64 = 1
+    let counted_up_to: u64 = 0
+    while pos < lo_v.len() && hits.len() < max_hits {
+        let .Some(rel) = simd_find_sub(lo_v[pos..lo_v.len()], needle_lo) else { break }
+        let hit_at = pos + rel
+        for k in counted_up_to..hit_at { if raw[k] == '\n' { line_no += 1 } }
+        counted_up_to = hit_at
+        let line_start = hit_at
+        while line_start > 0 && raw[line_start - 1] != '\n' { line_start -= 1 }
+        let line_end = hit_at + needle_lo.len()
+        while line_end < raw.len() && raw[line_end] != '\n' && raw[line_end] != '\r' { line_end += 1 }
+        let snippet = clip_utf8_snippet(raw[line_start..line_end], 100)
+        hits.push((line_no, snippet))
+        pos = if line_end < raw.len() { line_end + 1 } else { raw.len() }
+    }
+    hits
+}
+
+/// The slower way for words with letters beyond ASCII, whose capitals are other letters.
+fn search_folded_lines(raw: [u8], needle: str, max_hits: u64) -> Vec<(u64, str)> {
+    let hits: Vec<(u64, str)> = []
+    let line_no: u64 = 0
+    for line in std.text.from_utf8_lossy(raw).lines() {
+        line_no += 1
+        if hits.len() >= max_hits { break }
+        if folded(line).contains(needle) { hits.push((line_no, clip_utf8_snippet(std.bytes.of_str(line), 100))) }
+    }
+    hits
+}
+
+/// Finds up to `max_hits` lines in `raw` matching a pre-compiled linear-time Thompson NFA regex (`FIND-10`).
+pub fn search_regex_lines(raw: [u8], re: CompiledRegex, max_hits: u64) -> Vec<(u64, str)> {
+    let hits: Vec<(u64, str)> = []
+    if raw.is_empty() || max_hits == 0 || looks_binary(raw) { return hits }
+    let n = raw.len()
+    let start: u64 = 0
+    let line_no: u64 = 1
+    while start < n && hits.len() < max_hits {
+        let end = start
+        while end < n && raw[end] != '\n' { end += 1 }
+        let trim_end = if end > start && raw[end - 1] == '\r' { end - 1 } else { end }
+        let line = raw[start..trim_end]
+        if line.len() <= 4096 && re.matches_bytes(line) {
+            hits.push((line_no, clip_utf8_snippet(line, 100)))
+        }
+        start = if end < n { end + 1 } else { n }
+        line_no += 1
+    }
+    hits
+}
+
+/// Stage 1 of duplicate detection (`FIND-17`): groups non-empty indexed regular files by exact byte size without touching disk.
+pub fn find_size_collision_groups(idx: FindIndex) -> Vec<Vec<u64>> {
+    let n = idx.len()
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..n {
+        if (idx.flags[i] & FIND_FLAG_DIR) == 0 && idx.size[i] > 0 {
+            pairs.push((idx.size[i], i))
+        }
+    }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    let groups: Vec<Vec<u64>> = []
+    let i: u64 = 0
+    while i < pairs.len() {
+        let sz = pairs[i].0
+        let j = i + 1
+        while j < pairs.len() && pairs[j].0 == sz { j += 1 }
+        if j - i >= 2 {
+            let g: Vec<u64> = []
+            for k in i..j { g.push(pairs[k].1) }
+            groups.push(g)
+        }
+        i = j
+    }
+    // Largest duplicate candidates first so reclaimable space is highest-value first.
+    groups.sort_by { a, b => idx.size[b[0]].cmp(idx.size[a[0]]) }
+    groups
+}
+
+/// Formats a `FindHit` into a Vein `Item` with concise size & folder detail.
+pub fn find_hit_item(home: str, h: FindHit) -> Item {
+    let folder = shorten_home(home, h.dir)
+    let detail = if h.is_git { "Git repo · $folder" }
+        else if h.is_dir { "Folder · $folder" }
+        else { "${format_bytes(h.size)} · $folder" }
+    Item { kind: .File, title: h.name.clone(), detail, target: h.path.clone() }
+}
+
+fn shorten_home(home: str, dir: str) -> str {
+    if !home.is_empty() && (dir == home || dir.starts_with("$home/") || dir.starts_with("$home\\")) {
+        if dir.len() == home.len() { "~" } else { "~${dir[home.len()..dir.len()]}" }
+    } else { dir.clone() }
+}
+
+fn clip_utf8_snippet(slice: [u8], max_bytes: u64) -> str {
+    let text = (std.text.from_utf8_slice(slice) ?? "").trim()
+    if text.len() <= max_bytes { return text }
+    let cut = text.floor_char_boundary(max_bytes)
+    "${text[0..cut]}…"
+}

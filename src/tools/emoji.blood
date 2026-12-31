@@ -1,0 +1,167 @@
+/// Curated cross-platform Emoji & Unicode Symbols picker (`TOOLS-07`).
+namespace vein
+
+/// Recognizes explicit emoji-only scoped queries (`:laugh`, `:`, `emoji: fire`, `emoji heart`) so emojis never collide with files/apps.
+pub fn parse_emoji_query(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.starts_with(":") {
+        let rest = s[1..s.len()].trim()
+        // Never treat `:8080` or `://` as an emoji query.
+        if rest.starts_with("/") { return .None }
+        return .Some(rest)
+    }
+    let low = lower(s)
+    if low.starts_with("emoji:") { return .Some(s[6..s.len()].trim()) }
+    if low.starts_with("emoji ") { return .Some(s[6..s.len()].trim()) }
+    .None
+}
+
+/// One searchable emoji or Unicode symbol entry.
+@derive(Eq) pub struct EmojiEntry { glyph: str, name: str, category: str, keywords: str }
+
+fn em(glyph: str, cat: u64, name: str, keywords: str) -> EmojiEntry {
+    let cats: [str; 12] = ["Smileys", "Gestures", "Hearts", "Status", "Tech", "Work", "Travel", "Nature", "Food", "Objects", "Symbols", "Math"]
+    let category = if cat == 12 { "Currency" } else if cat == 13 { "Typography" } else if cat < 12 { cats[cat] } else { "Symbols" }
+    EmojiEntry { glyph: glyph.clone(), name: name.clone(), category: category.clone(), keywords: keywords.clone() }
+}
+
+/// Curated everyday emoji & Unicode symbols (smileys, gestures, work/dev, status, arrows, math, currency, keys).
+pub fn emoji_catalogue() -> Vec<EmojiEntry> {
+    [
+        // Smileys & reactions
+        em("😀", 0, "Grinning Face", "happy smile joy")
+        em("😂", 0, "Face with Tears of Joy", "laugh lol funny haha")
+        em("🥹", 0, "Face Holding Back Tears", "proud touched emotional")
+        em("😊", 0, "Smiling Face", "warm blush happy nice")
+        em("😎", 0, "Smiling Face with Sunglasses", "cool shades awesome")
+        em("🤔", 0, "Thinking Face", "hmm wonder ponder question")
+        em("😅", 0, "Grinning Face with Sweat", "phew relief nervous")
+        em("🥳", 0, "Partying Face", "celebrate birthday hooray")
+        em("🤯", 0, "Exploding Head", "mind blown wow shocked")
+        em("😴", 0, "Sleeping Face", "tired sleep zzz")
+        em("🙏", 1, "Folded Hands", "thanks please pray grateful")
+        em("👍", 1, "Thumbs Up", "yes ok approve like good")
+        em("👎", 1, "Thumbs Down", "no dislike bad")
+        em("👏", 1, "Clapping Hands", "applause bravo congrats")
+        em("🙌", 1, "Raising Hands", "hooray yay celebrate")
+        em("👋", 1, "Waving Hand", "hello hi bye wave")
+        em("🤝", 1, "Handshake", "deal agree partner")
+        em("✌️", 1, "Victory Hand", "peace two")
+        em("💪", 1, "Flexed Biceps", "strong muscle power")
+        em("👀", 1, "Eyes", "look watching see review")
+        // Hearts & status
+        em("❤️", 2, "Red Heart", "love like")
+        em("💜", 2, "Purple Heart", "love purple")
+        em("🔥", 3, "Fire", "hot lit flame trending fast")
+        em("✨", 3, "Sparkles", "magic shine new clean ai")
+        em("⚡", 3, "High Voltage", "fast lightning speed bolt energy")
+        em("🚀", 3, "Rocket", "launch ship deploy fast")
+        em("🎉", 3, "Party Popper", "tada celebrate release launch")
+        em("✅", 3, "Check Mark Button", "done ok yes pass complete")
+        em("❌", 3, "Cross Mark", "no fail error wrong cancel")
+        em("⚠️", 3, "Warning", "caution alert danger")
+        em("ℹ️", 3, "Information", "info note help")
+        em("💡", 3, "Light Bulb", "idea tip bright")
+        em("🎯", 3, "Bullseye", "target goal focus")
+        em("🏆", 3, "Trophy", "win award prize best")
+        em("⭐", 3, "Star", "favorite rating")
+        em("💯", 3, "Hundred Points", "100 perfect score")
+        em("🔔", 3, "Bell", "notify alert reminder")
+        em("🔕", 3, "Bell with Slash", "mute quiet focus dnd")
+        // Tech, Dev & Work
+        em("💻", 4, "Laptop", "computer code dev macbook")
+        em("🖥️", 4, "Desktop Computer", "screen monitor pc")
+        em("📱", 4, "Mobile Phone", "iphone android phone")
+        em("⌨️", 4, "Keyboard", "type shortcut keys")
+        em("🐛", 4, "Bug", "issue defect debug fix")
+        em("🔧", 4, "Wrench", "tool fix config")
+        em("🔨", 4, "Hammer", "build tool")
+        em("⚙️", 4, "Gear", "settings preferences config")
+        em("🔒", 4, "Locked", "security private keychain safe")
+        em("🔓", 4, "Unlocked", "open unlock")
+        em("🔑", 4, "Key", "password secret token auth")
+        em("🛡️", 4, "Shield", "security protect safe")
+        em("📦", 4, "Package", "box release ship build")
+        em("📁", 4, "File Folder", "directory files")
+        em("📄", 4, "Page Facing Up", "document file text")
+        em("📝", 4, "Memo", "note write edit markdown")
+        em("📌", 4, "Pushpin", "pin save bookmark")
+        em("📎", 4, "Paperclip", "attach file")
+        em("🔗", 4, "Link", "url quicklink chain")
+        em("🔍", 4, "Magnifying Glass", "search find lookup")
+        em("📊", 4, "Bar Chart", "stats analytics data metrics")
+        em("📈", 4, "Chart Increasing", "growth up stonks")
+        em("📅", 5, "Calendar", "date schedule event meeting")
+        em("⏰", 5, "Alarm Clock", "time timer reminder focus")
+        em("⏳", 5, "Hourglass", "wait loading time")
+        em("📧", 5, "E-Mail", "mail message inbox")
+        em("💬", 5, "Speech Balloon", "chat message comment")
+        // Nature, Food & Travel
+        em("🌍", 6, "Globe Europe-Africa", "world earth translate web")
+        em("✈️", 6, "Airplane", "flight travel airport")
+        em("☀️", 7, "Sun", "day light bright weather")
+        em("🌙", 7, "Crescent Moon", "night dark mode sleep")
+        em("🌧️", 7, "Cloud with Rain", "weather rain")
+        em("🌈", 7, "Rainbow", "colors pride")
+        em("🌱", 7, "Seedling", "grow plant new")
+        em("☕", 8, "Hot Beverage", "coffee tea break cafe")
+        em("🍕", 8, "Pizza", "food slice lunch")
+        em("🎵", 9, "Musical Note", "music audio song")
+        em("🎨", 9, "Artist Palette", "art skin theme design color")
+        em("📸", 9, "Camera with Flash", "photo screenshot picture")
+        // Unicode Symbols: Arrows, Math, Currency, Typography & Keys
+        em("→", 10, "Rightwards Arrow", "arrow right next ->")
+        em("←", 10, "Leftwards Arrow", "arrow left back <-")
+        em("↑", 10, "Upwards Arrow", "arrow up")
+        em("↓", 10, "Downwards Arrow", "arrow down")
+        em("↔", 10, "Left Right Arrow", "arrow both <->")
+        em("↗", 10, "North East Arrow", "arrow external link open")
+        em("↩", 10, "Return Symbol", "enter return key")
+        em("⇥", 10, "Tab Symbol", "tab key")
+        em("⌫", 10, "Erase to the Left", "backspace delete key")
+        em("⎋", 10, "Broken Circle Arrow", "escape esc key")
+        em("◆", 10, "Black Diamond", "diamond shape bullet")
+        em("◇", 10, "White Diamond", "diamond outline shape")
+        em("×", 11, "Multiplication Sign", "times multiply x")
+        em("÷", 11, "Division Sign", "divide slash")
+        em("±", 11, "Plus-Minus Sign", "plus minus approx")
+        em("≠", 11, "Not Equal To", "not equal !=")
+        em("≤", 11, "Less-Than or Equal To", "le <= math")
+        em("≥", 11, "Greater-Than or Equal To", "ge >= math")
+        em("≈", 11, "Almost Equal To", "approx about ~=")
+        em("∞", 11, "Infinity", "infinity forever")
+        em("π", 11, "Greek Small Letter Pi", "pi 3.14")
+        em("µ", 11, "Micro Sign", "micro us latency mu")
+        em("°", 11, "Degree Sign", "degree temp angle celsius")
+        em("€", 12, "Euro Sign", "eur money currency")
+        em("£", 12, "Pound Sign", "gbp money currency")
+        em("¥", 12, "Yen Sign", "jpy cny money currency")
+        em("₹", 12, "Indian Rupee Sign", "inr money currency")
+        em("—", 13, "Em Dash", "dash emdash --")
+        em("–", 13, "En Dash", "dash endash")
+        em("…", 13, "Horizontal Ellipsis", "dots ellipsis ...")
+        em("•", 13, "Bullet", "bullet dot list")
+        em("·", 13, "Middle Dot", "interpunct dot separator")
+        em("©", 13, "Copyright Sign", "copyright legal")
+        em("™", 13, "Trade Mark Sign", "trademark tm")
+        em("®", 13, "Registered Sign", "registered r")
+        em("§", 13, "Section Sign", "section legal")
+        em("✓", 10, "Check Mark", "tick check ok")
+        em("✗", 10, "Ballot X", "cross x fail")
+        em("★", 10, "Black Star", "star favorite filled")
+        em("☆", 10, "White Star", "star outline")
+    ]
+}
+
+/// Converts every emoji/symbol into a searchable `Item` for `Place.Tools` (`TOOLS-07`).
+pub fn emoji_items() -> Vec<Item> {
+    let out: Vec<Item> = []
+    for e in emoji_catalogue() {
+        out.push(Item {
+            kind: .Tool, title: e.name.clone(), detail: e.category.clone()
+            target: "tool:emoji:${e.glyph}", emoji: e.glyph.clone()
+            words: "emoji symbol ${e.category} ${e.keywords}"
+        })
+    }
+    out
+}

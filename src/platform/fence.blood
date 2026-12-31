@@ -1,0 +1,17 @@
+/// Limits that the system keeps for an extension (`EXT-35`). Where a system has none, it says so, and the question before the first run says it too.
+namespace vein
+
+/// What an extension may reach, all of it folders. `home` is the user's and `private` Vein's, which stays closed whatever was declared, except for the
+/// extension's `own` code and its `data`.
+@derive(Eq) pub struct Fence { home: str = "", private: str = "", data: str = "", own: Vec<str> = [], read: Vec<str> = [], write: Vec<str> = [], all_files: bool = false, network: bool = false, clipboard: bool = false }
+
+/// Whether Vein can hold an extension to what it declares.
+pub fn can_fence() -> bool { match std.os.target() { .MacOs => true, _ => false } }
+
+/// The words that go before a command so that the system keeps these limits. Nothing where it cannot.
+pub fn fence_words(f: Fence) -> Vec<str> {
+    match std.os.target() { .MacOs => [MAC_FENCE, "-p", mac_fence_profile(f), "--"], _ => [] }
+}
+
+/// Whether a permission for files opens so much that naming the folder would not say it.
+pub fn opens_all_files(rule: str) -> bool { is_one_of(rule, ["", "*", "/", "~", "~/"]) || lower(rule).starts_with("~/library") }

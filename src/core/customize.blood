@@ -1,0 +1,115 @@
+/// Stable preference keys keep the Home row, keyboard and Settings in the same order.
+namespace vein
+
+@derive(Copy, Eq) pub enum SettingsTab { General, Tiles, Quick, Search, Data }
+@derive(Copy, Eq) pub enum SettingChange {
+    Tab { tab: SettingsTab }, Resume, KeepOpen, ResetTools, ShowTiles, ShowRecents, ShowMoment, ShowIcon, IconKeys
+    Select { row: u64 }, Toggle { row: u64 }, Move { row: u64, to: u64 }
+}
+
+pub const QUICK_KEYS: [str; 3] = ["events", "focus", "notes"]
+
+pub fn Prefs.tool_order(p: Prefs) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for key in p.quick_order {
+        for i in 0..QUICK_KEYS.len() { if key == QUICK_KEYS[i] && !order.contains(i) { order.push(i) } }
+    }
+    for i in 0..QUICK_KEYS.len() { if !order.contains(i) { order.push(i) } }
+    order
+}
+
+pub fn Prefs.visible_tools(p: Prefs) -> Vec<u64> {
+    if !p.panel_widgets { return [] }
+    [id for id in p.tool_order() if !p.quick_hidden.contains(QUICK_KEYS[id])]
+}
+
+fn State.selected_tool(s: State) -> Option<u64> {
+    let .Some(slot) = s.widget else { return .None }
+    let visible = s.prefs.visible_tools()
+    if slot < visible.len() { .Some(visible[slot]) } else { .None }
+}
+
+fn State.customize(mut s: State, change: SettingChange) {
+    let order = s.prefs.tool_order()
+    match change {
+        .Tab { tab } => {
+            if s.recording { return }
+            if s.tile_drag is .Some(_) { s.drag_finish_tile(true) }
+            s.settings_tab = tab
+            return
+        }
+        .ShowIcon => { s.flip_icon(true); return }
+        .IconKeys => { s.record_for(true); return }
+        .Select { row } => { if row < order.len() { s.quick_row = row }; return }
+        .Resume => {
+            s.prefs.resume_panel = !s.prefs.resume_panel
+            if !s.prefs.resume_panel && s.paused_panel { s.hide(); s.go(.Home) }
+        }
+        .ShowTiles => { s.prefs.show_home_tiles = !s.prefs.show_home_tiles; s.tile = .None }
+        .ShowRecents => { s.prefs.show_recents = !s.prefs.show_recents; s.sel = 0; s.offset = 0.0 }
+        .ShowMoment => { s.prefs.show_moment = !s.prefs.show_moment; s.sel = 0; s.offset = 0.0 }
+        .KeepOpen => s.prefs.keep_open = !s.prefs.keep_open
+        .Toggle { row } => {
+            if row >= order.len() { return }
+            let key = QUICK_KEYS[order[row]].clone()
+            if s.prefs.quick_hidden.contains(key) { s.prefs.quick_hidden.retain({ saved => saved != key }) }
+            else { s.prefs.quick_hidden.push(key) }
+            s.quick_row = row
+        }
+        .Move { row, to } => {
+            if row >= order.len() || to >= order.len() || row == to { return }
+            let moved = move_tool(order, row, to)
+            s.prefs.quick_order = [QUICK_KEYS[i].clone() for i in moved]
+            s.quick_row = to
+        }
+        .ResetTools => {
+            s.prefs.panel_widgets = true
+            s.prefs.quick_order = [key.clone() for key in QUICK_KEYS]
+            s.prefs.quick_hidden = []
+            s.quick_row = 0
+        }
+    }
+    s.widget = .None
+    s.effects.push(.SavePrefs)
+    s.reindex()
+    s.refresh()
+}
+
+/// Move by insertion. A drag preview never changes the saved order before release.
+fn move_tool(order: Vec<u64>, row: u64, to: u64) -> Vec<u64> {
+    let next = order.clone()
+    if row >= next.len() || to >= next.len() { return next }
+    let i = row
+    while i != to {
+        let other = if i < to { i + 1 } else { i - 1 }
+        next[i] = order[other]
+        i = other
+    }
+    next[to] = order[row]
+    next
+}
+
+fn tool_drop(d: TileDrag) -> u64 {
+    let at = d.start_index.to_f32() + d.dy / WHAT_ROW_H + 0.5
+    if at <= 0.0 { 0 } else if at >= QUICK_KEYS.len().to_f32() { QUICK_KEYS.len() - 1 } else { at.to_u64() }
+}
+
+fn State.preview_tools(s: State) -> Vec<u64> {
+    let order = s.prefs.tool_order()
+    if s.tile_drag is .Some(d) && d.quick && d.lifted { return move_tool(order, d.start_index, tool_drop(d)) }
+    order
+}
+
+fn settings_title(tab: SettingsTab) -> str {
+    match tab { .General => "General", .Tiles => "Home Tiles", .Quick => "Quick Tools", .Search => "Search", .Data => "AI & Data" }
+}
+
+fn quick_title(id: u64) -> str { match id { 0 => "Events", 1 => "Focus", _ => "Floating Notes" } }
+
+/// The keys that open Vein, as they are drawn.
+fn State.own_keys(s: State) -> Vec<str> {
+    let p = s.prefs
+    let keys: Vec<str> = [held(k) for (k, on) in [(HeldKey.Other, p.ctrl), (HeldKey.Alt, p.opt), (HeldKey.Shift, p.shift), (HeldKey.Main, p.cmd)] if on]
+    keys.push(key_name(p.key))
+    keys
+}

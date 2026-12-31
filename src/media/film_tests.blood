@@ -1,0 +1,179 @@
+/// Tests for the video commands, the other programs, and encrypted files.
+namespace vein
+
+const HEARD: str = """
+Input #0, mov,mp4, from 'file:/a/b.mp4':
+  Duration: 00:01:40.50, start: 0.000000, bitrate: 100 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, 640x360, 30 fps
+  Stream #0:1[0x2](und): Audio: aac (LC), 48000 Hz, stereo
+[Parsed_loudnorm_0 @ 0x1]
+{
+ "input_i" : "-27.20",
+ "input_tp" : "-14.10",
+ "input_lra" : "1.20",
+ "input_thresh" : "-37.40",
+ "output_i" : "-16.00",
+ "target_offset" : "0.10"
+}
+"""
+
+test "what ffmpeg says about a file is understood" {
+    let f = read_film(HEARD)
+    assert f == FilmFacts { length: 100_500, video: true, sound: true }
+    assert read_film("  Duration: N/A, bitrate: N/A\n  Stream #0:1: Video: mjpeg (attached pic)\n  Stream #0:0: Audio: mp3") == FilmFacts { sound: true }
+    assert read_loudness(16, HEARD) == .Some("loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=-27.20:measured_TP=-14.10:measured_LRA=1.20:measured_thresh=-37.40:offset=0.10:linear=true")
+    assert read_loudness(16, HEARD.replace("-27.20", "-inf")) is .None && read_loudness(16, "") is .None
+    // What a file says about itself must not become another filter.
+    assert read_loudness(16, HEARD.replace("-27.20", "1,movie=/x")) is .None
+}
+
+test "progress never says it is done before it is" {
+    assert film_progress("out_time_us=50000000\nprogress=continue\nout_time_us=75000000\n", 100_000) == .Some(75)
+    assert film_progress("out_time_us=999000000\n", 100_000) == .Some(99) && film_progress("out_time_us=N/A", 100_000) is .None && film_progress("out_time_us=5", 0) is .None
+}
+
+test "a video command names files as files and never replaces one" {
+    let f = FilmFacts { length: 9000, video: true, sound: true }
+    for w in [FilmWork.Trim { from: 1500, end: .Some(4000), exact: true }, FilmWork.Shrink { level: "small" }, FilmWork.Convert { to: "webm" }, FilmWork.Sound { to: "mp3" }, FilmWork.Even { level: 14 }] {
+        let args = film_command(w, f, moved("/a/-x y.mov", "/b/out.${w.end("mov", f)}"), "libx264", "loudnorm=x")
+        assert args.contains("-n") && args.contains("file:/a/-x y.mov") && args.contains("-protocol_whitelist") && args[args.len() - 1].starts_with("file:/b/out.")
+    }
+    let trim = film_command(.Trim { from: 1500, end: .Some(4000), exact: false }, f, moved("/a.mov", "/b.mov"), "", "")
+    assert std.text.join(trim, " ").contains("-ss 1.500") && std.text.join(trim, " ").contains("-t 2.500") && std.text.join(trim, " ").contains("-c copy")
+    assert FilmWork.Trim { from: 0, end: .None, exact: true }.end("avi", f) == "mp4" && FilmWork.Trim { from: 0, end: .None, exact: false }.end("avi", f) == "avi"
+    assert FilmWork.Trim { from: 1000, end: .None, exact: true }.length(f) == 8000 && FilmWork.Trim { from: 10_000, end: .None, exact: true }.length(f) == 0
+    assert pick_encoder(" V....D h264_videotoolbox X\n V....D libx264 X") == "libx264" && pick_encoder("") == "mpeg4"
+}
+
+test "programs get simple names, and their answers are read" {
+    let plan = PicturePlan { area: Area { x: 1, y: 2, w: 30, h: 40 }, turn: .Right, w: 20, h: 15, quality: 80, strip: true }
+    assert std.text.join(magick_change(plan, "in.jpg", "out.png").args, " ") == "jpeg:in.jpg -auto-orient -crop 30x40+1+2 +repage -rotate 90 -resize 20x15! -strip -quality 80 out.png"
+    let f = read_magick("4000\t3000\t1\tFalse\tRightTop\tApple\tiPhone\t2026:01:02 03:04:05\t\t\t\t\t26.1\n")
+    assert (f.w, f.h) == (3000, 4000) && !f.clear && f.lines.len() == 3 && f.lines[0].1 == "Apple iPhone"
+    assert read_magick("nonsense") == PictureFacts {}
+    assert qpdf_pages("in.pdf", [0, 1, 4], "out.pdf").args == ["in.pdf", "--pages", ".", "1-2,5", "--", "out.pdf"]
+    assert office_convert("in.docx", "pdf", "C:\\a b").args[2] == "-env:UserInstallation=file:///C:/a%20b/profile"
+    assert read_facts("size\t10\t20\t1\t1\nfact\tCamera\tX\nbad\n").lines == [("Camera", "X")]
+}
+
+fn sixteen(first: u8) -> Vec<u8> { [first + i.to_u8() for i in 0..16u64] }
+
+/// A whole small file in memory. The work factor is low only here.
+fn lock_text(text: str, password: str) -> Vec<u8> {
+    let (key, nonce) = (sixteen(3), sixteen(90))
+    let out: Vec<u8> = [b for b in std.bytes.of_str(age_header(password, key, sixteen(40), 10) ?? "")]
+    for b in nonce { out.push(b) }
+    let sealed = std.bytes.Bytes.new()
+    assert age_seal(age_payload_key(key, nonce), 0, true, std.bytes.of_str(text), mut sealed)
+    for b in sealed.view_of() { out.push(b) }
+    out
+}
+
+fn unlock_text(data: Vec<u8>, password: str) -> Result<str, AgeProblem> {
+    match age_open_header(data, password) {
+        .Err(why) => .Err(why)
+        .Ok((key, at)) => {
+            if data.len() < at + 16 { return .Err(.Damaged) }
+            let out = std.bytes.Bytes.new()
+            if !age_open(age_payload_key(key, data[at..at + 16]), 0, true, data[at + 16..data.len()], mut out) { return .Err(.Damaged) }
+            .Ok(out.to_str() ?? "")
+        }
+    }
+}
+
+test "an encrypted file opens with its password and with no other" {
+    let data = lock_text("a secret ފ", "correct horse")
+    assert unlock_text(data, "correct horse") == .Ok("a secret ފ") && unlock_text(data, "correct horsf") == .Err(.WrongPassword)
+    assert unlock_text(lock_text("", "correct horse"), "correct horse") == .Ok("")
+}
+
+test "a changed, cut or foreign file is refused" {
+    let data = lock_text("a secret", "correct horse")
+    // One bit in the salt, the wrapped key, the check line, the nonce and the contents.
+    for at in [36u64, 60, 110, data.len() - 30, data.len() - 1] {
+        let bad = data.clone()
+        bad[at] = bad[at] ^ 1
+        assert unlock_text(bad, "correct horse") is .Err(_)
+    }
+    for cut in 0..data.len() { if cut % 7 == 0 { assert unlock_text([data[i] for i in 0..cut], "correct horse") is .Err(_) } }
+    assert unlock_text([b for b in std.bytes.of_str("PK\u{3}\u{4} not one of these, and long enough to look at")], "x") == .Err(.NotAge)
+    let head = "age-encryption.org/v1\n-> X25519 abc\nabc\n--- abc\n"
+    assert unlock_text([b for b in std.bytes.of_str(head)], "x") == .Err(.NotPassword)
+    let salt = "AAAAAAAAAAAAAAAAAAAAAA"
+    let body = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    for (work, why) in [("30", AgeProblem.TooHard), ("017", .Damaged), ("0", .Damaged), ("x", .Damaged), ("99999999999999", .Damaged)] {
+        assert unlock_text([b for b in std.bytes.of_str("age-encryption.org/v1\n-> scrypt $salt $work\n$body\n--- $body\n")], "x") == .Err(why)
+    }
+}
+
+test "chunks cannot be reordered, and only the last one ends a file" {
+    let key = age_payload_key(sixteen(1), sixteen(2))
+    let sealed = std.bytes.Bytes.new()
+    assert age_seal(key, 5, false, std.bytes.of_str("part"), mut sealed)
+    let out = std.bytes.Bytes.new()
+    assert !age_open(key, 6, false, sealed.view_of(), mut out) && !age_open(key, 5, true, sealed.view_of(), mut out) && age_open(key, 5, false, sealed.view_of(), mut out)
+}
+
+test "a copied password loses only its line end, and short ones are refused" {
+    assert usable_password(" pass word \r\n") == .Ok(" pass word ")
+    for bad in ["", "\n", "one\ntwo is here"] { assert usable_password(bad) is .Err(_) }
+    // Short ones exist, and open what they closed. Nothing new gets one.
+    assert usable_password("short") == .Ok("short") && good_password("short") is .Err(_) && good_password("long enough") is .Ok(_)
+}
+
+test "a file made by another program opens" {
+    // Written by a separate implementation of the format, with other cryptography code.
+    let raw = ""
+    raw.push("YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNjcnlwdCBFQkVTRXhRVkZoY1lHUm9iSEIwZUh3IDEwCi96STh6VTJqR3JQQzVXRkhuS3E2YzZFSE1sVGhVeVZRSlArNnRaYkZ5UTgKLS0tIEJsc0ZJWGw2UnhrZ2RD")
+    raw.push("empjd0VuTU9NcmFaUVJBd0NMRnl6RjRuTW9oUTgKICEiIyQlJicoKSorLC0uLzTxrEkLDgnGKnJtKSGrzG4rzWz1SCN0u5JW23qOlm/68Q==")
+    let data: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(raw), .Standard)
+    let .Some(bytes) = data else { assert false; return }
+    assert unlock_text(bytes, "correct horse") == .Ok("from elsewhere ފ")
+}
+
+test "a picture is read as what its name says, and a document fetches nothing" {
+    assert magick_name("in.JPG") == "jpeg:in.JPG" && magick_name("in.tif") == "tiff:in.tif" && magick_name("in") == "in"
+    let set = office_settings()
+    for name in ["BlockUntrustedRefererLinks", "DisableMacrosExecution", "DisableActiveContent"] { assert set.contains("oor:name=\"$name\"") }
+    assert set.split("<value>true</value>").len() == 4 && set.ends_with("</oor:items>")
+}
+
+test "a folder cannot lead LibreOffice to other settings" {
+    let plan = office_convert("in.docx", "pdf", "/x/100% %41#a?é")
+    assert plan.args[2] == "-env:UserInstallation=file:///x/100%25%20%2541%23a%3f%c3%a9/profile"
+}
+
+test "a picture is known by its first bytes" {
+    assert picture_kind([0x89, 'P', 'N', 'G', 13, 10]) == "png" && picture_kind([0xFF, 0xD8, 0xFF, 0xE0]) == "jpg" && picture_kind(['I', 'I', 42, 0]) == "tif"
+    assert picture_kind(['R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P']) == "webp" && picture_kind([0, 0, 0, 24, 'f', 't', 'y', 'p', 'h', 'e', 'i', 'c']) == "heic"
+    // A picture that is really a program for ImageMagick, and what is too short.
+    for other in ["", "B", "push graphic-context", "<svg", "RIFF"] { assert picture_kind(std.bytes.of_str(other)).is_empty() }
+}
+
+test "a picture that still says something is known as not clean" {
+    let clean = read_magick("40\t30\t1\tFalse\tTopLeft\t\t\t\t\t\t\t\t\ticc\t\n")
+    assert clean.w == 40 && clean.also.is_empty()
+    assert read_magick("40\t30\t1\tFalse\tTopLeft\t\t\t\t\t\t\t\t\ticc,xmp\t\n").also == ["xmp details"] && read_magick("40\t30\t1\tFalse\tTopLeft\t\t\t\t\t\t\t\t\t\tby Ada\n").also == ["a comment"]
+}
+
+test "a file that waits while names are swapped still says what it is" {
+    let steps = order_moves([moved("/d/a.txt", "/d/b.txt"), moved("/d/b.txt", "/d/a.txt")], "vein-swap-1")
+    assert steps.len() == 3 && !file_name(steps[0].to).starts_with(".") && file_name(steps[0].to).contains(file_name(steps[0].from))
+}
+
+test "a path that sftp would misread is refused" { assert sftp_word("foo\\") is .Err(_) && sftp_word("a\\b") is .Ok(_) }
+
+test "a tool takes the kinds of files it can work on, and no others" {
+    let text = [k for k in [MediaKind.Picture, .Pdf, .Document, .Video, .Sound, .Archive, .Locked, .Folder, .Other] if MediaTool.DocText.takes(k)]
+    assert text == [MediaKind.Pdf, .Document] && !MediaTool.Encrypt.takes(.Folder) && MediaTool.MergePdf.takes(.Picture) && !MediaTool.SplitPdf.takes(.Picture)
+}
+
+test "names that end in a dot or hold a gap after it have no ending, and installers have a folder" {
+    assert file_end("/a/note.") == "" && file_end("/a/v1. draft") == "" && file_end("/a/.env") == "" && file_end("/a/b.JPG") == "jpg"
+    for path in ["/a/Setup.dmg", "/a/Setup.exe"] { assert sorted_folder("kind", MediaFile { path: path.clone() }, "") == "Apps and Installers" }
+}
+
+test "details without a label of their own are named" {
+    let text = facts_text("a.png", 10, PictureFacts { w: 4, h: 3, also: ["xmp details", "a comment"] })
+    assert text.contains("Also holds xmp details, a comment") && !text.contains("holds no details")
+}

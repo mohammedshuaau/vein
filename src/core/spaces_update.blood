@@ -1,0 +1,297 @@
+/// Saving, opening and closing workspaces: checks before, answers after, and the time at which one opens by itself.
+namespace vein
+
+/// Return on a form or a question about workspaces.
+fn State.submit_space(mut s: State, op: SpaceForm, mut cmds: ui.Cmds<Msg>) {
+    match op {
+        .Save => {
+            let name = s.values[0].trim()
+            if !valid_space_name(name) { s.space_problem("Use a shorter name, without line breaks"); return }
+            if s.space_named(name) is .Some(taken) { s.ask_about(.Space { op: .Replace { name: taken.name.clone() } }, taken.name); return }
+            if s.spaces.list.len() >= SPACES_MAX { s.space_problem("Vein holds $SPACES_MAX workspaces. Delete one first"); return }
+            let tabs = s.values.len() > 1 && s.values[1] == "tabs"
+            s.capture_space(name, tabs)
+        }
+        .Replace { name } => { let tabs = s.values.len() > 1 && s.values[1] == "tabs"; s.capture_space(name, tabs) }
+        .Edit { old } => s.save_edited_space(old, mut cmds)
+        .Project => s.save_project_space(mut cmds)
+        .Time { name } => s.save_space_time(name, mut cmds)
+        .Profile => {
+            s.prefs.space_profile = s.values[0].clone()
+            s.effects.push(.SavePrefs)
+            s.settle(if s.prefs.space_profile.is_empty() { "Showing all workspaces" } else { "Showing ${s.prefs.space_profile} workspaces" })
+            s.focus_list(mut cmds)
+        }
+        .Terminal => {
+            let app = s.values[0].trim()
+            if !is_safe_open_app(app) { s.space_problem("Write the name of an app, such as Terminal"); return }
+            s.prefs.space_terminal = app.clone()
+            s.effects.push(.SavePrefs)
+            s.settle(if app.is_empty() { "Using the system's own terminal" } else { "Workspaces open $app" })
+            s.focus_list(mut cmds)
+        }
+        .Close { name } => if s.space_at(name) is .Some(w) { s.close_space(w) } else { s.leave_page() }
+        .Delete { name } => {
+            s.spaces.list.retain({ w => w.name != name })
+            s.forget_target(space_target(name))
+            s.store_spaces()
+            s.settle("$name deleted")
+            s.focus_list(mut cmds)
+        }
+    }
+}
+
+fn State.space_problem(mut s: State, text: str) { s.note = .Some(Note { text: text.clone(), ok: false }) }
+
+/// After a form the list needs the keyboard, once it has been drawn.
+fn State.focus_list(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    cmds.focus(field_id())
+    cmds.after(std.time.millis(40), .ResumeFocus { turn: s.turn })
+}
+
+/// Names that differ only in capitals would be told apart by nobody.
+fn State.space_named(s: State, name: str) -> Option<Workspace> {
+    for w in s.spaces.list { if lower(w.name) == lower(name) { return .Some(w.clone()) } }
+    .None
+}
+
+fn State.store_spaces(mut s: State) {
+    s.spaces.list.sort_by { a, b => lower(a.name).cmp(lower(b.name)) }
+    s.effects.push(.Spaces { work: .Save })
+    s.reindex()
+    s.refresh()
+}
+
+fn State.put_space(mut s: State, old: str, w: Workspace) {
+    s.spaces.list.retain({ x => x.name != old && x.name != w.name })
+    s.spaces.list.push(w.clone())
+    if !old.is_empty() && old != w.name { s.rename_target(space_target(old), space_target(w.name)); s.effects.push(.BindKey) }
+    s.store_spaces()
+}
+
+/// Forgets the shortcut, short word and use counts of something that is gone.
+fn State.forget_target(mut s: State, target: str) {
+    s.prefs.favourites.retain({ f => f != target })
+    s.prefs.aliases.retain({ a => a.target != target })
+    s.prefs.shortcuts.retain({ k => k.target != target })
+    s.uses.retain({ u => u.target != target })
+    s.effects.push(.SavePrefs)
+    s.effects.push(.SaveUses)
+    s.effects.push(.BindKey)
+}
+
+fn State.capture_space(mut s: State, name: str, tabs: bool) {
+    s.leave_page()
+    s.run += 1
+    s.heading = "Saving $name"
+    s.page = .Busy
+    s.spaces.reads_tabs = tabs
+    s.effects.push(.Spaces { work: .Capture { run: s.run, name: name.clone(), tabs } })
+}
+
+/// Puts a list field into shape, or stays on it and says what is wrong.
+fn State.space_list(mut s: State, at: u64, check: |str| -> Result<str, str>, mut cmds: ui.Cmds<Msg>) -> Option<Vec<str>> {
+    match checked_things(s.values[at], check) {
+        .Ok(list) => .Some(list)
+        .Err(why) => { s.space_problem(why); s.value_at = at; cmds.focus(value_id(at)); .None }
+    }
+}
+
+/// Finds the apps by name. One that was saved before is kept even when it is not in the list now.
+fn State.space_apps(mut s: State, old: Vec<SpaceApp>, mut cmds: ui.Cmds<Msg>) -> Option<Vec<SpaceApp>> {
+    let out: Vec<SpaceApp> = []
+    for name in split_things(s.values[1]) {
+        let low = lower(name)
+        let found: Option<SpaceApp> = for a in old { if lower(a.name) == low { break .Some(a.clone()) } } else { .None }
+        if found is .None { found = for a in s.apps { if lower(a.title) == low { break .Some(SpaceApp { name: a.title.clone(), path: a.target.clone() }) } } else { .None } }
+        let .Some(app) = found else {
+            s.space_problem("No app is called “${shorten(visible(name), 40)}”")
+            s.value_at = 1
+            cmds.focus(value_id(1))
+            return .None
+        }
+        if !out.contains(app) { out.push(app) }
+    }
+    if out.len() > SPACE_ITEMS_MAX { s.space_problem("A workspace holds $SPACE_ITEMS_MAX apps"); return .None }
+    .Some(out)
+}
+
+fn State.save_edited_space(mut s: State, old: str, mut cmds: ui.Cmds<Msg>) {
+    let before = s.space_at(old) ?? Workspace {}
+    let name = s.values[0].trim()
+    if !valid_space_name(name) { s.value_at = 0; s.space_problem("Use a shorter name, without line breaks"); cmds.focus(value_id(0)); return }
+    if s.space_named(name) is .Some(other) && other.name != old { s.value_at = 0; s.space_problem("“${other.name}” is taken. Choose another name"); cmds.focus(value_id(0)); return }
+    if old.is_empty() && s.spaces.list.len() >= SPACES_MAX { s.space_problem("Vein holds $SPACES_MAX workspaces. Delete one first"); return }
+    let .Some(apps) = s.space_apps(before.apps, mut cmds) else { return }
+    let .Some(project) = s.space_list(2, { t => space_place(t) }, mut cmds) else { return }
+    if project.len() > 1 { s.space_problem("One project folder. Add more under other folders"); return }
+    let editor = s.values[3].trim()
+    if !is_safe_open_app(editor) { s.space_problem("Write the name of an app to open the project with"); return }
+    let .Some(places) = s.space_list(4, { t => space_place(t) }, mut cmds) else { return }
+    let .Some(sites) = s.space_list(5, { t => space_site(t) }, mut cmds) else { return }
+    let .Some(terminals) = s.space_list(6, { t => space_place(t) }, mut cmds) else { return }
+    let .Some(containers) = s.space_list(7, { t => space_container(t) }, mut cmds) else { return }
+    let keep = s.values.len() < 12 || s.values[11] == "keep"
+    let w = Workspace {
+        name: name.clone(), profile: s.values[10].clone(), project: if project.is_empty() { "" } else { project[0].clone() }, editor
+        windows: if keep { [x.clone() for x in before.windows if (for a in apps { if a.path == x.app { break true } } else { false })] } else { [] }
+        apps, places, sites, terminals, containers, first: s.values[8].clone(), last: s.values[9].clone(), at: before.at.clone()
+    }
+    if space_is_empty(w) { s.space_problem("Add at least one thing to open"); return }
+    s.put_space(old, w)
+    s.settle("Saved $name")
+    s.focus_list(mut cmds)
+}
+
+/// One workspace for a project: its folder, its app, a terminal there and its website.
+fn State.save_project_space(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let .Some(folder) = s.space_list(0, { t => space_place(t) }, mut cmds) else { return }
+    if folder.len() != 1 { s.space_problem("Write one project folder"); return }
+    let editor = s.values[1].trim()
+    if !is_safe_open_app(editor) { s.space_problem("Write the name of an app, or leave it empty"); return }
+    let .Some(sites) = s.space_list(2, { t => space_site(t) }, mut cmds) else { return }
+    let project = folder[0].clone()
+    while project.len() > 1 && (project.ends_with("/") || project.ends_with("\\")) { project = project[0..project.len() - 1].clone() }
+    for w in s.spaces.list { if lower(w.project) == lower(project) { s.space_problem("“${w.name}” is already the workspace of this project"); return } }
+    let name = cap_str(path_name(project), SPACE_NAME_MAX).trim()
+    if !valid_space_name(name) { s.space_problem("Use New Workspace to give this project a name"); return }
+    if s.space_named(name) is .Some(_) { s.space_problem("A workspace is already called “$name”. Use New Workspace to choose a name"); return }
+    if s.spaces.list.len() >= SPACES_MAX { s.space_problem("Vein holds $SPACES_MAX workspaces. Delete one first"); return }
+    s.put_space("", Workspace { name: name.clone(), profile: s.prefs.space_profile.clone(), project: project.clone(), editor, terminals: [project], sites })
+    s.settle("Created $name")
+    s.focus_list(mut cmds)
+}
+
+fn State.save_space_time(mut s: State, name: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some(w) = s.space_at(name) else { s.leave_page(); return }
+    let typed = s.values[0].trim()
+    if typed.is_empty() { w.at = .None } else {
+        let .Some(minute) = parse_hm_minutes(read_hm(typed) ?? "") else { s.space_problem("Write a time such as 9:00 AM or 21:00"); return }
+        w.at = .Some(SpaceTime { minute, days: s.values[1].clone() })
+    }
+    s.put_space(name, w)
+    s.effects.push(.ReadScheduleClock)
+    s.settle(match w.at { .Some(t) => "$name opens by itself: ${t.label()}", .None => "$name no longer opens by itself" })
+    s.focus_list(mut cmds)
+}
+
+/// The script of a workspace, when it may run without a question. Otherwise the reason it is left out.
+fn State.space_script(s: State, path: str) -> Result<Option<Script>, str> {
+    if path.is_empty() { return .Ok(.None) }
+    let .Some(k) = s.script_at(path) else { return .Err("The script ${path_name(path)} is gone") }
+    if s.may_run_unasked(k) { .Ok(.Some(k)) } else { .Err("The script “${k.title}” changed or was never allowed. Run it once by itself first") }
+}
+
+fn State.open_space(mut s: State, w: Workspace) {
+    if s.spaces.working { s.space_busy(); return }
+    let (script, trouble) = match s.space_script(w.first) { .Ok(found) => (found, ""), .Err(why) => (Option<Script>.None, why) }
+    s.spaces.working = true
+    s.spaces.trouble = trouble
+    s.remember(space_target(w.name))
+    s.hud = .Some(Note { text: "Opening ${w.name}…" })
+    s.effects.push(.Spaces { work: .Open { space: w.clone(), script } })
+}
+
+fn State.close_space(mut s: State, w: Workspace) {
+    if s.spaces.working { s.space_busy(); return }
+    let (script, trouble) = match s.space_script(w.last) { .Ok(found) => (found, ""), .Err(why) => (Option<Script>.None, why) }
+    s.spaces.working = true
+    s.spaces.trouble = trouble
+    s.leave_page()
+    s.hide()
+    s.effects.push(.Spaces { work: .Close { space: w.clone(), script } })
+}
+
+fn State.space_busy(mut s: State) {
+    let said = Note { text: "Another workspace is still opening or closing", ok: false }
+    if s.shown { s.leave_page(); s.note = .Some(said) } else { s.hud = .Some(said) }
+}
+
+fn State.update_spaces(mut s: State, move msg: SpaceMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Loaded { list } => {
+            s.spaces.list = list
+            s.reindex()
+            s.refresh()
+            if s.has_space_times() { s.effects.push(.ReadScheduleClock) }
+        }
+        .Captured { run, name, apps, windows, sites, silent, missed } => {
+            s.spaces.reads_tabs = false
+            // Someone who pressed Escape does not want it saved any more.
+            if run != s.run || !s.shown || s.page != .Busy { return }
+            s.leave_page()
+            s.focus_list(mut cmds)
+            if apps.is_empty() { s.space_problem("No open apps were found, so nothing was saved"); return }
+            let w = s.space_at(name) ?? Workspace { name: name.clone(), profile: s.prefs.space_profile.clone() }
+            let (many, places) = (how_many(apps.len(), "app", "apps"), how_many(windows.len(), "window place", "window places"))
+            let old = w.name.clone()
+            // What was there stays, also when a browser told nothing.
+            let (wanted, all): (bool, Vec<str>) = (sites is .Some(_), w.sites.clone())
+            let told: Vec<str> = sites ?? []
+            for t in told { if !all.contains(t) { all.push(t.clone()) } }
+            let kept: Vec<str> = [t.clone() for t in all[0..std.num.min<u64>(all.len(), SPACE_ITEMS_MAX)]]
+            let tabs = if !wanted { "" } else if all.len() > kept.len() { ". Only $SPACE_ITEMS_MAX of its ${all.len()} websites fit" } else { ", and ${how_many(told.len(), "tab", "tabs")}" }
+            let late = if missed { ". Some tabs could not be read" } else { "" }
+            s.put_space(old, Workspace { apps, windows, sites: kept, ..w })
+            s.note = .Some(if silent.is_empty() {
+                Note { text: "Saved $name with $many and $places$tabs$late", ok: !missed }
+            } else { Note { text: "Saved $name. ${tabs_refused(std.text.join(silent, ", "))}", ok: false } })
+        }
+        .Opened { name, problems } => s.space_done("$name is open", "$name opened", problems)
+        .Closed { name, problems } => s.space_done("$name is closed", "$name closed", problems)
+        .ClockMoved => if s.has_space_times() || !s.prefs.daily.is_empty() || s.needs_day_clock() || !s.prefs.background_commands.is_empty() { s.effects.push(.ReadScheduleClock) }
+        .Deadline => if s.spaces.delay is .Some(_) { s.effects.push(.ReadScheduleClock) }
+    }
+}
+
+fn State.space_done(mut s: State, well: str, partly: str, problems: Vec<str>) {
+    s.spaces.working = false
+    let all: Vec<str> = if s.spaces.trouble.is_empty() { [] } else { [s.spaces.trouble.clone()] }
+    for p in problems { all.push(p.clone()) }
+    if !s.spaces.missed.is_empty() { all.push("It was time for ${std.text.join(s.spaces.missed, ", ")}, but the computer slept or its clock changed") }
+    s.spaces.missed = []
+    s.spaces.trouble = std.text.join(["• $p" for p in all], "\n")
+    s.reindex()
+    s.refresh_kept()
+    s.hud = .Some(if all.is_empty() { Note { text: well.clone() } } else { Note { text: "$partly, but not all of it. See Workspaces", ok: false } })
+    s.open_due()
+}
+
+fn State.has_space_times(s: State) -> bool {
+    for w in s.spaces.list { if w.at is .Some(_) { return true } }
+    false
+}
+
+/// Opens what is due, and sets the wait until the next. Runs with every reading of the clock that schedules ask for.
+fn State.advance_spaces(mut s: State, now: u64, offset: i64) {
+    s.spaces.delay = .None
+    let local = now.to_i64() + offset
+    if local < 0 || !s.has_space_times() { return }
+    let (wait, changed): (u64, bool) = (86_400, false)
+    for w in mut s.spaces.list {
+        let .Some(t) = w.at.clone() else { continue }
+        let before = t.clone()
+        let (state, left) = t.advance(local.to_u64())
+        wait = std.num.min<u64>(wait, left)
+        if t != before { w.at = .Some(t); changed = true }
+        let known = s.spaces.due.contains(w.name) || s.spaces.missed.contains(w.name)
+        if state == .Now && !known { s.spaces.due.push(w.name.clone()) }
+        if state == .Missed && !known { s.spaces.missed.push(w.name.clone()) }
+    }
+    s.spaces.delay = .Some(s.real_wait(wait))
+    if changed { s.effects.push(.Spaces { work: .Save }) }
+    s.open_due()
+}
+
+/// Opens the next one that is due. The others follow when it is done, so none is lost, and nothing on screen is touched.
+fn State.open_due(mut s: State) {
+    if s.spaces.working { return }
+    while !s.spaces.due.is_empty() {
+        let name = s.spaces.due[0].clone()
+        s.spaces.due = [s.spaces.due[i].clone() for i in 1..s.spaces.due.len()]
+        if s.space_at(name) is .Some(w) { s.open_space(w); return }
+    }
+    if s.spaces.missed.is_empty() { return }
+    s.hud = .Some(Note { text: "It was time for ${std.text.join(s.spaces.missed, ", ")}. Open it from Workspaces" })
+    s.spaces.missed = []
+}

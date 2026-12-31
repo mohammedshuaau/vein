@@ -1,0 +1,163 @@
+/// What was read of pictures, on disk: saved, encrypted, forgotten, and never fetched.
+namespace vein
+
+fn picture_index(home: str, names: Vec<str>) -> FindIndex needs { std.sys.Fs } {
+    let idx = FindIndex.new()
+    let dir = idx.add_dir(home, 1)
+    for n in names { let (size, mtime) = entry_stat("$home/$n"); let _ = idx.add_entry(dir, n, size, mtime, 0) }
+    idx
+}
+
+fn next_job(a: Answer) -> Option<PictureJob> { if a is .Pictures { msg: .Next { job, .. } } { job.clone() } else { .None } }
+
+test "each picture is offered once, and the words are there after a restart" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-words")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        for n in ["a.png", "b.png"] { std.sys.Fs.write("$home/$n", std.bytes.of_str("x".repeat(5000)))? }
+        let idx = picture_index(home, ["a.png", "b.png"])
+        let p = PictureShelf {}
+        assert picture_work(home, idx, mut p, .Plan { encrypt: false }) is .Pictures { msg: .Planned { known: 0, left: 2, shut: false } }
+        let .Some(first) = next_job(picture_work(home, idx, mut p, .Next { encrypt: false })) else { assert false; return }
+        let .Some(second) = next_job(picture_work(home, idx, mut p, .Keep { job: first.clone(), words: .Some("Orchid"), encrypt: false })) else { assert false; return }
+        // This one could not be read now, so it is asked for again another time.
+        assert first.path != second.path && next_job(picture_work(home, idx, mut p, .Keep { job: second.clone(), words: .None, encrypt: false })) is .None
+        let st = std.sys.Fs.lstat(picture_words_path(home))?
+        assert !has_modes() || st.mode & 511 == ONLY_OWNER_FILE
+        let later = PictureShelf {}
+        assert picture_work(home, idx, mut later, .Plan { encrypt: false }) is .Pictures { msg: .Planned { known: 1, left: 1, .. } }
+        let found = search_picture_words(home, later, "orchid")
+        assert found.len() == 1 && found[0].target == first.path && found[0].detail.contains("“Orchid”")
+        assert picture_work(home, idx, mut later, .Forget) is .Pictures { msg: .Planned { known: 0, left: 0, .. } }
+        assert !(std.sys.Fs.exists(picture_words_path(home))?) && search_picture_words(home, later, "orchid").is_empty()
+    }
+}
+
+test "what is no picture has no words, and what is gone is not tried" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-words")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        std.sys.Fs.write("$home/a.png", std.bytes.of_str("not a picture at all"))?
+        let (size, mtime) = entry_stat("$home/a.png")
+        let answers = std.sync.Channel.new<Answer>(0)
+        defer std.sync.Channel.release(move answers)
+        let room = MediaRoom { home: home.clone(), paths: tool_path(home, ""), env_vars: [], only_in: home.clone() }
+        assert !read_here(room, "$home/gone.png", answers).tried && !read_here(room, "/etc/hosts", answers).tried && !read_here(room, "", answers).tried
+        let said = read_here(room, "$home/a.png", answers)
+        assert said.text.is_empty() && (said.tried || Native.media_can() & CAN_READ_PICTURES == 0)
+        assert is_unchanged(PictureJob { path: "$home/a.png", size, mtime }) && !is_unchanged(PictureJob { path: "$home/a.png", size: size + 1, mtime })
+        assert Native.file_here(std.bytes.of_str("$home/a.png")) == 1 && Native.file_here(std.bytes.of_str(home)) == 0 && Native.file_here(std.bytes.of_str("")) == 0
+    }
+}
+
+test "the index switched off and on while a picture is read keeps what is on disk" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-words")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let p = PictureShelf { loaded: true }
+        for i in 0..5i64 { assert p.book.keep(PictureJob { path: "/p/$i.png", size: 1, mtime: i }, "word $i") }
+        assert save_shelf(home, false, mut p)
+        let fresh = PictureShelf {}
+        let _ = picture_work(home, FindIndex.new(), mut fresh, .Keep { job: PictureJob { path: "/p/9.png", size: 1, mtime: 9 }, words: .Some("late"), encrypt: false })
+        let again = PictureShelf {}
+        open_shelf(home, mut again)
+        assert again.book.list.len() == 6
+    }
+}
+
+test "a full book plans only newer pictures, and a second time none" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-words")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let idx = FindIndex.new()
+        let d = idx.add_dir("$home/Trip", 1)
+        assert idx.add_entry(d, "old.png", 9000, 1, 0) && idx.add_entry(d, "new.png", 9000, 99_999, 0)
+        let p = PictureShelf { loaded: true }
+        let i: i64 = 0
+        while p.book.oldest_when_full() is .None { let _ = p.book.keep(PictureJob { path: "/p/$i.png", size: 1, mtime: 100 + i }, "x".repeat(4000)); i += 1 }
+        let _ = picture_work(home, idx, mut p, .Plan { encrypt: false })
+        assert [j.path.clone() for j in p.todo] == ["$home/Trip/new.png"]
+        assert p.book.keep(p.todo[0].clone(), "x".repeat(4000))
+        p.planned = false
+        let _ = picture_work(home, idx, mut p, .Plan { encrypt: false })
+        assert p.todo.is_empty()
+    }
+}
+
+test "pictures of a disk that is not there now are kept, and those of a folder that was left out go" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-words")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let p = PictureShelf { loaded: true }
+        for path in ["$home/disk/a.png", "$home/gone/b.png"] { assert p.book.keep(PictureJob { path: path.clone(), size: 1, mtime: 1 }, "word") }
+        // Not before the index was made anew: one from disk can be older than the words.
+        let _ = picture_work(home, FindIndex.new(), mut p, .Plan { encrypt: false })
+        assert p.book.list.len() == 2
+        note_rebuilt(home, [home.clone(), "$home/disk"], mut p)
+        let _ = picture_work(home, FindIndex.new(), mut p, .Plan { encrypt: false })
+        assert p.book.list.len() == 1 && p.book.list[0].job.path == "$home/disk/a.png"
+        // It is kept, but not offered while it is away.
+        assert search_picture_words(home, p, "word").is_empty()
+    }
+}
+
+test "with encryption the words on disk are sealed" {
+    provide { std.sys.Host, Native } {
+        // The real keychain is never used in a test.
+        if (std.sys.Env.var("VEIN_KEYCHAIN") ?? "") != "memory" { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-words")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let p = PictureShelf { loaded: true }
+        assert p.book.keep(PictureJob { path: "/p/a.png", size: 1, mtime: 1 }, "Orchid") && save_shelf(home, false, mut p)
+        assert picture_work(home, FindIndex.new(), mut p, .Save { encrypt: true }) is .Pictures { msg: .Planned { known: 1, .. } }
+        assert is_vault_blob(std.sys.Fs.read_regular_bounded(picture_words_path(home), 100_000)?.view_of())
+        let again = PictureShelf {}
+        open_shelf(home, mut again)
+        assert again.book.list.len() == 1 && !again.shut
+    }
+}
+
+test "words that cannot be written are not called saved" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-words")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        // A folder stands where the file should go.
+        std.sys.Fs.make_dir_all("${picture_words_path(home)}/x")?
+        let p = PictureShelf { loaded: true }
+        assert p.book.keep(PictureJob { path: "/p/a.png", size: 1, mtime: 1 }, "Orchid")
+        assert picture_work(home, FindIndex.new(), mut p, .Save { encrypt: false }) is .Pictures { msg: .NotSaved } && p.unsaved > 0
+    }
+}
+
+test "Vein's own folder, apps and private places are left out" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-words")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let idx = FindIndex.new()
+        for folder in [data_folder(home), "$home/.ssh", "$home/Trip"] { let d = idx.add_dir(folder, 1); assert idx.add_entry(d, "a.png", 9000, 1, 0) }
+        let p = PictureShelf {}
+        assert picture_work(home, idx, mut p, .Plan { encrypt: false }) is .Pictures { msg: .Planned { left: 1, .. } }
+        assert p.todo[0].path == "$home/Trip/a.png"
+    }
+}
+
+test "no search of AI or another program reaches the words in pictures" {
+    provide { std.sys.Host, Native } {
+        let idx = FindIndex.new()
+        let d = idx.add_dir("/h/Trip", 1)
+        assert idx.add_entry(d, "orchid.png", 9000, 1, 0)
+        assert search_find_index("/h", idx, "orchid", 0).len() == 1 && search_find_index("/h", idx, "image: orchid", 0).is_empty()
+        let ask = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+        let what = "\"params\":{\"name\":\"vein_search_files\",\"arguments\":{\"query\":\"image: orchid\"}}}"
+        let answer = handle_mcp_server_line("$ask$what", "/h", Prefs { find_index: true, find_pictures: true }, [], [], idx, 0, fixed_zone(0))
+        assert answer.contains("only searches names")
+    }
+}

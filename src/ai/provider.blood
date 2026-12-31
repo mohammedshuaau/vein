@@ -1,0 +1,333 @@
+/// AI provider models, presets (`AI-19`..`AI-25`), URL/SSRF/key validation, and usage/cost tracking (`AI-26`).
+namespace vein
+
+/// Whether it can turn text into the numbers that search by meaning needs.
+pub fn AiProvider.can_embed(p: AiProvider) -> bool { p.protocol == .OpenAi && !p.embed_model.trim().is_empty() }
+
+/// How many models of a provider are kept in the settings to choose from.
+pub const MODELS_KEPT: u64 = 64
+
+/// Ollama names a model with its version, and without one it means the latest.
+fn same_model(a: str, b: str) -> bool { a == b || (!a.contains(":") && b == "$a:latest") || (!b.contains(":") && a == "$b:latest") }
+
+/// The model to use once it is known which ones there are. One that is not Vein's suggestion stays, also when the list does not name it. A suggestion goes
+/// when it is not offered any more, and the first that can talk takes its place.
+pub fn AiProvider.settled_model(p: AiProvider, there: Vec<str>) -> str {
+    let suggested = p.model == "default" || for x in ai_provider_presets() { if same_destination(x, p) && x.model == p.model { break true } } else { false }
+    if !suggested || for m in there { if same_model(m, p.model) { break true } } else { false } { return p.model.clone() }
+    for m in there {
+        let low = lower(m)
+        if for w in ["embed", "whisper", "tts", "image", "audio", "realtime", "moderation", "dall-e", "transcribe", "rerank", "babbage", "davinci"] { if low.contains(w) { break true } } else { false } { continue }
+        return m.clone()
+    }
+    p.model.clone()
+}
+
+/// Wire protocol spoken by an AI provider.
+@derive(Copy, Eq, std.Json) pub enum AiProtocol { OpenAi, Anthropic, Gemini }
+
+/// Non-secret configuration for one AI provider. API keys live ONLY in the OS keychain (`V3`).
+@derive(Eq, std.Json) pub struct AiProvider {
+    id: str = ""
+    name: str = ""
+    protocol: AiProtocol = .OpenAi
+    base_url: str = ""
+    model: str = ""
+    models: Vec<str> = []
+    needs_key: bool = true
+    /// Optional local/remote embedding model used for `FIND-14` semantic search.
+    embed_model: str = ""
+    /// Estimated cost per 1M input / output tokens in USD (0 for local/self-hosted).
+    input_usd_per_m: f64 = 0.0
+    output_usd_per_m: f64 = 0.0
+}
+
+/// Cumulative usage and estimated cost for one provider (`AI-26`).
+@derive(Eq, std.Json) pub struct AiProviderUsage {
+    provider_id: str = ""
+    provider_name: str = ""
+    requests: u64 = 0
+    input_tokens: u64 = 0
+    output_tokens: u64 = 0
+    cost_micro_usd: u64 = 0
+    /// Requests that are not in the cost.
+    unpriced: u64 = 0
+}
+
+/// Token usage returned by a single AI request.
+@derive(Copy, Eq) pub struct AiTokenUsage { input_tokens: u64 = 0, output_tokens: u64 = 0 }
+
+/// OS keychain account key for a provider's API key (never stored in `settings.json`).
+pub fn ai_keychain_account(provider_id: str) -> str { "ai-key:$provider_id" }
+
+/// Built-in provider presets covering `AI-19`..`AI-25`.
+pub fn ai_provider_presets() -> Vec<AiProvider> {
+    [
+        AiProvider {
+            id: "ollama", name: "Ollama (Local)", protocol: .OpenAi, base_url: "http://127.0.0.1:11434/v1"
+            model: "llama3.2", models: ["llama3.2", "qwen2.5-coder", "deepseek-r1"], needs_key: false
+            embed_model: "nomic-embed-text", input_usd_per_m: 0.0, output_usd_per_m: 0.0
+        }
+        AiProvider {
+            id: "lmstudio", name: "LM Studio (Local)", protocol: .OpenAi, base_url: "http://127.0.0.1:1234/v1"
+            model: "local-model", models: ["local-model"], needs_key: false
+            embed_model: "text-embedding-nomic-embed-text-v1.5", input_usd_per_m: 0.0, output_usd_per_m: 0.0
+        }
+        AiProvider {
+            id: "self-hosted", name: "Self-Hosted / LAN Server", protocol: .OpenAi, base_url: "http://127.0.0.1:8080/v1"
+            model: "default", models: ["default"], needs_key: false
+            embed_model: "nomic-embed-text", input_usd_per_m: 0.0, output_usd_per_m: 0.0
+        }
+        AiProvider {
+            id: "openai", name: "OpenAI", protocol: .OpenAi, base_url: "https://api.openai.com/v1"
+            model: "gpt-4o-mini", models: ["gpt-4o-mini", "gpt-4o", "o3-mini"], needs_key: true
+            embed_model: "text-embedding-3-small", input_usd_per_m: 0.15, output_usd_per_m: 0.60
+        }
+        AiProvider {
+            id: "anthropic", name: "Anthropic", protocol: .Anthropic, base_url: "https://api.anthropic.com/v1"
+            model: "claude-sonnet-5-6", models: ["claude-sonnet-5-6", "claude-haiku-5-5", "claude-opus-5-6"]
+            needs_key: true, embed_model: "", input_usd_per_m: 2.0, output_usd_per_m: 10.0
+        }
+        AiProvider {
+            id: "gemini", name: "Google Gemini", protocol: .Gemini
+            base_url: "https://generativelanguage.googleapis.com/v1beta"
+            model: "gemini-3.5-flash-lite", models: ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+            needs_key: true, embed_model: "", input_usd_per_m: 0.30, output_usd_per_m: 2.50
+        }
+        AiProvider {
+            id: "custom", name: "Custom OpenAI-Compatible", protocol: .OpenAi, base_url: "https://api.example.com/v1"
+            model: "gpt-4o-mini", models: ["gpt-4o-mini"], needs_key: true
+            embed_model: "", input_usd_per_m: 0.0, output_usd_per_m: 0.0
+        }
+    ]
+}
+
+pub fn ai_preset_by_id(id: str) -> Option<AiProvider> {
+    for p in ai_provider_presets() { if p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn protocol_label(proto: AiProtocol) -> str {
+    match proto { .OpenAi => "OpenAI-compatible", .Anthropic => "Anthropic Messages", .Gemini => "Google Gemini" }
+}
+
+/// A text in an address takes up to three signs for each byte, so what is asked for can be much longer than the address of a provider.
+const REQUEST_URL_MAX: u64 = 8_192
+const BASE_URL_MAX: u64 = 1_024
+
+/// Validates an AI provider or ComfyUI base URL: `http://` or `https://`, valid host, no control bytes or credentials.
+pub fn validate_ai_url(raw: str) -> Option<str> { if raw.trim().len() > BASE_URL_MAX { .None } else { validate_request_url(raw) } }
+
+/// The same for any address that is asked for.
+pub fn validate_request_url(raw: str) -> Option<str> {
+    let url = raw.trim()
+    if url.is_empty() || url.len() > REQUEST_URL_MAX || has_control_chars(url) || url.contains(" ") { return .None }
+    let low = lower(url)
+    if !low.starts_with("https://") && !low.starts_with("http://") { return .None }
+    let parsed: Option<std.url.Url> = try std.url.parse(url)
+    let .Some(u) = parsed else { return .None }
+    if u.host.is_empty() || !u.userinfo.is_empty() { return .None }
+    // The address as it was understood here. Passing on the typed text would let the next program read it differently.
+    let clean = u.text.clone()
+    while clean.ends_with("/") { clean = clean[0..clean.len() - 1].clone() }
+    .Some(clean)
+}
+
+/// Strict validator for external web page fetch (`AI-18`, `AI-33`): blocks loopback, private LANs, CGNAT, metadata, IPv6 ULA/mapped, and obfuscated numeric IPs.
+pub fn validate_web_fetch_url(raw: str) -> Option<str> {
+    let .Some(clean) = validate_request_url(raw) else { return .None }
+    let parsed: Option<std.url.Url> = try std.url.parse(clean)
+    let .Some(u) = parsed else { return .None }
+    if is_private_or_special_host(u.host) { return .None }
+    .Some(clean)
+}
+
+pub fn url_host(url: str) -> str {
+    let parsed: Option<std.url.Url> = try std.url.parse(url)
+    match parsed { .Some(u) => u.host, .None => "" }
+}
+
+/// Whether requests to this address stay on this computer.
+pub fn stays_here(url: str) -> bool {
+    let host = url_host(url)
+    host == "localhost" || host == "[::1]" || (host.starts_with("127.") && is_private_or_special_host(host))
+}
+
+/// Whether an address leads to this port of this computer, by whichever of its names.
+pub fn leads_to_port(url: str, port: u32) -> bool {
+    let parsed: Option<std.url.Url> = try std.url.parse(url)
+    let .Some(u) = parsed else { return false }
+    let there: u32 = match u.port { .Some(n) => n.to_u32(), .None => if u.scheme == "https" { 443 } else { 80 } }
+    stays_here(url) && there == port
+}
+
+/// Returns `true` if `raw_host` is localhost, a private/link-local/CGNAT/ULA IP, IPv4-mapped IPv6, or an obfuscated numeric IP.
+pub fn is_private_or_special_host(raw_host: str) -> bool {
+    let h = lower(raw_host.trim())
+    if h.is_empty() { return true }
+    if h.starts_with("[") && h.ends_with("]") && h.len() >= 2 { h = h[1..h.len() - 1].clone() }
+    while h.ends_with(".") { h = h[0..h.len() - 1].clone() }
+    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal") { return true }
+    // IPv6 loopback, unspecified, link-local (fe80::/10), ULA (fc00::/7), and IPv4-mapped (::ffff:...).
+    if h.contains(":") {
+        // `64:ff9b::` and `::a.b.c.d` carry an older address inside.
+        if h.starts_with("64:ff9b:") || h.starts_with("::") { return true }
+        if h == "0:0:0:0:0:0:0:1" || h == "0:0:0:0:0:0:0:0" { return true }
+        if h.starts_with("fe8") || h.starts_with("fe9") || h.starts_with("fea") || h.starts_with("feb") { return true }
+        if h.starts_with("fc") || h.starts_with("fd") || h.contains("::ffff:") || h.starts_with("0:0:0:0:0:ffff:") { return true }
+        return false
+    }
+    // Reject bare integer, hex (`0x...`), or abbreviated numeric IPv4 literals (e.g. `2130706433`, `0x7f000001`, `127.1`).
+    if h.starts_with("0x") { return true }
+    let all_digits = for i in 0..h.len() { if h.byte(i) < '0' || h.byte(i) > '9' { break false } } else { true }
+    if all_digits { return true }
+    let parts = h.split(".")
+    let numeric_dotted = for p in parts {
+        if p.is_empty() { break false }
+        let ok = for i in 0..p.len() { if p.byte(i) < '0' || p.byte(i) > '9' { break false } } else { true }
+        if !ok { break false }
+    } else { true }
+    if numeric_dotted {
+        if parts.len() != 4 { return true }
+        let octs: Vec<u64> = []
+        for p in parts {
+            // Reject octal-like leading zeros (e.g. `0177.0.0.1`).
+            if p.len() > 1 && p.byte(0) == '0' { return true }
+            let v: Option<u64> = try std.num.parse_u64(p)
+            let .Some(n) = v else { return true }
+            if n > 255 { return true }
+            octs.push(n)
+        }
+        let a = octs[0]
+        let b = octs[1]
+        if a == 0 || a == 10 || a == 127 { return true }
+        if a == 100 && b >= 64 && b <= 127 { return true }
+        if a == 169 && b == 254 { return true }
+        if a == 172 && b >= 16 && b <= 31 { return true }
+        if a == 192 && b == 168 { return true }
+        if a >= 224 { return true }
+    }
+    false
+}
+
+/// Validates an API key before storing in Keychain or writing an ephemeral `0600` curl config header.
+pub fn is_valid_api_key(raw: str) -> bool {
+    let k = raw.trim()
+    if k.len() < 4 || k.len() > 2048 { return false }
+    for i in 0..k.len() {
+        let b = k.byte(i)
+        if b < 33 || b == 127 || b == '"' || b == '\\' { return false }
+    }
+    true
+}
+
+/// Builds a sanitized provider identifier slug safe for OS Keychain account names.
+pub fn slugify_provider_id(name: str) -> str {
+    let out = ""
+    let low = lower(name.trim())
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if ok { out.push(low[i..i + 1]) } else if b == ' ' && !out.is_empty() && !out.ends_with("-") { out.push("-") }
+        if out.len() >= 36 { break }
+    }
+    if out.is_empty() { "provider" } else { out }
+}
+
+/// Whether two entries send a key to the same place in the same way.
+pub fn same_destination(a: AiProvider, b: AiProvider) -> bool { a.base_url == b.base_url && a.protocol == b.protocol }
+
+/// The id under which `next` may be stored beside `current`. Keys are kept by id, so an id that already belongs to another
+/// address would hand its key to this one. A different address gets an id of its own, and so starts without a key.
+pub fn own_provider_id(next: AiProvider, current: Vec<AiProvider>) -> str {
+    let mark = sha256_hex(std.bytes.of_str("${protocol_label(next.protocol)} ${next.base_url}"))[0..10].clone()
+    let ids = [next.id.clone(), "${next.id}-$mark"]
+    for id in ids {
+        let taken = for p in current { if p.id == id && !same_destination(p, next) { break true } } else { false }
+        if !taken { return id.clone() }
+    }
+    "${next.id}-$mark-2"
+}
+
+/// Computes estimated cost in micro-USD (1 USD = 1,000,000 micro-USD) for `usage` on `provider`.
+pub fn estimate_cost_micro_usd(p: AiProvider, usage: AiTokenUsage) -> u64 {
+    let in_cost = usage.input_tokens.to_f64() * p.input_usd_per_m
+    let out_cost = usage.output_tokens.to_f64() * p.output_usd_per_m
+    let total = in_cost + out_cost
+    if !(total > 0.0) { 0 } else if total >= COUNT_MAX.to_f64() { COUNT_MAX } else { total.to_u64() }
+}
+
+/// Counts come from the provider, so a huge one must not stop the app.
+const COUNT_MAX: u64 = 1_000_000_000_000_000
+
+pub fn add_capped(a: u64, b: u64) -> u64 { if a >= COUNT_MAX || b >= COUNT_MAX - a { COUNT_MAX } else { a + b } }
+
+/// The provider with the price that Vein knows, which is that of its suggested model. Another one, or another address, can cost far more or less. A price that was
+/// saved with it can be from an older version.
+fn priced(p: AiProvider) -> Option<AiProvider> {
+    for x in ai_provider_presets() { if same_destination(x, p) && same_model(x.model, p.model) { return .Some(AiProvider { input_usd_per_m: x.input_usd_per_m, output_usd_per_m: x.output_usd_per_m, ..p.clone() }) } }
+    if p.input_usd_per_m == 0.0 && p.output_usd_per_m == 0.0 { .Some(p.clone()) } else { .None }
+}
+
+/// Records token usage and cost into the per-provider ledger (`AI-26`).
+pub fn record_ai_usage(mut ledger: Vec<AiProviderUsage>, p: AiProvider, usage: AiTokenUsage) {
+    let (micro, unpriced): (u64, u64) = match priced(p) { .Some(known) => (estimate_cost_micro_usd(known, usage), 0), .None => (0, 1) }
+    for row in mut ledger {
+        if row.provider_id == p.id {
+            row.provider_name = p.name.clone()
+            row.requests = add_capped(row.requests, 1)
+            row.input_tokens = add_capped(row.input_tokens, usage.input_tokens)
+            row.output_tokens = add_capped(row.output_tokens, usage.output_tokens)
+            row.cost_micro_usd = add_capped(row.cost_micro_usd, micro)
+            row.unpriced = add_capped(row.unpriced, unpriced)
+            return
+        }
+    }
+    ledger.push(AiProviderUsage {
+        provider_id: p.id.clone(), provider_name: p.name.clone(), requests: 1
+        input_tokens: usage.input_tokens, output_tokens: usage.output_tokens, cost_micro_usd: micro, unpriced
+    })
+}
+
+/// Formats micro-USD as a readable dollar amount (e.g. `$0.0042` or `$1.25`).
+pub fn format_micro_usd(micro: u64) -> str {
+    if micro == 0 { return "$0.00" }
+    let dollars = micro / 1_000_000
+    let rem = micro % 1_000_000
+    if dollars > 0 || rem >= 10_000 {
+        let cents = (rem + 5_000) / 10_000
+        let d = dollars + cents / 100
+        let c = cents % 100
+        let pad = if c < 10 { "0" } else { "" }
+        "$$$d.$pad$c"
+    } else {
+        let ten_k = rem / 100
+        let s = "$ten_k"
+        while s.len() < 4 { s = "0$s" }
+        "$$0.$s"
+    }
+}
+
+/// Formats the full Usage & Cost report (`AI-26`) for display in Vein.
+pub fn format_usage_report(ledger: Vec<AiProviderUsage>) -> str {
+    if ledger.is_empty() { return "No AI requests recorded yet." }
+    let lines: Vec<str> = ["AI Usage & Estimated Cost", ""]
+    let total_req: u64 = 0
+    let total_in: u64 = 0
+    let total_out: u64 = 0
+    let total_cost: u64 = 0
+    for row in ledger {
+        total_req = add_capped(total_req, row.requests)
+        total_in = add_capped(total_in, row.input_tokens)
+        total_out = add_capped(total_out, row.output_tokens)
+        total_cost = add_capped(total_cost, row.cost_micro_usd)
+        lines.push("${row.provider_name} (${row.provider_id})")
+        let left_out = if row.unpriced > 0 { ", without ${row.unpriced} requests to models whose price Vein does not know" } else { "" }
+        let used = if row.input_tokens == 0 && row.output_tokens == 0 { "The provider does not tell how much was used" }
+            else { "In: ${row.input_tokens} tok   Out: ${row.output_tokens} tok   Est. cost: ${format_micro_usd(row.cost_micro_usd)}$left_out" }
+        lines.push("  Requests: ${row.requests}   $used")
+    }
+    lines.push("")
+    lines.push("Total: $total_req requests · $total_in in · $total_out out · ${format_micro_usd(total_cost)}")
+    std.text.join(lines, "\n")
+}

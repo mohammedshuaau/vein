@@ -1,0 +1,189 @@
+/// Workspaces in the launcher: what is listed, what its actions do, and the questions they ask.
+namespace vein
+
+pub const PROFILES: [str; 2] = ["Work", "Personal"]
+
+/// Work for the app side. Opening and closing carry the scripts they may run, already checked for permission.
+@derive(Eq) pub enum SpaceEffect {
+    Load, Save
+    Capture { run: u64, name: str, tabs: bool = false }
+    Open { space: Workspace, script: Option<Script> }
+    Close { space: Workspace, script: Option<Script> }
+}
+
+pub enum SpaceMsg {
+    Loaded { list: Vec<Workspace> }
+    /// `sites` are the addresses of open tabs, when they were wanted, and `silent` the browsers that told none.
+    Captured { run: u64, name: str, apps: Vec<SpaceApp>, windows: Vec<SpaceWindow>, sites: Option<Vec<str>> = .None, silent: Vec<str> = [], missed: bool = false }
+    Opened { name: str, problems: Vec<str> }
+    Closed { name: str, problems: Vec<str> }
+    /// The time of the next workspace has come.
+    Deadline
+    /// The computer slept, or its clock was changed.
+    ClockMoved
+}
+
+/// What a form or question about workspaces is for. `old` is the name before editing, empty for a new one.
+@derive(Eq) pub enum SpaceForm { Save, Replace { name: str }, Edit { old: str }, Project, Time { name: str }, Profile, Terminal, Close { name: str }, Delete { name: str } }
+
+/// What an action does to a workspace.
+@derive(Copy, Eq) pub enum SpaceDeed { Edit, Update, Time, Close, Delete }
+
+pub struct Spaces {
+    /// The setup is being read with the tabs of browsers, for which the system may ask.
+    reads_tabs: bool = false
+    list: Vec<Workspace> = []
+    /// One workspace opens or closes at a time.
+    working: bool = false
+    delay: Option<u64> = .None
+    /// Names whose time has come and that still have to open, and names whose time was missed since the last message.
+    due: Vec<str> = []
+    missed: Vec<str> = []
+    /// What did not work last time, in full.
+    trouble: str = ""
+}
+
+fn space_command(title: str, detail: str, k: LineLook) -> Item { place_line("space", title, detail, LineLook { words: "workspace setup session", ..k.clone() }) }
+
+/// A choice in which "none" is an answer, so an empty one is not missing.
+fn may_be_none(label: str, options: Vec<Choice>) -> Argument { Argument { optional: true, ..choices(label, options) } }
+
+pub fn State.space_at(s: State, name: str) -> Option<Workspace> {
+    for w in s.spaces.list { if w.name == name { return .Some(w.clone()) } }
+    .None
+}
+
+fn space_item(w: Workspace) -> Item {
+    let detail = if w.profile.is_empty() { space_summary(w) } else { "${w.profile} · ${space_summary(w)}" }
+    Item { kind: .Command, title: w.name.clone(), detail, target: space_target(w.name), symbol: "square.stack.3d.up.fill", words: "workspace ${w.profile} ${path_name(w.project)}" }
+}
+
+fn State.space_items(s: State) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let want = s.prefs.space_profile.clone()
+    for w in s.spaces.list {
+        if !want.is_empty() && !w.profile.is_empty() && w.profile != want { continue }
+        out.push(space_item(w))
+    }
+    out.push(space_command("Workspaces", "Open a whole working setup at once", LineLook { key: "home", symbol: "square.stack.3d.up.fill" }))
+    if can_save_setup() { out.push(space_command("Save Current Setup", "Remember the open apps and their windows", LineLook { key: "save", symbol: "plus.circle.fill" })) }
+    out.push(space_command("New Workspace", "Choose apps, folders, websites and more yourself", LineLook { key: "new", symbol: "square.and.pencil" }))
+    out.push(space_command("New Project Workspace", "Start from a project folder", LineLook { key: "project", symbol: "folder.badge.plus" }))
+    if !s.spaces.list.is_empty() {
+        out.push(space_command("Switch Profile", if want.is_empty() { "Showing all workspaces" } else { "Showing $want" }, LineLook { key: "profile", symbol: "person.crop.circle" }))
+    }
+    // Also for other machines and for the folder in front.
+    let terminal = if s.prefs.space_terminal.is_empty() { "Using the system's own" } else { "Using ${s.prefs.space_terminal}" }
+    out.push(space_command("Choose Terminal App", terminal, LineLook { key: "terminal", symbol: "terminal.fill" }))
+    if !s.spaces.trouble.is_empty() { out.push(space_command("What Did Not Work", "The problems of the last workspace", LineLook { key: "trouble", symbol: "exclamationmark.triangle.fill" })) }
+    out
+}
+
+fn State.space_actions(s: State) -> Vec<Action> {
+    let out: Vec<Action> = [action(.Space { deed: .Edit }, "Edit Workspace", "pencil", [])]
+    if can_save_setup() { out.push(action(.Space { deed: .Update }, "Update from Current Setup", "arrow.triangle.2.circlepath", [])) }
+    out.push(action(.Space { deed: .Time }, "Open at a Set Time", "clock", []))
+    out.push(action(.Space { deed: .Close }, "Close Workspace", "xmark.circle.fill", []))
+    out.push(action(.Space { deed: .Delete }, "Delete Workspace", "trash.fill", []))
+    out
+}
+
+fn State.perform_space(mut s: State, deed: SpaceDeed, target: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some(name) = space_name_of(target) else { return }
+    let .Some(w) = s.space_at(name) else { return }
+    match deed {
+        .Edit => s.edit_space(w, w.name, mut cmds)
+        .Update => s.capture_space(name, false)
+        .Time => {
+            let days: Vec<Choice> = [Choice { title: "Every day", value: "every" }, Choice { title: "Weekdays", value: "weekdays" }, Choice { title: "Weekends", value: "weekends" }]
+            let (time, on) = match w.at { .Some(t) => (format_time_12h((t.minute / 60).to_i64(), (t.minute % 60).to_i64()), t.days), .None => ("", "every") }
+            s.show_form(.Space { op: .Time { name } }, "Open “${w.name}”", [Argument { placeholder: "Time, such as 9:00 AM. Empty turns it off", optional: true }, choices("On", days)], [time, on], mut cmds)
+        }
+        .Close => s.ask_about(.Space { op: .Close { name: name.clone() } }, name)
+        .Delete => s.ask_about(.Space { op: .Delete { name: name.clone() } }, name)
+    }
+}
+
+fn State.begin_space(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) {
+    if space_name_of(target) is .Some(name) {
+        if s.space_at(name) is .Some(w) { s.hide(); s.open_space(w) }
+        return
+    }
+    match target {
+        "space:home" => { s.go(.Workspaces); cmds.focus(field_id()) }
+        "space:save" => s.show_form(.Space { op: .Save }, "Save Current Setup",
+            if reads_tabs() { [Argument { placeholder: "Name, such as Writing" }, choices("Browser tabs", [Choice { title: "Leave them out", value: "none" }, Choice { title: "Open them again too", value: "tabs" }])] }
+            else { [Argument { placeholder: "Name, such as Writing" }] }, if reads_tabs() { ["", "none"] } else { [""] }, mut cmds)
+        "space:new" => s.edit_space(Workspace { profile: s.prefs.space_profile.clone() }, "", mut cmds)
+        "space:project" => s.show_form(.Space { op: .Project }, "New Project Workspace", [
+            Argument { placeholder: "Project folder, such as ~/code/site" }
+            Argument { placeholder: "App to open it with", optional: true }
+            Argument { placeholder: "Website, such as localhost:3000", optional: true }
+        ], ["", "", ""], mut cmds)
+        "space:profile" => {
+            let all: Vec<Choice> = [Choice { title: "All workspaces", value: "" }]
+            for p in PROFILES { all.push(Choice { title: p.clone(), value: p.clone() }) }
+            s.show_form(.Space { op: .Profile }, "Switch Profile", [may_be_none("Show", all)], [s.prefs.space_profile.clone()], mut cmds)
+        }
+        "space:terminal" => s.show_form(.Space { op: .Terminal }, "Choose Terminal App", [
+            Argument { placeholder: "Name of the app. Empty uses the system's own", optional: true }
+        ], [s.prefs.space_terminal.clone()], mut cmds)
+        "space:trouble" => s.show_dev_output("What Did Not Work", DevOut { ok: false, text: s.spaces.trouble.clone(), copy: s.spaces.trouble.clone() })
+        _ => {}
+    }
+}
+
+/// The form with everything a workspace holds. Lists are typed with semicolons between.
+fn State.edit_space(mut s: State, w: Workspace, old: str, mut cmds: ui.Cmds<Msg>) {
+    let who: Vec<Choice> = [Choice { title: "None", value: "" }]
+    for p in PROFILES { who.push(Choice { title: p.clone(), value: p.clone() }) }
+    let fields: Vec<Argument> = [
+        Argument { placeholder: "Name" }
+        Argument { placeholder: "Apps, with ; between them", optional: true }
+        Argument { placeholder: "Project folder", optional: true }
+        Argument { placeholder: "App to open the project with", optional: true }
+        Argument { placeholder: "Other folders and files, with ; between them", optional: true }
+        Argument { placeholder: "Websites, with ; between them", optional: true }
+        Argument { placeholder: "Folders to open a terminal in, with ; between them", optional: true }
+        Argument { placeholder: "Docker containers to start, with ; between them", optional: true }
+        may_be_none("Script to run first", s.space_scripts(w.first))
+        may_be_none("Script to run when closing", s.space_scripts(w.last))
+        may_be_none("Profile", who)
+    ]
+    let apps: Vec<str> = [a.name.clone() for a in w.apps]
+    let values: Vec<str> = [
+        w.name.clone(), join_things(apps), w.project.clone(), w.editor.clone(), join_things(w.places), join_things(w.sites), join_things(w.terminals), join_things(w.containers)
+        w.first.clone(), w.last.clone(), w.profile.clone()
+    ]
+    if !w.windows.is_empty() {
+        fields.push(choices("Window places", [Choice { title: "Keep ${w.windows.len()} saved places", value: "keep" }, Choice { title: "Forget them", value: "forget" }]))
+        values.push("keep")
+    }
+    s.show_form(.Space { op: .Edit { old: old.clone() } }, if old.is_empty() { "New Workspace" } else { "Edit Workspace" }, move fields, move values, mut cmds)
+}
+
+/// Scripts that can run without questions. The chosen one stays in the list when that is no longer so.
+fn State.space_scripts(s: State, chosen: str) -> Vec<Choice> {
+    let out: Vec<Choice> = [Choice { title: "None", value: "" }]
+    for k in s.scripts { if k.path == chosen || s.may_run_unasked(k) { out.push(Choice { title: k.title.clone(), value: k.path.clone() }) } }
+    let there = for c in out { if c.value == chosen { break true } } else { false }
+    if !there { out.push(Choice { title: "${path_name(chosen)}, which is gone", value: chosen.clone() }) }
+    out
+}
+
+fn State.may_run_unasked(s: State, k: Script) -> bool {
+    if k.confirm || !s.is_script_trusted(k) { return false }
+    for a in k.arguments { if !a.optional { return false } }
+    true
+}
+
+pub fn space_verb(op: SpaceForm) -> str {
+    match op {
+        .Save | .Edit { .. } | .Time { .. } | .Terminal => "Save"
+        .Project => "Create"
+        .Profile => "Switch"
+        .Replace { .. } => "Replace"
+        .Close { .. } => "Close"
+        .Delete { .. } => "Delete"
+    }
+}

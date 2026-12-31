@@ -1,0 +1,146 @@
+/// The place that computers share: a folder that some other program carries around, or a server. Both only list, read, write and remove a few files.
+namespace vein
+
+/// Long enough for a large file on a slow line. Quitting does not wait for it.
+const DAV_NS: u64 = 125_000_000_000
+const SYNC_FILES_MAX: u64 = 64
+/// With the copies of every computer and their pictures.
+const SHARED_FILES_MAX: u64 = 500
+const TOO_MANY_FILES: str = "There are too many files in the shared folder. Remove what is not in use"
+
+fn sync_dir(setup: SyncSetup) -> str { "${setup.place}/$SYNC_FOLDER" }
+
+/// The names of the files that hold everything but copies.
+fn list_place(room: MediaRoom, setup: SyncSetup) -> Result<Vec<str>, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let out = [n.clone() for n in list_shared(room, setup)? if is_sync_file(n)]
+    if out.len() > SYNC_FILES_MAX { .Err(TOO_MANY_FILES) } else { .Ok(out) }
+}
+
+/// The names of all of Vein's files there. Makes Vein's own folder, but never the one the user chose: a disk that is not connected must not look empty.
+fn list_shared(room: MediaRoom, setup: SyncSetup, last: bool = false) -> Result<Vec<str>, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if setup.kind == "server" { return list_server(room, setup, last) }
+    if !is_abs_path(setup.place) || is_unc_path(setup.place) || !may_open(setup.place,
+        room.only_in) || !is_folder(setup.place) { return .Err("The folder ${one_line(shorten(path_name(setup.place), 40))} is not there. Check that its app runs or its disk is connected") }
+    let dir = sync_dir(setup)
+    if !ensure_private_dir(dir) || !is_real_folder(dir) { return .Err("Vein may not write in that folder") }
+    let entries: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let .Ok(list) = entries else { return .Err("The shared folder could not be read") }
+    let out = [e.name.clone() for e in list if is_shared_file(e.name)]
+    out.sort_by { a, b => a.cmp(b) }
+    if out.len() > SHARED_FILES_MAX { return .Err(TOO_MANY_FILES) }
+    .Ok(out)
+}
+
+fn read_place(room: MediaRoom, setup: SyncSetup, name: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if !is_shared_file(name) { return .Err("That is not a file of Vein's") }
+    if setup.kind == "server" {
+        let (code, body) = dav(room, setup, DavAsk { method: "GET", url: "${server_folder(setup.place)}${escape(name)}" })
+        return if code == 200 { .Ok(move body) } else { .Err(server_trouble(code)) }
+    }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("${sync_dir(setup)}/$name", SYNC_FILE_MAX)
+    match move raw { .Some(b) => .Ok(move b), .None => .Err("Its file could not be read. It may still be on its way") }
+}
+
+fn write_place(room: MediaRoom, setup: SyncSetup, name: str, bytes: [u8]) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if setup.kind == "server" {
+        let (code, _) = dav(room, setup, DavAsk { method: "PUT", url: "${server_folder(setup.place)}${escape(name)}", body: .Some(bytes.to_vec()) })
+        return if code >= 200 && code < 300 { .Ok(()) } else { .Err(server_trouble(code)) }
+    }
+    if write_private_atomic("${sync_dir(setup)}/$name", bytes) is .Ok { .Ok(()) } else { .Err("Vein could not write in the shared folder. Check its free space") }
+}
+
+fn remove_place(room: MediaRoom, setup: SyncSetup, name: str) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if !is_shared_file(name) { return .Err("That is not a file of Vein's") }
+    if setup.kind == "server" {
+        let (code, _) = dav(room, setup, DavAsk { method: "DELETE", url: "${server_folder(setup.place)}${escape(name)}", last: true })
+        return if (code >= 200 && code < 300) || code == 404 { .Ok(()) } else { .Err(server_trouble(code)) }
+    }
+    let path = "${sync_dir(setup)}/$name"
+    if !may_open(path, room.only_in) { return .Err("That folder is not there") }
+    if !(std.sys.Fs.exists(path) ?? true) { return if is_folder(setup.place) { .Ok(()) } else { .Err("That folder is not there") } }
+    if (try std.sys.Fs.remove(path)) is .Err { .Err("The file could not be removed") } else { .Ok(()) }
+}
+
+fn list_server(room: MediaRoom, setup: SyncSetup, last: bool = false) -> Result<Vec<str>, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let folder = server_folder(setup.place)
+    let (code, body) = dav(room, setup, DavAsk { method: "PROPFIND", url: folder.clone(), depth: true, last })
+    if code == 207 || code == 200 {
+        let names = names_from_server(std.text.from_utf8_lossy(body.view_of()))
+        return if names.len() > SHARED_FILES_MAX { .Err(TOO_MANY_FILES) } else { .Ok(names) }
+    }
+    if code != 404 { return .Err(server_trouble(code)) }
+    let (made, _) = dav(room, setup, DavAsk { method: "MKCOL", url: folder })
+    if made == 201 { .Ok([]) } else { .Err(server_trouble(made)) }
+}
+
+/// Keeps the password that was copied, but only when the server lets Vein in with it.
+fn keep_server_password(room: MediaRoom, setup: SyncSetup, secret: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let account = std.bytes.of_str(SYNC_PASSWORD_ACCOUNT)
+    let before = server_password()
+    if !setup.user.is_empty() {
+        if secret.is_empty() || secret.len() > 1000 || has_control_chars(secret) { return "Copy the password of ${setup.user} first, then try again" }
+        if Native.secret_set(account, std.bytes.of_str(secret)) != 1 { return "The keychain did not take the password" }
+    } else if !before.is_empty() && Native.secret_del(account) != 1 { return "The keychain did not let go of the old password" }
+    let .Err(why) = list_server(room, setup) else { return "" }
+    let _ = if before.is_empty() { Native.secret_del(account) } else { Native.secret_set(account, std.bytes.of_str(before)) }
+    why
+}
+
+fn server_password() -> str needs { Native } {
+    let buf: Vec<u8> = [0u8 for _ in 0..8192]
+    defer wipe_key_vec(mut buf)
+    let got = Native.secret_get(std.bytes.of_str(SYNC_PASSWORD_ACCOUNT), mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { "" } else { std.text.from_utf8_lossy(buf.view_of()[0..got]) }
+}
+
+struct DavAsk { method: str, url: str, depth: bool = false, body: Option<Vec<u8>> = .None
+    /// What this computer takes back would stay there for good, so that also goes on when Vein quits.
+    last: bool = false }
+
+/// One request, and the number the server answered with. `0` when there was no answer. The number comes last, after everything the server said.
+fn dav(room: MediaRoom, setup: SyncSetup, ask: DavAsk) -> (u64, std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let nothing = std.bytes.Bytes.new()
+    let .Ok(_) = good_server(setup.place) else { return (0, move nothing) }
+    // A test talks only to a server on this computer.
+    if !room.only_in.is_empty() && !stays_here(setup.place) { return (0, move nothing) }
+    let login = server_login(setup.user, if setup.user.is_empty() { "" } else { server_password() })
+    let file = if login.is_empty() { "" } else { match write_ephemeral_curl_cfg(room.home, login) { .Some(f) => f, .None => return (0, move nothing) } }
+    defer wipe_ephemeral_file(file)
+    // From a file, because a server that stops reading would keep Vein from quitting. It holds only what is encrypted.
+    let load = if ask.body is .Some(b) { let (pid, nonce) = std.sys.Fs.temp_seed("vein-sync"); let f = "${data_folder(room.home)}/tmp/sync-$pid-$nonce"
+        if !ensure_private_dir("${data_folder(room.home)}/tmp") || write_private_atomic(f, b.view_of()) is .Err { return (0, move nothing) }; f } else { "" }
+    defer wipe_ephemeral_file(load)
+    let most = if ask.body is .Some(_) { "120" } else if ask.last { "8" } else { "27" }
+    let cmd = std.sys.command(resolve_program("curl", room.paths))
+    let kinds = if lower(setup.place).starts_with("https://") { "=https" } else { "=http" }
+    cmd.args = ["-q", "--globoff", "--silent", "--connect-timeout", "10", "--max-time", most, "--max-filesize", "$SYNC_FILE_MAX", "--proto", kinds.clone(), "-X",
+        ask.method.clone(), "-w", "\\n%{http_code}"]
+    if ask.depth { cmd.args.push("-H"); cmd.args.push("Depth: 1") }
+    if !file.is_empty() { cmd.args.push("-K"); cmd.args.push(file.clone()) }
+    if ask.body is .Some(_) { for a in ["-H", "Content-Type: application/octet-stream", "-H", "Expect:", "--data-binary", "@$load"] { cmd.args.push(a.clone()) } }
+    cmd.args.push("--")
+    cmd.args.push(ask.url.clone())
+    cmd.env = .Some(safe_child_env(room.paths, room.env_vars, ["HOME=${room.home}"]))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false, detached: false }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else { return (0, move nothing) }
+    let until = std.sys.Clock.now() + DAV_NS
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if (stopped() && !ask.last) || std.sys.Clock.now() >= until || buf.len() > SYNC_FILE_MAX + 16 { child.abort(); return (0, move nothing) }
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, 200_000_000)
+        match got { .Ok(0) => break, .Ok(_) => {}, .Err(e) => if e.kind != .TimedOut { break } }
+    }
+    let ended: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(2_000_000_000)
+    child.abort()
+    // A body that was cut short comes with a good number too, so the program has to have ended well.
+    let whole = match ended { .Ok(.Some(.Code { code: 0 })) => true, _ => false }
+    if !whole || buf.len() < 4 { return (0, move nothing) }
+    let cut = buf.len() - 4
+    let code = whole_number(std.text.from_utf8_lossy(buf.view_of()[cut + 1..buf.len()]))
+    let body = std.bytes.Bytes.new()
+    for b in buf.view_of()[0..cut] { body.push_byte(b) }
+    (code, move body)
+}
+
+fn whole_number(text: str) -> u64 { whole(text.trim()) ?? 0 }

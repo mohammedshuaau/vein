@@ -1,0 +1,165 @@
+/// Updates on a real disk: the new files arrive whole, and whatever goes wrong, the working version stays.
+namespace vein
+
+fn write_ext(dir: str, name: str, version: str, code: str) -> bool needs { std.sys.Fs } {
+    let manifest = r#"{"name":"NAME","title":"Echo","version":"VER","protocol":1,"run":["python3","main.py"],"commands":[{"name":"go"}]}"#
+    ensure_private_dir(dir) && put(dir, "vein.json", manifest.replace("NAME", name).replace("VER", version)) && put(dir, "main.py", code)
+}
+
+fn text_at(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+fn the_ext(home: str) -> ExtUpdate needs { std.sys.Fs, std.sys.Stdio } {
+    let known = KnownCode {}
+    let found = find_extensions(home, mut known)
+    if found.len() == 1 { ext_update_of(found[0]) } else { ExtUpdate {} }
+}
+
+fn left_behind(home: str) -> u64 needs { std.sys.Fs } {
+    let there: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${data_folder(home)}/tmp")
+    (there ?? []).len()
+}
+
+test "an installed extension updates from its folder, keeps its data, and needs a new approval" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-update")?
+        defer { let _ = try dir.close() }
+        let (home, src) = (dir.path(), "${dir.path()}/src")
+        assert write_ext(src, "echo", "1.0", "one") && put(src, "old.py", "x")
+        assert install_extension(home, "", [], "~/src") is .Ok(_)
+        let u = the_ext(home)
+        assert u.source == src && u.version == "1.0"
+        assert update_extension(home, "", [], u) == .Current
+        let data = "${data_folder(home)}/extension-data/echo"
+        assert ensure_private_dir(data) && put(data, "kv.json", "[]")
+        let known = KnownCode {}
+        let before = trust_key(find_extensions(home, mut known)[0])
+        std.sys.Fs.remove("$src/old.py")?
+        assert write_ext(src, "echo", "1.1", "two")
+        assert update_extension(home, "", [], u) == .Updated { version: "1.1" }
+        assert text_at("${u.folder}/main.py") == "two" && !(std.sys.Fs.exists("${u.folder}/old.py")?) && text_at("$data/kv.json") == "[]"
+        assert trust_key(find_extensions(home, mut known)[0]) != before
+        assert update_extension(home, "", [], the_ext(home)) == .Current && left_behind(home) == 0
+    }
+}
+
+test "every failed update leaves the working version as it was" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-keep")?
+        defer { let _ = try dir.close() }
+        let (home, src) = (dir.path(), "${dir.path()}/src")
+        assert write_ext(src, "echo", "1.0", "one")
+        assert install_extension(home, "", [], src) is .Ok(_)
+        let u = the_ext(home)
+        for broken in ["gone", "no manifest", "bad manifest", "no program", "other name", "large file", "many files", "deep", "own folder"] {
+            let bad = "$home/bad ${broken}".replace(" ", "-")
+            assert write_ext(bad, if broken == "other name" { "someone" } else { "echo" }, "2.0", "two")
+            match broken {
+                "gone" => remove_dir_safe(bad)
+                "no manifest" => std.sys.Fs.remove("$bad/vein.json")?
+                "bad manifest" => { assert put(bad, "vein.json", "{") }
+                "no program" => std.sys.Fs.remove("$bad/main.py")?
+                "large file" => { assert put(bad, "big.bin", "x".repeat(EXT_COPY_FILE_MAX + 1)) }
+                "many files" => for i in 0..EXT_COPY_FILES_MAX { assert put(bad, "f$i", "x") }
+                "deep" => { std.sys.Fs.make_dir_all("$bad/1/2/3/4/5/6/7")?; assert put("$bad/1/2/3/4/5/6/7", "x", "x") }
+                _ => {}
+            }
+            let from = if broken == "own folder" { u.folder.clone() } else { bad }
+            assert update_extension(home, "", [], ExtUpdate { source: from, replace: true, ..u.clone() }) is .Failed { .. }
+            assert text_at("${u.folder}/main.py") == "one" && left_behind(home) == 0
+            assert the_ext(home).source == src
+        }
+        assert update_extension(home, "", [], ExtUpdate { folder: "$home/src", ..u.clone() }) is .Failed { .. }
+    }
+}
+
+test "files that were changed or put there by hand are not replaced without a yes" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-edited")?
+        defer { let _ = try dir.close() }
+        let (home, src) = (dir.path(), "${dir.path()}/src")
+        assert write_ext(src, "echo", "1.0", "one") && write_ext("${extensions_dir(home)}/by-hand", "echo", "0.9", "mine")
+        let u = ExtUpdate { source: src.clone(), ..the_ext(home) }
+        assert update_extension(home, "", [], u) == .Edited && text_at("${u.folder}/main.py") == "mine"
+        assert update_extension(home, "", [], ExtUpdate { replace: true, ..u.clone() }) == .Updated { version: "1.0" }
+        assert the_ext(home).source == src && the_ext(home).folder == u.folder
+        assert put(u.folder, "main.py", "tuned") && write_ext(src, "echo", "1.1", "two")
+        assert update_extension(home, "", [], u) == .Edited && text_at("${u.folder}/main.py") == "tuned"
+    }
+}
+
+/// Runs Git with a name of its own, so that no settings of the user are needed.
+fn git_here(home: str, repo: str, args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let paths = tool_path(home, "")
+    let cmd = std.sys.command(resolve_program("git", paths))
+    cmd.args = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = repo.clone()
+    cmd.env = .Some(["PATH=$paths", "HOME=$home"])
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false, detached: false })
+    let .Ok(child) = move started else { return false }
+    let done = try child.wait_within(GIT_TIMEOUT_NS)
+    child.abort()
+    done is .Ok(.Some(.Code { code: 0 }))
+}
+
+fn commit_all(home: str, repo: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    git_here(home, repo, ["init", "-q"]) && git_here(home, repo, ["add", "-A"]) && git_here(home, repo, ["commit", "-q", "-m", "one"])
+}
+
+/// What an installation does with a repository, for an address that it would refuse.
+fn git_copy(home: str, url: str, commit: str, to: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let room = MediaRoom { home: home.clone(), paths: tool_path(home, ""), env_vars: [], only_in: home.clone() }
+    let copied: u64 = 0
+    let ok = git_get(room, GitAsk { url: url.clone(), commit: commit.clone(), clone: "$to-git" }) is .Ok(_) && copy_dir_safe("$to-git", to, 0, mut copied) is .Ok(_)
+    remove_dir_safe("$to-git")
+    ok
+}
+
+test "an extension comes from Git without Git's own files, and a program stays a program" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-git")?
+        defer { let _ = try dir.close() }
+        let (home, repo) = (dir.path(), "${dir.path()}/repo")
+        assert write_ext(repo, "echo", "1.0", "one") && write_private_mode("$repo/tool", std.bytes.of_str("#!/bin/sh\n"), ONLY_OWNER) is .Ok(_)
+        assert commit_all(home, repo)
+        let stage = "$home/stage"
+        assert ensure_private_dir(stage) && git_copy(home, "file://$repo", "", stage)
+        assert text_at("$stage/main.py") == "one" && !(std.sys.Fs.exists("$stage/.git")?) && !(std.sys.Fs.exists("$stage-git")?)
+        assert !has_modes() || std.sys.Fs.lstat("$stage/tool")?.mode & 511 == ONLY_OWNER.to_u16() && std.sys.Fs.lstat("$stage/main.py")?.mode & 511 == ONLY_OWNER_FILE.to_u16()
+        assert !git_copy(home, "file://$home/nowhere", "", "$home/stage2")
+    }
+}
+
+test "a swap in two steps works, and one that was cut short is undone by the next scan" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-swap")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let base = extensions_dir(home)
+        assert write_ext("$base/echo", "echo", "1.0", "one") && write_ext("$home/fresh", "echo", "2.0", "two")
+        assert swap_in_two_steps("$home/fresh", "$base/echo")
+        assert text_at("$base/echo/main.py") == "two" && text_at("$home/fresh/main.py") == "one"
+        assert !swap_in_two_steps("$home/nowhere", "$base/echo") && text_at("$base/echo/main.py") == "two"
+        // Vein ended after the old version was set aside.
+        assert move_folder("$base/echo", "$base/${PREVIOUS}echo")
+        assert the_ext(home).version == "2.0" && !(std.sys.Fs.exists("$base/${PREVIOUS}echo")?)
+        // Vein ended before the old version was cleared.
+        assert write_ext("$base/${PREVIOUS}echo", "echo", "1.0", "one")
+        assert the_ext(home).version == "2.0" && !(std.sys.Fs.exists("$base/${PREVIOUS}echo")?)
+    }
+}
+
+test "code cannot be replaced between its check and its start" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-lock")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        assert ensure_private_dir(data_folder(home))
+        let other = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${data_folder(home)}/code.lock"), .ReadWriteCreateNoFollow, ONLY_OWNER_FILE)?
+        defer std.sys.Fs.close_quiet(move other)
+        let .Some(held) = hold_code(home) else { assert false; return }
+        let while_held = (try std.sys.Fs.lock(other, .ExclusiveNonBlocking)) is .Ok(_)
+        std.sys.Fs.close_quiet(move held)
+        assert !while_held && (try std.sys.Fs.lock(other, .ExclusiveNonBlocking)) is .Ok(_)
+    }
+}

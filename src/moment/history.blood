@@ -1,0 +1,78 @@
+/// Commands typed in a terminal before, read from the files that shells keep. What looks like a secret is left out.
+namespace vein
+
+const HISTORY_MAX: u64 = 3000
+const TYPED_MAX: u64 = 2000
+
+/// How a shell writes its history.
+@derive(Copy, Eq) pub enum HistoryKind { Plain, Zsh, Fish }
+
+/// zsh writes some bytes as a mark and the byte with one bit turned over.
+pub fn unmask_zsh(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == 0x83 && i + 1 < raw.len() { out.push(raw[i + 1] ^ 32); i += 2 } else { out.push(raw[i]); i += 1 }
+    }
+    out
+}
+
+/// `: 1700000000:0;ls` is how zsh keeps a time with a command.
+fn without_time(line: str) -> str {
+    if !line.starts_with(": ") { return line.clone() }
+    let cut: Option<u64> = try line.find(";")
+    let .Some(at) = cut else { return line.clone() }
+    for i in 2..at { let b = line.byte(i); if !(b >= '0' && b <= '9') && b != ':' && b != ' ' { return line.clone() } }
+    line[at + 1..line.len()].clone()
+}
+
+/// Words that say that a secret follows. A command with one is not listed, whatever follows.
+fn names_secret(line: str) -> bool {
+    let low = lower(line)
+    for w in ["password", "passwd", "passphrase", "secret", "token", "api_key", "api-key", "apikey", "authorization:", "bearer ", "sshpass",
+        "private_key", "credential", "pwd=", "pass="] { if low.contains(w) { return true } }
+    let words = low.split(" ")
+    // An address with a sign-in in it: `https://me:word@host`.
+    for w in words {
+        if !w.contains("://") { continue }
+        let host = w.split("://")[1].split("/")[0].clone()
+        if host.contains("@") && host.split("@")[0].contains(":") { return true }
+    }
+    if any_starts(words, "curl") && (any_starts(words, "-u") || any_starts(words, "--user")) { return true }
+    if (any_starts(words, "mysql") || any_starts(words, "maria") || low.contains("docker login")) && any_starts(words, "-p") { return true }
+    (any_starts(words, "redis-cli") && any_starts(words, "-a")) || low.contains("sudo -s")
+}
+
+/// The commands in a file, newest first and each once.
+pub fn read_history(text: str, kind: HistoryKind) -> Vec<str> {
+    let all: Vec<str> = []
+    let open = ""
+    for raw in text.lines() {
+        let line = match kind {
+            .Fish => if raw.starts_with("- cmd: ") { unescape_line(raw[7..raw.len()].clone()) } else { continue }
+            .Zsh => if open.is_empty() { without_time(raw) } else { raw.clone() }
+            .Plain => raw.clone()
+        }
+        // A command over several lines ends each but the last with a backslash.
+        if kind != .Fish && line.ends_with("\\") { open.push(line[0..line.len() - 1]); open.push("\n"); continue }
+        let whole = if open.is_empty() { line.trim() } else { "$open$line".trim() }
+        open = ""
+        // bash keeps times as comments.
+        if whole.is_empty() || whole.len() > TYPED_MAX || (kind == .Plain && whole.starts_with("#")) { continue }
+        all.push(whole)
+    }
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let i = all.len()
+    while i > 0 && out.len() < HISTORY_MAX {
+        i -= 1
+        let c = all[i].clone()
+        if seen.get_cloned(c) is .Some(_) { continue }
+        seen.insert(c.clone(), true)
+        if !looks_sensitive(c) && !names_secret(c) { out.push(c) }
+    }
+    out
+}
+
+/// Whether a word, or the program at the end of a path, begins like this.
+fn any_starts(words: Vec<str>, start: str) -> bool { for w in words { if w.starts_with(start) || path_name(w).starts_with(start) { break true } } else { false } }

@@ -1,0 +1,119 @@
+/// The file that each computer writes for the others, and the code that carries the key from one computer to the next.
+namespace vein
+
+/// The folder that Vein makes in the one the user chose.
+pub const SYNC_FOLDER: str = "Vein Sync"
+/// Also mixed into the encryption, so that no other file of Vein's can be put in the place of one of these.
+const SYNC_FORMAT: str = "vein-sync-v1"
+const SYNC_CODE: str = "vein-sync-"
+pub const SYNC_FILE_MAX: u64 = 16_777_216
+const SYNC_RECORDS_MAX: u64 = 20_000
+const SYNC_DELETIONS_MAX: u64 = 4_000
+const SYNC_COMPUTERS_MAX: u64 = 32
+
+/// `device` is a random name that no two computers share, `name` is what the user calls it.
+@derive(Eq, std.Json) pub struct SyncFile { format: str = "", device: str = "", name: str = "", saved: u64 = 0, records: Vec<Record> = [] }
+
+/// How this computer takes part. In `sync.json`.
+@derive(Eq, std.Json) pub struct SyncSetup {
+    on: bool = false
+    /// `folder` or `server`.
+    kind: str = "folder"
+    /// The folder, or the address of the server.
+    place: str = ""
+    user: str = ""
+    sealed: bool = true
+    device: str = ""
+    name: str = ""
+    kinds: Vec<str> = []
+    /// When it last worked.
+    last: u64 = 0
+    /// Kinds whose file could not be read and that met nobody since. What is missing from them was not deleted.
+    unread: Vec<str> = []
+}
+
+/// What this computer knows of every record, in `sync-book.json`. `kinds` have met the others before. The two marks tell whether the file in the folder is still the one written here.
+@derive(Eq, std.Json) pub struct SyncBook { kinds: Vec<str> = [], written: str = "", before: str = "", kept: Vec<Kept> = [] }
+
+pub fn valid_device(id: str) -> bool {
+    if id.len() != 16 { return false }
+    for i in 0..id.len() { let b = id.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+/// The name of a computer's file. The end says whether it can be read by anyone.
+pub fn sync_file_name(device: str, sealed: bool) -> str { "$device${if sealed { ".vault" } else { ".json" }}" }
+
+/// Whether a name can be one of these files. Folders that sync add copies with longer names when they are confused, and those are welcome too.
+pub fn is_sync_file(name: str) -> bool {
+    if name.len() < 21 || name.len() > 200 || has_control_chars(name) || name.contains("/") || name.contains("\\") { return false }
+    if !name.is_char_boundary(16) || !valid_device(name[0..16].clone()) { return false }
+    name.ends_with(".vault") || name.ends_with(".json")
+}
+
+/// Any file that Vein puts into the shared folder.
+pub fn is_shared_file(name: str) -> bool { is_sync_file(name) || is_clips_file(name) || is_clip_picture(name) }
+
+/// Checks what another computer wrote. A record that cannot be right is left out, and the rest still counts.
+pub fn read_sync_file(text: str) -> Option<SyncFile> {
+    let raw: Option<SyncFile> = try std.json.decode<SyncFile>(text)
+    let .Some(f) = raw else { return .None }
+    if f.format != SYNC_FORMAT || !valid_device(f.device) || f.records.len() > SYNC_RECORDS_MAX { return .None }
+    f.name = one_line(shorten(f.name.trim(), 60))
+    f.records.retain({ r => good_record(r) })
+    .Some(f)
+}
+
+fn good_record(r: Record) -> bool {
+    if r.key.is_empty() || r.key.len() > 400 || r.value.len() > GOODS_VALUE_MAX || !r.key.contains(":") || r.at >= TIME_MAX { return false }
+    if r.gone != r.value.is_empty() || r.seen.is_empty() || r.seen.len() > 64 || !valid_device(r.by) || r.was.len() > 16 { return false }
+    if r.n == 0 || count_of(r.seen, r.by) < r.n { return false }
+    for i in 0..r.seen.len() {
+        if r.seen[i].n == 0 || r.seen[i].n >= CHANGES_MAX || !valid_device(r.seen[i].by) { return false }
+        if i > 0 && r.seen[i - 1].by.cmp(r.seen[i].by) != .Less { return false }
+    }
+    true
+}
+
+pub fn sync_file_text(f: SyncFile) -> str { std.json.encode(SyncFile { format: SYNC_FORMAT, ..f.clone() }) }
+
+/// What this computer passes on. What is personal, or not known here, never goes into a file that anyone can read.
+pub fn records_to_send(book: Vec<Kept>, setup: SyncSetup) -> Vec<Record> {
+    let out: Vec<Record> = []
+    for k in book {
+        let kind = kind_of(k.rec.key)
+        let may = for g in GOODS { if g.key == kind { break setup.kinds.contains(kind) && (setup.sealed || !g.sealed) } } else { false }
+        if may && good_record(k.rec) { out.push(k.rec.clone()) }
+    }
+    out.sort_by { a, b => a.key.cmp(b.key) }
+    out
+}
+
+fn hex_text(bytes: [u8]) -> str {
+    let out = ""
+    let digits = "0123456789abcdef"
+    for b in bytes { let (h, l) = ((b >> 4).to_u64(), (b & 15).to_u64()); out.push(digits[h..h + 1]); out.push(digits[l..l + 1]) }
+    out
+}
+
+/// The key as text, with a few letters at the end that catch a code that was cut short.
+pub fn sync_code(key: [u8]) -> str { let hex = hex_text(key); "$SYNC_CODE$hex${mark_of(hex)[0..6]}" }
+
+pub fn read_sync_code(text: str) -> Option<Vec<u8>> {
+    let t = lower(text.trim())
+    if !t.starts_with(SYNC_CODE) || t.len() != SYNC_CODE.len() + 70 { return .None }
+    let rest = t[SYNC_CODE.len()..t.len()].clone()
+    let out: Vec<u8> = []
+    let half: u8 = 0
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        let v: u8 = if b >= '0' && b <= '9' { b - 48 } else if b >= 'a' && b <= 'f' { b - 87 } else { return .None }
+        if i >= 64 { continue }
+        if i % 2 == 0 { half = v } else { out.push(half * 16 + v) }
+    }
+    if mark_of(rest[0..64].clone())[0..6] != rest[64..70] { return .None }
+    .Some(out)
+}
+
+/// Text from elsewhere on one line.
+pub fn one_line(text: str) -> str { visible(text.replace("\n", " ").replace("\r", " ")) }

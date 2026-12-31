@@ -1,0 +1,89 @@
+/// Script headers, command lines and output.
+namespace vein
+
+fn parsed(path: str, text: str) -> Script { parse_script(path, text) ?? Script { path: "", title: "not a script" } }
+
+test "reads a Vein header" {
+    let s = parsed("/s/a.py", "#!/usr/bin/env python3\n# @vein.title Word count\n# @vein.mode silent\n# @vein.icon 🔢\n# @vein.needsConfirmation true\nprint(1)")
+    assert s.title == "Word count" && s.mode == .Silent && s.confirm && s.icon == "🔢"
+    assert s.exec == ["/usr/bin/env", "python3"]
+}
+
+test "reads a Raycast header, with arguments in order" {
+    let head = "// @raycast.schemaVersion 1\n// @raycast.title Translate\n// @raycast.mode fullOutput\n"
+    let second = "// @raycast.argument2 { \"type\": \"dropdown\", \"placeholder\": \"To\", \"data\": [{\"title\": \"Dhivehi\", \"value\": \"dv\"}] }\n"
+    let first = "// @raycast.argument1 { \"type\": \"text\", \"placeholder\": \"Words\", \"percentEncoded\": true }"
+    let s = parsed("/s/a.js", "$head$second$first")
+    assert s.mode == .Full && s.arguments.len() == 2
+    assert s.arguments[0].placeholder == "Words" && s.arguments[0].encoded
+    assert s.arguments[1].kind == "dropdown" && s.arguments[1].data[0].value == "dv"
+    assert s.exec == ["/usr/bin/env", "node"]
+}
+
+test "files that are not commands are left alone" {
+    assert parse_script("/s/readme.md", "Write @vein.title in your script") is .None
+    assert parse_script("/s/lib.sh", "echo hi") is .None
+}
+
+test "typed text never becomes part of a command and env flag or equals filenames cannot hijack execution" {
+    let s = parsed("/s/a.sh", "#!/bin/bash\n# @vein.title A")
+    assert script_exec_parts(s, ["x; rm -rf ~", "$(id)"]) == .Some(("/bin/bash", ["/s/a.sh", "x; rm -rf ~", "$(id)"]))
+    // Leading /usr/bin/env is peeled cleanly without spawning env.
+    let py = parsed("/s/a.py", "#!/usr/bin/env python3\n# @vein.title Py")
+    assert script_exec_parts(py, ["arg1"]) == .Some(("python3", ["/s/a.py", "arg1"]))
+    // A filename containing '=' never turns user argument 1 into a program name.
+    let eq = parsed("/s/calc=1.txt", "# @vein.title Eq")
+    assert script_exec_parts(eq, ["/bin/sh"]) == .Some(("/s/calc=1.txt", ["/bin/sh"]))
+    // Env flag injection or leading '-' programs are refused.
+    let bad_flag = parsed("/s/bad.sh", "#!/usr/bin/env -S sh\n# @vein.title Bad")
+    assert script_exec_parts(bad_flag, []) is .None
+    let bad_env = parsed("/s/bad2.sh", "#!/usr/bin/env DYLD_INSERT_LIBRARIES=/x.dylib sh\n# @vein.title Bad2")
+    assert script_exec_parts(bad_env, []) is .None
+}
+
+test "script trust keys bind path and SHA-256 content hash so edits ask again" {
+    let a = parsed("/s/a.sh", "#!/bin/bash\n# @vein.title A\necho safe")
+    let b = parsed("/s/a.sh", "#!/bin/bash\n# @vein.title A\necho modified")
+    assert !a.hash.is_empty() && a.hash.len() == 64 && a.hash != b.hash
+    assert script_trust_key(a) != script_trust_key(b)
+}
+
+test "output loses its colours and wraps by character" {
+    assert plain("\u{1b}[31mred\u{1b}[0m\tx\r\n") == "red    x\n"
+    assert last_line("one\ntwo\n\n") == "two" && first_line("\n one\ntwo") == "one"
+    assert wrap("abcdef\nއަހަރެން", 4)[0] == "abcd"
+    let whole = ""
+    for part in wrap("އަހަރެން", 3) { whole.push(part) }
+    assert whole == "އަހަރެން"
+}
+
+test "the template is a working script" {
+    assert TEMPLATE.starts_with("#!/bin/bash\n") && TEMPLATE.contains("name=\"$$1\"")
+    for end in [".sh", ".ps1"] {
+        let s = parsed("/s/my-script$end", script_template(end))
+        assert s.title == "My Script" && s.arguments.len() == 1 && s.arguments[0].optional
+    }
+    let own = parsed("/s/my-script${new_script_end()}", script_template(new_script_end()))
+    let (program, args) = script_exec_parts(own, ["Mia"]) ?? ("", [])
+    assert !program.is_empty() && args.len() >= 2 && args[args.len() - 2] == own.path && args[args.len() - 1] == "Mia"
+}
+
+test "a script can add actions of its own" {
+    let s = parsed("/s/a.sh", "# @vein.title A\n# @vein.action1 { \"title\": \"Stop\", \"values\": [\"stop\"] }\n# @vein.action2 nonsense")
+    assert s.actions == [OwnAction { title: "Stop", values: ["stop"] }]
+}
+
+test "words stay whole when a line is wrapped" {
+    assert wrap("one two three four", 8) == ["one two", "three", "four"]
+    assert wrap("one two three", 7) == ["one two", "three"]
+    assert wrap("a verylongword b", 6) == ["a", "verylo", "ngword", "b"]
+    assert wrap("", 5) == [] && wrap("x", 5) == ["x"]
+}
+
+test "refreshTime parses Raycast and Vein intervals and clamps safely" {
+    assert parse_refresh("10s") == 10 && parse_refresh("2s") == 10 && parse_refresh("5m") == 300
+    assert parse_refresh("2h") == 7200 && parse_refresh("1d") == 86400 && parse_refresh("9d") == 86400
+    assert parse_refresh("45") == 45 && parse_refresh("") == 0 && parse_refresh("bad") == 0
+    let s = parsed("/s/rig.sh", "# @raycast.title Rig\n# @raycast.mode inline\n# @raycast.refreshTime 5m\necho ok")
+    assert s.mode == .Inline && s.refresh_s == 300
+}

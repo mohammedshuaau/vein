@@ -1,0 +1,54 @@
+/// The limits of an extension on the Mac: a profile for the system's `sandbox-exec`, made from what the extension declares.
+/// Everything is allowed but what stands here, because interpreters need hundreds of harmless things that differ from one to the next.
+namespace vein
+
+const MAC_FENCE: str = "/usr/bin/sandbox-exec"
+
+/// Services of the system that start programs or give out secrets for whoever asks.
+const MAC_DOORS: [str; 8] = ["com.apple.coreservices.launchservicesd", "com.apple.lsd.open", "com.apple.lsd.xpc", "com.apple.coreservices.quarantine-resolver", "com.apple.xpc.smd", "com.apple.SecurityServer",
+    "com.apple.securityd.xpc", "com.apple.screencapture.interactive"]
+
+fn mac_quoted(path: str) -> str { "\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+fn mac_places(paths: Vec<str>) -> str { std.text.join(["(subpath ${mac_quoted(p)})" for p in paths], " ") }
+
+/// Every folder above `path`, without the root.
+fn ways_to(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let way = folder_of(path)
+    while way.len() > 1 { out.push(way.clone()); way = folder_of(way) }
+    out
+}
+
+const MAC_READS: str = "file-read-data file-read-xattr"
+
+pub fn mac_fence_profile(f: Fence) -> str {
+    let lines: Vec<str> = ["(version 1)", "(allow default)"]
+    // Names of files can still be looked up one by one, because programs ask about every folder on the way to their own.
+    if !f.all_files {
+        lines.push("(deny $MAC_READS ${mac_places([f.home.clone(), "/Volumes"])})")
+        lines.push("(deny file-write*)")
+        lines.push("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))")
+        if !f.read.is_empty() { lines.push("(allow $MAC_READS ${mac_places(f.read)})") }
+        if !f.write.is_empty() { lines.push("(allow $MAC_READS file-write* ${mac_places(f.write)})") }
+    }
+    // The last rule that fits counts. In Vein's folder stands what was allowed to run, and a token waits there for a moment.
+    if !f.private.is_empty() { lines.push("(deny $MAC_READS file-write* ${mac_places([f.private.clone()])})") }
+    // A folder above it could be given another name, and everything in it would then be open.
+    for way in ways_to(f.private) { lines.push("(deny file-write-unlink (literal ${mac_quoted(way)}))") }
+    if !f.own.is_empty() { lines.push("(allow $MAC_READS ${mac_places(f.own)})"); lines.push("(deny file-write* ${mac_places(f.own)})") }
+    if !f.data.is_empty() {
+        lines.push("(allow $MAC_READS file-write* ${mac_places([f.data.clone()])})")
+        // Otherwise it could put a link in the place of the folder itself.
+        lines.push("(deny file-write-unlink file-write-create (literal ${mac_quoted(f.data)}))")
+    }
+    // An address cannot be told apart by its name here, so it is all or nothing. Programs of this computer that listen on files are never reached.
+    if f.network { lines.push("(deny network-outbound (remote unix-socket))"); lines.push("(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))") } else { lines.push("(deny network*)") }
+    lines.push("(deny appleevent-send)")
+    lines.push("(deny job-creation)")
+    lines.push("(deny signal)")
+    lines.push("(allow signal (target same-sandbox))")
+    let doors = std.text.join(["(global-name \"$d\")" for d in MAC_DOORS], " ")
+    lines.push("(deny mach-lookup $doors${if f.clipboard { "" } else { " (global-name \"com.apple.pasteboard.1\")" }})")
+    std.text.join(lines, "\n")
+}

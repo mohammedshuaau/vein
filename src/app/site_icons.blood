@@ -1,0 +1,45 @@
+/// The icons of web sites for quicklinks (`LINK-07`): fetched from the site itself when the user asks, kept small on the disk, and given to the graphics card.
+namespace vein
+
+const FAVICON_MAX_BYTES: u64 = 262_144
+/// More links than this with an icon of their site show the ordinary sign.
+const SITE_ICONS_MAX: u64 = 200
+
+fn site_icon_file(home: str, host: str) -> str { "${data_folder(home)}/icons/$host.thumb" }
+
+/// Asks only the site of the link, over `https`, at an address that was checked first.
+fn fetch_site_icon(home: str, path_list: str, env_vars: Vec<(str, str)>, name: str, link: str) -> Answer needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, Native } {
+    let .Some(address) = favicon_url_for(link) else { return no_icon(name, "Only a link to a public web site has an icon to fetch") }
+    let host = lower(url_host(address))
+    let .Some(pin) = public_pin(address) else { return no_icon(name, "$host was not found, or is not a public site") }
+    let req = AiHttpReq { method: "GET", url: address, max_bytes: FAVICON_MAX_BYTES, https_only: true, resolve_pin: pin }
+    let .Some(got) = ai_http_data(home, path_list, env_vars, req) else { return no_icon(name, "$host gave no icon at /favicon.ico") }
+    let file = site_icon_file(home, host)
+    if !ensure_private_dir("${data_folder(home)}/icons") || write_private_atomic("$file.new", got.view_of()) is .Err { return no_icon(name, "The icon could not be saved. Check that the disk has free space") }
+    let rgba = Vec.filled<u8>(THUMB_SIDE * THUMB_SIDE * 4, 0)
+    let (w, h) = two(picture_pixels("$file.new", THUMB_SIDE.to_u32(), mut rgba))
+    if (try std.sys.Fs.remove("$file.new")) is .Err {}
+    if w == 0 || h == 0 || w > THUMB_SIDE || h > THUMB_SIDE { return no_icon(name, "Vein cannot read the icon of $host") }
+    rgba.truncate(w * h * 4)
+    let ok = write_private_atomic(file, (Pixels { w, h, rgba }).boxed(THUMB_SIDE).view_of()) is .Ok
+    if ok { .FaviconFetched { name: name.clone(), host, ok, detail: "The quicklink wears the icon of its site" } } else { no_icon(name, "The icon could not be saved. Check that the disk has free space") }
+}
+
+fn no_icon(name: str, why: str) -> Answer { .FaviconFetched { name: name.clone(), host: "", ok: false, detail: why.clone() } }
+
+/// Gives the kept icons to the graphics card. One that was fetched again takes the place of the old one.
+fn load_site_icons(home: str, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { std.sys.Fs, ui.WindowHost } {
+    let hosts: Vec<str> = []
+    for l in s.links { if l.site() is .Some(host) && !hosts.contains(host) && hosts.len() < SITE_ICONS_MAX { hosts.push(host) } }
+    for host in hosts {
+        let bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(site_icon_file(home, host), THUMB_BYTES)
+        let .Some(b) = bytes else { continue }
+        if b.len() != THUMB_BYTES { continue }
+        let image = ui.ImageId.none()
+        r.with_window(.Panel) { mut w =>
+            if s.site_icons.remove(host) is .Some(old) { w.release_image(old) }
+            image = w.upload_image(b.view_of(), THUMB_SIDE, THUMB_SIDE)
+        }
+        if !image.is_none() { tell(mut r, mut s, .Polish { msg: .SiteIcon { host: host.clone(), image } }) }
+    }
+}

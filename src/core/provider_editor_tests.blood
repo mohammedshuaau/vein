@@ -1,0 +1,62 @@
+/// Editing a provider never silently changes its identity or credentials.
+namespace vein
+
+test "model discovery respects an explicitly configured model" {
+    let p = ai_provider_presets()[0].clone()
+    p.model = "my-local-model"
+    let s = State.new(Prefs { ai_providers: [p.clone()] }, [])
+    let cmds = ui.Cmds.new<Msg>()
+    s.update_ai(.ModelsFetched { provider: p.clone(), models: ["another"] }, mut cmds)
+    assert s.prefs.ai_providers[0].model == "my-local-model" && s.prefs.ai_providers[0].models.contains("another")
+    // A list of the address it had before does not count any more.
+    s.update_ai(.ModelsFetched { provider: AiProvider { base_url: "https://old.example/v1", ..p }, models: ["old"] }, mut cmds)
+    assert !s.prefs.ai_providers[0].models.contains("old")
+}
+
+test "editing preserves provider identity and requires confirmation to redirect a key" {
+    let p = ai_provider_presets()[3].clone()
+    p.needs_key = true
+    let s = State.new(Prefs { ai_providers: [p.clone()], ai_active: p.id.clone() }, [])
+    s.settings = true
+    s.settings_tab = .Data
+    s.ai.has_key.insert(p.id.clone(), true)
+    s.edit_provider(.Edit { id: p.id.clone() })
+    s.edit_provider(.Field { row: 1, value: "https://name:pass@example.org/v1" })
+    s.edit_provider(.Save)
+    assert s.ai.editor is .Some(e) && !e.error.is_empty()
+    assert s.effects.is_empty() && s.prefs.ai_providers[0] == p
+    s.edit_provider(.Field { row: 1, value: "https://example.org/v1/" })
+    s.edit_provider(.Field { row: 0, value: "Remote" })
+    s.edit_provider(.Save)
+    assert s.ai.editor is .Some(confirm) && confirm.review && s.effects.is_empty()
+    s.edit_provider(.Field { row: 2, value: "custom" })
+    s.edit_provider(.Confirm)
+    assert s.effects.is_empty()
+    s.edit_provider(.Save)
+    s.edit_provider(.Confirm)
+    let saved = s.prefs.ai_providers[0].clone()
+    assert s.ai.editor is .None && saved.model == "custom" && saved.base_url == "https://example.org/v1"
+    assert saved.name == "Remote" && saved.id == p.id && s.prefs.ai_active == p.id && saved.needs_key
+    assert s.ai.has_key.get_cloned(p.id) == .Some(true)
+    assert s.effects.len() == 1 && s.effects[0] is .SavePrefs
+}
+
+test "cancel and invalid drafts leave all providers untouched" {
+    let p = ai_provider_presets()[0].clone()
+    let s = State.new(Prefs { ai_providers: [p.clone()] }, [])
+    s.settings = true
+    s.settings_tab = .Data
+    s.edit_provider(.Edit { id: p.id.clone() })
+    for url in ["", "https://example.org/?key=test", "file:///tmp", "https://example.org/#fragment"] {
+        s.edit_provider(.Field { row: 1, value: url.clone() })
+        s.edit_provider(.Save)
+        assert s.effects.is_empty()
+    }
+    s.edit_provider(.Field { row: 1, value: p.base_url.clone() })
+    s.edit_provider(.Field { row: 2, value: "" })
+    s.edit_provider(.Save)
+    s.edit_provider(.Remove)
+    s.edit_provider(.Cancel)
+    s.edit_provider(.Confirm)
+    assert s.ai.editor is .None && s.prefs.ai_providers[0] == p && s.effects.is_empty()
+}

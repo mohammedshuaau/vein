@@ -1,0 +1,97 @@
+/// What each system brings for the file tools, and which programs do the rest.
+namespace vein
+
+/// Whether a letter separates folders here. On the other systems a backslash is a letter like any other.
+pub fn folder_mark(b: u8) -> bool { b == '/' || (b == '\\' && std.os.target() is .Windows) }
+
+/// Kinds of pictures that can be written here, the usual first.
+pub fn picture_formats() -> Vec<str> {
+    match std.os.target() { .MacOs => ["jpg", "png", "heic", "tiff", "pdf"], _ => ["jpg", "png", "webp", "avif", "tiff", "pdf"] }
+}
+
+/// Kinds of documents that can be written here.
+pub fn document_formats() -> Vec<str> { ["pdf", "docx", "odt", "rtf", "html", "txt"] }
+
+/// A program that comes with the system and turns one document into another. Web pages are read without fetching anything they mention.
+/// It cannot write PDF.
+pub fn system_document_command(from: str, to: str) -> Option<(str, Vec<str>)> {
+    if !(std.os.target() is .MacOs) { return .None }
+    .Some(("/usr/bin/textutil", ["-noload", "-nostore", "-convert", file_end(to), "-output", to.clone(), "--", from.clone()]))
+}
+
+/// The system's own video converter, for those without ffmpeg.
+pub fn system_film_command(w: FilmWork, from: str, to: str) -> Option<(str, Vec<str>)> {
+    if !(std.os.target() is .MacOs) { return .None }
+    let sound = file_end(to) == "m4a"
+    let preset = if sound { "PresetAppleM4A" } else {
+        match w { .Shrink { level } => match level { "small" => "Preset960x540", "best" => "Preset1920x1080", _ => "Preset1280x720" }, .Trim { exact: false, .. } => "PresetPassthrough", _ => "PresetHighestQuality" }
+    }
+    let args: Vec<str> = ["--preset", preset, "--source", from.clone(), "--output", to.clone()]
+    if w is .Trim { from: start, end, .. } {
+        args.push("--start"); args.push(seconds_text(start))
+        if end is .Some(t) { args.push("--duration"); args.push(seconds_text(t - start)) }
+    }
+    .Some(("/usr/bin/avconvert", args))
+}
+
+/// The program that reads and writes archives. On Windows other programs of that name exist, so the system's own is named in full.
+pub fn archive_program() -> str {
+    match std.os.target() { .MacOs => "/usr/bin/tar", .Windows => "C:/Windows/System32/tar.exe", _ => "bsdtar" }
+}
+
+/// Names in archives are read by these, and an app that was not started from a terminal has none.
+pub fn archive_words() -> Vec<str> {
+    match std.os.target() { .MacOs => ["LC_ALL=en_US.UTF-8", "COPYFILE_DISABLE=1"], .Windows => [], _ => ["LC_ALL=C.UTF-8"] }
+}
+
+/// Why an archive failed when its program said nothing. The one of Windows stops at a name in letters that its language does not have.
+pub fn archive_silence() -> str { if std.os.target() is .Windows { "The archive program of Windows cannot handle names in some languages, or with emoji" } else { "" } }
+
+/// Leaves out what only this system would understand.
+pub fn archive_flags() -> Vec<str> { if std.os.target() is .MacOs { ["--no-mac-metadata"] } else { [] } }
+
+/// Copies a file or a folder with everything that belongs to it, into a folder that does not have it yet.
+pub fn copy_command(from: str, to: str) -> (str, Vec<str>, Vec<str>) {
+    match std.os.target() {
+        .MacOs => ("/bin/cp", ["-Rpc", from.clone(), to.clone()], [])
+        .Windows => ("powershell", ["-NoProfile", "-NonInteractive", "-Command", "Copy-Item -LiteralPath $$env:VEIN_FROM -Destination $$env:VEIN_TO -Recurse -ErrorAction Stop"], ["VEIN_FROM=$from", "VEIN_TO=$to"])
+        _ => ("cp", ["-a", "--reflink=auto", "--", from.clone(), to.clone()], [])
+    }
+}
+
+pub fn ghostscript_name() -> str { if std.os.target() is .Windows { "gswin64c" } else { "gs" } }
+
+/// The programs that make more tools work here, with what each is for.
+pub fn helpful_programs() -> Vec<(str, str, u32)> {
+    let film: (str, str, u32) = ("ffmpeg", "Even out loudness, and more kinds of video and sound", CAN_FILM | CAN_LOUDNESS | CAN_ANY_FILM)
+    if std.os.target() is .MacOs { return [film] }
+    [
+        ("magick", "ImageMagick: resize, crop, compress, rotate and convert pictures", CAN_PICTURES), ("tesseract", "Tesseract: text from pictures", CAN_READ_PICTURES)
+        ("qpdf", "qpdf: merge, split and take pages out of PDFs", CAN_PDF), (ghostscript_name(), "Ghostscript: compress PDFs", CAN_SHRINK_PDF)
+        ("pdftotext", "Poppler: text from PDFs", CAN_READ_PDF), ("soffice", "LibreOffice: convert documents", CAN_DOCUMENTS), film
+        (archive_program(), "libarchive: create and open archives", CAN_ARCHIVES)
+    ]
+}
+
+/// Programs of which one has to be there before what is said can be written down. None where the system does that itself.
+pub fn dictation_programs() -> Vec<str> { if std.os.target() is .Linux { ["whisper-cli", "whisper-cpp"] } else { [] } }
+
+/// Whether files carry their rights as a number. Windows keeps lists instead, and a file has those of its folder.
+pub fn has_modes() -> bool { !(std.os.target() is .Windows) }
+
+/// Pictures in there belong to an app, not to the user: inside apps, photo libraries and the folders where apps keep their own things.
+pub fn is_app_picture(home: str, path: str) -> bool {
+    let low = "${lower(path.replace("\\", "/"))}/"
+    // What the home folder itself lies in says nothing about the pictures in it.
+    let base = "${lower(home.replace("\\", "/"))}/"
+    if !(std.os.target() is .MacOs) && !home.is_empty() && low.starts_with(base) { low = low[base.len() - 1..low.len()].clone() }
+    let places: Vec<str> = match std.os.target() {
+        .MacOs => [".app/", ".photoslibrary/", ".framework/", ".bundle/", ".xcassets/"]
+        .Windows => ["/appdata/", "/program files", "/programdata/", "/windows/"]
+        _ => ["/.local/", "/.config/", "/.var/", "/snap/", "/usr/"]
+    }
+    // `/Library`, and the one in each home folder. Another folder of that name is the user's own.
+    let parts = low.split("/")
+    if std.os.target() is .MacOs && parts.len() > 3 && (parts[1] == "library" || (parts[1] == "users" && parts[3] == "library")) { return true }
+    for p in places { if low.contains(p) { break true } } else { false }
+}

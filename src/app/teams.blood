@@ -1,0 +1,104 @@
+/// The files of a team: reading them from a folder or a Git repository into Vein's own copy, and writing `team.json` for others.
+namespace vein
+
+const TEAM_FILE_MAX: u64 = 2_097_152
+const TEAM_EXTENSIONS_MAX: u64 = 100
+
+/// Vein's own copies, one folder for each team. Extensions are installed from here, so they can also be installed without a connection.
+fn teams_dir(home: str) -> str { "${data_folder(home)}/teams" }
+
+/// New files wait here until the user has said yes.
+fn team_stage(home: str) -> str { "${teams_dir(home)}/.next" }
+
+/// What `team:NAME/EXTENSION` stands for, or the text as it is.
+fn from_team(home: str, source: str) -> str {
+    if !source.starts_with(TEAM_SOURCE) { return source.clone() }
+    let parts = source[TEAM_SOURCE.len()..source.len()].clone().split("/")
+    if parts.len() != 2 || !valid_safe_name(parts[0]) || !valid_safe_name(parts[1]) { return "" }
+    "${teams_dir(home)}/${parts[0]}/extensions/${parts[1]}"
+}
+
+fn read_team_files(room: MediaRoom, run: u64, source: str) -> SyncMsg needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    match gather_team(room, source) {
+        .Ok((file, extensions)) => .TeamRead { run, source: source.clone(), file, extensions, why: "" }
+        .Err(why) => { remove_dir_safe(team_stage(room.home)); .TeamRead { run, source: source.clone(), file: TeamFile {}, extensions: [], why } }
+    }
+}
+
+fn gather_team(room: MediaRoom, source: str) -> Result<(TeamFile, Vec<TeamExt>), str> needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let kind = match validate_install_source(full_source(room.home, source)) { .Ok(k) => k, .Err(why) => return .Err(why) }
+    let stage = team_stage(room.home)
+    remove_dir_safe(stage)
+    if !ensure_private_dir(teams_dir(room.home)) || !ensure_private_dir(stage) { return .Err("Vein could not make a folder for the team.") }
+    match kind {
+        .Folder { path } => {
+            if !may_open(path, room.only_in) || !is_folder(path) { return .Err("That folder was not found.") }
+            read_team_folder(path, stage)
+        }
+        other => {
+            let clone = "$stage-git"
+            remove_dir_safe(clone)
+            let got = match fetch_repository(room, other, "", clone) { .Ok(_) => read_team_folder(clone, stage), .Err(why) => .Err(why) }
+            remove_dir_safe(clone)
+            got
+        }
+    }
+}
+
+/// Copies only what Vein uses, extension by extension. One that is broken is left out and does not keep the others from working.
+fn read_team_folder(from: str, stage: str) -> Result<(TeamFile, Vec<TeamExt>), str> needs { std.sys.Fs, std.sys.Stdio } {
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("$from/team.json", TEAM_FILE_MAX)
+    let .Some(b) = raw else { return .Err("There is no team.json there. Someone in the team can make one with Share with a Team.") }
+    let text: Option<str> = try b.to_str()
+    let file = match read_team_file(text ?? "") { .Ok(f) => f, .Err(why) => return .Err(why) }
+    let list: Vec<TeamExt> = []
+    let entries: Option<Vec<std.sys.DirEntry>> = if is_real_folder("$from/extensions") { try std.sys.Fs.list("$from/extensions") } else { .None }
+    for e in entries ?? [] {
+        if list.len() >= TEAM_EXTENSIONS_MAX { break }
+        let source = "$from/extensions/${e.name}"
+        if e.name.starts_with(".") || !valid_safe_name(e.name) || !is_real_folder(source) { continue }
+        let copy = "$stage/extensions/${e.name}"
+        let copied: u64 = 0
+        let ready: Result<Staged, str> = if !ensure_private_dir("$stage/extensions") || !ensure_private_dir(copy) { .Err("no folder") } else { match copy_dir_safe(source, copy, 0,
+            mut copied) { .Ok(_) => check_stage(copy), .Err(why) => .Err(why) } }
+        match ready {
+            // The folder has to be called like the extension, because that is how it is found again.
+            .Ok(x) => if x.manifest.name == e.name { list.push(TeamExt { name: x.manifest.name.clone(), title: one_line(shorten(x.manifest.title, 80)), version: one_line(shorten(x.manifest.version, 20)),
+                digest: x.digest.clone() }) } else { remove_dir_safe(copy) }
+            .Err(why) => { std.sys.Stdio.eprintln("vein: ${e.name} of the team is left out: $why"); remove_dir_safe(copy) }
+        }
+    }
+    list.sort_by { a, b => lower(a.title).cmp(lower(b.title)) }
+    if write_private_atomic("$stage/team.json", b.view_of()) is .Err { return .Err("Vein could not keep the team's file.") }
+    .Ok((file, list))
+}
+
+/// Puts the files that were read in the place of the older ones.
+fn keep_team_files(room: MediaRoom) -> str needs { std.sys.Fs } {
+    let stage = team_stage(room.home)
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("$stage/team.json", TEAM_FILE_MAX)
+    let .Some(b) = raw else { return "The team's files are gone. Read the team once more" }
+    let text: Option<str> = try b.to_str()
+    let .Ok(file) = read_team_file(text ?? "") else { return "The team's files are gone. Read the team once more" }
+    let place = "${teams_dir(room.home)}/${team_slug(file.name)}"
+    if !(std.sys.Fs.exists(place) ?? false) { return if move_folder(stage, place) { "" } else { "The team's files could not be kept" } }
+    // Left by an exchange that never finished.
+    remove_dir_safe("${teams_dir(room.home)}/$PREVIOUS${path_name(place)}")
+    if !swap_folders(room.home, stage, place) { return "The team's files could not be kept" }
+    remove_dir_safe(stage)
+    ""
+}
+
+fn look_for_team(room: MediaRoom, typed: str, text: str) -> SyncMsg needs { std.sys.Fs } {
+    let folder = expand(room.home, typed)
+    let why = if !may_open(folder, room.only_in) || !is_folder(folder) { "That folder was not found" } else { "" }
+    .TeamLooked { folder: folder.clone(), text: text.clone(), there: why.is_empty() && (std.sys.Fs.exists("$folder/team.json") ?? true), why }
+}
+
+/// Readable for everyone who may open the folder, because that is what it is for.
+fn write_team(room: MediaRoom, folder: str, text: str) -> str needs { std.sys.Fs } {
+    if !may_open(folder, room.only_in) || !is_folder(folder) { return "That folder was not found" }
+    if write_private_mode("$folder/team.json", std.bytes.of_str(text), SHARED_FILE) is .Err { return "Vein could not write in that folder" }
+    if !(std.sys.Fs.exists("$folder/extensions") ?? true) && (try std.sys.Fs.create_dir("$folder/extensions")) is .Err { return "team.json is there, but the folder for extensions could not be made" }
+    ""
+}

@@ -1,0 +1,328 @@
+/// What Vein does beyond its own window: pictures of other apps, things dragged out, snippets that unfold while somebody types elsewhere, and dictation.
+namespace vein
+
+@derive(Eq) pub enum ReachMsg {
+    /// The picture of an app or a file, or none when it has no own.
+    Picture { target: str, image: ui.ImageId }
+    /// The pointer took this line along, this far.
+    Pulled { at: u64, dx: f32, dy: f32 }, LetGo
+    /// Whether keywords are watched for: 1 yes, 0 it failed, -1 not allowed, -2 not possible here.
+    Watching { status: i32 }
+    /// Somebody typed a keyword in another app.
+    Typed { keyword: str }
+    /// What was said so far. `state` is `on`, `done` or `bad`.
+    Heard { run: u64, state: str, words: str }
+    /// The desktop gave Vein its shortcut, or did not.
+    /// `declined`: the user said no, which is not asked again. Otherwise it may work later.
+    DeskSaid { ok: bool, declined: bool }
+    /// How beginning went, with the numbers of `Native.dictate`.
+    Listening { run: u64, status: i32 }
+}
+
+@derive(Eq) pub enum ReachEffect {
+    Pictures { targets: Vec<str> }, DropPictures { images: Vec<ui.ImageId> }
+    DragOut { kind: u32, data: str }
+    /// Keywords, one a line. Nothing stops it. `ask` lets the system ask for its permission.
+    Watch { words: str, ask: bool }
+    /// Takes the keyword back that was typed, and puts the text in its place.
+    Unfold { letters: u32, text: str, back: u32, ignored: Vec<str> }
+    /// 1 begins, 0 ends, 2 throws away.
+    Dictate { how: u32, run: u64 }
+}
+
+@derive(Copy, Eq) pub enum ReachAsk { WatchKeys }
+
+/// So many pictures of apps, files and emoji are kept. Then all go, and what can be seen is fetched again.
+pub const APP_PICTURES_MAX: u64 = 400
+/// So many are asked for in one go, so that the first ones show soon.
+const PICTURES_AT_ONCE: u64 = 12
+/// How far the pointer has to go, in points, before a line leaves the window.
+const PULL_FAR: f32 = 10.0
+/// What the page of a dictation says before the first word.
+const LISTENING: str = "Listening. Say something"
+/// The shortest and the longest keyword that is watched for. One letter would unfold in the middle of words.
+const KEYWORD_LETTERS: (u64, u64) = (2, 48)
+const KEYWORDS_MAX: u64 = 1000
+
+pub struct Reaching {
+    /// By target. None: asked for, and not there yet or not at all.
+    pictures: Map<str, Option<ui.ImageId>> = Map.new()
+    /// The line that is under the pointer has left already.
+    pulled: bool = false
+    watching: i32 = 0
+    /// What is watched for now, so that a change of a text alone starts nothing anew.
+    watched: str = ""
+    /// The dictation that is going on.
+    dictating: Option<u64> = .None
+    runs: u64 = 0
+    /// The keys that a desktop was asked for, until it says no.
+    desk_keys: str = ""
+    /// The desktop draws no bar with a name and a cross on windows, so Vein does.
+    bare_windows: bool = false
+}
+
+// Pictures
+
+/// The lines that can be seen now and have no picture yet.
+fn State.look_for_pictures(mut s: State) {
+    if !s.shown || !emoji_by_vein() { return }
+    let targets: Vec<str> = []
+    if s.page == .Ext {
+        for it in s.ext_items() {
+            let (_, emoji) = ext_icon_parts(it.icon, "")
+            let key = "emoji:$emoji"
+            if targets.len() < PICTURES_AT_ONCE && !emoji.is_empty() && !s.reach.pictures.contains(key) && !targets.contains(key) { targets.push(key) }
+        }
+        s.ask_for_pictures(targets)
+        return
+    }
+    if s.page != .List { return }
+    let (from, to) = (s.offset - s.skin.row, s.offset + s.list_h())
+    for r in s.rows {
+        if r.y < from || targets.len() >= PICTURES_AT_ONCE { continue }
+        if r.y > to { break }
+        let .Some(at) = r.item else { continue }
+        let item = s.results[at].clone()
+        let .Some(key) = picture_key(item) else { continue }
+        if s.reach.pictures.contains(key) || targets.contains(key) { continue }
+        targets.push(key)
+    }
+    s.ask_for_pictures(targets)
+}
+
+/// Lets go of all of them, also on the graphics card.
+fn State.drop_app_pictures(mut s: State) {
+    let images: Vec<ui.ImageId> = []
+    for p in s.reach.pictures.values() { if p is .Some(image) { images.push(image) } }
+    s.reach.pictures = Map.new()
+    if !images.is_empty() { s.effects.push(.Reach { work: .DropPictures { images } }) }
+}
+
+fn State.ask_for_pictures(mut s: State, targets: Vec<str>) {
+    if targets.is_empty() { return }
+    // The ones that can be seen are asked for again at once.
+    if s.reach.pictures.len() + targets.len() > APP_PICTURES_MAX { s.drop_app_pictures() }
+    for t in targets { s.reach.pictures.insert(t.clone(), .None) }
+    s.effects.push(.Reach { work: .Pictures { targets: targets.clone() } })
+}
+
+/// The program behind a line of the app manager or the system monitor.
+pub fn running_app(item: Item) -> Option<str> {
+    if managed_path(item.target) is .Some(a) { return .Some(a) }
+    if monitor_app(item.target) is .Some(a) { return .Some(a) }
+    if monitor_process(item.target) is .Some((_, at)) { .Some(owner_app(at)) } else { .None }
+}
+
+/// By what the picture of this line is known, when Vein fetches it itself: the place of an app or a file, or an emoji.
+pub fn picture_key(item: Item) -> Option<str> {
+    if !item.emoji.is_empty() { return if emoji_by_vein() { .Some("emoji:${item.emoji}") } else { .None } }
+    if pictures_by_vein(false) && running_app(item) is .Some(path) { return .Some(path) }
+    if !item.symbol.is_empty() || !item.swatch.is_empty() || !(item.kind == .App || item.kind == .File) || !pictures_by_vein(item.kind == .App) { return .None }
+    .Some(item.target.clone())
+}
+
+pub fn State.own_picture(s: State, item: Item) -> Option<ui.ImageId> {
+    let .Some(key) = picture_key(item) else { return .None }
+    s.picture_of(key)
+}
+
+pub fn State.picture_of(s: State, key: str) -> Option<ui.ImageId> {
+    match s.reach.pictures.get_cloned(key) { .Some(.Some(image)) => .Some(image), _ => .None }
+}
+
+// Dragging out
+
+/// What a line gives to another program: 1 and paths, or 2 and a text. None for what is only a command.
+pub fn State.gives(s: State, item: Item) -> Option<(u32, str)> {
+    match item.kind {
+        .File => if is_path(item.target) { .Some((1, item.target.clone())) } else { .None }
+        .Calc => .Some((2, item.target.clone()))
+        .Clip => match s.clip_at(item.target) {
+            .Some(c) => if c.kind == "files" { .Some((1, c.text.clone())) } else if c.kind == "image" || c.long { .None } else { .Some((2, c.text.clone())) }
+            .None => .None
+        }
+        .Snippet => match s.snippet_at(item.title) { .Some(sn) => if sn.text.contains("{") { .None } else { .Some((2, sn.text.clone())) }, .None => .None }
+        .Link => match s.link_at(item.title) { .Some(l) => if is_web_place(l.link) && !l.link.contains("{") { .Some((2, l.link.clone())) } else { .None }, .None => .None }
+        _ => .None
+    }
+}
+
+fn State.pull(mut s: State, at: u64, dx: f32, dy: f32) {
+    if s.reach.pulled || s.page != .List || at >= s.results.len() || dx * dx + dy * dy < PULL_FAR * PULL_FAR { return }
+    s.reach.pulled = true
+    let item = s.results[at].clone()
+    if s.gives(item) is .Some((kind, data)) { s.sel = at; s.tile = .None; s.widget = .None; s.effects.push(.Reach { work: .DragOut { kind, data } }) }
+}
+
+// Snippets that unfold
+
+/// The keywords that can be watched for. One whose text asks something cannot unfold by itself.
+pub fn State.keywords(s: State) -> str {
+    let out: Vec<str> = []
+    for sn in s.snippets {
+        let n = letters_in(sn.keyword)
+        if n < KEYWORD_LETTERS.0 || n > KEYWORD_LETTERS.1 || sn.keyword.contains("\n") || out.len() >= KEYWORDS_MAX || !template_labels(sn.text).is_empty() { continue }
+        out.push(sn.keyword.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+fn letters_in(text: str) -> u64 { let n: u64 = 0; for _ in text.chars() { n += 1 }; n }
+
+/// Starts, changes or stops the watching, as the settings and the snippets are now.
+fn State.watch_keywords(mut s: State, ask: bool) {
+    let words = if s.prefs.unfold_snippets && !s.deleting { s.keywords() } else { "" }
+    if words == s.reach.watched && !ask { return }
+    s.reach.watched = words.clone()
+    if words.is_empty() { s.reach.watching = 0 }
+    s.effects.push(.Reach { work: .Watch { words, ask } })
+}
+
+fn State.unfold(mut s: State, keyword: str) {
+    if !s.prefs.unfold_snippets || s.shown || s.deleting { return }
+    let known: Option<Snippet> = for x in s.snippets { if x.keyword == keyword { break .Some(x.clone()) } } else { .None }
+    let .Some(sn) = known else { return }
+    if !template_labels(sn.text).is_empty() { return }
+    if !s.can_paste { s.hud = .Some(Note { text: permission_request("unfold snippets"), ok: false }); return }
+    let clipboard = s.copied_now()
+    if names_clipboard(sn.text) && clipboard.trim().is_empty() { s.hud = .Some(Note { text: s.copy_unknown(), ok: false }); return }
+    let full = expand_template(sn.text, ExpandCtx { now_s: s.now, tz_offset_s: s.tz_offset, clipboard, uuid_seed: s.clock + s.now, values: [] })
+    s.effects.push(.Reach { work: .Unfold {
+        letters: letters_in(keyword).to_u32(), text: full.text, back: trailing_chars(full.text, full.cursor), ignored: s.prefs.snip_ignored.clone()
+    } })
+}
+
+// Dictation
+
+fn State.begin_dictating(mut s: State) {
+    // The same command again ends it. While the last words are still being written down, there can be no second one.
+    if s.takes_dictation() { s.end_dictating(true); return }
+    if s.reach.dictating is .Some(_) { s.note = .Some(Note { text: "The last words are still being written down. They will be on the clipboard", ok: true }); return }
+    s.reach.runs += 1
+    s.reach.dictating = .Some(s.reach.runs)
+    s.heading = "Dictation"
+    s.output_secret = false
+    s.show_words(LISTENING)
+    s.effects.push(.Reach { work: .Dictate { how: 1, run: s.reach.runs } })
+}
+
+fn State.show_words(mut s: State, words: str) {
+    s.page = .Output
+    s.output = words.clone()
+    s.worked = true
+    s.lines = wrap(words, ((s.skin.width - 48.0) / 7.6).to_u64())
+    s.offset = s.bound(1_000_000.0)
+}
+
+/// Whether the system is likely to ask the user something right now, which takes the keyboard from Vein and is no reason to close.
+pub fn State.system_asks(s: State) -> bool {
+    if s.page == .Busy && s.script is .Some(k) && (for a in k.arguments { if a.is_password() { break true } } else { false }) { return true }
+    if s.page == .Busy && s.spaces.reads_tabs { return true }
+    s.takes_dictation() && s.output == LISTENING
+}
+
+/// Whether the page shows words that are still being said.
+pub fn State.takes_dictation(s: State) -> bool { s.page == .Output && s.reach.dictating is .Some(_) }
+
+/// Ends it with its words, or without any.
+fn State.end_dictating(mut s: State, keep: bool) {
+    let .Some(run) = s.reach.dictating else { return }
+    s.effects.push(.Reach { work: .Dictate { how: if keep { 0 } else { 2 }, run } })
+    if !keep { s.reach.dictating = .None }
+}
+
+fn State.hear_words(mut s: State, run: u64, state: str, words: str) {
+    if s.reach.dictating != .Some(run) { return }
+    let said = words.trim()
+    if state == "on" { if !said.is_empty() && s.takes_dictation() { s.show_words(said) }; return }
+    let on_page = s.takes_dictation()
+    s.reach.dictating = .None
+    if state == "done" && !said.is_empty() {
+        // The words are on the clipboard also when nobody looks any more, because they cannot be said again letter by letter.
+        s.effects.push(.CopyText { text: said.clone() })
+        if on_page { s.show_words(said); s.note = .Some(Note { text: "Copied" }) } else { s.hud = .Some(Note { text: "What you said was copied" }) }
+        return
+    }
+    let why = if state == "bad" && !said.is_empty() { said } else { "Nothing was heard" }
+    if on_page { s.leave_page() }
+    if s.shown { s.note = .Some(Note { text: why, ok: false }) } else if state == "bad" { s.hud = .Some(Note { text: why, ok: false }) }
+}
+
+fn State.dictation_began(mut s: State, run: u64, status: i32) {
+    if s.reach.dictating != .Some(run) || status == 1 { return }
+    s.reach.dictating = .None
+    if s.page == .Output { s.leave_page() }
+    s.note = .Some(Note { text: dictation_trouble(status), ok: false })
+}
+
+// The commands, and the question before keys are watched
+
+fn State.begin_reach(mut s: State, target: str) {
+    match target {
+        "reach:dictate" => s.begin_dictating()
+        "reach:unfold" => if s.prefs.unfold_snippets {
+            s.prefs.unfold_snippets = false
+            s.effects.push(.SavePrefs)
+            s.watch_keywords(false)
+            s.reindex(); s.refresh()
+            s.note = .Some(Note { text: "Keywords no longer unfold in other apps" })
+        } else { s.ask_about(.Reach { op: .WatchKeys }, "Unfold Snippets While Typing") }
+        _ => {}
+    }
+}
+
+fn State.agree_reach(mut s: State, op: ReachAsk) {
+    match op {
+        .WatchKeys => {
+            s.prefs.unfold_snippets = true
+            s.effects.push(.SavePrefs)
+            s.watch_keywords(true)
+            s.leave_page()
+            s.reindex(); s.refresh()
+            s.note = if s.keywords().is_empty() { .Some(Note { text: "Give a snippet a keyword of two letters or more, such as ;date", ok: false }) } else { .None }
+        }
+    }
+}
+
+fn State.reach_items(s: State) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if can_unfold() {
+        let detail = if !s.prefs.unfold_snippets { "Type a keyword in any app, and the snippet takes its place" } else if s.reach.watching == -1 { "On, but the system does not allow it yet" } else { "On" }
+        out.push(Item { kind: .Command, title: if s.prefs.unfold_snippets { "Stop Unfolding Snippets While Typing" } else { "Unfold Snippets While Typing" }, detail
+            target: "reach:unfold", symbol: "character.cursor.ibeam", words: "snippet expand keyword abbreviation text replacement autotext" })
+    }
+    if (s.media.can ?? 0) & CAN_DICTATE != 0 {
+        out.push(Item { kind: .Command, title: "Dictate", detail: "Say it, and the words are written down on this computer", target: "reach:dictate", symbol: "mic.fill"
+            words: "dictation voice speech microphone speak write transcribe" })
+    }
+    out
+}
+
+fn State.update_reach(mut s: State, move msg: ReachMsg) {
+    match move msg {
+        .Picture { target, image } => s.reach.pictures.insert(target, if image.is_none() { .None } else { .Some(image) })
+        .Pulled { at, dx, dy } => s.pull(at, dx, dy)
+        .LetGo => s.reach.pulled = false
+        .Watching { status } => {
+            if s.reach.watched.is_empty() { return }
+            let was = s.reach.watching
+            s.reach.watching = status
+            if status == 1 || status == was { return }
+            s.say_late(match status { -1 => watch_permission(), -2 => "This desktop lets no program see what is typed, so snippets cannot unfold", _ => "Snippets do not unfold now. Try again" }, false)
+        }
+        .Typed { keyword } => s.unfold(keyword)
+        .DeskSaid { ok, declined } => {
+            if s.reach.desk_keys.is_empty() { return }
+            if declined {
+                // Some desktops would put the same question to the user at every start.
+                s.prefs.desk_declined = s.reach.desk_keys.clone()
+                s.reach.desk_keys = ""
+                s.effects.push(.SavePrefs)
+            }
+            s.own_keys_refused = !ok
+            if !s.recording && s.page != .Keys { s.key_problem = if ok { "" } else { keys_refused() } }
+        }
+        .Heard { run, state, words } => s.hear_words(run, state, words)
+        .Listening { run, status } => s.dictation_began(run, status)
+    }
+}

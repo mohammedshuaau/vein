@@ -1,0 +1,208 @@
+/// Live skin browsing, hover and keyboard preview, applying, reverting, and scripted theme consent.
+namespace vein
+
+/// Messages for the live Skins place and dynamic themes.
+pub enum SkinMsg {
+    Entries { found: Vec<SkinEntry> }
+    Hover { at: u64, x: f32 = 0.0, y: f32 = 0.0 }
+    OpenBrowser
+    DynamicReady { name: str, skin: Skin }
+    DynamicFailed { name: str, reason: str }
+}
+
+/// Handles all skin browsing and dynamic theme messages.
+fn State.update_skin(mut s: State, move msg: SkinMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Entries { found } => { let fresh = !s.shelf.fresh.is_empty(); s.set_skin_entries(found); if fresh { s.take_up_typing(mut cmds) } }
+        .Hover { at, x, y } => s.hover_skin(at, x, y)
+        .OpenBrowser => {
+            s.settings = false
+            s.stop_recording()
+            s.go(.Skins)
+            s.effects.push(.ReadSkins)
+            if !s.shown { s.effects.push(.Place) } else { cmds.focus(field_id()) }
+        }
+        .DynamicReady { name, skin } => s.apply_dynamic_skin(name, skin)
+        .DynamicFailed { name, reason } => {
+            let viewing = s.preview_skin == .Some(name.clone()) || (s.preview_skin is .None && s.wanted_skin() == name)
+            if viewing { s.note = .Some(Note { text: reason, ok: false }) }
+        }
+    }
+}
+
+/// Handles mouse-hover live preview while guarding against scroll jitter and layout-flip teleportation.
+fn State.hover_skin(mut s: State, at: u64, x: f32, y: f32) {
+    if s.place != .Skins || s.page != .List || at >= s.results.len() { return }
+    let moved = s.hover_x < 0.0 || (x == 0.0 && y == 0.0) || dist_sq(x - s.hover_x, y - s.hover_y) >= 100.0
+    if s.hover_locked {
+        if !moved { return }
+        s.hover_locked = false
+    }
+    if s.sel == at { return }
+    let prev_layout = s.skin.layout.clone()
+    let prev_bar = s.skin.bar_position.clone()
+    let prev_w = s.skin.width
+    s.sel = at
+    s.hover_x = x
+    s.hover_y = y
+    s.preview_selected_skin()
+    if s.skin.layout != prev_layout || s.skin.bar_position != prev_bar || s.skin.width != prev_w {
+        s.hover_locked = true
+    }
+}
+
+fn dist_sq(dx: f32, dy: f32) -> f32 { dx * dx + dy * dy }
+
+/// Replaces the list of known skin entries (built-ins + JSON + scripted) and wears the chosen one.
+/// Static JSON skins may customize a built-in skin name; scripted themes cannot shadow built-in skins.
+fn State.set_skin_entries(mut s: State, found: Vec<SkinEntry>) {
+    let entries = builtin_skin_entries()
+    let builtins = [e.skin.name.clone() for e in entries]
+    for f in found {
+        let sane_entry = SkinEntry { skin: f.skin.sane(), ..f.clone() }
+        // The file holds only a preview. What the same program answered last looks better until it answers again.
+        if f.source == .Script { for old in s.skin_entries { if old.source == .Script && skin_trust_key(old) == skin_trust_key(sane_entry) { sane_entry.skin = old.skin.clone() } } }
+        if sane_entry.source == .Script && builtins.contains(sane_entry.skin.name) { continue }
+        let replaced = false
+        for e in mut entries {
+            if e.skin.name == sane_entry.skin.name { e = sane_entry.clone(); replaced = true }
+        }
+        if !replaced { entries.push(sane_entry) }
+    }
+    s.skin_entries = entries.clone()
+    s.skins = [e.skin.clone() for e in entries]
+    if s.preview_skin is .None { s.wear() }
+    s.reindex()
+    s.refresh_worn()
+    s.show_fresh_skin()
+    s.run_worn_theme()
+}
+
+/// A scripted theme answers for the moment, so it runs again when Vein opens or the look changes.
+fn State.run_worn_theme(mut s: State) {
+    if s.skin_entry(s.wanted_skin()) is .Some(active) && active.source == .Script && s.is_theme_trusted(active) { s.effects.push(.RunTheme { entry: active }) }
+}
+
+/// Dark became light, or the other way round.
+fn State.look_changed(mut s: State) {
+    if s.preview_skin is .Some(_) { return }
+    let was = s.skin.clone()
+    s.wear()
+    if s.skin != was { s.reindex(); s.refresh_kept() }
+    s.run_worn_theme()
+}
+
+pub fn State.skin_entry(s: State, name: str) -> Option<SkinEntry> {
+    for e in s.skin_entries { if e.skin.name == name { return .Some(e.clone()) } }
+    .None
+}
+
+pub fn State.is_theme_trusted(s: State, entry: SkinEntry) -> bool {
+    entry.source != .Script || s.prefs.trusted_themes.contains(skin_trust_key(entry))
+}
+
+/// Switches `s.skin` and its palettes immediately without changing `s.prefs.skin`.
+fn State.apply_skin(mut s: State, next: Skin) {
+    s.dress(next.sane())
+    s.offset = s.bound(s.offset)
+}
+
+/// Previews whichever skin is currently highlighted in `Place.Skins` (safe: never runs untrusted scripts).
+fn State.preview_selected_skin(mut s: State) {
+    if s.place != .Skins || s.page != .List { return }
+    if s.sel >= s.results.len() { s.revert_skin_preview(); return }
+    let item = s.results[s.sel].clone()
+    if item.target.starts_with(SKIN_LINE) { s.try_on(item.target); return }
+    let .Some(name) = parse_skin_target(item.target) else { s.revert_skin_preview(); return }
+    let .Some(entry) = s.skin_entry(name) else { return }
+    s.preview_skin = .Some(entry.skin.name.clone())
+    s.apply_skin(entry.skin)
+    if entry.source == .Script {
+        if s.is_theme_trusted(entry) {
+            s.note = .None
+            if !s.themes_ran.contains(entry.skin.name) {
+                s.themes_ran.push(entry.skin.name.clone())
+                s.effects.push(.RunTheme { entry })
+            }
+        } else {
+            s.note = .Some(.{ text: "Scripted theme — press Return to review and allow" })
+        }
+    } else {
+        s.note = .None
+    }
+}
+
+/// Restores the saved skin when leaving preview without applying.
+fn State.revert_skin_preview(mut s: State) {
+    s.hover_locked = false
+    s.hover_x = -1.0
+    s.hover_y = -1.0
+    if s.preview_skin is .None { return }
+    s.preview_skin = .None
+    s.wear()
+}
+
+/// Applies the chosen skin permanently, asking for consent first if it is an untrusted scripted theme.
+fn State.choose_skin(mut s: State, name: str) {
+    let .Some(entry) = s.skin_entry(name) else { return }
+    if entry.source == .Script && !s.is_theme_trusted(entry) {
+        s.ask_theme = .Some(entry.clone())
+        s.ask_about(.TrustTheme { name: entry.skin.name.clone() }, entry.skin.name)
+        return
+    }
+    s.commit_skin(entry)
+}
+
+/// Remembers trust for a scripted theme and runs + applies it.
+fn State.trust_and_apply_theme(mut s: State, name: str) {
+    let .Some(entry) = s.skin_entry(name) else { s.leave_page(); return }
+    let key = skin_trust_key(entry)
+    let same = match s.ask_theme.clone() { .Some(read) => skin_trust_key(read) == key, .None => true }
+    if !same {
+        s.ask_theme = .Some(entry)
+        s.review_offset = 0.0
+        s.note = .Some(Note { text: "It changed while you were reading. Review it again.", ok: false })
+        return
+    }
+    if !s.prefs.trusted_themes.contains(key) {
+        s.prefs.trusted_themes.retain({ k => !k.starts_with("${entry.skin.name}|") })
+        s.prefs.trusted_themes.push(key)
+        s.effects.push(.SavePrefs)
+    }
+    s.ask_theme = .None
+    s.leave_page()
+    s.commit_skin(entry)
+}
+
+fn State.commit_skin(mut s: State, entry: SkinEntry) {
+    // With separate skins it takes the place of the one that is worn now.
+    if s.dark() && !s.prefs.skin_dark.is_empty() { s.prefs.skin_dark = entry.skin.name.clone() }
+    else if !s.dark() && !s.prefs.skin_light.is_empty() { s.prefs.skin_light = entry.skin.name.clone() }
+    else { s.prefs.skin = entry.skin.name.clone() }
+    s.preview_skin = .None
+    s.effects.push(.SavePrefs)
+    s.apply_skin(entry.skin)
+    if entry.source == .Script {
+        s.themes_ran.push(entry.skin.name.clone())
+        s.effects.push(.RunTheme { entry: entry.clone() })
+    }
+    s.reindex()
+    s.refresh()
+    s.note = .Some(.{ text: "Wearing ${entry.skin.name}" })
+}
+
+fn State.apply_dynamic_skin(mut s: State, name: str, skin: Skin) {
+    let named = Skin { name: name.clone(), ..skin.clone() }.sane()
+    for e in mut s.skin_entries { if e.skin.name == name { e.skin = named.clone() } }
+    for k in mut s.skins { if k.name == name { k = named.clone() } }
+    let viewing = s.preview_skin == .Some(name.clone()) || (s.preview_skin is .None && s.wanted_skin() == name)
+    if viewing { s.apply_skin(named) }
+}
+
+/// Moves the selection in `Place.Skins` to the currently saved skin when first entering it.
+fn State.select_active_skin(mut s: State) {
+    let want = skin_target(s.wanted_skin())
+    for i in 0..s.results.len() {
+        if s.results[i].target == want { s.sel = i; s.follow(); return }
+    }
+}

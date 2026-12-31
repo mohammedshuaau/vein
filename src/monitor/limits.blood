@@ -1,0 +1,127 @@
+/// Alerts: the limits someone chose, whether one is reached, and how that is said. A limit of 0 is off.
+namespace vein
+
+@derive(Copy, Eq) pub enum LimitKind { Processor, Memory, Storage, Battery, Heat }
+
+pub const LIMIT_KINDS: [LimitKind; 5] = [.Processor, .Memory, .Storage, .Battery, .Heat]
+
+/// Percent, gigabytes and degrees Celsius.
+@derive(Copy, Eq, std.Json) pub struct Limits { processor: u32 = 0, memory: u32 = 0, storage: u32 = 0, battery: u32 = 0, heat: u32 = 0 }
+
+pub fn Limits.of(l: Limits, kind: LimitKind) -> u32 {
+    match kind { .Processor => l.processor, .Memory => l.memory, .Storage => l.storage, .Battery => l.battery, .Heat => l.heat }
+}
+
+fn Limits.with(l: Limits, kind: LimitKind, value: u32) -> Limits {
+    match kind {
+        .Processor => Limits { processor: value, ..l }
+        .Memory => Limits { memory: value, ..l }
+        .Storage => Limits { storage: value, ..l }
+        .Battery => Limits { battery: value, ..l }
+        .Heat => Limits { heat: value, ..l }
+    }
+}
+
+pub fn Limits.any(l: Limits) -> bool { l != Limits {} }
+
+/// Only what the limits need is measured.
+pub fn Limits.parts(l: Limits) -> u32 {
+    let parts: u32 = 0
+    if l.processor > 0 { parts = parts | PART_CPU }
+    if l.memory > 0 { parts = parts | PART_MEMORY }
+    if l.storage > 0 { parts = parts | PART_STORAGE }
+    if l.battery > 0 { parts = parts | PART_BATTERY }
+    if l.heat > 0 { parts = parts | PART_HEAT }
+    parts
+}
+
+/// Whether this computer tells what the limit is about.
+pub fn Readings.knows(r: Readings, kind: LimitKind) -> bool {
+    match kind { .Processor => r.core_count > 0, .Memory => r.memory is .Some(_), .Storage => !r.disks.is_empty(), .Battery => r.battery is .Some(_), .Heat => !r.warm.is_empty() }
+}
+
+/// Which limits are reached. One that was reached before has to move away a little first, so that a number that goes up and down
+/// around a limit is told once. What could not be measured this time stays as it was.
+pub fn limits_reached(l: Limits, r: Readings, before: Vec<LimitKind>) -> Vec<LimitKind> {
+    let out: Vec<LimitKind> = []
+    for kind in LIMIT_KINDS {
+        let limit = l.of(kind).to_u64()
+        if limit == 0 { continue }
+        let was = before.contains(kind)
+        let reached: Option<bool> = match kind {
+            .Processor => match r.processor { .Some(p) => .Some(p + if was { 50 } else { 0 } >= limit * 10), .None => .None }
+            .Memory => match r.memory { .Some(m) => .Some(thousandths(m.used, m.total) + if was { 50 } else { 0 } >= limit * 10), .None => .None }
+            .Storage => if r.disks.is_empty() { .None } else { .Some(r.disks[0].free <= limit * disk_giga() / 10 * if was { 11 } else { 10 }) }
+            .Battery => match r.battery { .Some(b) => .Some(b.charge == .Used && b.level <= limit + if was { 5 } else { 0 }), .None => .None }
+            .Heat => if r.warm.is_empty() { .None } else { .Some(warmest(r).value + if was { 300 } else { 0 } >= limit * 100) }
+        }
+        if reached ?? was { out.push(kind) }
+    }
+    out
+}
+
+fn warmest(r: Readings) -> WarmNow {
+    let best = r.warm[0].clone()
+    for w in r.warm { if w.value > best.value { best = w.clone() } }
+    best
+}
+
+/// What a reached limit says.
+pub fn limit_news(kind: LimitKind, r: Readings) -> str {
+    match kind {
+        .Processor => "Processor at ${percent(r.processor ?? 0)} for a minute"
+        .Memory => match r.memory { .Some(m) => "Memory at ${percent(thousandths(m.used, m.total))}", .None => "Memory is nearly full" }
+        .Storage => if r.disks.is_empty() { "Storage is nearly full" } else { "${disk_bytes(r.disks[0].free)} left on ${shorten(r.disks[0].name, 24)}" }
+        .Battery => match r.battery { .Some(b) => "Battery at ${b.level}%", .None => "Battery is low" }
+        .Heat => if r.warm.is_empty() { "It is getting hot" } else { let w = warmest(r); "${shorten(w.name, 24)} at ${degrees(w.value)}" }
+    }
+}
+
+/// The label of its field, and the unit.
+pub fn limit_field(kind: LimitKind) -> str {
+    match kind {
+        .Processor => "Processor reaches, in percent for a minute"
+        .Memory => "Memory in use reaches, in percent"
+        .Storage => "Free storage falls to, in GB"
+        .Battery => "Battery falls to, in percent"
+        .Heat => "Temperature reaches, in °C"
+    }
+}
+
+/// Reads what was typed. Empty and 0 turn it off.
+pub fn read_limit(kind: LimitKind, typed: str) -> Result<u32, str> {
+    let text = lower(typed.trim())
+    for unit in ["%", "gb", "°c", "°", "c"] { if text.ends_with(unit) { text = text[0..text.len() - unit.len()].trim(); break } }
+    if text.is_empty() { return .Ok(0) }
+    let (least, most, name): (u32, u32, str) = match kind {
+        .Processor => (10, 100, "The processor limit")
+        .Memory => (10, 100, "The memory limit")
+        .Storage => (1, 100_000, "The storage limit")
+        .Battery => (1, 95, "The battery limit")
+        .Heat => (20, 150, "The temperature limit")
+    }
+    let n: Option<u32> = try std.num.parse_u32(text)
+    match n {
+        .Some(0) => .Ok(0)
+        .Some(v) => if v >= least && v <= most { .Ok(v) } else { .Err("$name goes from $least to $most") }
+        .None => .Err("$name is a whole number, or empty for none")
+    }
+}
+
+/// The limits that are on, in one line.
+pub fn limits_summary(l: Limits) -> str {
+    let parts: Vec<str> = []
+    if l.processor > 0 { parts.push("processor ${l.processor}%") }
+    if l.memory > 0 { parts.push("memory ${l.memory}%") }
+    if l.storage > 0 { parts.push("${l.storage} GB free") }
+    if l.battery > 0 { parts.push("battery ${l.battery}%") }
+    if l.heat > 0 { parts.push("${l.heat} °C") }
+    if parts.is_empty() { "Off. Tells you when something reaches a limit you choose" } else { "Tells you at ${std.text.join(parts, ", ")}" }
+}
+
+/// Limits from a settings file, without values that no form would accept.
+pub fn tidy_limits(l: Limits) -> Limits {
+    let out = Limits {}
+    for kind in LIMIT_KINDS { if read_limit(kind, "${l.of(kind)}") is .Ok(v) { out = out.with(kind, v) } }
+    out
+}

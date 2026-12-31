@@ -1,0 +1,165 @@
+/// Ask AI keeps one conversation and rejects output after Escape.
+namespace vein
+
+test "Escape cancels the panel request before a late result can change history" {
+    let p = ai_provider_presets()[0].clone()
+    let s = State.new(Prefs { ai_providers: [p.clone()] }, [])
+    let cmds = ui.Cmds.new<Msg>()
+    s.shown = true
+    s.start_quick_ask("first", AiAskOpts {})
+    let run = s.run
+    let chat_id = s.ai.panel_chat_id.clone()
+    update(mut s, .Escape, mut cmds)
+    s.update_ai(.Replied { run, chat_id, in_window: false, text: "late", usage: AiTokenUsage {}, ok: true, provider: p }, mut cmds)
+    assert s.ai.chats[0].turns.len() == 1 && s.page == .List
+}
+
+test "inline answers continue the same chat without repeating attachments or storing incomplete turns" {
+    let p = ai_provider_presets()[0].clone()
+    let s = State.new(Prefs { ai_providers: [p.clone()] }, [])
+    let cmds = ui.Cmds.new<Msg>()
+    s.shown = true
+    s.start_quick_ask("first", AiAskOpts { attach: "once.txt", web: true })
+    let id = s.ai.panel_chat_id.clone()
+    let run = s.run
+    s.update_ai(.Progress { run, chat_id: "other", text: "wrong" }, mut cmds)
+    assert s.page == .Busy
+    s.update_ai(.Progress { run, chat_id: id.clone(), text: "par" }, mut cmds)
+    assert s.output == "par" && !s.can_follow_up() && s.ai.chats[0].turns.len() == 1
+    s.update_ai(.Replied { run, chat_id: id.clone(), in_window: false, text: "part one", usage: AiTokenUsage {}, ok: true, provider: p.clone() }, mut cmds)
+    assert s.can_follow_up() && s.ai.chats[0].turns.len() == 2
+    s.effects = []
+    s.act(mut cmds)
+    assert s.effects.is_empty()
+    s.update_ai(.PanelTyped { text: "second" }, mut cmds)
+    s.act(mut cmds)
+    assert s.effects.len() == 1
+    let .Ai { work: .Chat { turns, attach_path, web_search, capture_screen, .. } } = s.effects[0] else { assert false; return }
+    assert turns.len() == 3 && turns[1].text == "part one" && turns[2].text == "second" && attach_path.is_empty() && !web_search && !capture_screen
+    let retry = s.run
+    s.update_ai(.Replied { run: retry, chat_id: id.clone(), in_window: false, text: "offline", usage: AiTokenUsage {}, ok: false, provider: p.clone() }, mut cmds)
+    assert s.ai.panel_draft == "second" && s.ai.chats[0].turns.len() == 2
+    s.act(mut cmds)
+    let last = s.run
+    s.update_ai(.Progress { run: retry, chat_id: id.clone(), text: "late" }, mut cmds)
+    assert s.page == .Busy
+    s.update_ai(.Replied { run: last, chat_id: id.clone(), in_window: false, text: "two", usage: AiTokenUsage {}, ok: true, provider: p }, mut cmds)
+    assert s.ai.chats.len() == 1 && s.ai.chats[0].turns.len() == 4 && s.ai.panel_draft.is_empty()
+    s.update_ai(.OpenChatWindow, mut cmds)
+    assert s.ai.chat_open && s.ai.active_chat_id == id
+}
+
+test "hiding a streaming panel cancels it and discards partial text" {
+    let s = State.new(Prefs { ai_providers: [ai_provider_presets()[0].clone()] }, [])
+    s.shown = true
+    s.start_quick_ask("first", AiAskOpts {})
+    let id = s.ai.panel_chat_id.clone()
+    let run = s.run
+    s.show_partial(run, id, "half")
+    s.pause_panel()
+    assert !s.shown && s.page == .List && s.output.is_empty() && s.run != run
+    s.show_partial(run, id, "late")
+    assert s.output.is_empty() && s.ai.chats[0].turns.len() == 1
+}
+
+fn asking() -> State {
+    let s = State.new(Prefs { ai_providers: [ai_provider_presets()[0].clone()], ai_active: "ollama" }, [])
+    s.shown = true
+    s
+}
+
+test "leaving a command of AI ends it, and its answer lands on nothing else" {
+    let s = asking()
+    let .Some(cmd) = s.find_ai_command("fix-grammar") else { assert false; return }
+    s.start_command_prompt(cmd, ["teh"])
+    let (run, id) = (s.run, s.ai.panel_chat_id.clone())
+    send(mut s, .Escape)
+    assert s.effects.contains(.CancelAi { run }) && s.page == .List
+    s.page = .Busy
+    let late: Msg = .Ai { msg: .Replied { run, chat_id: id, in_window: false, text: "the", usage: AiTokenUsage {}, ok: true, provider: ai_provider_presets()[0].clone() } }
+    send(mut s, move late)
+    assert s.page == .Busy && s.hud is .None && s.output.is_empty()
+}
+
+test "after a yes the AI still has the question, its instructions and what was attached" {
+    let s = asking()
+    let .Some(cmd) = s.find_ai_command("explain-code") else { assert false; return }
+    s.start_command_prompt(cmd, ["fn a() {}"])
+    let so_far: Vec<AiMessage> = [AiMessage { role: "user", content: "fn a() {}", image_b64: "AAAA", image_mime: "image/png" }]
+    send(mut s, .Ai { msg: .ToolNeedsApproval { run: s.run, chat_id: s.ai.panel_chat_id.clone(), in_window: false, call: AiToolCall { name: "read_text_file" }
+        summary: "x"
+        provider: ai_provider_presets()[0].clone(), so_far: so_far.clone(), system_prompt: "Explain", used: AiTokenUsage { input_tokens: 9 } } })
+    assert s.page == .Ask && s.ai.usage[0].input_tokens == 9
+    s.effects = []
+    send(mut s, .Run)
+    let kept = for e in s.effects { if e is .Ai { work: .RunApprovedTool { messages, system_prompt, .. } } { break messages == so_far && system_prompt == "Explain" } } else { false }
+    assert kept && s.page == .Busy
+    // Taken back while it runs.
+    let run = s.run
+    send(mut s, .Escape)
+    assert s.effects.contains(.CancelAi { run })
+}
+
+test "refusing a tool in the launcher leaves the Chat window free, and each has its own question" {
+    let s = asking()
+    let .Some(cmd) = s.find_ai_command("explain-code") else { assert false; return }
+    s.start_command_prompt(cmd, ["x"])
+    let ask = { let m: Msg = .Ai { msg: .ToolNeedsApproval { run: s.run, chat_id: s.ai.panel_chat_id.clone(), in_window: false, call: AiToolCall { name: "read_text_file" }
+        summary: "x", provider: ai_provider_presets()[0].clone() } }; m }
+    send(mut s, move ask)
+    send(mut s, .Escape)
+    assert s.ai.pending_tool is .None && s.page == .List
+    s.ai.chat_open = true
+    send(mut s, .Ai { msg: .NewChat })
+    s.ai.chat_draft = "hello"
+    s.effects = []
+    send(mut s, .Ai { msg: .ChatSend })
+    let sent = for e in s.effects { if e is .Ai { work: .Chat { in_window: true, .. } } { break true } } else { false }
+    assert sent
+    send(mut s, .Ai { msg: .ToolNeedsApproval { run: s.ai.window_run, chat_id: s.ai.active_chat_id.clone(), in_window: true, call: AiToolCall { name: "write_file" }
+        summary: "x", provider: ai_provider_presets()[0].clone() } })
+    assert s.ai.window_tool is .Some(_)
+    s.start_quick_ask("something else", AiAskOpts {})
+    assert s.ai.window_tool is .Some(_)
+    s.ai.chat_draft = "more"
+    send(mut s, .Ai { msg: .ChatSend })
+    assert !s.ai.chat_status.is_empty() && s.ai.chat_draft == "more"
+}
+
+test "a question to AI is not written down among the things that were used" {
+    let s = asking()
+    let cmds = ui.Cmds.new<Msg>()
+    s.begin_ai(Item { kind: .Ai, title: "Ask", detail: "", target: "ai:quick:my diagnosis" }, mut cmds)
+    assert s.uses.is_empty() && !s.effects.contains(.SaveUses)
+}
+
+test "a question in the Chat window does not take the answer from the launcher" {
+    let s = asking()
+    s.start_quick_ask("first", AiAskOpts {})
+    let (run, id) = (s.run, s.ai.panel_chat_id.clone())
+    s.ai.chat_open = true
+    send(mut s, .Ai { msg: .NewChat })
+    s.ai.chat_draft = "second"
+    send(mut s, .Ai { msg: .ChatSend })
+    assert s.ai.chat_busy && s.run == run && s.ai.window_run != run
+    send(mut s, .Ai { msg: .Replied { run, chat_id: id, in_window: false, text: "answer", usage: AiTokenUsage {}, ok: true, provider: ai_provider_presets()[0].clone() } })
+    assert s.output == "answer" && s.ai.chat_busy
+}
+
+test "a key is asked about before it is replaced or deleted" {
+    let s = asking()
+    let id = s.prefs.ai_providers[0].id.clone()
+    // Not every keychain says whether there is one.
+    s.save_copied_key(id)
+    assert s.page == .Ask && s.effects.is_empty()
+    s.leave_page()
+    s.ai.has_key.insert(id.clone(), false)
+    s.save_copied_key(id)
+    assert s.effects.contains(.Ai { work: .SaveKeyFromClipboard { provider_id: id.clone() } })
+    s.effects = []
+    s.ai.has_key.insert(id.clone(), true)
+    s.save_copied_key(id)
+    assert s.page == .Ask && s.effects.is_empty()
+    send(mut s, .Run)
+    assert s.effects.contains(.Ai { work: .SaveKeyFromClipboard { provider_id: id } })
+}

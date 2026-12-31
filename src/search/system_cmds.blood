@@ -1,0 +1,178 @@
+/// System controls (`SYS-01`..`SYS-26`): power, display, sound, Wi-Fi, desktop, apps, dark schedule, and idle auto-quit.
+namespace vein
+
+pub const SYS_SHUTDOWN: u32 = 1
+pub const SYS_RESTART: u32 = 2
+pub const SYS_SLEEP: u32 = 3
+pub const SYS_LOGOUT: u32 = 4
+pub const SYS_LOCK: u32 = 5
+pub const SYS_DARK_MODE: u32 = 6
+pub const SYS_DISPLAY_OFF: u32 = 7
+pub const SYS_STAGE_MANAGER: u32 = 8
+pub const SYS_MEDIA_PLAY: u32 = 9
+pub const SYS_MEDIA_NEXT: u32 = 10
+pub const SYS_MEDIA_PREV: u32 = 11
+pub const SYS_VOL_UP: u32 = 12
+pub const SYS_VOL_DOWN: u32 = 13
+pub const SYS_VOL_MUTE: u32 = 14
+pub const SYS_MIC_MUTE: u32 = 15
+pub const SYS_WIFI_TOGGLE: u32 = 16
+pub const SYS_EMPTY_TRASH: u32 = 17
+pub const SYS_EJECT_DISKS: u32 = 18
+pub const SYS_SHOW_DESKTOP: u32 = 19
+pub const SYS_DARK_ON: u32 = 20
+pub const SYS_DARK_OFF: u32 = 21
+pub const SYS_HIDDEN_FILES: u32 = 22
+pub const SYS_QUIT_FRONT: u32 = 23
+pub const SYS_QUIT_ALL: u32 = 24
+pub const SYS_RESTART_FRONT: u32 = 25
+pub const SYS_HIDE_FRONT: u32 = 26
+pub const SYS_HIDE_OTHERS: u32 = 27
+pub const SYS_SHOW_ALL: u32 = 28
+
+pub fn sys_target(code: u32) -> str { "sys:$code" }
+
+pub fn parse_sys_target(target: str) -> Option<u32> {
+    if !target.starts_with("sys:") { return .None }
+    let no: Option<u32> = try std.num.parse_u32(target[4..target.len()].clone())
+    let .Some(n) = no else { return .None }
+    if n >= SYS_SHUTDOWN && n <= SYS_SHOW_ALL { .Some(n) } else { .None }
+}
+
+/// Whether it means the app that the user was in, so that Vein's own window has to be gone first.
+pub fn acts_on_front(code: u32) -> bool { code == SYS_QUIT_FRONT || code == SYS_RESTART_FRONT || code == SYS_HIDE_FRONT || code == SYS_HIDE_OTHERS }
+
+/// Destructive system actions always ask for confirmation before running (Rule U6).
+pub fn sys_needs_confirm(code: u32) -> bool {
+    code == SYS_SHUTDOWN || code == SYS_RESTART || code == SYS_LOGOUT || code == SYS_EMPTY_TRASH || code == SYS_QUIT_ALL
+}
+
+pub fn sys_label(code: u32) -> str {
+    match code {
+        SYS_SHUTDOWN => "Shut Down"
+        SYS_RESTART => "Restart"
+        SYS_SLEEP => "Sleep"
+        SYS_LOGOUT => "Log Out"
+        SYS_LOCK => "Lock Screen"
+        SYS_DARK_MODE => "Toggle Dark Mode"
+        SYS_DISPLAY_OFF => "Turn Display Off"
+        SYS_STAGE_MANAGER => desktop_mode_title()
+        SYS_MEDIA_PLAY => "Play / Pause Media"
+        SYS_MEDIA_NEXT => "Next Track"
+        SYS_MEDIA_PREV => "Previous Track"
+        SYS_VOL_UP => "Volume Up"
+        SYS_VOL_DOWN => "Volume Down"
+        SYS_VOL_MUTE => "Mute Volume"
+        SYS_MIC_MUTE => "Mute Microphone"
+        SYS_WIFI_TOGGLE => "Toggle Wi-Fi"
+        SYS_EMPTY_TRASH => "Empty ${trash_name()}"
+        SYS_EJECT_DISKS => "Eject Removable Disks"
+        SYS_SHOW_DESKTOP => "Show Desktop"
+        SYS_HIDDEN_FILES => "Toggle Hidden Files"
+        SYS_QUIT_FRONT => "Quit Frontmost App"
+        SYS_QUIT_ALL => "Quit All Apps"
+        SYS_RESTART_FRONT => "Restart Frontmost App"
+        SYS_HIDE_FRONT => "Hide Frontmost App"
+        SYS_HIDE_OTHERS => "Hide Other Apps"
+        SYS_SHOW_ALL => "Show All Apps"
+        SYS_DARK_ON | SYS_DARK_OFF => "Dark Mode Schedule"
+        _ => "System"
+    }
+}
+
+/// Why a control did not do what it should: 2 the display went off instead of locking, 3 it may not control another app, 4 a permission is missing.
+pub fn control_trouble(status: i32, code: u32) -> str {
+    let label = sys_label(code)
+    match status {
+        2 => "The display is off. ${permission_request("lock it")}"
+        3 => automation_request(label)
+        4 => permission_request("use “$label”")
+        5 => "There is nothing to eject"
+        6 => "A disk is still in use. Close what works with it and try again"
+        7 => "The app is still open. It may be asking you something, so it was not opened again"
+        8 => missing_program_words(code, label)
+        _ => "Could not run $label"
+    }
+}
+
+/// Parses `"HH:MM"` (24-hour clock) into minutes since midnight (`0..1439`).
+pub fn parse_hm_minutes(hm: str) -> Option<u64> {
+    let parts = hm.trim().split(":")
+    if parts.len() != 2 { return .None }
+    let h: Option<u64> = try std.num.parse_u64(parts[0].trim())
+    let m: Option<u64> = try std.num.parse_u64(parts[1].trim())
+    let (hv, mv) = (h ?? 99, m ?? 99)
+    if hv > 23 || mv > 59 { return .None }
+    .Some(hv * 60 + mv)
+}
+
+/// Computes whether dark mode should be active at `(now_s, tz_offset_s)` for schedule `[start_hm, end_hm)` (`SYS-10`).
+pub fn should_be_dark_at(now_s: u64, tz_offset_s: i64, start_hm: str, end_hm: str) -> Option<bool> {
+    let .Some(start_m) = parse_hm_minutes(start_hm) else { return .None }
+    let .Some(end_m) = parse_hm_minutes(end_hm) else { return .None }
+    if start_m == end_m { return .None }
+    let local_s = now_s.to_i64() + tz_offset_s
+    let rem = local_s % 86400
+    let day_s = (if rem < 0 { rem + 86400 } else { rem }).to_u64()
+    let cur_m = day_s / 60
+    let dark = if start_m < end_m { cur_m >= start_m && cur_m < end_m } else { cur_m >= start_m || cur_m < end_m }
+    .Some(dark)
+}
+
+/// Returns which opt-in apps in `watch` have been idle (non-frontmost) for at least `idle_mins` minutes (`SYS-26`).
+pub fn idle_apps_to_quit(watch: Vec<str>, seen_at: Map<str, u64>, front_low: str, now_s: u64, idle_mins: u64) -> Vec<str> {
+    if watch.is_empty() || idle_mins == 0 || now_s == 0 { return [] }
+    let limit = idle_mins * 60
+    let out: Vec<str> = []
+    for raw in watch {
+        let name = raw.trim()
+        let low = lower(name)
+        if low.is_empty() || low == "vein" || protected_system_apps().contains(low) { continue }
+        if !front_low.is_empty() && front_low.contains(low) { continue }
+        if seen_at.get_cloned(low) is .Some(last) && now_s > last && now_s - last >= limit {
+            out.push(name)
+        }
+    }
+    out
+}
+
+struct SysSpec { code: u32 = 0, target: str = "", title: str, detail: str, symbol: str, words: str }
+
+fn make_sys_cmd(sp: SysSpec) -> Item {
+    let tgt = if sp.target.is_empty() { sys_target(sp.code) } else { sp.target.clone() }
+    Item { kind: .Command, title: sp.title.clone(), detail: sp.detail.clone(), target: tgt, symbol: sp.symbol.clone(), words: sp.words.clone() }
+}
+
+pub fn system_commands() -> Vec<Item> {
+    let specs: Vec<SysSpec> = [
+        SysSpec { code: SYS_DARK_MODE, title: "Toggle Dark Mode", detail: "Switch between dark and light system appearance", symbol: "circle.lefthalf.filled", words: "system power dark light theme" }
+        SysSpec { target: "pol:dark-schedule", title: "Dark Mode Schedule", detail: "Switch dark & light mode by time of day", symbol: "clock.badge.checkmark", words: "system dark light schedule night sunset" }
+        SysSpec { code: SYS_DISPLAY_OFF, title: "Turn Display Off", detail: "Put the display to sleep without sleeping the computer", symbol: "display", words: "system screen monitor sleep off" }
+        SysSpec { code: SYS_STAGE_MANAGER, title: desktop_mode_title(), detail: "Change window grouping", symbol: "rectangle.leftthird.inset.filled", words: "system grouping windows" }
+        SysSpec { code: SYS_MEDIA_PLAY, title: "Play / Pause Media", detail: "Toggle media playback", symbol: "playpause.fill", words: "system sound music media play pause" }
+        SysSpec { code: SYS_MEDIA_NEXT, title: "Next Track", detail: "Skip to the next media track", symbol: "forward.fill", words: "system sound music media next skip" }
+        SysSpec { code: SYS_MEDIA_PREV, title: "Previous Track", detail: "Go back to the previous media track", symbol: "backward.fill", words: "system sound music media previous back" }
+        SysSpec { code: SYS_VOL_UP, title: "Volume Up", detail: "Increase system output volume", symbol: "speaker.wave.3.fill", words: "system sound audio louder volume up" }
+        SysSpec { code: SYS_VOL_DOWN, title: "Volume Down", detail: "Decrease system output volume", symbol: "speaker.wave.1.fill", words: "system sound audio quieter volume down" }
+        SysSpec { code: SYS_VOL_MUTE, title: "Mute Volume", detail: "Mute or unmute system sound", symbol: "speaker.slash.fill", words: "system sound audio mute silence" }
+        SysSpec { code: SYS_MIC_MUTE, title: "Mute Microphone", detail: "Mute or unmute microphone input", symbol: "mic.slash.fill", words: "system sound mic microphone mute call" }
+        SysSpec { code: SYS_WIFI_TOGGLE, title: "Toggle Wi-Fi", detail: "Turn Wi-Fi on or off", symbol: "wifi", words: "system network connection wifi wireless" }
+        SysSpec { code: SYS_EMPTY_TRASH, title: "Empty ${trash_name()}", detail: "Deletes what is in it for good (asks first)", symbol: "trash.fill", words: "system storage delete empty trash bin" }
+        SysSpec { code: SYS_EJECT_DISKS, title: "Eject Removable Disks", detail: "Safely unmount and eject external / USB drives", symbol: "eject.fill", words: "system storage disk drive usb unmount eject" }
+        SysSpec { code: SYS_SHOW_DESKTOP, title: "Show Desktop", detail: "Hide open windows to reveal the desktop", symbol: "menubar.dock.rectangle", words: "system desktop hide windows reveal" }
+        SysSpec { code: SYS_HIDDEN_FILES, title: "Toggle Hidden Files", detail: "Show or hide hidden files in the file manager", symbol: "eye.fill", words: "system finder explorer dotfiles hidden files" }
+        SysSpec { code: SYS_QUIT_FRONT, title: "Quit Frontmost App", detail: "Politely quit the currently focused app", symbol: "xmark.app.fill", words: "system app close exit quit" }
+        SysSpec { code: SYS_QUIT_ALL, title: "Quit All Apps", detail: "Politely quit all open apps except Vein (asks first)", symbol: "xmark.rectangle.fill", words: "system apps close all quit" }
+        SysSpec { code: SYS_RESTART_FRONT, title: "Restart Frontmost App", detail: "Quit and reopen the currently focused app", symbol: "arrow.triangle.2.circlepath", words: "system app relaunch restart" }
+        SysSpec { code: SYS_HIDE_FRONT, title: "Hide Frontmost App", detail: "Hide the active application", symbol: "eye.slash", words: "system app hide minimize" }
+        SysSpec { code: SYS_HIDE_OTHERS, title: "Hide Other Apps", detail: "Hide every app except the active one", symbol: "eye.slash.fill", words: "system apps hide others focus" }
+        SysSpec { code: SYS_SHOW_ALL, title: "Show All Apps", detail: "Unhide all hidden applications", symbol: "macwindow.on.rectangle", words: "system apps show unhide all" }
+        SysSpec { target: "pol:auto-quit", title: "Auto-Quit Idle Apps", detail: "Configure opt-in apps to quit when unused for N minutes", symbol: "timer", words: "system apps idle auto quit inactive" }
+        SysSpec { code: SYS_LOCK, title: "Lock Screen", detail: "Lock this computer right away", symbol: "lock.fill", words: "system power lock screen security" }
+        SysSpec { code: SYS_SLEEP, title: "Sleep", detail: "Put this computer to sleep", symbol: "moon.zzz.fill", words: "system power sleep suspend" }
+        SysSpec { code: SYS_LOGOUT, title: "Log Out", detail: "Close apps and sign out (asks first)", symbol: "rectangle.portrait.and.arrow.right", words: "system power sign out logout" }
+        SysSpec { code: SYS_RESTART, title: "Restart", detail: "Restart this computer (asks first)", symbol: "arrow.clockwise", words: "system power reboot restart" }
+        SysSpec { code: SYS_SHUTDOWN, title: "Shut Down", detail: "Turn off this computer (asks first)", symbol: "power", words: "system power off shutdown" }
+    ]
+    [make_sys_cmd(sp) for sp in specs if !sp.title.is_empty()]
+}

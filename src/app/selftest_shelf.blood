@@ -1,0 +1,213 @@
+/// `--selftest-shelf`: adds an index, installs an extension with what it needs, looks at what it can reach, lets it run by itself, signs in, and signs one.
+/// The sign-in service is scripts/mock-sign-in.py, and nothing else is asked.
+namespace vein
+
+const SHELF_STEP: u64 = 2610
+
+const LIB_MANIFEST: str = r#"{"name":"lib","title":"Lib","version":"1.0","protocol":1,"run":["python3","main.py"],"commands":[{"name":"go"}]}"#
+
+const WATCH_MANIFEST: str = r#"{"name":"watch","title":"Watch","version":"1.0","protocol":1,"run":["python3","main.py"],"permissions":["network:example.org","notify","files:~/Shared"],
+"needs":{"programs":["python3","no-such-program"],"extensions":["lib"]},
+"sign_in":[{"name":"hub","title":"Hub","code_url":"https://example.org/code","token_url":"https://example.org/token","client_id":"vein-test","scopes":["read","list"]}],
+"commands":[{"name":"look","title":"Look Around"},{"name":"check","title":"Check","every":"15m","menu":true}]}"#
+
+/// Tries what it may and what it may not, and answers with a line for each.
+const WATCH_CODE: str = """
+import json, os, sys, tempfile
+home = "HOME_HERE"
+def can(do):
+    try:
+        do()
+        return "yes"
+    except OSError:
+        return "no"
+sys.path.insert(0, json.loads(os.environ["VEIN_NEEDS"])["lib"])
+import helper
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    params = req["params"]
+    if req["method"] == "background":
+        result = {"message": "Two are open", "storage_set": [{"key": "seen", "value": "2"}],
+                  "menu": {"text": "2 open", "items": [{"title": "First", "do": "open", "target": "https://example.org/1"}, {"title": "Look Around", "do": "run", "target": "look"},
+                      {"title": "Elsewhere", "do": "open", "target": "https://evil.example"}]}}
+    else:
+        token = params.get("tokens", {}).get("hub", "")
+        facts = {
+            "private file": can(lambda: open(home + "/private.txt").read()),
+            "names at home": can(lambda: os.listdir(home)),
+            "shared file": can(lambda: open(home + "/Shared/s.txt").read()),
+            "own code": can(lambda: open("main.py", "a").close()),
+            "own data": can(lambda: open(os.environ["VEIN_DATA"] + "/x", "w").close()),
+            "temporary": can(lambda: tempfile.TemporaryFile().close()),
+            "helper": helper.WORD, "token": token[-6:], "seen": params.get("storage", {}).get("seen", ""),
+        }
+        result = {"view": "list", "items": [{"title": f"{k}: {v}"} for k, v in facts.items()]}
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
+"""
+
+fn write_all(dir: str, files: Vec<(str, str)>) -> bool needs { std.sys.Fs } {
+    if !ensure_private_dir(dir) { return false }
+    for f in files { if write_private_atomic("$dir/${f.0}", std.bytes.of_str(f.1)) is .Err { break false } } else { true }
+}
+
+fn described(home: str, folder: str) -> IndexEntry needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let .Ok(new) = stage_extension(home, "", [], folder) else { return IndexEntry {} }
+    remove_dir_safe(new.folder)
+    let m = new.manifest.clone()
+    IndexEntry { name: m.name.clone(), title: m.title.clone(), version: m.version.clone(), author: "Ada", path: path_name(folder), digest: new.digest.clone(), key: new.signer.clone(),
+        permissions: m.permissions.clone(), needs: m.needs.clone() }
+}
+
+const TIDE_MANIFEST: str = r#"{"name":"Tide","version":"1.0","protocol":1,"description":"Follows the sea","run":["python3","theme.py"],"preview":{"font":"mono","width":700}}"#
+const MINT_SKIN: str = r##"{"name":"Mint","author":"Ada","width":730,"dark":{"accent":"#3DDC97"}}"##
+
+fn described_skin(home: str, path: str, version: str) -> SkinOffer needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let room = MediaRoom { home: home.clone(), paths: "", env_vars: [], only_in: "" }
+    let .Ok(new) = stage_skin(room, FilePlace { source: .Folder { path: "$home/Acme" }, one_file: path.ends_with(".json"), inner: path.clone() }) else { return SkinOffer {} }
+    remove_dir_safe(new.folder)
+    SkinOffer { name: new.skin.name.clone(), version: version.clone(), author: new.author.clone(), path: path.clone(), digest: new.digest.clone(), programs: new.programs.clone(), preview: .Some(new.skin.clone()) }
+}
+
+fn seed_shelf_test(home: str) needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let _ = ensure_private_dir(data_folder(home))
+    let _ = save(home, "settings.json", Prefs { asked_permissions: true, files: false })
+    let ok = write_all("$home/Acme/lib", [("vein.json", LIB_MANIFEST), ("main.py", "pass\n"), ("helper.py", "WORD = 'from lib'\n")])
+        && write_all("$home/Acme/watch", [("vein.json", WATCH_MANIFEST), ("main.py", WATCH_CODE.replace("HOME_HERE", home.replace("\\", "/")))])
+        && write_all("$home/Acme/tide", [("theme.json", TIDE_MANIFEST), ("theme.py", "print('{\"name\":\"Tide\",\"font\":\"mono\",\"width\":800}')\n")])
+        && write_all("$home/Acme", [("mint.json", MINT_SKIN)]) && write_all("$home/Shared", [("s.txt", "shared")]) && write_all(home, [("private.txt", "private")])
+    let index = IndexFile { format: INDEX_FORMAT, name: "Acme", extensions: [described(home, "$home/Acme/lib"), described(home, "$home/Acme/watch"), IndexEntry { name: "broken" }]
+        skins: [described_skin(home, "mint.json", "1"), described_skin(home, "tide", "1.0"), SkinOffer { name: "Liquid" }] }
+    // What the index says after the next version of a skin.
+    let later = write_all("$home/Acme", [("mint.json", MINT_SKIN.replace("730", "740"))])
+    let next = IndexFile { skins: [described_skin(home, "mint.json", "2"), described_skin(home, "tide", "1.0")], ..index.clone() }
+    ok = ok && later && write_all("$home/Acme", [("mint.json", MINT_SKIN)]) && write_all(home, [("next.json", std.json.encode(next))])
+    if !ok || write_private_atomic("$home/Acme/index.json", std.bytes.of_str(std.json.encode(index))) is .Err { std.sys.Stdio.eprintln("Could not make the files for the extension test") }
+}
+
+fn shelf_works(s: State) -> bool { s.shelf.reading != 0 || s.shelf.sent > 0 || s.shelf.busy != 0 || s.ext_working || (s.shelf.sign is .Some(n) && (n.asking || n.code is .None || (n.opened && s.aloof))) }
+
+/// A real service is asked every five seconds at most.
+fn hurry_code(mut s: State) { if s.shelf.sign.clone() is .Some(n) && n.code.clone() is .Some(c) { s.shelf.sign = .Some(SignInNow { code: .Some(DeviceCode { interval: 1, ..c }), ..n }) } }
+
+fn state_line(s: State, words: str) -> bool { for i in s.ext_items() { if i.title == words { break true } } else { false } }
+
+fn self_test_shelf(home: str, mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, Native } {
+    let ok = true
+    let note = match s.note.clone() { .Some(n) => n.text, .None => "" }
+    let names = [i.title.clone() for i in s.results]
+    let data = data_folder(home)
+    let trusted = for k in s.prefs.trusted_extensions { if k.starts_with("watch|") { break true } } else { false }
+    match step - SHELF_STEP {
+        1 => tell(mut r, mut s, .Summon)
+        4 => tell(mut r, mut s, .Typed { text: "ext:" })
+        6 => begin_there("shelf:add", mut r, mut s)
+        8 => fill_and_run(["~/nowhere"], mut r, mut s)
+        10 => { ok = check("an index that is not there says so", s.page == .Output && s.output.contains("no index.json")); tell(mut r, mut s, .Escape); begin_there("shelf:add", mut r, mut s) }
+        12 => fill_and_run(["~/Acme"], mut r, mut s)
+        15 => {
+            ok = check("an index lists its extensions, without the broken one", names.contains("Watch") && names.contains("Lib") && s.shelf.indexes[0].left_out == 2)
+            begin_there("shelf:get:acme/watch", mut r, mut s)
+        }
+        18 => {
+            let asked = s.shelf_question(.Install { source: "index:acme/watch" }).2
+            ok = check("the question names what comes with it and what is missing",
+                s.page == .Ask && asked.contains("• Lib") && asked.starts_with("Not on this computer, but needed: no-such-program\n") && asked.contains("Not signed"))
+            tell(mut r, mut s, .Run)
+        }
+        22 => { ok = check("both are installed, and neither is allowed yet",
+            s.ext_manifest("watch") is .Some(m) && m.beside.len() == 1 && s.ext_manifest("lib") is .Some(_) && s.prefs.trusted_extensions.is_empty()); begin_there("ext:watch/look", mut r, mut s) }
+        24 => { ok = check("it asks before it runs", s.page == .Ask && !trusted); tell(mut r, mut s, .Run) }
+        28 => {
+            ok = check("it uses the extension that it needs, and its own places", state_line(s, "helper: from lib") && state_line(s, "shared file: yes") && state_line(s,
+                "own data: yes") && state_line(s, "temporary: yes"))
+            let closed = state_line(s, "private file: no") && state_line(s, "names at home: no") && state_line(s, "own code: no")
+            ok = ok && check("the system keeps it out of everything else", closed || !can_fence())
+            tell(mut r, mut s, .Escape)
+        }
+        30 => choose_there("ext:watch/check", "Run by Itself", mut r, mut s)
+        32 => { ok = check("running by itself is asked first", s.page == .Ask && s.prefs.background_commands.is_empty()); tell(mut r, mut s, .Run) }
+        34 => {
+            ok = check("then it waits for its moment", s.runs_alone("ext:watch/check") && s.shelf.delay is .Some(_) && s.shelf.back.len() == 1)
+            s.shelf.back[0].next = 0
+            s.effects.push(.ReadScheduleClock)
+        }
+        38 => {
+            ok = check("it ran, and says so", s.shelf.back[0].last > 0 && s.shelf.back[0].why.is_empty() && s.hud is .Some(h) && h.text == "Watch: Two are open")
+            ok = ok && check("its lines are in the menu, without the one it may not have", s.shelf.menu_lines.len() == 3 && s.shelf.menu_text == "2 open" && names.contains("Watch: Check"))
+            tell(mut r, mut s, .Shelf { msg: .MenuPicked { tag: menu_tag(s.shelf.menu_gen + 1, 2) } })
+        }
+        39 => { ok = check("a line of an older menu does nothing", s.page == .List && s.ext is .None); tell(mut r, mut s, .Shelf { msg: .MenuPicked { tag: menu_tag(s.shelf.menu_gen, 2) } }) }
+        44 => { ok = check("a line opens its command, which knows what the background kept", s.page == .Ext && state_line(s, "seen: 2") && state_line(s, "token:")); tell(mut r, mut s, .Escape)
+        tell(mut r, mut s, .Hide) }
+        45 => tell(mut r, mut s, .Shelf { msg: .MenuPicked { tag: menu_tag(s.shelf.menu_gen, 2) } })
+        49 => { ok = check("also when Vein was hidden", s.shown && s.page == .Ext && state_line(s, "seen: 2")); tell(mut r, mut s, .Escape); tell(mut r, mut s, .Go { place: .Extensions }) }
+        50 => choose_there("ext:watch/look", "Sign In to Hub", mut r, mut s)
+        51 => { ok = check("signing in is asked first", s.page == .Ask && s.shelf_question(.SignIn { account: "watch/hub" }).2.contains("read, list")); tell(mut r, mut s, .Run) }
+        53 => { ok = check("the code is shown", s.page == .Ask && s.shelf_question(.Code).0.contains("WXYZ-12")); hurry_code(mut s); tell(mut r, mut s, .Run) }
+        55 => {
+            ok = check("after typing it there, the sign-in is done", s.shelf.signed_in == ["watch/hub"] && s.shelf.sign is .None)
+            let kept = false
+            for f in ["settings.json", SIGN_INS, "extension-data/watch/kv.json", "extensions-logs/watch.log"] { if text_of("$data/$f").contains("secret-") { kept = true } }
+            ok = ok && check("the token is in no file", !kept)
+            tell(mut r, mut s, .Summon)
+        }
+        57 => { tell(mut r, mut s, .Go { place: .Extensions }); begin_there("ext:watch/look", mut r, mut s) }
+        60 => { ok = check("a token that is too old is renewed, and only the extension gets it", state_line(s, "token: second")); tell(mut r, mut s, .Escape) }
+        62 => choose_there("ext:watch/look", "Sign Out of Hub", mut r, mut s)
+        64 => tell(mut r, mut s, .Run)
+        66 => { ok = check("signing out takes it away", s.shelf.signed_in.is_empty() && Native.secret_status(std.bytes.of_str(token_account("watch", "hub"))) == 0); begin_there("shelf:sign", mut r, mut s) }
+        68 => fill_and_run(["~/Acme/lib"], mut r, mut s)
+        71 => { ok = check("signing writes a file and shows the key", s.page == .Output && is_hex_of(s.output, 64) && std.text.join(s.lines,
+            " ").contains("vein.sig") && (std.sys.Fs.exists("$home/Acme/lib/$SIGNATURE_FILE") ?? false)); tell(mut r, mut s, .Escape); begin_there("shelf:token", mut r, mut s) }
+        73 => { let _ = Native.copy(std.bytes.of_str("token-for-git-1234")); fill_and_run(["git.example.org", ""], mut r, mut s) }
+        75 => { ok = check("a Git token goes into the keychain",
+            s.shelf.hosts.len() == 1 && read_secret(git_account("git.example.org")) == "token-for-git-1234" && !text_of("$data/$GIT_HOSTS").contains("1234"))
+            begin_there("shelf:forget:git.example.org", mut r, mut s) }
+        76 => tell(mut r, mut s, .Run)
+        78 => { ok = check("and out of it again", s.shelf.hosts.is_empty() && read_secret(git_account("git.example.org")).is_empty()); choose_there("shelf:back:ext:watch/check", "Stop Running by Itself", mut r, mut s) }
+        80 => { ok = check("stopping takes its lines out of the menu", s.prefs.background_commands.is_empty() && s.shelf.menu_lines.is_empty() && s.shelf.menu_text.is_empty()); tell(mut r, mut s, .Go { place: .Skins }) }
+        120 => { ok = self_test_offers(home, 120, mut r, mut s); step = LAST_STEP + 1 }
+        at => if at > 80 { ok = self_test_offers(home, at, mut r, mut s) }
+    }
+    if ok { 0 } else { std.sys.Stdio.eprintln("${s.output} | $note | page text: ${std.text.join([i.title.clone() for i in s.ext_items()], ", ")} | ${std.text.join(names, ", ")}"); 9 }
+}
+
+/// Pictures of indexes, questions and sign-ins for `--shot polish-shelf*`.
+fn seed_shelf_shot(name: str, mut s: State) {
+    if name.contains("-skin") { seed_offers_shot(name, mut s); return }
+    let long = name.contains("-long")
+    s.shown = true
+    s.now = 1_798_500_000
+    s.place = .Extensions
+    let service = ExtService { name: "hub", title: "GitHub", token_url: "https://github.com/token", scopes: ["repo", "read:user"] }
+    let tickets = ExtManifest { name: "tickets", title: "Tickets", version: "1.2", folder: "/home/me/extensions/tickets", run: ["python3", "main.py"], permissions: ["network:api.github.com", "notify",
+        "files:~/Work"], signer: "3f9a07c2d1e4b586".repeat(4)
+        sign_in: [service.clone()], commands: [ExtCommand { name: "open", title: "Open Tickets" }, ExtCommand { name: "check", title: "Check for New Tickets", every: "15m", menu: true }], source: "index:acme/tickets" }
+    let e = IndexEntry { name: "charts", title: if long { "Charts and Tables of Everything You Have Ever Measured in Your Life and Work" } else { "Charts" }, version: "2.0",
+        description: if long { "Draws every number that it finds anywhere, with more words here than fit into one line of any launcher" } else { "Draws numbers from a file" }
+        author: "Ada", source: "https://github.com/acme/charts", permissions: ["files:~/Data", "run"], key: "3f9a07c2d1e4b586".repeat(4), needs: ExtNeeds { programs: ["gnuplot"], extensions: ["lib"] } }
+    if !name.contains("-bare") {
+        s.extensions = [tickets.clone()]
+        s.prefs.trusted_extensions = [trust_key(tickets)]
+        s.prefs.background_commands = ["ext:tickets/check|900|menu"]
+        s.shelf.back = [BackgroundRun { target: "ext:tickets/check", last: s.now - 200,
+            why: if long { "GitHub did not answer in time, and the time before that it said something strange" } else { "" }, failures: if long { 3 } else { 0 } }]
+        s.shelf.indexes = [ExtIndex { slug: "acme", name: "Acme Index", source: "https://github.com/acme/index", read: s.now - 7200, left_out: if long { 3 } else { 0 }, entries: [e.clone(),
+            IndexEntry { name: "lib", title: "Drawing Library", author: "Ada", version: "1.0" },
+            IndexEntry { name: "tickets", title: "Tickets", version: "1.3" }] }]
+    }
+    s.renew_shelf()
+    s.refresh()
+    let c = ui.Cmds.new<Msg>()
+    if name.contains("-get") { s.look_at_entry("index:acme/charts"); s.shelf.absent = ["gnuplot"] }
+    if name.contains("-add") { s.begin_shelf("shelf:add", mut c) }
+    if name.contains("-ask") { s.ask_ext = .Some(tickets.clone()); s.purpose = .RunExt { name: "tickets", cmd: "open" }; s.heading = "Tickets"; s.page = .Ask }
+    if name.contains("-signin") { s.ask_about(.Shelf { op: .SignIn { account: "tickets/hub" } }, "Tickets") }
+    if name.contains("-every") { s.ask_about(.Shelf { op: .Background { target: "ext:tickets/check" } }, "Tickets") }
+    if name.contains("-code") {
+        s.shelf.sign = .Some(SignInNow { run: 1, account: "tickets/hub", ext: "tickets", service, code: .Some(DeviceCode { user_code: "WXYZ-1234", verification_uri: "https://github.com/login/device" }) })
+        s.ask_about(.Shelf { op: .Code }, "GitHub")
+    }
+}

@@ -1,0 +1,165 @@
+/// The saving thread's work, one job at a time, in a folder of its own.
+namespace vein
+
+test "clearing removes what is damaged or old, and keeps what is pinned, listed or not" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-saver")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        assert save_clip(home, copied(1, "one")) == .Saved && save_clip(home, Clip { pinned: true, ..copied(2, "two") }) == .Saved && save_clip(home, Clip { pinned: true, ..copied(3, "three") }) == .Saved
+        std.sys.Fs.write("${clips_dir(home)}/4.json", std.bytes.of_str("{damaged"))?
+        // One behind the pinned ones, and files that belong to nothing yet, because their entry may be on its way.
+        assert save_clip(home, copied(9, "nine")) == .Saved
+        for name in ["7.png", "7.txt"] { std.sys.Fs.write("${clips_dir(home)}/$name", std.bytes.of_str("x"))? }
+        assert clear_clips_on_disk(home, [2]) == (0, 0)
+        assert !std.sys.Fs.exists("${clips_dir(home)}/9.json")? && std.sys.Fs.exists("${clips_dir(home)}/7.png")?
+        drop_stray_clips(home, 0)
+        assert !std.sys.Fs.exists("${clips_dir(home)}/7.png")? && !std.sys.Fs.exists("${clips_dir(home)}/7.txt")?
+        assert read_clips(home).len() == 2 && !std.sys.Fs.exists("${clips_dir(home)}/4.json")?
+    }
+}
+
+test "every broken version of a file is kept, and the same one only once" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-saver")?
+        defer { let _ = try dir.close() }
+        let file = "${dir.path()}/x.json"
+        std.sys.Fs.write(file, std.bytes.of_str("{first"))?
+        assert load<Prefs>(file) is .None && load<Prefs>(file) is .None && !std.sys.Fs.exists("$file.broken-2")?
+        std.sys.Fs.write(file, std.bytes.of_str("{second"))?
+        assert load<Prefs>(file) is .None
+        assert std.sys.Fs.read_text("$file.broken")? == "{first" && std.sys.Fs.read_text("$file.broken-2")? == "{second"
+    }
+}
+
+test "a long copy without its rest is not used, and only the user can read what is saved" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-saver")?
+        defer { let _ = try dir.close() }
+        assert whole_clip(dir.path(), Clip { long: true, ..copied(7, "start") }) is .None && whole_clip(dir.path(), copied(7, "all")) == .Some("all")
+        assert write_private_atomic("${dir.path()}/p", std.bytes.of_str("x")) is .Ok && write_private_atomic("${dir.path()}/p", std.bytes.of_str("y")) is .Ok
+        assert std.sys.Fs.read_text("${dir.path()}/p")? == "y" && [e.name.clone() for e in std.sys.Fs.list(dir.path())?] == ["p"]
+        assert !has_modes() || std.sys.Fs.lstat("${dir.path()}/p")?.mode & 511 == ONLY_OWNER_FILE.to_u16()
+    }
+}
+
+test "copies count as taken only when every one was saved, and a replaced one goes only then" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-saver")?
+        defer { let _ = try dir.close() }
+        let room = sync_room(dir.path())
+        let syncs = std.sync.Channel.new<SyncEffect>(4)
+        defer std.sync.Channel.release(move syncs)
+        let held = SaverHeld {}
+        let (old, new) = (Clip { id: 5, at: 5, ..text_clip("same") }, Clip { id: 9, at: 9, ..text_clip("same") })
+        assert save_one(room, .Clip { clip: old, full: "", encrypt: false }, syncs, mut held) is .None
+        assert save_one(room, .Clip { clip: new.clone(), full: "", encrypt: false, replaces: 5 }, syncs, mut held) is .None
+        assert [c.id for c in read_clips(room.home)] == [9]
+        assert save_one(room, .Copies { run: 1, mine: [], encrypt: false }, syncs, mut held) is .None && syncs.try_recv() is .Ok(.KeepClips { .. })
+        // The folder is gone, and a file stands in its way, as if nothing could be written.
+        remove_dir_safe(clips_dir(room.home))
+        std.sys.Fs.write(clips_dir(room.home), std.bytes.of_str("x"))?
+        assert save_one(room, .Clip { clip: new, full: "", encrypt: false, replaces: 9 }, syncs, mut held) is .Some(.NotSaved { end: .Disk })
+        assert save_one(room, .Copies { run: 2, mine: [], encrypt: false }, syncs, mut held) is .Some(.Sync { msg: .ClipsLost { .. } }) && syncs.try_recv() is .Err(_)
+        // What came after that counts again.
+        assert held.copied
+        assert clear_clips_on_disk(room.home, []) == (0, 1)
+    }
+}
+
+test "a picture that was copied long ago elsewhere is not swept away before its entry is written" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-saver")?
+        defer { let _ = try dir.close() }
+        assert ready_clips(dir.path()) && place_picture(dir.path(), 1_000, small_png().view_of()) is .Placed { .. }
+        drop_stray_clips(dir.path())
+        assert std.sys.Fs.exists("${clips_dir(dir.path())}/1000.png")?
+    }
+}
+
+test "a file that could not be saved holds up what the others are told, and is saved as soon as that works" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-saver")?
+        defer { let _ = try dir.close() }
+        let room = sync_room(dir.path())
+        let syncs = std.sync.Channel.new<SyncEffect>(4)
+        defer std.sync.Channel.release(move syncs)
+        let held = SaverHeld {}
+        let notes = "${data_folder(room.home)}/notes.json"
+        // A folder in its place, as if the disk took nothing.
+        std.sys.Fs.make_dir_all(notes)?
+        assert save_one(room, .Parts { run: 1, files: [.File { name: "notes.json", text: "[1]", encrypt: false }] }, syncs, mut held) is .Some(.Sync { msg: .Failed { .. } })
+        // A round without changes must not pass for one that is safe here.
+        assert save_one(room, .Parts { run: 2, files: [] }, syncs, mut held) is .Some(.Sync { msg: .Failed { .. } }) && syncs.try_recv() is .Err(_)
+        // Something that is not shared holds up nobody.
+        remove_dir_safe(notes)
+        assert save_one(room, .Parts { run: 3, files: [] }, syncs, mut held) is .None && syncs.try_recv() is .Ok(.Keep { run: 3 })
+        assert std.sys.Fs.read_text(notes)? == "[1]" && held.failed.is_empty()
+        // An older list on the disk does not replace the one in memory.
+        std.sys.Fs.make_dir_all("${data_folder(room.home)}/links.json")?
+        assert save_one(room, .File { name: "links.json", text: "[]", encrypt: false }, syncs, mut held) is .Some(.NotSaved { end: .Disk })
+        assert save_one(room, .ReadLinks { after: 1 }, syncs, mut held) is .None
+        assert save_vault_text(room.home, "x.json", "y".repeat(DATA_FILE_MAX + 1), false) == .TooLarge
+    }
+}
+
+test "without its settings Vein still knows that files are encrypted, and what waited is saved after a no" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-saver")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        assert save_vault_text(home, "notes.json", "[]", false) == .Saved && !has_sealed_files(home)
+        assert write_vault_file("${data_folder(home)}/day.json", "day.json", std.bytes.of_str("{}"), true) == .Saved && has_sealed_files(home)
+        let s = State.new(Prefs {}, [])
+        s.locked = []
+        s.deleting = true
+        s.keep_file("focus.json", "{}")
+        assert s.outbox.is_empty()
+        save_what_waited(home, mut s)
+        assert std.sys.Fs.exists("${data_folder(home)}/focus.json")?
+    }
+}
+
+test "a file that cannot be read is told, also when it was put aside" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-unread")?
+        defer { let _ = try dir.close() }
+        let path = "${dir.path()}/settings.json"
+        let unread = false
+        assert load_or_tell<Prefs>(path, mut unread) is .None && !unread
+        std.sys.Fs.write(path, [0xFFu8, 0xFE, 0x7B, 0x00])?
+        assert load_or_tell<Prefs>(path, mut unread) is .None && unread && !(std.sys.Fs.exists(path)?)
+        unread = false
+        std.sys.write_text(path, "{ broken")?
+        assert load_or_tell<Prefs>(path, mut unread) is .None && unread
+    }
+}
+
+test "after a no what could not be saved is still tried again, and after a yes it is not" {
+    let s = sample()
+    s.deleting = true
+    s.end_deleting(false)
+    assert !s.outbox.contains(.ForgetFailed)
+    s.deleting = true
+    s.end_deleting(true)
+    assert s.outbox == [.ForgetFailed]
+}
+
+test "after Stop in the file tools a script still runs" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-stop")?
+        defer { let _ = try dir.close() }
+        let path = "${dir.path()}/a.sh"
+        let src = "#!/bin/sh\n# @vein.title A\necho whole\n"
+        std.sys.write_text(path, src)?
+        let k = parse_script(path, src) ?? Script { path: "", title: "" }
+        let _ = Native.media_stop(1)
+        defer { let _ = Native.media_stop(0) }
+        let runs = std.sync.Channel.new<Chore>(0); defer std.sync.Channel.release(move runs)
+        let answers = std.sync.Channel.new<Answer>(0); defer std.sync.Channel.release(move answers)
+        let _ = runs.send(.Script { run: Run { run: 1, script: k, values: [], dark: true } })
+        std.sync.Channel.close(runs)
+        run_scripts(dir.path(), few_paths(), [], runs, answers)
+        assert answers.try_recv() is .Ok(.Ran { ok: true, text, .. }) && text.contains("whole")
+    }
+}

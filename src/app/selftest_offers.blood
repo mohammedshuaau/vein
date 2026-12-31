@@ -1,0 +1,89 @@
+/// The part of `--selftest-shelf` about skins of an index: trying one on, installing, updating and removing it. Also its pictures.
+namespace vein
+
+/// Chooses the line that leads to `target`, as the arrow keys would.
+fn stand_on(target: str, mut s: State) -> bool {
+    for i in 0..s.results.len() { if s.results[i].target == target { s.sel = i; s.preview_selected_skin(); return true } }
+    false
+}
+
+fn self_test_offers(home: str, at: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> bool needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, Native } {
+    let mint = "shelf:skin:acme/Mint"
+    let dir = skins_dir(home)
+    match at {
+        82 => { let _ = stand_on(mint, mut s) }
+        84 => {
+            let ok = check("a skin of an index is worn while it is chosen, and nothing is installed", s.skin.width == 730.0 && s.prefs.skin == "Liquid" && !(std.sys.Fs.exists("$dir/Mint.json") ?? true))
+            tell(mut r, mut s, .Run)
+            return ok
+        }
+        85 => { let ok = check("installing it is asked first", s.page == .Ask && s.skin_question(.Skin { source: "index-skin:acme/Mint" }).2.contains("Nothing of it can run")); tell(mut r, mut s, .Run); return ok }
+        90 => {
+            let ok = check("then it is here and chosen", s.results[s.sel].target == "skin:Mint" && (std.sys.Fs.exists("$dir/Mint.json") ?? false))
+            tell(mut r, mut s, .Run)
+            return ok
+        }
+        91 => {
+            let ok = check("Return wears it", s.prefs.skin == "Mint")
+            // The next version, over a file that was changed here.
+            let made = write_all("$home/Acme", [("mint.json", MINT_SKIN.replace("730", "740"))]) && write_all(dir, [("Mint.json", MINT_SKIN.replace("730", "750"))])
+            let wrote = write_all("$home/Acme", [("index.json", text_of("$home/next.json"))])
+            begin_there("shelf:refresh", mut r, mut s)
+            return ok && made && wrote
+        }
+        95 => { let ok = check("a newer one is offered as an update", stand_on(mint, mut s) && s.results[s.sel].detail == "Update to 2" && s.skin.width == 740.0); tell(mut r, mut s, .Run); return ok }
+        98 => {
+            let ok = check("it asks before it replaces what was changed here", s.page == .Ask && text_of("$dir/Mint.json").contains("750"))
+            tell(mut r, mut s, .Run)
+            return ok
+        }
+        102 => {
+            let ok = check("a yes updates it", text_of("$dir/Mint.json").contains("740"))
+            // Where nothing can go to the trash, the walkthrough takes it away itself.
+            if !has_trash() { if (try std.sys.Fs.remove("$dir/Mint.json")) is .Err {}; s.prefs.skin = "Liquid"; s.effects.push(.ReadSkins); return ok }
+            choose_there("skin:Mint", "Move to ${trash_name()}", mut r, mut s)
+            return ok
+        }
+        104 => { if !has_trash() { return true }; let ok = check("moving it to the trash is asked too", s.page == .Ask); tell(mut r, mut s, .Run); return ok }
+        108 => {
+            // Without a trash the list still stands on it, and shows its look.
+            let own = s.prefs.skin == "Liquid" && (s.skin.name == "Liquid" || !has_trash())
+            let ok = check("it is gone, and Vein wears its own skin again", own && !(std.sys.Fs.exists("$dir/Mint.json") ?? true) && s.offer_at(mint) is .Some(_))
+            let _ = stand_on("shelf:skin:acme/Tide", mut s)
+            tell(mut r, mut s, .Run)
+            return ok
+        }
+        109 => tell(mut r, mut s, .Run)
+        113 => { let ok = check("a scripted one is here without having run", s.is_scripted("Tide") && s.themes_ran.is_empty() && s.skin.width == 700.0); tell(mut r, mut s, .Run); return ok }
+        115 => { let ok = check("wearing it asks for its program", s.page == .Ask && s.ask_theme is .Some(_)); tell(mut r, mut s, .Run); return ok }
+        120 => return check("and then its program sets the look", s.prefs.skin == "Tide" && s.skin.width == 800.0)
+        _ => {}
+    }
+    true
+}
+
+/// Pictures for `--shot polish-shelf-skin*`.
+fn seed_offers_shot(name: str, mut s: State) {
+    let long = name.contains("-long")
+    s.shown = true
+    s.now = 1_798_500_000
+    let sea = Skin { glass: "none", width: 700.0, dark: Shades { solid: "#0C2A33", solid_low: "#081A24", accent: "#3DDC97", pick: "#3DDC9722" }
+        light: Shades { accent: "#139B64", pick: "#139B6422", ..light_glass() } }
+    let sea_offer = SkinOffer { name: if long { "Every Colour of the Sea Between the First and Last Light of a Long Summer Day" } else { "Lagoon" }, version: "1.2", author: "Ada", path: "lagoon.json"
+        description: if long { "Calm greens and blues that go on for longer than any line of a launcher has room for, and then a little more" } else { "Calm greens over deep water" }, preview: .Some(sea) }
+    let tide = SkinOffer { name: "Tide", version: "2.0", author: "Ada", description: "Follows the hours of the day", path: "tide", programs: ["python3"]
+        source: "https://github.com/acme/tide", preview: .Some(Skin { font: "mono" }) }
+    let here = SkinEntry { skin: Skin { name: "Reef", dark: Shades { accent: "#FF8A5C" } }, source: .Json, path: "/s/Reef.json", description: "Coral on dark glass"
+        origin: ExtSource { source: "index-skin:acme/Reef", digest: "1" } }
+    s.set_skin_entries([here])
+    s.shelf.indexes = [ExtIndex { slug: "acme", name: "Acme Index", source: "https://github.com/acme/index", read: s.now - 7200, skins: [sea_offer.clone(), tide
+        SkinOffer { name: "Reef", version: "1.1", digest: "2", path: "reef.json", preview: .Some(Skin {}) }] }]
+    s.go(.Skins)
+    s.renew_shelf()
+    if name.contains("-list") { return }
+    if name.contains("-program") { let _ = stand_on("shelf:skin:acme/Tide", mut s); s.choose_offer("shelf:skin:acme/Tide"); s.shelf.absent = ["python3"]; return }
+    let _ = stand_on("shelf:skin:acme/${sea_offer.name}", mut s)
+    s.follow()
+    if name.contains("-ask") { s.choose_offer("shelf:skin:acme/${sea_offer.name}") }
+    if name.contains("-gone") { let _ = stand_on("skin:Reef", mut s); s.ask_remove_skin("Reef") }
+}

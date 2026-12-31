@@ -1,0 +1,45 @@
+/// Window progress belongs to one request and one conversation. Only final replies enter history.
+namespace vein
+
+fn State.window_receiving(s: State, run: u64, id: str) -> bool {
+    s.ai.chat_open && s.ai.chat_busy && s.ai.window_run == run && s.ai.window_chat == id && s.ai.active_chat_id == id
+}
+
+/// The Chat window counts its questions apart. With one number for both, a question there would make the launcher drop the answer that it waits for.
+const WINDOW_RUNS: u64 = 1_000_000_000_000
+/// The same for building the index by meaning.
+const BUILD_RUNS: u64 = 2_000_000_000_000
+
+fn State.next_ai_run(mut s: State, in_window: bool) -> u64 {
+    if !in_window { s.run += 1; return s.run }
+    s.ai.window_run = std.num.max<u64>(s.ai.window_run, WINDOW_RUNS) + 1
+    s.ai.window_run
+}
+
+fn State.start_window_reply(mut s: State, run: u64, id: str, status: str) {
+    s.ai.window_run = run
+    s.ai.window_chat = id.clone()
+    s.ai.window_partial = ""
+    s.ai.chat_busy = true
+    s.ai.chat_status = status.clone()
+}
+
+fn State.end_window_reply(mut s: State) {
+    s.ai.chat_busy = false
+    s.ai.window_chat = ""
+    s.ai.window_partial = ""
+    s.ai.chat_status = ""
+}
+
+fn State.stop_window_reply(mut s: State) {
+    if s.ai.chat_busy { s.effects.push(.CancelAi { run: s.ai.window_run }); s.drop_held(s.ai.window_run) }
+    s.ai.window_tool = .None
+    s.end_window_reply()
+}
+
+fn State.receive_ai_progress(mut s: State, run: u64, id: str, text: str) {
+    if s.window_receiving(run, id) {
+        s.ai.window_partial = text.clone()
+        s.ai.chat_status = ""
+    } else { s.show_partial(run, id, text) }
+}

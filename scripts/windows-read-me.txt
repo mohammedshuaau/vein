@@ -1,0 +1,31 @@
+VEIN for Windows 11
+
+Hello, and thank you for trying it.
+
+HOW TO START
+1. Unpack the whole zip into a folder you will keep, such as Documents\Vein.
+2. Double-click Vein.exe.
+3. From now on, press Alt-Shift-Space anywhere. Escape closes it.
+
+WINDOWS MAY WARN YOU
+This is not signed, because a certificate costs money. If Windows says that it protected your PC, choose
+"More info" and then "Run anyway". Do that only if you got this zip from somebody you know.
+Computers with Smart App Control switched on do not run it at all.
+
+THINGS TO TYPE
+  15% of 80             sums, units and money
+  clip:                 what you copied, once you switch it on
+  skin:                 other looks. Try them with the arrow keys
+  tea in 20 minutes     in "day:", a reminder
+  more:                 everything else
+
+GOOD TO KNOW
+- It needs a processor with AVX2. Most have it since 2013, but some cheap Celerons and Pentiums do not.
+- It is young. Keep copies of what you cannot lose.
+- Its icon, a red drop, sits near the clock. Windows hides new ones under the little arrow there: drag it out if you want to
+  see it. To quit, right-click it.
+- It does not update itself.
+- Your data is in %LOCALAPPDATA%\Vein. To remove Vein, switch off "Open at login" in its settings,
+  quit it, and delete this folder and that one.
+
+What did not work? Please tell whoever gave you this. That is why you have it.

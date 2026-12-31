@@ -1,0 +1,148 @@
+/// Running a command of an extension in the background (`EXT-20`), and getting tokens for its services (`EXT-22`).
+namespace vein
+
+const SIGN_INS: str = "ext-sign-ins.json"
+
+/// Runs once in a process of its own, so the extension that the user has open is not disturbed.
+fn run_background(room: MediaRoom, req: u64, ext: ExtManifest, command: str, dark: bool) -> ShelfMsg needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let call = ExtCall { req, ext: ext.clone(), payload: encode_open(req, command, [], [], [], "background"), push: false, dark }
+    let (live, _, answer) = call_ext(.None, room.home, room.paths, room.env_vars, call, room.only_in)
+    stop_ext(move live)
+    let now = clock_now().0
+    let (reply, ms, bytes, memory, ended): (Result<BackgroundReply, str>, u64, u64, u64, Vec<str>) = match answer {
+        .ExtReplied { line, ms, memory, ended, .. } => (parse_background(line, req, ext), ms, line.len(), memory, ended.clone())
+        .ExtFailed { reason, ended, .. } => (.Err(reason), 0, 0, 0, ended.clone())
+        _ => (.Err("It did not answer"), 0, 0, 0, [])
+    }
+    .Ran { req, name: ext.name.clone(), target: ext_target(ext.name, command), reply, now, ms, bytes, memory, ended }
+}
+
+fn known_sign_ins(home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } { load<Vec<str>>("${data_folder(home)}/$SIGN_INS") ?? [] }
+
+/// Asks the service. Forms go through standard input, so no token stands among the arguments of a program.
+fn ask_service(room: MediaRoom, url: str, body: str) -> Option<ServiceSaid> needs { Native, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process } {
+    // Only a test has a server of its own, on this computer.
+    let own = if room.only_in.is_empty() { "" } else { for pair in room.env_vars { if pair.0 == "VEIN_TEST_SERVICE" { break pair.1.clone() } } else { "" } }
+    let (address, pin): (str, str) = if !own.is_empty() && own.starts_with("http://127.0.0.1:") {
+        let parsed: Option<std.url.Url> = try std.url.parse(url)
+        let .Some(u) = parsed else { return .None }
+        ("$own${u.path}", "")
+    } else { let .Some(p) = public_pin(url) else { return .None }; (url.clone(), p) }
+    let said = ai_http_text(room.home, room.paths, room.env_vars, AiHttpReq { method: "POST", url: address, body: body.clone(), form: true, auth_cfg: "header = \"Accept: application/json\"\n", max_bytes: 65_536,
+        https_only: own.is_empty(), resolve_pin: pin, tells: true })
+    let .Some(all) = said else { return .None }
+    let answer = read_service(all)
+    // Without a number nobody was there.
+    if answer.code == 0 { .None } else { .Some(answer) }
+}
+
+fn begin_sign_in(room: MediaRoom, run: u64, x: ExtService) -> ShelfMsg needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, Native } {
+    let answer: Result<DeviceCode, str> = match ask_service(room, x.code_url, code_request(x)) {
+        .Some(said) => if said.passes() { .Err("${x.title} has trouble at the moment. Try again later") } else { read_code(said.text) }
+        .None => .Err("${x.title} did not answer. Check your connection")
+    }
+    .CodeReady { run, answer }
+}
+
+fn poll_sign_in(room: MediaRoom, run: u64, ext: str, x: ExtService, device_code: str) -> ShelfMsg
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    // A connection that is gone for a moment is no answer of the service.
+    let .Some(said) = ask_service(room, x.token_url, token_request(x, device_code)) else { return .Polled { run, state: .Wait } }
+    match read_tokens(said.text, x, clock_now().0, "") {
+        .Wait => .Polled { run, state: .Wait }
+        .Slower => .Polled { run, state: .Slower }
+        .Failed { why } => .Polled { run, state: if said.passes() { .Wait } else { .Failed { why } } }
+        .Done { tokens } => {
+            let account = "$ext/${x.name}"
+            // Renewing and signing out write the same list and the same entries.
+            let .Some(held) = hold_file(room.home, "tokens.lock") else { return .Polled { run, state: .Failed { why: "It could not be saved. Check that the disk has free space" } } }
+            defer std.sys.Fs.close_quiet(move held)
+            if !keep_tokens(ext, x.name, tokens) { return .Polled { run, state: .Failed { why: "The keychain did not take the token" } } }
+            let list = known_sign_ins(room.home)
+            if !list.contains(account) { list.push(account.clone()) }
+            if !save(room.home, SIGN_INS, list) { let _ = Native.secret_del(std.bytes.of_str(token_account(ext, x.name)))
+            return .Polled { run, state: .Failed { why: "It could not be saved. Check that the disk has free space" } } }
+            .Polled { run, state: .Done { account } }
+        }
+    }
+}
+
+fn keep_tokens(ext: str, service: str, t: ExtTokens) -> bool needs { Native } {
+    Native.secret_set(std.bytes.of_str(token_account(ext, service)), std.bytes.of_str(std.json.encode(t))) == 1
+}
+
+/// Gives back what was kept. The service itself still knows the program until the user removes it there.
+fn sign_out(home: str, account: str) -> str needs { std.sys.Fs, std.sys.Stdio, Native } {
+    let .Some(held) = hold_file(home, "tokens.lock") else { return "Could not be saved. Check that the disk has free space" }
+    let why = forget_account(home, account)
+    std.sys.Fs.close_quiet(move held)
+    why
+}
+
+/// Only while `tokens.lock` is held.
+fn forget_account(home: str, account: str) -> str needs { std.sys.Fs, std.sys.Stdio, Native } {
+    if Native.secret_del(std.bytes.of_str("vein.ext.$account")) != 1 { return "The keychain did not let go of it" }
+    let list = known_sign_ins(home)
+    list.retain({ x => x != account })
+    if save(home, SIGN_INS, list) { "" } else { "Could not be saved. Check that the disk has free space" }
+}
+
+/// Signs out of everything an extension of this name was signed in to, or every one. Whatever takes its name next must not find an open account.
+/// Answers what the keychain kept.
+fn end_sign_ins(home: str, name: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, Native } {
+    let mine = [a.clone() for a in known_sign_ins(home) if name.is_empty() || a.starts_with("$name/")]
+    if mine.is_empty() { return [] }
+    let .Some(held) = hold_file(home, "tokens.lock") else { return mine }
+    let left = [a.clone() for a in mine if !forget_account(home, a).is_empty()]
+    std.sys.Fs.close_quiet(move held)
+    left
+}
+
+/// `ended` are accounts that the service no longer accepts.
+struct ReadyTokens { list: Vec<ExtKv> = [], ended: Vec<str> = [] }
+
+/// The tokens this extension may have now, renewed where they are too old. They go to it on its standard input and into no file.
+fn tokens_for(room: MediaRoom, ext: ExtManifest, renews: bool) -> ReadyTokens needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let out = ReadyTokens {}
+    if ext.sign_in.is_empty() || known_sign_ins(room.home).is_empty() { return out }
+    if !renews {
+        let now = clock_now().0
+        for x in ext.sign_in {
+            let kept: Option<ExtTokens> = try std.json.decode<ExtTokens>(read_secret(token_account(ext.name, x.name)))
+            if kept is .Some(t) && t.place == token_place(x) && still_good(t, now) { out.list.push(ExtKv { key: x.name.clone(), value: t.access.clone() }) }
+        }
+        return out
+    }
+    // Two threads could renew at once, and many services take a token for renewing only once.
+    let .Some(held) = hold_file(room.home, "tokens.lock") else { return out }
+    let known = known_sign_ins(room.home)
+    for x in ext.sign_in {
+        let account = "${ext.name}/${x.name}"
+        if !known.contains(account) { continue }
+        let (token, lasts) = fresh_token(room, ext.name, x)
+        if !token.is_empty() { out.list.push(ExtKv { key: x.name.clone(), value: token }) }
+        if !lasts { let _ = forget_account(room.home, account); out.ended.push(account) }
+    }
+    std.sys.Fs.close_quiet(move held)
+    out
+}
+
+fn still_good(t: ExtTokens, now: u64) -> bool { t.expires == 0 || t.expires > now + 60 }
+
+/// A token that works now, or nothing, and whether the sign-in still stands.
+fn fresh_token(room: MediaRoom, ext: str, x: ExtService) -> (str, bool) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, Native } {
+    let kept: Option<ExtTokens> = try std.json.decode<ExtTokens>(read_secret(token_account(ext, x.name)))
+    // Not given by the keychain now, which says nothing about the account. Another service under the same name must not get it.
+    let .Some(t) = kept else { return ("", true) }
+    if t.place != token_place(x) { return ("", false) }
+    let now = clock_now().0
+    if still_good(t, now) { return (t.access, true) }
+    if t.refresh.is_empty() { return ("", false) }
+    let .Some(said) = ask_service(room, x.token_url, refresh_request(x, t.refresh)) else { return ("", true) }
+    match read_tokens(said.text, x, now, t.refresh) {
+        // What cannot be kept cannot be renewed again.
+        .Done { tokens } => (tokens.access.clone(), keep_tokens(ext, x.name, tokens))
+        .Failed { .. } => ("", said.passes() || !ends_account(said.text))
+        _ => ("", true)
+    }
+}

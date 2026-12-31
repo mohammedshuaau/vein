@@ -1,0 +1,197 @@
+/// The app manager at work. Looking at apps, sizes, leftovers and updates has a thread of its own, one thing at a time. What the user
+/// waits for, such as ending or removing an app, goes to the runner threads, so a long look cannot hold it up.
+namespace vein
+
+const ANSWER_MAX: u64 = 4_194_304
+const WALK_MAX: u64 = 5_000_000
+/// Something that was changed lately is still used by somebody, even when no app for it is known.
+const LEFT_DAYS: i64 = 30
+
+/// Hands work to the thread that suits it.
+fn carry_manager(home: str, work: ManagerEffect, runs: std.sync.Channel<Chore>, looks: std.sync.Channel<ManagerEffect>, asks: std.sync.Channel<ManagerEffect>, mut r: ui.app.Runner<Win, Msg>, mut s: State)
+    needs { ui.WindowHost } {
+    let own = match work { .Look { .. } | .Measure { .. } | .Starters | .Orphans { .. } => true, _ => false }
+    if work is .LookUp { .. } || work == .StopLookUp { let _ = asks.send(work.clone()); return }
+    let sent = if own { looks.send(work.clone()) is .Ok(_) } else { runs.send(.App { work: work.clone(), only_in: if s.aloof { home.clone() } else { "" } }) is .Ok(_) }
+    if !sent { s.manager.removing = false; tell(mut r, mut s, .Noted { note: Note { text: "Could not start. Reopen Vein.", ok: false } }) }
+}
+
+fn run_manager(room: MediaRoom, looks: std.sync.Channel<ManagerEffect>, answers: std.sync.Channel<Answer>) needs { std.sys.Clock, std.sys.Fs, Native } {
+    loop {
+        let next: Option<ManagerEffect> = try looks.recv()
+        let .Some(work) = move next else { return }
+        if answers.send(.Manage { msg: manager_job(room, move work, answers) }) is .Err { return }
+        Native.post(EV_WORK)
+    }
+}
+
+fn manager_job(room: MediaRoom, move work: ManagerEffect, answers: std.sync.Channel<Answer>) -> ManagerMsg needs { std.sys.Clock, std.sys.Fs, Native } {
+    match move work {
+        .Look { apps } => .Looked { apps: [look_at_app(a.0, a.1, 0) for a in apps] }
+        .Measure { path } => .Measured { path: path.clone(), size: tree_size(path) }
+        .Starters => .Starters { list: read_starters(ask_apps(.Logins { home: room.home.clone() })) }
+        .Page { run, app } => .Page { run, app: ManagedApp { size: app.size, ..look_at_app(app.path, app.name, 1) } }
+        .Orphans { run, ids } => .Orphans { run, list: find_remains(room, ids) }
+        .LookUp { run, .. } => .Newer { run, list: [], silent: [] }
+        .StopLookUp => .Newer { run: 0, list: [], silent: [] }
+        .Belongings { run, path, name, alone, others } => match find_belongings(room, path, name, alone, others) {
+            .Ok(plan) => .Found { run, plan: .Some(plan), why: "" }
+            .Err(why) => .Found { run, plan: .None, why }
+        }
+        .Remove { run, plan } => {
+            let (moves, problems) = remove_things(room, plan)
+            .Removed { run, name: plan.name.clone(), moves, problems }
+        }
+        .PutBack { id, moves } => .Returned { id, left: put_back(room, moves) }
+        .End { path, name, how } => .Ended { name: name.clone(), how, problem: end_app(room, path, name, how) }
+        .EndProcess { pid, path, name } => .Ended { name: name.clone(), how: .Force, problem: end_one(room, pid, path, name) }
+    }
+}
+
+enum AppsAsk { Store, Facts { path: str, deep: u32 }, Running, Logins { home: str }, Bin { path: str } }
+
+/// Asks the system, with room to spare. Moving to the trash is asked only once, so its room is always enough for a path.
+fn ask_apps(what: AppsAsk) -> str needs { Native } {
+    let room: u64 = 65_536
+    for _ in 0..3u64 {
+        let buf: Vec<u8> = [0u8 for _ in 0..room]
+        let got = match what {
+            .Facts { path, deep } => Native.app_facts(std.bytes.of_str(path), deep, mut buf.view_of_mut())
+            .Store => Native.store_apps(mut buf.view_of_mut())
+            .Running => Native.running_apps(mut buf.view_of_mut())
+            .Logins { home } => Native.login_programs(std.bytes.of_str(home), mut buf.view_of_mut())
+            .Bin { path } => Native.trash(std.bytes.of_str(path), mut buf.view_of_mut())
+        }
+        if got == 0 || got > ANSWER_MAX { return "" }
+        if got <= room { return std.text.from_utf8_lossy(buf.view_of()[0..got]) }
+        if what is .Bin { .. } { return "" }
+        room = got + got / 4 + 4096
+    }
+    ""
+}
+
+/// Asking for the apps of a store takes 0.2 s on Windows, and searches wait meanwhile. So the answer is used for this long.
+const STORE_FRESH_NS: u64 = 300_000_000_000
+
+struct StoreApps { told: str = "", at: Option<u64> = .None }
+
+/// The apps in folders, and those that the system keeps elsewhere.
+fn all_apps(home: str, vars: Vec<(str, str)>, mut store: StoreApps) -> Vec<Item> needs { std.sys.Clock, std.sys.Fs, Native } {
+    let now = std.sys.Clock.now()
+    let fresh = match store.at { .Some(at) => now - at < STORE_FRESH_NS, .None => false }
+    if !fresh { store = StoreApps { told: ask_apps(.Store), at: .Some(now) } }
+    with_store_apps(find_apps(home, vars), store.told)
+}
+
+fn look_at_app(path: str, name: str, deep: u32) -> ManagedApp needs { Native } {
+    ManagedApp { path: path.clone(), name: name.clone(), facts: read_app_facts(ask_apps(.Facts { path: path.clone(), deep })), system: is_system_app(path) }
+}
+
+/// All bytes in a file or folder. Links are not followed, and a file with several names counts once.
+fn tree_size(path: str) -> u64 needs { std.sys.Fs, Native } { walk_tree(path).size }
+
+/// `newest` is when anything in it last changed, in seconds. A folder itself does not change with what is deeper inside.
+@derive(Copy) struct TreeFacts { size: u64, newest: i64 }
+
+fn walk_tree(path: str) -> TreeFacts needs { std.sys.Fs, Native } {
+    let first: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let .Some(top) = first else { return TreeFacts { size: 0, newest: 0 } }
+    let newest = top.modified.ns / SECOND
+    if top.kind != .Dir { return TreeFacts { size: top.len, newest } }
+    let total: u64 = 0
+    let seen: Map<u64, bool> = Map.new()
+    let left: Vec<str> = [path.clone()]
+    let count: u64 = 0
+    while !left.is_empty() && count < WALK_MAX {
+        // Quitting does not wait for a large app.
+        if stopped() { break }
+        let dir = left.pop() ?? ""
+        let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+        for e in entries ?? [] {
+            count += 1
+            let full = inside(dir, e.name)
+            if e.kind == .Dir { left.push(full); continue }
+            let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(full)
+            let .Some(st) = found else { continue }
+            if st.modified.ns / SECOND > newest { newest = st.modified.ns / SECOND }
+            if st.nlink > 1 { if seen.get_cloned(st.inode) is .Some(_) { continue }; seen.insert(st.inode, true) }
+            total = add_capped(total, st.len)
+        }
+    }
+    TreeFacts { size: total, newest }
+}
+
+/// In a test only the test's own folder may be changed.
+fn may_change(room: MediaRoom, path: str) -> bool { room.only_in.is_empty() || plain_app_path(path).starts_with("${plain_app_path(room.only_in)}/") }
+
+/// The processes of an app as the system sees them now: number and program.
+fn app_processes(path: str) -> Vec<(u64, str)> needs { Native } {
+    let room: u64 = 65_536
+    let (_, all) = read_processes(read_native(0, mut room))
+    let own = [a.pid for a in read_running(ask_apps(.Running)) if a.path == path]
+    let out: Vec<(u64, str)> = []
+    for p in all { if own.contains(p.pid) { out.push((p.pid, p.path.clone())) } }
+    if !out.is_empty() { return out }
+    // Not every program tells the system that it is an app.
+    [(p.pid, p.path.clone()) for p in all if !p.path.is_empty() && plain_app_path(owner_app(p.path)) == path]
+}
+
+/// Looks a few times a second, only while something is ending, because nothing tells when an app of someone else has gone.
+fn wait_until_gone(pids: Vec<(u64, str)>, seconds: u64) -> bool needs { std.sys.Clock, Native } {
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000
+    let room: u64 = 65_536
+    loop {
+        let (_, all) = read_processes(read_native(0, mut room))
+        let there = for p in all { if pids.contains((p.pid, p.path.clone())) { break true } } else { false }
+        if !there { return true }
+        // Quitting Vein does not wait for another app.
+        if stopped() || std.sys.Clock.now() >= until { return false }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}
+
+/// Asks an app to quit, the way its own menu does where the system can. Empty when it has gone, else what happened.
+fn quit_politely(path: str, name: str, seconds: u64) -> str needs { std.sys.Clock, Native } {
+    let own = app_processes(path)
+    if own.is_empty() { return "" }
+    for p in own { if Native.end_process(p.0.to_u32(), std.bytes.of_str(p.1), 0) == -1 { return "$name could not be asked to quit" } }
+    if wait_until_gone(own, seconds) { "" } else { "$name is still open. It may be asking you something" }
+}
+
+fn end_app(room: MediaRoom, path: str, full_name: str, how: EndHow) -> str needs { std.sys.Clock, Native } {
+    let name = visible(shorten(full_name, 40))
+    if never_end(path) || !may_change(room, path) { return "Vein does not end $name" }
+    // A program such as a shell can run many times for many things. Those are ended one by one.
+    if !is_app(path) && ![a.path.clone() for a in read_running(ask_apps(.Running))].contains(path) { return "$name is not an app. End its processes in the system monitor" }
+    match how {
+        .Quit => quit_politely(path, name, 8)
+        .Restart => {
+            let why = quit_politely(path, name, 20)
+            if !why.is_empty() { return why }
+            let asked = Native.open(std.bytes.of_str(path)) == 1
+            // The system answers before the app has really started.
+            for _ in 0..50u64 { if !asked || stopped() { break }; if !app_processes(path).is_empty() { return "" }; std.sys.Clock.sleep(std.time.millis(200)) }
+            "$name has quit, but did not open again"
+        }
+        .Force => {
+            let own = app_processes(path)
+            for p in own { if Native.end_process(p.0.to_u32(), std.bytes.of_str(p.1), 1) == -1 { return "The system did not let Vein end $name" } }
+            if wait_until_gone(own, 5) { "" } else { "$name did not end" }
+        }
+    }
+}
+
+/// A process is asked first, and made to end when it does not.
+fn end_one(room: MediaRoom, pid: u64, path: str, full_name: str) -> str needs { std.sys.Clock, Native } {
+    let name = visible(shorten(full_name, 40))
+    if never_end(path) || !may_change(room, path) || pid > 4_000_000_000 { return "Vein does not end $name" }
+    for force in [0u32, 1] {
+        match Native.end_process(pid.to_u32(), std.bytes.of_str(path), force) {
+            0 => return if force == 1 { "" } else { "$name had already ended" }
+            1 => {}
+            _ => return "$name belongs to the system or another user, so Vein may not end it"
+        }
+        if wait_until_gone([(pid, path.clone())], 3) { return "" }
+    }
+    "$name did not end"
+}

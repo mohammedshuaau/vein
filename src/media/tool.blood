@@ -1,0 +1,145 @@
+/// The file tools: what each is called, which files it takes, and what the computer has to have for it.
+namespace vein
+
+@derive(Copy, Eq) pub enum MediaTool {
+    Resize, Crop, Compress, Turn, Convert, Facts, Strip
+    MergePdf, SplitPdf, CompressPdf, TakePages, DocText, DocConvert, PictureText
+    Trim, CompressFilm, ConvertFilm, TakeSound, Loudness
+    Pack, Unpack, Rename, Organize, MoveTo, CopyTo, Checksum, Encrypt, Decrypt
+}
+
+pub const MEDIA_TOOLS: [MediaTool; 28] = [
+    .Resize, .Crop, .Compress, .Turn, .Convert, .Facts, .Strip, .PictureText
+    .MergePdf, .SplitPdf, .CompressPdf, .TakePages, .DocText, .DocConvert
+    .Trim, .CompressFilm, .ConvertFilm, .TakeSound, .Loudness
+    .Pack, .Unpack, .Rename, .Organize, .MoveTo, .CopyTo, .Checksum, .Encrypt, .Decrypt
+]
+
+/// What a computer can do, as bits, because some of it needs a program that not everyone has.
+pub const CAN_PICTURES: u32 = 1
+pub const CAN_PDF: u32 = 2
+pub const CAN_SHRINK_PDF: u32 = 4
+pub const CAN_READ_PICTURES: u32 = 8
+pub const CAN_READ_PDF: u32 = 16
+pub const CAN_DOCUMENTS: u32 = 32
+pub const CAN_FILM: u32 = 64
+pub const CAN_LOUDNESS: u32 = 128
+pub const CAN_ARCHIVES: u32 = 256
+pub const CAN_ANY_FILM: u32 = 512
+/// Files that were copied in the file manager can be read.
+pub const CAN_COPIED: u32 = 1024
+/// Not for files: what is said can be written down on this computer.
+pub const CAN_DICTATE: u32 = 2048
+
+pub struct ToolSign { key: str, title: str, detail: str, symbol: str, words: str = "" }
+
+pub fn MediaTool.sign(t: MediaTool) -> ToolSign {
+    match t {
+        .Resize => ToolSign { key: "resize", title: "Resize Pictures", detail: "To a width, a size or a percentage", symbol: "arrow.up.left.and.arrow.down.right", words: "image scale smaller photo" }
+        .Crop => ToolSign { key: "crop", title: "Crop Pictures", detail: "To a square, a shape or an exact area", symbol: "crop", words: "image cut photo square" }
+        .Compress => ToolSign { key: "compress", title: "Compress Pictures", detail: "Fewer megabytes at the same size", symbol: "arrow.down.right.and.arrow.up.left", words: "image shrink smaller photo optimize" }
+        .Turn => ToolSign { key: "turn", title: "Rotate Pictures", detail: "Turn, mirror or flip", symbol: "rotate.right.fill", words: "image turn mirror flip photo" }
+        .Convert => ToolSign { key: "convert", title: "Convert Pictures", detail: "To another kind of picture, or to PDF", symbol: "arrow.triangle.2.circlepath", words: "image jpg jpeg png heic tiff webp format photo" }
+        .Facts => ToolSign { key: "facts", title: "Show Photo Details", detail: "Camera, date, place and size", symbol: "info.circle.fill", words: "exif metadata gps location camera" }
+        .Strip => ToolSign { key: "strip", title: "Remove Photo Details", detail: "A copy without place, camera and date", symbol: "eye.slash.fill", words: "exif metadata gps location privacy clean" }
+        .PictureText => ToolSign { key: "ocr", title: "Text from Pictures", detail: "Reads the words in a photo or a scan", symbol: "text.viewfinder", words: "ocr read recognize scan image" }
+        .MergePdf => ToolSign { key: "merge", title: "Merge PDFs", detail: "One PDF from several, in the order you chose them", symbol: "doc.on.doc.fill", words: "combine join pdf" }
+        .SplitPdf => ToolSign { key: "split", title: "Split PDF", detail: "One PDF for each page or each few pages", symbol: "scissors", words: "separate pages pdf" }
+        .CompressPdf => ToolSign { key: "shrink-pdf", title: "Compress PDF", detail: "Makes the pictures in it lighter", symbol: "arrow.down.doc.fill", words: "shrink smaller reduce pdf" }
+        .TakePages => ToolSign { key: "pages", title: "Take Pages Out of a PDF", detail: "Keep some pages, or leave some out", symbol: "doc.badge.gearshape.fill", words: "extract remove delete pages pdf" }
+        .DocText => ToolSign { key: "text", title: "Text from Documents", detail: "The words of a PDF or a document", symbol: "text.alignleft", words: "extract plain pdf word docx" }
+        .DocConvert => ToolSign { key: "document", title: "Convert Documents", detail: "Between Word, OpenDocument, RTF, web page, text and PDF", symbol: "doc.richtext.fill", words: "docx pdf odt rtf html word format" }
+        .Trim => ToolSign { key: "trim", title: "Trim Video or Sound", detail: "Keep the part between two times", symbol: "timeline.selection", words: "cut clip shorten movie audio" }
+        .CompressFilm => ToolSign { key: "shrink-video", title: "Compress Video", detail: "A smaller copy", symbol: "film.fill", words: "shrink reduce movie mp4" }
+        .ConvertFilm => ToolSign { key: "convert-video", title: "Convert Video or Sound", detail: "To another kind of file", symbol: "film.stack.fill", words: "mp4 mov webm mp3 wav m4a flac audio movie format" }
+        .TakeSound => ToolSign { key: "sound", title: "Sound from Video", detail: "Saves only what is heard", symbol: "waveform", words: "extract audio mp3 m4a movie" }
+        .Loudness => ToolSign { key: "loudness", title: "Even Out Loudness", detail: "Brings a recording to a usual level", symbol: "speaker.wave.3.fill", words: "normalize volume audio podcast" }
+        .Pack => ToolSign { key: "pack", title: "Create Archive", detail: "One ZIP or TAR from files and folders", symbol: "archivebox.fill", words: "zip compress tar" }
+        .Unpack => ToolSign { key: "unpack", title: "Open Archive", detail: "Takes everything out, beside the archive", symbol: "shippingbox.fill", words: "unzip extract zip tar 7z rar" }
+        .Rename => ToolSign { key: "rename", title: "Rename Files", detail: "Many at once, and shows the names first", symbol: "character.cursor.ibeam", words: "batch bulk name number replace" }
+        .Organize => ToolSign { key: "organize", title: "Organize a Folder", detail: "Sorts its files into folders", symbol: "folder.badge.gearshape", words: "sort tidy clean downloads" }
+        .MoveTo => ToolSign { key: "move", title: "Move Files to a Folder", detail: "Never replaces what is there", symbol: "folder.fill", words: "send put" }
+        .CopyTo => ToolSign { key: "copy", title: "Copy Files to a Folder", detail: "Never replaces what is there", symbol: "plus.square.on.square.fill", words: "duplicate backup" }
+        .Checksum => ToolSign { key: "checksum", title: "File Checksum", detail: "Shows it, or checks a download against one", symbol: "checkmark.seal.fill", words: "hash sha256 md5 verify sha" }
+        .Encrypt => ToolSign { key: "encrypt", title: "Encrypt Files", detail: "A locked copy that opens with a password", symbol: "lock.fill", words: "password protect secure age" }
+        .Decrypt => ToolSign { key: "decrypt", title: "Decrypt Files", detail: "Opens .age files with the password you copied", symbol: "lock.open.fill", words: "unlock password age open" }
+    }
+}
+
+pub fn media_target(t: MediaTool) -> str { "media:do:${t.sign().key}" }
+
+pub fn media_tool_of(target: str) -> Option<MediaTool> {
+    for t in MEDIA_TOOLS { if media_target(t) == target { return .Some(t) } }
+    .None
+}
+
+pub fn MediaTool.takes(t: MediaTool, k: MediaKind) -> bool {
+    match t {
+        .Resize | .Crop | .Compress | .Turn | .Convert | .Facts | .Strip | .PictureText => k == .Picture
+        .MergePdf => k == .Pdf || k == .Picture
+        .SplitPdf | .CompressPdf | .TakePages => k == .Pdf
+        .DocText => k == .Pdf || k == .Document
+        .DocConvert => k == .Document
+        .Trim | .ConvertFilm | .Loudness => k == .Video || k == .Sound
+        .CompressFilm | .TakeSound => k == .Video
+        .Pack | .Rename | .MoveTo | .CopyTo => true
+        .Unpack => k == .Archive
+        .Organize => k == .Folder
+        .Checksum | .Encrypt => k != .Folder
+        .Decrypt => k == .Locked
+    }
+}
+
+/// The fewest and the most files at once.
+pub fn MediaTool.counts(t: MediaTool) -> (u64, u64) {
+    match t {
+        .MergePdf => (2, MEDIA_FILES_MAX)
+        .SplitPdf | .TakePages | .Trim | .Organize | .Facts => (1, 1)
+        _ => (1, MEDIA_FILES_MAX)
+    }
+}
+
+pub const MEDIA_FILES_MAX: u64 = 1000
+
+pub fn MediaTool.needs_power(t: MediaTool) -> u32 {
+    match t {
+        .Resize | .Crop | .Compress | .Turn | .Convert | .Facts | .Strip => CAN_PICTURES
+        .PictureText => CAN_READ_PICTURES
+        .MergePdf | .SplitPdf | .TakePages => CAN_PDF
+        .CompressPdf => CAN_SHRINK_PDF
+        .DocText => CAN_READ_PDF
+        .DocConvert => CAN_DOCUMENTS
+        .Trim | .CompressFilm | .ConvertFilm | .TakeSound => CAN_FILM
+        .Loudness => CAN_LOUDNESS
+        .Pack | .Unpack => CAN_ARCHIVES
+        _ => 0
+    }
+}
+
+pub fn MediaTool.works(t: MediaTool, can: u32) -> bool { t.needs_power() & can == t.needs_power() }
+
+/// Under which heading it stands.
+pub fn MediaTool.group(t: MediaTool) -> str {
+    match t {
+        .Resize | .Crop | .Compress | .Turn | .Convert | .Facts | .Strip | .PictureText => "Pictures"
+        .MergePdf | .SplitPdf | .CompressPdf | .TakePages | .DocText | .DocConvert => "Documents"
+        .Trim | .CompressFilm | .ConvertFilm | .TakeSound | .Loudness => "Video and sound"
+        _ => "Files"
+    }
+}
+
+/// Why these files cannot be used, or nothing.
+pub fn MediaTool.refuses(t: MediaTool, files: Vec<MediaFile>) -> Option<str> {
+    let (least, most) = t.counts()
+    let title = t.sign().title
+    if files.is_empty() { return .Some("Choose a file first") }
+    for f in files {
+        if !t.takes(f.kind()) {
+            let name = shorten(visible(file_name(f.path)), 40)
+            return .Some(if f.folder && (t == .Encrypt || t == .Checksum) { "“$name” is a folder. Create an archive of it first" } else { "“$name” is not something “$title” can use" })
+        }
+    }
+    if files.len() < least { return .Some("$title needs at least $least files") }
+    if files.len() > most { return .Some(if most == 1 { "$title takes one file at a time" } else { "That is more than $most files" }) }
+    .None
+}

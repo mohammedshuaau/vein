@@ -1,0 +1,337 @@
+/// Pure state and message handling for Vein AI (`AI-01`..`AI-31`, `AI-33`..`AI-36`, `AI-38`..`AI-40`) and `FIND-14`.
+namespace vein
+
+/// Background effects carried out by `src/app/ai_worker.blood` and `src/app/ai_mcp.blood`.
+@derive(Eq) pub enum AiForm {
+    Ask { web: bool }, AttachAsk, ScreenPrompt, ConfirmScreen, SummarizeUrl, GenImage, ComfyImage
+    DraftAutomation, SuggestCmds, CodingAgent, ConfirmCoding, RunCommand { id: str }
+    AddProvider, SwitchModel, NewCommand, EditProfile, AddMemory, AddMcp, TrustMcp { name: str }
+    DeleteChat { id: str }, DeleteCommand { id: str }, DeleteMemory { id: str }, RemoveMcp { name: str }
+    SetApproval, ClearChats, ApproveTool, ConfirmSemantic, DropKey { provider_id: str }, SwapKey { provider_id: str }
+}
+
+@derive(Eq) pub enum AiEffect {
+    LoadAll
+    SaveChats
+    SaveProfile
+    SaveMemories
+    SaveCommands
+    SaveUsage
+    SaveApprovals
+    SaveMcp
+    SaveKeyFromClipboard { provider_id: str }
+    DeleteKey { provider_id: str }
+    CheckKeys { provider_ids: Vec<str> }
+    FetchModels { provider: AiProvider }
+    Chat {
+        run: u64
+        chat_id: str
+        in_window: bool
+        provider: AiProvider
+        system_prompt: str
+        turns: Vec<AiTurn>
+        attach_path: str = ""
+        capture_screen: bool = false
+        web_search: bool = false
+        web_query: str = ""
+        tools: Vec<AiToolDef> = []
+        approvals: Vec<ToolApprovalRule> = []
+        mcp_servers: Vec<McpServer> = []
+        scripts: Vec<Script> = []
+        extensions: Vec<ExtManifest> = []
+    }
+    RunApprovedTool {
+        run: u64
+        chat_id: str
+        in_window: bool
+        provider: AiProvider
+        system_prompt: str
+        /// All that was said so far, with what was attached.
+        messages: Vec<AiMessage>
+        call: AiToolCall
+        tools: Vec<AiToolDef>
+        approvals: Vec<ToolApprovalRule>
+        mcp_servers: Vec<McpServer>
+        scripts: Vec<Script>
+        extensions: Vec<ExtManifest>
+    }
+    SummarizeUrl { run: u64, provider: AiProvider, system_prompt: str, url: str }
+    GenerateImage { run: u64, provider: AiProvider, prompt: str, size: str }
+    GenerateComfy { run: u64, base_url: str, checkpoint: str, prompt: str, seed: u64 }
+    CodingAgent { run: u64, agent: str, folder: str, prompt: str }
+    PinMcp { server: McpServer }
+    ProbeMcp { server: McpServer }
+    BuildSemantic { run: u64, provider: AiProvider }
+    /// Everything is being deleted, also what the thread holds in memory.
+    ForgetSemantic
+    SemanticSearch { turn: u64, provider: AiProvider, query: str }
+}
+
+/// Messages sent to `State.update_ai` from UI controls and background workers.
+pub enum AiMsg {
+    DraftFocus { run: u64 }
+    Loaded {
+        chats: Vec<AiChat>
+        profile: AiProfile
+        memories: Vec<AiMemory>
+        commands: Vec<AiCommand>
+        usage: Vec<AiProviderUsage>
+        approvals: Vec<ToolApprovalRule>
+        mcp_servers: Vec<McpServer>
+        semantic: SemanticStats
+    }
+    KeyStatus { has_key: Map<str, bool> }
+    KeySaved { provider_id: str, ok: bool, detail: str }
+    KeyDeleted { provider_id: str, ok: bool }
+    /// For the address that was asked. The provider can have moved meanwhile.
+    ModelsFetched { provider: AiProvider, models: Vec<str> }
+    PanelTyped { text: str }
+    PanelFocus { run: u64 }
+    Progress { run: u64, chat_id: str, text: str }
+    /// What one request took, also one that failed or that nobody waits for any more: it was paid for.
+    Used { provider: AiProvider, usage: AiTokenUsage }
+    Replied { run: u64, chat_id: str, in_window: bool, text: str, usage: AiTokenUsage, ok: bool, provider: AiProvider }
+    ToolNeedsApproval { run: u64, chat_id: str, in_window: bool, call: AiToolCall, summary: str, provider: AiProvider, so_far: Vec<AiMessage> = [], system_prompt: str = "", used: AiTokenUsage = AiTokenUsage {} }
+    /// The server's program was read. From now on only this program is allowed under its name.
+    McpPinned { server: str, digest: str }
+    ApproveTool { always: bool }
+    DenyTool
+    /// The same from the buttons in the Chat window.
+    ApproveWindowTool { always: bool }
+    DenyWindowTool
+    ImageReady { run: u64, title: str, image: ui.ImageId, w: f32, h: f32, path: str }
+    CodingDone { run: u64, ok: bool, text: str }
+    McpTools { server: str, tools: Vec<AiToolDef>, ok: bool, error: str }
+    SemanticStats { stats: SemanticStats, note: str = "", ok: bool = true }
+    OpenChatWindow
+    /// Sent to the chat window itself when it opens.
+    FocusChat { again: bool }
+    CloseChatWindow
+    NewChat
+    SelectChat { id: str }
+    DeleteChat { id: str }
+    ChatTyped { text: str }
+    ChatAttachTyped { path: str }
+    ChatToggleWeb
+    ChatCycleModel
+    ChatSend
+    ChatStop
+    ChatScroll { by: f32 }
+    QuickAddPreset { preset_id: str }
+    ActivateProvider { id: str }
+    Provider { change: ProviderChange }
+    SaveKeyClip { provider_id: str }
+    ToggleMemory { id: str }
+    DeleteMemory { id: str }
+    ResetUsage
+    BuildSemanticNow
+}
+
+/// All runtime AI state held inside `State` (zero API keys ever stored here, Rule V3).
+pub struct AiState {
+    editor: Option<ProviderEditor> = .None
+    chats: Vec<AiChat> = []
+    profile: AiProfile = AiProfile {}
+    memories: Vec<AiMemory> = []
+    commands: Vec<AiCommand> = []
+    usage: Vec<AiProviderUsage> = []
+    approvals: Vec<ToolApprovalRule> = []
+    mcp_servers: Vec<McpServer> = []
+    mcp_tools: Map<str, Vec<AiToolDef>> = Map.new()
+    /// Whether an API key is stored in the OS keychain for each provider id (booleans only, never the key!).
+    has_key: Map<str, bool> = Map.new()
+    semantic: SemanticStats = SemanticStats {}
+    /// The newest building of that index.
+    build_run: u64 = BUILD_RUNS
+    /// Dedicated Chat Window (`Win.AiChat`, `AI-02`) state.
+    chat_open: bool = false
+    active_chat_id: str = ""
+    chat_draft: str = ""
+    chat_attach: str = ""
+    chat_web: bool = false
+    chat_busy: bool = false
+    window_run: u64 = 0
+    window_chat: str = ""
+    window_partial: str = ""
+    chat_offset: f32 = 0.0
+    chat_status: str = ""
+    /// Pending tool call awaiting explicit user approval (`AI-38`).
+    pending_tool: Option<PendingToolCall> = .None
+    /// The same for the Chat window, which has its own question.
+    window_tool: Option<PendingToolCall> = .None
+    /// Pending screen capture prompt awaiting every-time approval (`AI-08`).
+    pending_screen_prompt: str = ""
+    /// Pending coding agent handoff awaiting confirmation (`AI-39`).
+    pending_coding: Option<(str, str, str)> = .None
+    /// Last quick answer Markdown rendered in `Page.Ai` (`AI-01`).
+    panel_title: str = ""
+    panel_md: Vec<MdLine> = []
+    panel_draft: str = ""
+    panel_waiting: bool = false
+    /// The answer that the launcher waits for, whatever kind it is.
+    panel_run: Option<u64> = .None
+    panel_provider: Option<AiProvider> = .None
+    panel_chat_id: str = ""
+    /// What an app showed when it was asked about (`AI-37`). In memory only.
+    about: Option<AiAbout> = .None
+}
+
+/// Returns the active `AiProvider`, or `.None` when AI is still off (`V1`, `V2`).
+pub fn State.active_ai_provider(s: State) -> Option<AiProvider> {
+    if s.prefs.ai_providers.is_empty() { return .None }
+    for p in s.prefs.ai_providers {
+        if p.id == s.prefs.ai_active { return .Some(p.clone()) }
+    }
+    .Some(s.prefs.ai_providers[0].clone())
+}
+
+/// Builds searchable items for `Place.Ai` and global search.
+pub fn State.ai_items(s: State) -> Vec<Item> {
+    ai_place_items(s.prefs.ai_providers, s.prefs.ai_active, s.ai.chats, s.ai.commands, s.ai.memories, s.ai.mcp_servers)
+}
+
+/// Whether a target holds the words of a question.
+pub fn is_question(target: str) -> bool { target.starts_with("ai:quick:") }
+
+/// Handles `Item.kind == .Ai` selection from the list or a global shortcut.
+fn State.begin_ai(mut s: State, item: Item, mut cmds: ui.Cmds<Msg>) {
+    // A question is not a command to come back to, and may be private.
+    if !is_question(item.target) { s.remember(item.target) }
+    if item.target.starts_with("ai:cmd:") {
+        let id = item.target[7..item.target.len()].clone()
+        s.open_ai_command(id, mut cmds)
+        return
+    }
+    if item.target.starts_with("ai:open-chat:") {
+        let id = item.target[13..item.target.len()].clone()
+        if id != s.ai.active_chat_id { s.stop_window_reply() }
+        s.ai.active_chat_id = id
+        s.ai.chat_open = true
+        s.settle_about()
+        s.ai.chat_offset = 0.0
+        s.hide()
+        return
+    }
+    if item.target.starts_with("ai:quick:") {
+        let prompt = item.target[9..item.target.len()].clone()
+        s.start_quick_ask(prompt, AiAskOpts {})
+        return
+    }
+    if item.target.starts_with("ai:mem:") {
+        let id = item.target[7..item.target.len()].clone()
+        for m in mut s.ai.memories { if m.id == id { m.enabled = !m.enabled; break } }
+        s.effects.push(.Ai { work: .SaveMemories })
+        s.settle("Updated AI memory")
+        return
+    }
+    if item.target.starts_with("ai:mcp:") {
+        let name = item.target[7..item.target.len()].clone()
+        for srv in s.ai.mcp_servers {
+            if srv.name == name {
+                if s.prefs.ai_trusted_mcp.contains(mcp_trust_key(srv)) {
+                    s.effects.push(.Ai { work: .ProbeMcp { server: srv.clone() } })
+                    s.settle("Refreshed MCP server “$name”")
+                } else {
+                    s.ask_about(.Ai { op: .TrustMcp { name } }, "Trust MCP Server “${srv.name}”?")
+                }
+                return
+            }
+        }
+        return
+    }
+    match item.target {
+        "ai:draft-automation" => s.show_form(.Ai { op: .DraftAutomation }, "Draft Automation", [
+            Argument { placeholder: "Steps, exact script titles and inputs" }
+        ], [""], mut cmds)
+        "ai:ask" => s.show_form(.Ai { op: .Ask { web: false } }, "Ask AI", [Argument { placeholder: "Ask anything…" }], [""], mut cmds)
+        "ai:web-ask" => s.show_form(.Ai { op: .Ask { web: true } }, "Ask AI with Web Search", [Argument { placeholder: "Question to search and answer…" }], [""], mut cmds)
+        "ai:attach-ask" => s.show_form(.Ai { op: .AttachAsk }, "Ask AI with Attached File", [
+            Argument { placeholder: "Local file path (text, code, PDF, PNG, JPEG)" }
+            Argument { placeholder: "Question about this file" }
+        ], ["", "Summarize this file."], mut cmds)
+        "ai:screen-ask" => s.show_form(.Ai { op: .ScreenPrompt }, "Ask AI About Screen", [
+            Argument { placeholder: "What should AI look at on your screen?" }
+        ], ["Explain what is currently on my screen."], mut cmds)
+        "ai:summarize-url" => s.show_form(.Ai { op: .SummarizeUrl }, "Summarize Web Page", [
+            Argument { placeholder: "Web page URL (https:// or http://)" }
+        ], ["https://"], mut cmds)
+        "ai:gen-image" => s.show_form(.Ai { op: .GenImage }, "Generate Image (AI)", [
+            Argument { placeholder: "Describe the image to generate" }
+            Argument {
+                placeholder: "Size", kind: "dropdown"
+                data: [Choice { title: "1024×1024", value: "1024x1024" }, Choice { title: "1536×1024, wide", value: "1536x1024" }, Choice { title: "1024×1536, tall", value: "1024x1536" }]
+            }
+        ], ["", "1024x1024"], mut cmds)
+        "ai:comfyui" => s.show_form(.Ai { op: .ComfyImage }, "Generate Image (ComfyUI)", [
+            Argument { placeholder: "Prompt" }
+            Argument { placeholder: "ComfyUI URL", optional: true }
+            Argument { placeholder: "Checkpoint filename", optional: true }
+        ], ["", s.prefs.ai_comfy_url.clone(), s.prefs.ai_comfy_checkpoint.clone()], mut cmds)
+        "ai:suggest-cmds" => s.show_form(.Ai { op: .SuggestCmds }, "Suggest Vein Commands", [
+            Argument { placeholder: "What do you want to do in Vein?" }
+        ], [""], mut cmds)
+        "ai:coding-agent" => s.show_form(.Ai { op: .CodingAgent }, "Hand Off to Coding Agent", [
+            Argument {
+                placeholder: "Coding Agent CLI", kind: "dropdown"
+                data: [
+                    Choice { title: "Claude Code (claude)", value: "claude" }
+                    Choice { title: "Codex CLI (codex)", value: "codex" }
+                    Choice { title: "OpenCode (opencode)", value: "opencode" }
+                    Choice { title: "Aider (aider)", value: "aider" }
+                ]
+            }
+            Argument { placeholder: "Project folder path" }
+            Argument { placeholder: "Task description" }
+        ], ["claude", "~/Projects", ""], mut cmds)
+        "ai:chat-window" => { s.ai.chat_open = true; s.ensure_active_chat(); s.hide() }
+        _ => s.begin_ai_manage(item.target, mut cmds)
+    }
+}
+
+fn State.open_ai_command(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) {
+    let found = s.find_ai_command(id)
+    let .Some(cmd) = found else { s.note = .Some(Note { text: "AI command not found", ok: false }); return }
+    let labels_needed = template_labels(cmd.template)
+    if labels_needed.is_empty() {
+        s.start_command_prompt(cmd, [])
+        return
+    }
+    let fields = [Argument { placeholder: labels_needed[i].clone(), optional: i == 0 } for i in 0..labels_needed.len()]
+    let vals = ["" for _ in labels_needed]
+    s.show_form(.Ai { op: .RunCommand { id: cmd.id.clone() } }, cmd.title, move fields, move vals, mut cmds)
+}
+
+fn State.find_ai_command(s: State, id: str) -> Option<AiCommand> {
+    for c in builtin_ai_commands() { if c.id == id { return .Some(c.clone()) } }
+    for c in s.ai.commands { if c.id == id { return .Some(c.clone()) } }
+    .None
+}
+
+/// Options for dispatching a quick panel or chat-window AI turn (avoids multiple positional bool flags).
+pub struct AiAskOpts {
+    attach: str = ""
+    screen: bool = false
+    web: bool = false
+    in_window: bool = false
+    /// No tools: for text that somebody else wrote.
+    plain: bool = false
+    title: str = "Ask AI"
+}
+
+fn State.start_command_prompt(mut s: State, cmd: AiCommand, values: Vec<str>) {
+    let copied = s.copied_now()
+    let prompt = render_ai_command(cmd, ExpandCtx { now_s: s.now, tz_offset_s: s.tz_offset, clipboard: copied.clone(), uuid_seed: s.clock + s.now, values: values.clone() })
+    // Without the text the model would answer something made up.
+    if prompt.is_empty() || (names_clipboard(cmd.template) && copied.trim().is_empty()) {
+        s.note = .Some(Note { text: s.copy_unknown(), ok: false })
+        return
+    }
+    let .Some(prov) = s.active_ai_provider() else { s.note = .Some(Note { text: "Add an AI provider first", ok: false }); return }
+    let use_prov = prov.clone()
+    if !cmd.model.trim().is_empty() { use_prov.model = cmd.model.trim() }
+    let sys = build_system_prompt(s.ai.profile, s.ai.memories, cmd.system_prompt)
+    let cid = "quick_${s.now}_${s.run + 1}"
+    let turns: Vec<AiTurn> = [AiTurn { role: "user", text: prompt.clone(), model: use_prov.model.clone(), at: s.now }]
+    let opts = AiAskOpts { web: cmd.use_web, title: cmd.title.clone() }
+    s.dispatch_ai_chat(cid, use_prov, sys, turns, if cmd.use_web { prompt } else { "" }, opts)
+}

@@ -1,0 +1,130 @@
+/// `--selftest-spaces`: saves, edits, opens, closes and schedules a workspace in the real app. It opens nothing outside its own folder and
+/// never takes the keyboard. With VEIN_FIXTURE_APP it also starts, finds and quits that app, which comes to the front for a moment.
+namespace vein
+
+const SPACES_STEP: u64 = 1500
+const SPACE_FIXTURE: str = "VeinFixture"
+
+fn seed_spaces_test(home: str, fixture: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = ensure_private_dir(data_folder(home))
+    let _ = save(home, "settings.json", Prefs { asked_permissions: true, files: false })
+    let begin = "${scripts_dir(home)}/begin.sh"
+    let _ = ensure_private_dir(scripts_dir(home))
+    if (try std.sys.write_text(begin, "#!/bin/sh\n# @vein.title Begin Work\n# @vein.mode silent\ntouch \"$home/begun\"\n")) is .Err { std.sys.Stdio.eprintln("vein: could not seed the script") }
+    if fixture.is_empty() { return }
+    let inside = "$home/$SPACE_FIXTURE.app/Contents"
+    let _ = ensure_private_dir("$inside/MacOS")
+    for part in ["Info.plist", "MacOS/$SPACE_FIXTURE"] {
+        let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("$fixture/Contents/$part", 4_000_000)
+        if raw is .Some(b) && write_private_mode("$inside/$part", b.view_of(), ONLY_OWNER) is .Ok(_) { continue }
+        std.sys.Stdio.eprintln("vein: could not copy $part of the fixture")
+    }
+}
+
+fn self_test_spaces(home: str, mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, Native } {
+    let ok = true
+    let app = "$home/$SPACE_FIXTURE.app"
+    let with_app = std.sys.Fs.exists(app) ?? false
+    let said = match s.note.clone() { .Some(n) => n.text, .None => "" }
+    match step - SPACES_STEP {
+        1 => tell(mut r, mut s, .Summon)
+        6 => tell(mut r, mut s, .Typed { text: "space:" })
+        8 => {
+            if !can_save_setup() {
+                let offered = for i in s.results { if i.target == "space:save" { break true } } else { false }
+                ok = check("space: opens Workspaces, and saving what is open is not offered here", s.place == .Workspaces && !offered)
+                step = LAST_STEP + 1
+                return if ok { 0 } else { 9 }
+            }
+            ok = check("space: opens Workspaces, ready to save", s.place == .Workspaces && !s.results.is_empty() && s.results[0].target == "space:save")
+            tell(mut r, mut s, .Run)
+        }
+        10 => { tell(mut r, mut s, .Value { at: 0, text: "Morning" }); tell(mut r, mut s, .Run) }
+        13 => {
+            let w = s.space_at("Morning") ?? Workspace {}
+            ok = check("what is open was saved with its window places", s.page == .List && said.starts_with("Saved Morning") && !w.apps.is_empty() && !w.windows.is_empty())
+            ok = ok && check("it is on the disk, for this user only", (try std.sys.Fs.lstat("${data_folder(home)}/workspaces.json")) is .Ok(st) && (!has_modes() || st.mode & 511 == ONLY_OWNER_FILE.to_u16()))
+            // Allow the script the way a person does: by running it once.
+            tell(mut r, mut s, .Go { place: .Scripts })
+            tell(mut r, mut s, .Typed { text: "Begin Work" })
+        }
+        15 => tell(mut r, mut s, .Run)
+        17 => { ok = check("a script asks before its first run", s.page == .Ask); tell(mut r, mut s, .Run) }
+        24 => {
+            ok = check("it ran, and is allowed now", std.sys.Fs.exists("$home/begun") ?? false)
+            if (try std.sys.Fs.remove("$home/begun")) is .Err { return 9 }
+            tell(mut r, mut s, .Summon)
+        }
+        28 => {
+            tell(mut r, mut s, .Go { place: .Workspaces })
+            // One app of the test, or none, instead of those of whoever is using this computer.
+            let w = s.space_at("Morning") ?? Workspace {}
+            let mine: Vec<SpaceApp> = if with_app { [SpaceApp { name: SPACE_FIXTURE, path: app.clone() }] } else { [] }
+            s.put_space("Morning", Workspace { apps: mine, windows: [], places: ["$home/gone"], ..w })
+            tell(mut r, mut s, .Menu)
+        }
+        30 => { tell(mut r, mut s, .MenuTyped { text: "Edit" }); tell(mut r, mut s, .Run) }
+        32 => {
+            ok = check("the form shows what is in it", s.page == .Arguments && s.values[4] == "$home/gone")
+            tell(mut r, mut s, .Value { at: 7, text: "--rm" })
+            tell(mut r, mut s, .Run)
+        }
+        34 => {
+            ok = check("a bad container name keeps the form open", s.page == .Arguments && s.value_at == 7 && said.contains("container"))
+            tell(mut r, mut s, .Value { at: 7, text: "" })
+            tell(mut r, mut s, .Value { at: 0, text: "Mornings" })
+            s.values[8] = "${scripts_dir(home)}/begin.sh"
+            tell(mut r, mut s, .Run)
+        }
+        36 => { ok = check("it was renamed", s.page == .List && s.spaces.list.len() == 1 && s.spaces.list[0].name == "Mornings"); tell(mut r, mut s, .Run) }
+        40 => ok = check("opening hides Vein", !s.shown)
+        // How long a program needs to open is not up to Vein.
+        45 => if with_app && !open_setup().contains(app) { step -= 1 }
+        46 => {
+            ok = check("its script ran first", std.sys.Fs.exists("$home/begun") ?? false)
+            ok = ok && check("only the missing folder is reported", s.spaces.trouble == "• gone was not found")
+            if with_app { ok = ok && check("the test app is open", open_setup().contains(app)) }
+            tell(mut r, mut s, .Summon)
+        }
+        50 => { tell(mut r, mut s, .Go { place: .Workspaces }); tell(mut r, mut s, .Menu) }
+        52 => { tell(mut r, mut s, .MenuTyped { text: "Close" }); tell(mut r, mut s, .Run) }
+        54 => { ok = check("closing asks first", s.page == .Ask); tell(mut r, mut s, .Run) }
+        62 => {
+            ok = check("it closed", !s.spaces.working && s.spaces.trouble.is_empty())
+            if (try std.sys.Fs.remove("$home/begun")) is .Err { return 9 }
+            let w = s.spaces.list[0].clone()
+            s.put_space("Mornings", Workspace { apps: [], at: .Some(SpaceTime { minute: 540 }), ..w })
+            tell(mut r, mut s, .ScheduleClock { now: 20_000 * 86_400 + 9 * 3600 - 1, offset: 0 })
+            // From here the real timer has to do it, one second later, but it reads the real clock. So only the wait is checked.
+            ok = ok && check("the wait is set to the time", s.spaces.delay == .Some(1))
+            tell(mut r, mut s, .ScheduleClock { now: 20_000 * 86_400 + 9 * 3600 + 1, offset: 0 })
+        }
+        67 => if with_app { ok = check("the test app has quit", !open_setup().contains(app)) }
+        68 => {
+            ok = check("it opened by itself at its time", std.sys.Fs.exists("$home/begun") ?? false)
+            step = LAST_STEP + 1
+        }
+        _ => {}
+    }
+    if ok { 0 } else { 9 }
+}
+
+/// Pictures of workspaces for `--shot polish-space-*`.
+fn seed_space_shot(name: str, mut s: State) {
+    let apps: Vec<SpaceApp> = [SpaceApp { name: "Editor", path: "/A/Editor.app" }, SpaceApp { name: "Browser", path: "/A/Browser.app" }, SpaceApp { name: "Notes", path: "/A/Notes.app" }]
+    let site = Workspace {
+        name: "Website", profile: "Work", project: "~/code/website", editor: "Editor", sites: ["http://localhost:3000"], terminals: ["~/code/website"], containers: ["db", "cache"]
+        at: .Some(SpaceTime { minute: 540, days: "weekdays" })
+    }
+    let long = Workspace { name: "An especially long workspace name for the documentation", profile: "Personal", apps: apps.clone(), places: ["/a", "/b"], sites: ["https://a.example"], containers: ["db"] }
+    if !name.contains("empty") { s.spaces.list = [Workspace { name: "Writing", apps, windows: [SpaceWindow { app: "/A/Editor.app", w: 1, h: 1 }] }, site.clone(), long] }
+    if name.contains("trouble") { s.spaces.trouble = "• The container db did not start. Check that Docker is running\n• Notes did not show 1 window that it had before" }
+    s.reindex(); s.go(.Workspaces)
+    let cmds = ui.Cmds.new<Msg>()
+    if name.contains("menu") { s.open_menu() }
+    else if name.contains("form") { s.edit_space(site, "Website", mut cmds); if name.contains("end") { s.value_at = 9 } }
+    else if name.contains("close") { s.ask_about(.Space { op: .Close { name: "Writing" } }, "Writing") }
+    else if name.contains("delete") { s.ask_about(.Space { op: .Delete { name: "Writing" } }, "Writing") }
+    else if name.contains("replace") { s.ask_about(.Space { op: .Replace { name: "Writing" } }, "Writing") }
+    else if name.contains("trouble") { s.begin_space("space:trouble", mut cmds) }
+}

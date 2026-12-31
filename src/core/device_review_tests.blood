@@ -1,0 +1,148 @@
+/// One notification requests one review, regardless of worker reply ordering.
+namespace vein
+
+fn network_sample() -> State {
+    let s = recipe_sample()
+    let commands = ui.Cmds.new<Msg>()
+    s.begin_recipe("auto:network", mut commands)
+    assert s.page == .Arguments
+    send(mut s, .Run)
+    assert s.effects == [.DeviceWatch { source: .Network, id: 1, fingerprint: "" }]
+    s.effects = []
+    s
+}
+
+test "network changes never run a workflow or summon the panel" {
+    let s = network_sample()
+    send(mut s, .Recipes { msg: .DeviceReady { id: 1, ok: true } })
+    send(mut s, .Hide)
+    s.effects = []
+    send(mut s, .Recipes { msg: .DeviceChanged { id: 1 } })
+    assert !s.shown && s.page == .List && s.automations.running is .None
+    assert s.effects == [.DeviceWatch { source: .Network, id: 0, fingerprint: "" }]
+    assert s.recipe_items()[0].title.starts_with("Review due")
+    s.effects = []
+    send(mut s, .Recipes { msg: .DeviceChanged { id: 1 } })
+    assert s.effects.is_empty()
+    s.shown = true
+    send(mut s, .Run)
+    assert s.page == .Ask && s.automations.devices.is_empty() && s.effects.is_empty()
+}
+
+test "network watch cancellation and failed registration reject stale events" {
+    let s = network_sample()
+    let commands = ui.Cmds.new<Msg>()
+    s.begin_recipe("auto:stop-network", mut commands)
+    send(mut s, .Recipes { msg: .DeviceReady { id: 1, ok: true } })
+    send(mut s, .Recipes { msg: .DeviceChanged { id: 1 } })
+    assert s.hud is .None && s.automations.devices.is_empty()
+    s.begin_recipe("auto:network", mut commands)
+    send(mut s, .Run)
+    send(mut s, .Recipes { msg: .DeviceChanged { id: 1 } })
+    send(mut s, .Recipes { msg: .DeviceReady { id: 2, ok: false } })
+    assert s.hud is .None && s.automations.devices.is_empty() && s.note is .Some(n) && !n.ok
+}
+
+test "an early network change survives registration and a modified workflow invalidates it" {
+    let s = network_sample()
+    send(mut s, .Recipes { msg: .DeviceChanged { id: 1 } })
+    send(mut s, .Recipes { msg: .DeviceReady { id: 1, ok: true } })
+    assert s.automations.devices[0].phase == .Due
+    let changed = s.automations.list.clone()
+    changed[0].steps[0].repeat = 1
+    send(mut s, .Recipes { msg: .Loaded { request: s.automations.request, found: changed, skipped: 0 } })
+    assert s.automations.devices.is_empty()
+}
+
+fn battery_sample() -> State {
+    let s = recipe_sample()
+    let commands = ui.Cmds.new<Msg>()
+    s.begin_recipe("auto:battery", mut commands)
+    assert s.page == .List
+    s.automations.battery_available = true
+    s.begin_recipe("auto:battery", mut commands)
+    for value in ["", "0", "101", "-1", "2.5", "9999999999999999999999999"] {
+        send(mut s, .Value { at: 1, text: value.clone() })
+        send(mut s, .Run)
+        assert s.page == .Arguments && s.note is .Some(n) && !n.ok && s.effects.is_empty()
+    }
+    send(mut s, .Value { at: 1, text: "25" })
+    send(mut s, .Run)
+    assert s.effects == [.DeviceWatch { source: .Battery, id: 1, fingerprint: "" }]
+    s.effects = []
+    send(mut s, .Recipes { msg: .DeviceReady { id: 1, ok: true } })
+    assert s.effects == [.BatterySample { id: 1 }]
+    s.effects = []
+    s
+}
+
+test "battery watches trigger at the requested level and stop after one review" {
+    let s = battery_sample()
+    send(mut s, .Recipes { msg: .BatteryReading { id: 1, level: 26 } })
+    assert s.automations.devices[0].phase == .Listening && s.effects.is_empty()
+    send(mut s, .Recipes { msg: .DeviceChanged { id: 1 } })
+    assert s.effects == [.BatterySample { id: 1 }]
+    s.effects = []
+    send(mut s, .Recipes { msg: .BatteryReading { id: 1, level: 25 } })
+    assert s.automations.devices[0].phase == .Due && s.effects == [.DeviceWatch { source: .Battery, id: 0, fingerprint: "" }]
+    s.effects = []
+    send(mut s, .Recipes { msg: .BatteryReading { id: 1, level: 0 } })
+    send(mut s, .Recipes { msg: .DeviceChanged { id: 1 } })
+    assert s.effects.is_empty() && s.automations.running is .None
+}
+
+test "a missing battery disarms the watch and a stale reading cannot revive it" {
+    let s = battery_sample()
+    send(mut s, .Recipes { msg: .BatteryReading { id: 2, level: 5 } })
+    assert s.hud is .None
+    send(mut s, .Recipes { msg: .BatteryReading { id: 1, level: -1 } })
+    assert !s.automations.battery_available && s.automations.devices.is_empty()
+    send(mut s, .Recipes { msg: .BatteryReading { id: 1, level: 1 } })
+    assert s.hud is .None && s.note is .Some(n) && !n.ok
+}
+
+test "already below threshold requests review immediately and leaves a network watch alone" {
+    let s = battery_sample()
+    let commands = ui.Cmds.new<Msg>()
+    s.begin_recipe("auto:network", mut commands)
+    send(mut s, .Run)
+    send(mut s, .Recipes { msg: .BatteryReading { id: 1, level: 0 } })
+    assert s.recipe_items()[0].title.starts_with("Review due")
+    send(mut s, .Run)
+    assert s.page == .Ask && s.automations.devices.len() == 1 && s.automations.devices[0].source == .Network
+}
+
+test "local webhook requires a public fingerprint and a request only queues one review" {
+    let s = recipe_sample()
+    let commands = ui.Cmds.new<Msg>()
+    s.begin_recipe("auto:webhook", mut commands)
+    assert s.page == .Arguments && s.values.len() == 2
+    let pin = sha256_hex(std.bytes.of_str("public fixture"))
+    for invalid in ["", "123", "${pin}1", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+        send(mut s, .Value { at: 1, text: invalid.clone() })
+        send(mut s, .Run)
+        assert s.page == .Arguments && s.effects.is_empty() && s.automations.devices.is_empty()
+    }
+    send(mut s, .Value { at: 1, text: pin.clone() })
+    send(mut s, .Run)
+    assert s.effects == [.DeviceWatch { source: .Webhook, id: 1, fingerprint: pin }]
+    s.effects = []
+    send(mut s, .Recipes { msg: .DeviceChanged { id: 1 } })
+    send(mut s, .Recipes { msg: .DeviceReady { id: 1, ok: true } })
+    send(mut s, .Recipes { msg: .DeviceChanged { id: 1 } })
+    assert s.recipe_items()[0].title.starts_with("Review due") && s.effects.len() == 1
+    s.begin_recipe("auto:stop-webhook", mut commands)
+    send(mut s, .Recipes { msg: .DeviceChanged { id: 1 } })
+    assert s.automations.devices.is_empty() && s.automations.running is .None && s.automations.history.is_empty()
+}
+
+test "a stopped listener reports failure without requesting a review or cancelling another source" {
+    let s = network_sample()
+    send(mut s, .Recipes { msg: .DeviceReady { id: 1, ok: true } })
+    s.effects = []
+    send(mut s, .Recipes { msg: .DeviceChanged { id: DEVICE_FAILED | 2 } })
+    assert s.automations.devices.len() == 1 && s.effects.is_empty()
+    send(mut s, .Recipes { msg: .DeviceChanged { id: DEVICE_FAILED | 1 } })
+    assert s.automations.devices.is_empty() && s.automations.running is .None
+    assert s.effects == [.DeviceWatch { source: .Network, id: 0, fingerprint: "" }]
+}

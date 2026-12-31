@@ -1,0 +1,46 @@
+/// The time at which a workspace opens by itself: which days, when next, and what counts as missed.
+namespace vein
+
+/// A computer that slept through the time should not open a morning's work in the evening.
+const SPACE_LATE_MAX: u64 = 600
+
+@derive(Eq, std.Json) pub struct SpaceTime {
+    /// Minutes after midnight, on the user's clock.
+    minute: u64 = 0
+    /// `every`, `weekdays` or `weekends`.
+    days: str = "every"
+    /// The day it opens next, counted from January 1, 1970.
+    next: Option<u64> = .None
+}
+
+@derive(Copy, Eq) pub enum SpaceDue { No, Now, Missed }
+
+pub fn SpaceTime.label(t: SpaceTime) -> str {
+    let time = format_time_12h((t.minute / 60).to_i64(), (t.minute % 60).to_i64())
+    match t.days { "weekdays" => "Weekdays $time", "weekends" => "Weekends $time", _ => "Daily $time" }
+}
+
+/// January 1, 1970 was a Thursday.
+fn is_weekend(day: u64) -> bool { let d = (day + 4) % 7; d == 0 || d == 6 }
+
+fn SpaceTime.fits(t: SpaceTime, day: u64) -> bool { match t.days { "weekdays" => !is_weekend(day), "weekends" => is_weekend(day), _ => true } }
+
+/// Moves on to the next time and answers whether the last one has come. `local` is seconds on the user's clock.
+/// A clock that was set back never makes it open twice.
+pub fn SpaceTime.advance(mut t: SpaceTime, local: u64) -> (SpaceDue, u64) {
+    let target = std.num.min<u64>(t.minute, 1439) * 60
+    let today = local / 86_400
+    let day = if local % 86_400 >= target { today + 1 } else { today }
+    while !t.fits(day) { day += 1 }
+    let due = match t.next {
+        .Some(armed) => {
+            // Far ahead means that the clock was wrong before, or that the file was edited.
+            let then = std.num.min<u64>(armed, day + 8) * 86_400 + target
+            if armed > day + 7 { SpaceDue.No } else if armed >= day || then > local { day = std.num.max<u64>(armed, day); SpaceDue.No }
+            else if local - then <= SPACE_LATE_MAX { SpaceDue.Now } else { SpaceDue.Missed }
+        }
+        .None => SpaceDue.No
+    }
+    t.next = .Some(day)
+    (due, day * 86_400 + target - local)
+}

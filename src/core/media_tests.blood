@@ -1,0 +1,209 @@
+/// The file tools from the launcher: choosing files, what is offered, forms, questions, late answers and undo.
+namespace vein
+
+const ALL_CAN: u32 = 2047
+
+fn with_media(files: Vec<str>) -> State {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Media { msg: .Ready { can: ALL_CAN } })
+    send(mut s, .Go { place: .Media })
+    if !files.is_empty() { send(mut s, .Media { msg: .Chosen { choice: s.media.choices, files: [file(f) for f in files], missing: [], copied: false } }) }
+    s.effects = []
+    s
+}
+
+fn titles(s: State) -> Vec<str> { [i.title.clone() for i in s.results] }
+
+fn open_tool(mut s: State, t: MediaTool) {
+    for i in 0..s.results.len() { if s.results[i].target == media_target(t) { s.sel = i } }
+    assert s.results[s.sel].target == media_target(t)
+    send(mut s, .Run)
+}
+
+fn started(s: State) -> Option<MediaJob> { for e in s.effects { if e is .Media { work: .Start { job } } { return .Some(job.clone()) } }; .None }
+
+fn note_of(s: State) -> str { match s.note.clone() { .Some(n) => n.text, .None => "" } }
+
+test "only tools that work here are offered, and only those that fit the chosen files" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Media })
+    // Before the computer was asked, nothing is promised that may not work.
+    assert !titles(s).contains("Resize Pictures") && titles(s).contains("Rename Files") && s.effects.contains(.Media { work: .Look })
+    send(mut s, .Media { msg: .Ready { can: CAN_PICTURES } })
+    assert titles(s).contains("Resize Pictures") && !titles(s).contains("Merge PDFs") && !titles(s).contains("Use Copied Files") && titles(s).contains("More with Free Programs")
+    s = with_media(["/a/x.png"])
+    // Return after choosing opens a tool, and never lets go of the files.
+    assert s.results[s.sel].target == media_target(.Resize)
+    assert titles(s).contains("Crop Pictures") && !titles(s).contains("Trim Video or Sound") && !titles(s).contains("Decrypt Files") && !titles(s).contains("Open Archive")
+    send(mut s, .Typed { text: "trim" })
+    assert titles(s) == ["Trim Video or Sound"]
+    send(mut s, .Run)
+    assert s.page == .Arguments && s.fields[0].placeholder == "File"
+    send(mut s, .Escape)
+    send(mut s, .Typed { text: "" })
+    send(mut s, .Media { msg: .Chosen { choice: s.media.choices, files: [file("/a/x.png"), file("/a/y.mp4")], missing: [], copied: false } })
+    assert !titles(s).contains("Crop Pictures") && titles(s).contains("Create Archive")
+}
+
+test "the tools are found from Home, and media: opens the place" {
+    let s = with_media([])
+    send(mut s, .Go { place: .Home })
+    send(mut s, .Typed { text: "merge pdf" })
+    assert titles(s).contains("Merge PDFs")
+    send(mut s, .Typed { text: "exif" })
+    assert titles(s).contains("Remove Photo Details")
+    send(mut s, .Typed { text: "media: crop" })
+    assert s.place == .Media && titles(s)[0] == "Crop Pictures"
+}
+
+test "a wrong answer keeps the form, and a right one starts the job" {
+    let s = with_media(["/a/x.png"])
+    open_tool(mut s, .Resize)
+    assert s.page == .Arguments && s.values.len() == 1
+    send(mut s, .Value { at: 0, text: "big" })
+    send(mut s, .Run)
+    assert s.page == .Arguments && note_of(s).contains("1200") && started(s) is .None
+    send(mut s, .Value { at: 0, text: "50%" })
+    // Files that arrive while the form is open are for the next tool.
+    send(mut s, .Media { msg: .Chosen { choice: s.media.choices, files: [file("/other.png")], missing: [], copied: false } })
+    send(mut s, .Run)
+    assert started(s) is .Some(job) && job.files == ["/a/x.png"] && s.waits_for_media()
+}
+
+test "without chosen files the form asks for them first" {
+    let s = with_media([])
+    open_tool(mut s, .MergePdf)
+    assert s.page == .Arguments && s.values.len() == 1
+    send(mut s, .Value { at: 0, text: "photo.png" })
+    send(mut s, .Run)
+    assert note_of(s).contains("full path") && started(s) is .None
+    send(mut s, .Value { at: 0, text: "~/a.pdf; '/b c.pdf' ; ~/a.pdf" })
+    send(mut s, .Run)
+    assert started(s) is .Some(job) && job.files == ["~/a.pdf", "/b c.pdf"]
+    assert read_paths(" ; ") is .Err(_) && read_paths("//server/share") is .Err(_)
+}
+
+test "what was made is listed as files, and the message says so" {
+    let s = with_media(["/a/x.png"])
+    open_tool(mut s, .Strip)
+    let run = s.media.runs
+    send(mut s, .Media { msg: .Done { run: run + 1, end: MediaEnd { said: "late" } } })
+    assert s.waits_for_media()
+    send(mut s, .Media { msg: .Progress { run, part: 40 } })
+    assert s.media_waiting().starts_with("40%")
+    send(mut s, .Media { msg: .Done { run, end: MediaEnd { made: [file("/a/x-clean.png")], said: "Saved x-clean.png" } } })
+    assert s.page == .List && s.place == .Media && s.results[0].target == "/a/x-clean.png" && s.results[0].kind == .File && note_of(s) == "Saved x-clean.png"
+    // The same answer once more changes nothing.
+    send(mut s, .Media { msg: .Done { run, end: MediaEnd { problems: ["twice"] } } })
+    assert note_of(s) == "Saved x-clean.png"
+}
+
+test "a job goes on after Escape, can be stopped, and holds back a second one" {
+    let s = with_media(["/a/x.png"])
+    open_tool(mut s, .Strip)
+    let run = s.media.runs
+    send(mut s, .Escape)
+    assert s.page == .List && s.media.working is .Some(_) && s.results[0].target == "media:stop" && s.verb(s.results[0]) == "Stop" && s.sel != 0
+    send(mut s, .Go { place: .Home })
+    send(mut s, .Go { place: .Media })
+    assert s.sel != 0
+    send(mut s, .Typed { text: "stop" })
+    assert s.results[0].target == "media:stop"
+    send(mut s, .Typed { text: "" })
+    s.effects = []
+    open_tool(mut s, .Turn)
+    assert s.page == .List && started(s) is .None && note_of(s).contains("still working")
+    s.sel = 0
+    send(mut s, .Run)
+    assert s.effects.contains(.Media { work: .Stop })
+    send(mut s, .Hide)
+    send(mut s, .Media { msg: .Done { run, end: MediaEnd { problems: ["Stopped"] } } })
+    assert s.hud == .Some(Note { text: "Stopped" }) && s.media.working is .None
+}
+
+test "files are renamed only after the names were shown" {
+    let s = with_media(["/a/x.png", "/a/y.png"])
+    open_tool(mut s, .Rename)
+    send(mut s, .Value { at: 0, text: "{n}" })
+    send(mut s, .Run)
+    let moves: Vec<FileMove> = [moved("/a/x.png", "/a/1.png"), moved("/a/y.png", "/a/2.png")]
+    let run = s.media.runs
+    send(mut s, .Media { msg: .Planned { run, moves: moves.clone(), base: "", skipped: 1 } })
+    assert s.page == .Ask && s.asks_with_details() && s.media.plan_text.contains("x.png  →  1.png") && s.media.plan_text.starts_with("1 file stays")
+    assert s.moves_question().0 == "Rename 2 files?"
+    s.effects = []
+    send(mut s, .Run)
+    assert s.effects.contains(.Media { work: .Apply { run: run + 1, moves: moves.clone(), folders: [], back: false } })
+    send(mut s, .Media { msg: .Done { run: run + 1, end: MediaEnd { made: [file("/a/1.png"), file("/a/2.png")], moves: moves.clone(), said: "Moved 2 files" } } })
+    // The chosen files follow their new names, so the next tool finds them.
+    assert s.media.files[0].path == "/a/1.png" && titles(s).contains("Undo Last Move")
+    s.effects = []
+    send(mut s, .Typed { text: "undo" })
+    send(mut s, .Run)
+    assert s.effects.contains(.Media { work: .Apply { run: run + 2, moves: undo_moves(moves), folders: [], back: true } })
+    send(mut s, .Media { msg: .Done { run: run + 2, end: MediaEnd { made: [file("/a/x.png")], said: "Put back" } } })
+    assert s.media.moved.is_empty()
+}
+
+test "a question that nobody waits for is not asked, and Escape refuses it" {
+    let s = with_media(["/a/x.png"])
+    let moves: Vec<FileMove> = [moved("/a/x.png", "/a/1.png")]
+    open_tool(mut s, .Rename)
+    send(mut s, .Value { at: 0, text: "{n}" })
+    send(mut s, .Run)
+    let run = s.media.runs
+    send(mut s, .Hide)
+    send(mut s, .Media { msg: .Planned { run, moves: moves.clone(), base: "", skipped: 0 } })
+    assert s.page != .Ask && s.media.plan.is_empty() && s.media.working is .None
+    s = with_media(["/a/x.png"])
+    open_tool(mut s, .Rename)
+    send(mut s, .Value { at: 0, text: "{n}" })
+    send(mut s, .Run)
+    send(mut s, .Media { msg: .Planned { run: s.media.runs, moves, base: "", skipped: 0 } })
+    s.effects = []
+    send(mut s, .Escape)
+    assert s.page == .List && s.effects.is_empty()
+}
+
+test "several problems get a page, and one short one a line" {
+    let s = with_media(["/a/x.png"])
+    open_tool(mut s, .Strip)
+    send(mut s, .Media { msg: .Done { run: s.media.runs, end: MediaEnd { problems: ["It is locked"] } } })
+    assert s.page == .List && s.note == .Some(Note { text: "It is locked", ok: false })
+    open_tool(mut s, .Strip)
+    send(mut s, .Media { msg: .Done { run: s.media.runs, end: MediaEnd { made: [file("/a/b.png")], said: "Saved b.png", problems: ["a: no", "c: no"] } } })
+    assert s.page == .Output && s.output.contains("Saved b.png") && s.output.contains("• c: no") && !s.worked
+}
+
+test "a file in a list can be handed to the tools, and others added" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.files = [Item { kind: .File, title: "x.png", detail: "", target: "/a/x.png" }]
+    s.query = "x.png"
+    s.refresh()
+    for i in 0..s.results.len() { if s.results[i].kind == .File { s.sel = i } }
+    send(mut s, .Quick { deed: .Media { deed: .UseFile } })
+    assert s.place == .Media && s.effects.contains(.Media { work: .Choose { choice: 1, paths: ["/a/x.png"], copied: false } })
+    send(mut s, .Media { msg: .Chosen { choice: s.media.choices, files: [], missing: ["/a/x.png"], copied: false } })
+    assert note_of(s).contains("x.png") && s.media.files.is_empty()
+    send(mut s, .Media { msg: .Copied { paths: [] } })
+    assert note_of(s) == "Copy some files first"
+    // An answer to an older choice changes nothing, and too many are refused as a whole.
+    send(mut s, .Media { msg: .Copied { paths: ["/new.png"] } })
+    send(mut s, .Media { msg: .Chosen { choice: s.media.choices - 1, files: [file("/old.png")], missing: [], copied: true } })
+    assert s.media.files.is_empty()
+    s.effects = []
+    send(mut s, .Media { msg: .Copied { paths: ["/$i.png" for i in 0..1001u64] } })
+    assert s.effects.is_empty() && note_of(s).contains("1000")
+    s.media.files = [file("/b.png")]
+    s.clips = [hold(Clip { id: 7, kind: "files", text: "/c.png\n/d.png" })]
+    s.perform_with("clip:7", .AddFile)
+    assert s.effects.contains(.Media { work: .Choose { choice: s.media.choices, paths: ["/b.png", "/c.png", "/d.png"], copied: false } })
+}
+
+fn State.perform_with(mut s: State, target: str, deed: MediaDeed) {
+    let c = ui.Cmds.new<Msg>()
+    s.perform_media(deed, Item { kind: .Clip, title: "", detail: "", target: target.clone() }, mut c)
+}

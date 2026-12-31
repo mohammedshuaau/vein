@@ -1,0 +1,225 @@
+/// Skins of an index in the launcher (`LOOK-07`): the lines under Skins, trying one on, and what is asked and said around installing,
+/// updating and removing. Trying one on needs only the index, so nothing is fetched and nothing runs.
+namespace vein
+
+pub const SKIN_LINE: str = "shelf:skin:"
+
+/// The entry behind a line, with its address.
+fn State.offer_at(s: State, target: str) -> Option<(str, SkinOffer)> {
+    let .Some(rest) = after(target, SKIN_LINE) else { return .None }
+    let source = "$SKIN_SOURCE$rest"
+    match offer_in(s.shelf.indexes, source) { .Some(o) => .Some((source, o)), .None => .None }
+}
+
+/// The look that a line stands for, whether it is here or only in an index.
+pub fn State.look_of(s: State, target: str) -> Option<Skin> {
+    if parse_skin_target(target) is .Some(name) { return match s.skin_entry(name) { .Some(e) => .Some(e.skin), .None => .None } }
+    match s.offer_at(target) { .Some((_, o)) => o.preview, .None => .None }
+}
+
+/// A skin of an index, unless it is here in the same state already.
+fn State.offer_item(s: State, slug: str, o: SkinOffer) -> Option<Item> {
+    let kind = if o.scripted() { " · Scripted" } else { "" }
+    let detail = match s.skin_like(o.name) {
+        .Some(e) => if e.origin.source != skin_address(slug, o.name) || e.origin.digest == o.digest { return .None } else { "Update${if o.version.is_empty() { "" } else { " to ${o.version}" }}$kind" }
+        .None => "${if !o.description.is_empty() { o.description.clone() } else if o.author.is_empty() { "Not installed" } else { "By ${o.author}" }}$kind"
+    }
+    .Some(shelf_item(o.name, detail, LineLook { key: "skin:$slug/${o.name}", symbol: "paintpalette.fill", words: "${o.author} ${std.text.join(o.keywords, " ")}" }))
+}
+
+/// The skin here with this name. Capitals do not matter, because most disks see one name in both.
+fn State.skin_like(s: State, name: str) -> Option<SkinEntry> {
+    let low = lower(name)
+    for e in s.skin_entries { if e.skin.name.len() == name.len() && lower(e.skin.name) == low { return .Some(e.clone()) } }
+    .None
+}
+
+fn offer_names(indexes: Vec<ExtIndex>) -> Vec<EntryName> {
+    let out: Vec<EntryName> = []
+    for i in 0..indexes.len() {
+        for j in 0..indexes[i].skins.len() {
+            let o = indexes[i].skins[j].clone()
+            out.push(EntryName { index: i, entry: j, title: lower(o.name), words: lower("${o.author} ${std.text.join(o.keywords, " ")} ${o.description}") })
+        }
+    }
+    out
+}
+
+fn State.browse_offers(mut s: State, listed: Vec<u64>) {
+    let found: Vec<Vec<Item>> = [[] for _ in s.shelf.indexes]
+    for at in listed {
+        let n = s.shelf.skin_names[at].clone()
+        if found[n.index].len() >= ENTRIES_SHOWN { continue }
+        if s.offer_item(s.shelf.indexes[n.index].slug, s.shelf.indexes[n.index].skins[n.entry]) is .Some(i) { found[n.index].push(i) }
+    }
+    for i in 0..found.len() { let name = s.shelf.indexes[i].name.clone(); s.section("From $name", found[i].clone()) }
+}
+
+/// Wears a skin of an index while its line is chosen.
+fn State.try_on(mut s: State, target: str) {
+    let .Some((_, o)) = s.offer_at(target) else { s.revert_skin_preview(); return }
+    s.preview_skin = .Some(target.clone())
+    s.apply_skin(o.preview ?? liquid())
+    let here = s.skin_like(o.name) is .Some(_)
+    s.note = .Some(Note { text: if here { "This is the new version. Return updates yours" } else { "Only a look so far. Return installs it" } })
+}
+
+/// Return on a line of an index.
+fn State.choose_offer(mut s: State, target: str) {
+    let .Some((source, o)) = s.offer_at(target) else { return }
+    if s.skin_like(o.name) is .Some(_) { s.send_skin(source, false); return }
+    s.ask_about_offer(source, o)
+}
+
+fn State.ask_about_offer(mut s: State, source: str, o: SkinOffer) {
+    s.shelf.asked = .Some(o.clone())
+    s.shelf.absent = []
+    s.shelf.runs += 1
+    s.shelf.looking = s.shelf.runs
+    s.ask_about(.Shelf { op: .Skin { source: source.clone() } }, o.name)
+    if !o.programs.is_empty() { s.effects.push(.Shelf { work: .LookFor { run: s.shelf.looking, programs: o.programs.clone() } }) }
+}
+
+/// Return on the question about a skin. The index can have been read again while it was open.
+fn State.answer_offer(mut s: State, source: str) {
+    let now = offer_in(s.shelf.indexes, source)
+    if now is .None { s.leave_page(); s.back_to_skins(); s.say("The index does not have it any more", false); return }
+    if now != s.shelf.asked && now is .Some(o) { s.ask_about_offer(source, o); s.say("It changed while you were reading. Review it again", false); return }
+    s.send_skin(source, false)
+}
+
+/// After a question or a page the list shows what there is now, and the chosen skin is tried on again.
+fn State.back_to_skins(mut s: State) {
+    if s.page != .List || !s.lists_shelf() { return }
+    s.refresh_chosen()
+    if s.place == .Skins { let said = s.note.clone(); s.preview_selected_skin(); if said is .Some(n) { s.note = .Some(n) } }
+}
+
+/// Makes the list again. Under Skins what is chosen is also worn.
+fn State.refresh_worn(mut s: State) {
+    let said = s.note.clone()
+    let stays = s.refresh_chosen()
+    if s.place != .Skins || s.page != .List || !s.shown || s.preview_skin is .None { return }
+    s.preview_selected_skin()
+    if stays && said is .Some(n) { s.note = .Some(n) }
+}
+
+/// One at a time, because each changes the same folder.
+fn State.send_skin(mut s: State, source: str, replace: bool) {
+    let .Some(o) = offer_in(s.shelf.indexes, source) else { s.leave_page(); return }
+    if s.skins_are_busy() { return }
+    s.leave_page()
+    s.shelf.runs += 1
+    s.shelf.skin_run = s.shelf.runs
+    s.heading = "Getting ${o.name}"
+    s.page = .Busy
+    s.effects.push(.Shelf { work: .InstallSkin { run: s.shelf.skin_run, source: source.clone(), digest: o.digest.clone(), replace } })
+}
+
+fn State.skins_are_busy(mut s: State) -> bool {
+    if s.shelf.skin_run == 0 { return false }
+    s.leave_page()
+    s.note = .Some(Note { text: "Still working on the last skin…" })
+    true
+}
+
+fn State.ask_remove_skin(mut s: State, name: str) { s.ask_about(.Shelf { op: .RemoveSkin { name: name.clone() } }, name) }
+
+fn State.send_skin_removal(mut s: State, name: str) {
+    let .Some(e) = s.skin_entry(name) else { s.leave_page(); return }
+    if s.skins_are_busy() { return }
+    s.leave_page()
+    s.shelf.runs += 1
+    s.shelf.skin_run = s.shelf.runs
+    s.effects.push(.Shelf { work: .RemoveSkin { run: s.shelf.skin_run, name: name.clone(), place: if e.source == .Script { e.folder } else { e.path } } })
+}
+
+fn State.skin_done(mut s: State, run: u64, source: str, end: SkinEnd) {
+    if run != s.shelf.skin_run { return }
+    s.shelf.skin_run = 0
+    let name = match read_skin_address(source) { .Some((_, n)) => n, .None => "" }
+    // The user may have gone on to something else, which stays as it is.
+    let waits = s.shown && s.page == .Busy && s.heading == "Getting $name"
+    if waits { s.leave_page() }
+    if end == .Installed || end == .Updated || end == .Current { if waits { s.shelf.fresh = name.clone() }; s.effects.push(.ReadSkins) }
+    match end {
+        .Installed => s.say(if waits { "$name is here. Return wears it" } else { "$name is installed" }, true)
+        .Updated => s.say(if s.wears(name) && s.is_scripted(name) { "$name is updated. Choose it again to allow its new files" } else { "$name is updated" }, true)
+        .Current => s.say("You have this version of $name already", true)
+        .Edited => if waits { s.ask_about(.Shelf { op: .ReplaceSkin { source: source.clone() } }, name) } else { s.say("$name was changed here, so it was not updated", false) }
+        .Failed { why } => if waits { s.show_dev_output("$name Was Not Installed", DevOut { ok: false, text: why.clone(), copy: why.clone() }) } else { s.say("$name was not installed. Try again to see why", false) }
+    }
+}
+
+fn State.skin_removed(mut s: State, run: u64, name: str, why: str) {
+    if run != s.shelf.skin_run { return }
+    s.shelf.skin_run = 0
+    s.effects.push(.ReadSkins)
+    if !why.is_empty() { s.say("$name was not removed. $why", false); return }
+    if s.prefs.skin == name { s.prefs.skin = liquid().name }
+    if s.prefs.skin_dark == name { s.prefs.skin_dark = "" }
+    if s.prefs.skin_light == name { s.prefs.skin_light = "" }
+    s.prefs.trusted_themes.retain({ k => !k.starts_with("$name|") })
+    s.themes_ran.retain({ n => n != name })
+    s.effects.push(.SavePrefs)
+    s.revert_skin_preview()
+    s.wear()
+    if s.place == .Skins && s.page == .List { s.shelf.fresh = s.prefs.skin.clone() }
+    s.say("$name is in the ${trash_name()}", true)
+}
+
+fn State.wears(s: State, name: str) -> bool { s.prefs.skin == name || s.prefs.skin_dark == name || s.prefs.skin_light == name }
+
+fn State.is_scripted(s: State, name: str) -> bool { match s.skin_entry(name) { .Some(e) => e.source == .Script, .None => false } }
+
+/// Goes to a skin that has just arrived, once the list has it.
+fn State.show_fresh_skin(mut s: State) {
+    if s.shelf.fresh.is_empty() { return }
+    if s.place != .Skins || s.page != .List || !s.shown { s.shelf.fresh = ""; return }
+    // A list that was on its way already does not have it yet.
+    if s.skin_entry(s.shelf.fresh) is .None { return }
+    let want = skin_target(s.shelf.fresh)
+    s.shelf.fresh = ""
+    let said = s.note.clone()
+    if !s.query.is_empty() { s.clear() }
+    for i in 0..s.results.len() { if s.results[i].target == want { s.sel = i; break } }
+    s.preview_selected_skin()
+    s.note = said
+    s.follow()
+}
+
+/// What the menu of a skin offers beside wearing it.
+fn State.own_skin_actions(s: State, item: Item) -> Vec<Action> {
+    let out: Vec<Action> = []
+    if item.kind != .Skin { return out }
+    let .Some(name) = parse_skin_target(item.target) else { return out }
+    let .Some(e) = s.skin_entry(name) else { return out }
+    if e.source == .Script && s.is_theme_trusted(e) { out.push(action(.DistrustTheme, "Ask Before Running Again", "lock.fill", [])) }
+    if !e.path.is_empty() && has_trash() { out.push(shelf_action(.RemoveSkin, "Move to ${trash_name()}", "trash.fill")) }
+    out
+}
+
+/// The question, one line of advice, and everything it is about.
+fn State.skin_question(s: State, op: ShelfForm) -> (str, str, str) {
+    match op {
+        .Skin { .. } => match s.shelf.asked.clone() { .Some(o) => s.offer_question(o), .None => ("", "", "") }
+        .ReplaceSkin { source } => { let name = match read_skin_address(source) { .Some((_, n)) => n, .None => "" }
+        ("Replace your $name?", "You changed its files on this computer.", "Your changes will be lost. To keep them, copy its files somewhere else first.") }
+        .RemoveSkin { name } => ("Move $name to the ${trash_name()}?", "You can put it back from there.", if s.wears(name) { "You are wearing it. Vein goes back to ${liquid().name}." } else { "Your other skins stay." })
+        _ => ("", "", "")
+    }
+}
+
+fn State.offer_question(s: State, o: SkinOffer) -> (str, str, str) {
+    let lines: Vec<str> = []
+    if !s.shelf.absent.is_empty() { lines.push("Not on this computer, but needed: ${std.text.join(s.shelf.absent, ", ")}\n") }
+    if !o.description.is_empty() { lines.push(o.description.clone()) }
+    if !o.author.is_empty() { lines.push("By: ${o.author}") }
+    if !o.source.is_empty() { lines.push("From: ${visible(o.source)}") }
+    lines.push("")
+    lines.push(if !o.scripted() { "It is only colours and sizes. Nothing of it can run." }
+        else if o.programs.is_empty() { "It is a program that changes the look by itself. Vein starts it when it opens, once you allow that." }
+        else { "It is a program that changes the look by itself. Vein starts it with ${std.text.join(o.programs, ", ")} when it opens, once you allow that." })
+    let advice = if o.scripted() { "Nothing of it runs yet. Vein asks again when you first wear it." } else { "It goes into your folder for skins." }
+    ("Install “${shorten(o.name, 40)}”${if o.version.is_empty() { "" } else { " ${o.version}" }}?", advice, std.text.join(lines, "\n"))
+}

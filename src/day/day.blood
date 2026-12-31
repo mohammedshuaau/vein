@@ -1,0 +1,166 @@
+/// The user's day as it is kept in `day.json`: tasks, reminders, timers, habits, dates, expenses and sticky notes. All of it is typed by the user.
+namespace vein
+
+pub const DAY_TEXT_MAX: u64 = 300
+pub const DAY_LONG_MAX: u64 = 4000
+/// Everything has a ceiling, so that the file always stays quick to read.
+pub const TASKS_MAX: u64 = 1000
+pub const REMINDERS_MAX: u64 = 200
+pub const HABITS_MAX: u64 = 40
+pub const DATES_MAX: u64 = 100
+pub const PROJECTS_MAX: u64 = 100
+pub const STRETCHES_MAX: u64 = 5000
+pub const EXPENSES_MAX: u64 = 5000
+pub const STICKIES_MAX: u64 = 8
+
+/// Days are counted from January 1, 1970 on the user's calendar. 0 is no day. Moments are seconds since then, in UTC.
+@derive(Eq, std.Json) pub struct DayTask { id: u64 = 0, text: str = "", day: u64 = 0, done: u64 = 0 }
+
+/// `repeat` is empty, `daily`, `weekdays` or `weekly`. A due one stays until the user says it is done.
+@derive(Eq, std.Json) pub struct Reminder { id: u64 = 0, text: str = "", day: u64 = 0, minute: u64 = 0, repeat: str = "", due: bool = false }
+
+@derive(Eq, std.Json) pub struct Habit { id: u64 = 0, name: str = "", days: Vec<u64> = [] }
+
+/// A day to look forward to. `yearly` for birthdays.
+@derive(Eq, std.Json) pub struct BigDay { id: u64 = 0, name: str = "", day: u64 = 0, yearly: bool = false }
+
+/// `goal` is in hours a week, 0 for none.
+@derive(Eq, std.Json) pub struct Project { id: u64 = 0, name: str = "", goal: u64 = 0 }
+
+/// Time spent on a project. The one that still runs has no end.
+@derive(Eq, std.Json) pub struct Stretch { project: u64 = 0, from: u64 = 0, to: u64 = 0, note: str = "" }
+
+/// `kept` is what was counted before the last pause, `from` is 0 while it stands still.
+@derive(Eq, std.Json) pub struct Stopwatch { from: u64 = 0, kept: u64 = 0, laps: Vec<u64> = [] }
+
+/// `phase` is empty, `work` or `rest`. `rounds` counts the finished ones of `day`.
+@derive(Eq, std.Json) pub struct Pomodoro { phase: str = "", ends: u64 = 0, rounds: u64 = 0, day: u64 = 0 }
+
+/// Money is counted in hundredths, so that nothing is ever rounded.
+@derive(Eq, std.Json) pub struct Expense { id: u64 = 0, cents: u64 = 0, what: str = "", tag: str = "", day: u64 = 0 }
+
+/// A note that stays on the screen. `x` and `y` are how far it was moved from where it first opens.
+@derive(Eq, std.Json) pub struct Sticky { id: u64 = 0, text: str = "", colour: str = "yellow", open: bool = true, x: i64 = 0, y: i64 = 0 }
+
+@derive(Eq, std.Json) pub struct DayBook {
+    /// The last number that was given to anything here.
+    count: u64 = 0
+    tasks: Vec<DayTask> = []
+    reminders: Vec<Reminder> = []
+    habits: Vec<Habit> = []
+    dates: Vec<BigDay> = []
+    projects: Vec<Project> = []
+    stretches: Vec<Stretch> = []
+    expenses: Vec<Expense> = []
+    stickies: Vec<Sticky> = []
+    watch: Stopwatch = Stopwatch {}
+    pomodoro: Pomodoro = Pomodoro {}
+}
+
+/// What people choose. It is in `settings.json`. App use is off until it is switched on.
+@derive(Eq, std.Json) pub struct DayPrefs {
+    work: u64 = 25
+    rest: u64 = 5
+    long_rest: u64 = 15
+    currency: str = ""
+    app_use: bool = false
+    /// What stands beside Vein's icon in the menu bar.
+    menu_timer: bool = false
+    menu_next: bool = false
+    menu_tasks: bool = false
+}
+
+pub fn DayBook.next_id(mut b: DayBook) -> u64 { b.count += 1; b.count }
+
+fn kept_in(n: u64, least: u64, most: u64) -> u64 { std.num.max<u64>(least, std.num.min<u64>(n, most)) }
+
+pub fn DayPrefs.tidy(p: DayPrefs) -> DayPrefs {
+    let out = p.clone()
+    out.work = kept_in(p.work, 1, 180)
+    out.rest = kept_in(p.rest, 1, 60)
+    out.long_rest = kept_in(p.long_rest, 1, 120)
+    out.currency = cap_str(visible(p.currency.trim()), 8)
+    out
+}
+
+/// One line without anything hidden in it.
+pub fn day_text(text: str) -> str { cap_str(visible(text.trim()), DAY_TEXT_MAX) }
+
+const LAST_DAY: u64 = 84_000
+
+/// Puts a file that was edited by hand in order. Numbers that no form gives would stop a sum later.
+pub fn tidy_day_book(raw: DayBook) -> DayBook {
+    let b = DayBook {}
+    // A number that is used twice, or none, gets a new one.
+    let top: u64 = 0
+    for t in raw.tasks { if t.id <= ID_MAX { top = std.num.max<u64>(top, t.id) } }
+    for x in raw.reminders { if x.id <= ID_MAX { top = std.num.max<u64>(top, x.id) } }
+    for x in raw.habits { if x.id <= ID_MAX { top = std.num.max<u64>(top, x.id) } }
+    for x in raw.dates { if x.id <= ID_MAX { top = std.num.max<u64>(top, x.id) } }
+    for x in raw.projects { if x.id <= ID_MAX { top = std.num.max<u64>(top, x.id) } }
+    for x in raw.expenses { if x.id <= ID_MAX { top = std.num.max<u64>(top, x.id) } }
+    for x in raw.stickies { if x.id <= ID_MAX { top = std.num.max<u64>(top, x.id) } }
+    b.count = if raw.count <= ID_MAX { std.num.max<u64>(raw.count, top) } else { top }
+    let seen: Vec<u64> = []
+    for t in raw.tasks {
+        if b.tasks.len() >= TASKS_MAX || t.text.trim().is_empty() || t.day > LAST_DAY || t.done > LATEST { continue }
+        b.tasks.push(DayTask { id: b.own_id(t.id, mut seen), text: day_text(t.text), ..t.clone() })
+    }
+    for x in raw.reminders {
+        if b.reminders.len() >= REMINDERS_MAX || x.text.trim().is_empty() || x.day == 0 || x.day > LAST_DAY || x.minute > 1439 { continue }
+        b.reminders.push(Reminder { id: b.own_id(x.id, mut seen), text: day_text(x.text), repeat: if one_of(REPEATS, x.repeat) { x.repeat.clone() } else { "" }, ..x.clone() })
+    }
+    for x in raw.habits {
+        if b.habits.len() >= HABITS_MAX || x.name.trim().is_empty() { continue }
+        b.habits.push(Habit { id: b.own_id(x.id, mut seen), name: day_text(x.name), days: tidy_days(x.days) })
+    }
+    for x in raw.dates {
+        if b.dates.len() >= DATES_MAX || x.name.trim().is_empty() || x.day == 0 || x.day > LAST_DAY { continue }
+        b.dates.push(BigDay { id: b.own_id(x.id, mut seen), name: day_text(x.name), ..x.clone() })
+    }
+    for x in raw.projects {
+        if b.projects.len() >= PROJECTS_MAX || x.name.trim().is_empty() { continue }
+        b.projects.push(Project { id: b.own_id(x.id, mut seen), name: day_text(x.name), goal: std.num.min<u64>(x.goal, 168) })
+    }
+    let running = false
+    for x in raw.stretches {
+        let known = for p in b.projects { if p.id == x.project { break true } } else { false }
+        if !known || b.stretches.len() >= STRETCHES_MAX || x.from == 0 || x.from > LATEST || x.to > LATEST || (x.to != 0 && x.to < x.from) { continue }
+        if x.to == 0 { if running { continue }; running = true }
+        b.stretches.push(Stretch { note: day_text(x.note), ..x.clone() })
+    }
+    for x in raw.expenses {
+        if b.expenses.len() >= EXPENSES_MAX || x.cents == 0 || x.cents > CENTS_MAX || x.day == 0 || x.day > LAST_DAY { continue }
+        b.expenses.push(Expense { id: b.own_id(x.id, mut seen), what: day_text(x.what), tag: day_text(x.tag), ..x.clone() })
+    }
+    for x in raw.stickies {
+        if b.stickies.len() >= STICKIES_MAX || x.text.trim().is_empty() { continue }
+        b.stickies.push(Sticky { id: b.own_id(x.id, mut seen), text: cap_str(x.text, DAY_LONG_MAX), colour: if one_of(STICKY_COLOURS, x.colour) { x.colour.clone() } else { "yellow" }
+            open: x.open, x: near(x.x), y: near(x.y) })
+    }
+    if raw.watch.from <= LATEST && raw.watch.kept <= LATEST { b.watch = Stopwatch { from: raw.watch.from, kept: raw.watch.kept, laps: [l for l in raw.watch.laps if l <= LATEST] } }
+    if b.watch.laps.len() > LAPS_MAX { b.watch.laps = [] }
+    let phase = raw.pomodoro.phase.clone()
+    if raw.pomodoro.ends <= LATEST && (phase == "work" || phase == "rest" || phase.is_empty()) {
+        b.pomodoro = raw.pomodoro.clone()
+        b.pomodoro.rounds = std.num.min<u64>(raw.pomodoro.rounds, 1000)
+    }
+    b
+}
+
+const ID_MAX: u64 = 1_000_000_000
+pub const LAPS_MAX: u64 = 200
+pub const REPEATS: [str; 3] = ["daily", "weekdays", "weekly"]
+pub const STICKY_COLOURS: [str; 5] = ["yellow", "pink", "blue", "green", "grey"]
+/// The end of the year 2199. Later moments come from a broken file.
+pub const LATEST: u64 = 7_258_118_399
+
+fn DayBook.own_id(mut b: DayBook, id: u64, mut seen: Vec<u64>) -> u64 {
+    let out = if id == 0 || id > ID_MAX || seen.contains(id) { b.next_id() } else { id }
+    seen.push(out)
+    out
+}
+
+fn one_of(known: [str], word: str) -> bool { for k in known { if k == word { return true } }; false }
+
+fn near(n: i64) -> i64 { std.num.max<i64>(-20_000, std.num.min<i64>(n, 20_000)) }

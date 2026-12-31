@@ -1,0 +1,288 @@
+/// Message reducer for AI async replies, tool approvals, Chat Window interactions, and Settings AI actions.
+namespace vein
+
+fn State.update_ai(mut s: State, move msg: AiMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Loaded { chats, profile, memories, commands, usage, approvals, mcp_servers, semantic } => {
+            s.ai.chats = chats
+            s.ai.profile = profile
+            s.ai.memories = memories
+            s.ai.commands = commands
+            s.ai.usage = usage
+            s.ai.approvals = approvals
+            s.ai.mcp_servers = mcp_servers
+            s.ai.semantic = semantic
+            if !s.prefs.ai_providers.is_empty() {
+                s.effects.push(.Ai { work: .CheckKeys { provider_ids: [p.id.clone() for p in s.prefs.ai_providers] } })
+            }
+            for srv in s.ai.mcp_servers {
+                if srv.enabled && s.prefs.ai_trusted_mcp.contains(mcp_trust_key(srv)) {
+                    s.effects.push(.Ai { work: .ProbeMcp { server: srv.clone() } })
+                }
+            }
+            s.reindex()
+            s.refresh()
+        }
+        .KeyStatus { has_key } => {
+            for p in s.prefs.ai_providers {
+                if has_key.get_cloned(p.id) is .Some(present) { s.ai.has_key.insert(p.id.clone(), present) }
+            }
+        }
+        .KeySaved { provider_id, ok, detail } => {
+            if ok {
+                s.ai.has_key.insert(provider_id.clone(), true)
+                // Only now can it be asked which models it has.
+                for p in s.prefs.ai_providers.clone() { if p.id == provider_id { s.effects.push(.Ai { work: .FetchModels { provider: p.clone() } }) } }
+            }
+            s.say(detail, ok)
+        }
+        .KeyDeleted { provider_id, ok } => {
+            if ok { s.ai.has_key.insert(provider_id.clone(), false) }
+            s.say(if ok { "The key was removed from the keychain" } else { "The key could not be removed from the keychain" }, ok)
+        }
+        .ModelsFetched { provider, models } => {
+            if models.is_empty() { return }
+            let changed = ""
+            for p in mut s.prefs.ai_providers {
+                if p.id == provider.id && same_destination(p, provider) {
+                    let before = p.model.clone()
+                    p.model = p.settled_model(models)
+                    // The form that changes the model can stand open with the old one in it.
+                    if s.purpose is .Ai { op: .SwitchModel } && s.values.len() == 2 && s.values[0] == p.id && s.values[1] == before { s.values[1] = p.model.clone() }
+                    if p.model != before && before != "default" { changed = "${p.name} has no model called $before, so it now uses ${p.model}" }
+                    p.models = [m.clone() for m in models]
+                    p.models.truncate(MODELS_KEPT)
+                    if !p.models.contains(p.model) { p.models.push(p.model.clone()) }
+                }
+            }
+            if !changed.is_empty() { s.say(changed, true) }
+            s.effects.push(.SavePrefs)
+        }
+        .DraftFocus { run } => if s.shown && s.run == run && s.page == .Arguments && s.purpose is .Ai { op: .DraftAutomation } {
+            cmds.focus(value_id(0))
+        }
+        .Used { provider, usage } => s.count_ai(provider, usage)
+        .Replied { run, chat_id, in_window, text, usage, ok, provider } => {
+            if ok || usage.input_tokens > 0 || usage.output_tokens > 0 { s.count_ai(provider, usage) }
+            if in_window {
+                if !s.window_receiving(run, chat_id) { return }
+            } else if run != s.run { return }
+            if chat_id.starts_with(DRAFT_PREFIX) {
+                if !s.shown || s.page != .Busy || s.ai.panel_chat_id != chat_id { return }
+                s.review_recipe(text, ok)
+                if s.page == .Arguments {
+                    cmds.focus(value_id(0))
+                    // The busy panel can still own the previous frame when the worker replies.
+                    cmds.after(std.time.millis(40), .Ai { msg: .DraftFocus { run } })
+                }
+                return
+            }
+            let answer = AiReply { text, usage, error: if ok { "" } else { "failed" } }
+            s.finish_answer(chat_id, in_window, answer, provider, mut cmds)
+        }
+        .PanelTyped { text } => if s.can_follow_up() { s.ai.panel_draft = text }
+        .PanelFocus { run } => if s.shown && run == s.run && s.can_follow_up() { cmds.focus(follow_up_id()) }
+        .Progress { run, chat_id, text } => s.receive_ai_progress(run, chat_id, text)
+        .McpPinned { server, digest } => {
+            if digest.is_empty() { s.say("Could not read the program of “$server”", false); return }
+            for srv in mut s.ai.mcp_servers { if srv.name == server { srv.digest = digest.clone() } }
+            for srv in s.ai.mcp_servers {
+                if srv.name != server { continue }
+                s.prefs.ai_trusted_mcp.retain({ k => !k.starts_with("$server|") })
+                s.prefs.ai_trusted_mcp.push(mcp_trust_key(srv))
+                s.effects.push(.SavePrefs)
+                s.effects.push(.Ai { work: .SaveMcp })
+                s.effects.push(.Ai { work: .ProbeMcp { server: srv.clone() } })
+            }
+        }
+        .ToolNeedsApproval { run, chat_id, in_window, call, summary, provider, so_far, system_prompt, used } => {
+            s.count_ai(provider, used)
+            if in_window {
+                if !s.window_receiving(run, chat_id) { return }
+                s.end_window_reply()
+            } else if run != s.run || !s.shown || (s.page != .Busy && !(s.page == .Ai && s.ai.panel_waiting)) || chat_id != s.ai.panel_chat_id {
+                // The user has moved on. A question now would take the Return key from whatever they are doing.
+                return
+            }
+            let always_ask = call.name == "capture_screen"
+            let asked = PendingToolCall { chat_id, call: call.clone(), summary: summary.clone(), always_ask, provider, messages: so_far, system_prompt }
+            if in_window {
+                s.ai.window_tool = .Some(asked)
+                s.ai.chat_status = "Waiting for approval: ${call.name}"
+            } else {
+                s.ai.pending_tool = .Some(asked)
+                s.ai.panel_run = .None
+                s.ask_about(.Ai { op: .ApproveTool }, "AI asks to use a tool")
+            }
+        }
+        .ApproveTool { always } => s.approve_pending_tool(always, .Panel)
+        .DenyTool => s.deny_pending_tool(false)
+        .ApproveWindowTool { always } => s.approve_pending_tool(always, .Window)
+        .DenyWindowTool => s.deny_pending_tool(true)
+        .ImageReady { run, title, image, w, h, path } => {
+            if !s.awaits(run) { return }
+            s.ai.panel_run = .None
+            s.heading = title
+            s.picture = .Some(image)
+            s.picture_w = w
+            s.picture_h = h
+            s.output = path.clone()
+            s.page = .Picture
+            s.note = .Some(Note { text: "Saved image to $path · ${together(.Main, "C")} copies path" })
+        }
+        .CodingDone { run, ok, text } => {
+            // One that was stopped can have changed files, which has to be told wherever the user is now.
+            if !s.awaits(run) { s.say_late(shorten(first_line(text), 160), false); return }
+            s.ai.panel_run = .None
+            s.show_dev_output("Coding Agent Output", DevOut { ok, text: text.clone(), copy: text })
+        }
+        .McpTools { server, tools, ok, error } => {
+            if ok {
+                s.ai.mcp_tools.insert(server.clone(), tools.clone())
+                s.say("MCP “$server”: ${tools.len()} tools ready", true)
+            } else {
+                s.say("MCP “$server”: $error", false)
+            }
+        }
+        .SemanticStats { stats, note, ok } => {
+            s.ai.semantic = stats
+            if !note.is_empty() { s.say(note, ok) }
+        }
+        .OpenChatWindow => { s.open_panel_chat(); s.ai.chat_open = true; s.ensure_active_chat(); s.hide() }
+        .FocusChat { again } => if s.ai.chat_open {
+            cmds.focus(chat_field_id())
+            if again { cmds.after(std.time.millis(60), .Ai { msg: .FocusChat { again: false } }) }
+        }
+        .ChatStop => if s.ai.chat_busy { s.stop_window_reply(); s.ai.chat_status = "Stopped" }
+        .CloseChatWindow => { s.stop_window_reply(); s.ai.chat_open = false; s.settle_about() }
+        .NewChat => {
+            s.stop_window_reply()
+            let id = s.new_chat_id()
+            let prov = s.active_ai_provider()
+            let ch = AiChat {
+                id: id.clone(), title: "New Chat"
+                provider_id: match prov { .Some(p) => p.id.clone(), .None => "" }
+                model: match prov { .Some(p) => p.model.clone(), .None => "" }
+                updated_at: s.now
+            }
+            upsert_chat(mut s.ai.chats, ch)
+            s.ai.active_chat_id = id
+            s.settle_about()
+            s.ai.chat_offset = 0.0
+            s.ai.chat_status = ""
+            s.effects.push(.Ai { work: .SaveChats })
+            cmds.focus(chat_field_id())
+        }
+        .SelectChat { id } => if s.ai.active_chat_id != id {
+            s.stop_window_reply()
+            s.ai.active_chat_id = id
+            s.settle_about()
+            s.ai.chat_offset = 0.0
+        }
+        .DeleteChat { id } => {
+            if id == s.ai.active_chat_id { s.stop_window_reply() }
+            s.ai.chats.retain({ c => c.id != id })
+            if s.ai.active_chat_id == id { s.ai.active_chat_id = if s.ai.chats.is_empty() { "" } else { s.ai.chats[0].id.clone() } }
+            s.settle_about()
+            s.effects.push(.Ai { work: .SaveChats })
+            s.reindex(); s.refresh()
+        }
+        .ChatTyped { text } => s.ai.chat_draft = text
+        .ChatAttachTyped { path } => s.ai.chat_attach = path
+        .ChatToggleWeb => s.ai.chat_web = !s.ai.chat_web
+        .ChatCycleModel => s.cycle_active_model()
+        .ChatSend => s.send_chat_window_turn()
+        .ChatScroll { by } => {
+            let next = s.ai.chat_offset + by
+            s.ai.chat_offset = if next < 0.0 { 0.0 } else { next }
+        }
+        .QuickAddPreset { preset_id } => if ai_preset_by_id(preset_id) is .Some(p) {
+            for existing in s.prefs.ai_providers {
+                if existing.id == p.id { s.edit_provider(.Edit { id: p.id.clone() }); return }
+            }
+            s.prefs.ai_providers.push(p.clone())
+            s.prefs.ai_active = p.id.clone()
+            s.effects.push(.SavePrefs)
+            s.effects.push(.Ai { work: .CheckKeys { provider_ids: [x.id.clone() for x in s.prefs.ai_providers] } })
+            s.effects.push(.Ai { work: .FetchModels { provider: p } })
+            s.reindex(); s.refresh()
+        }
+        .ActivateProvider { id } => { s.prefs.ai_active = id; s.effects.push(.SavePrefs); s.reindex(); s.refresh() }
+        .Provider { change } => s.edit_provider(move change)
+        .SaveKeyClip { provider_id } => s.save_copied_key(provider_id)
+        .ToggleMemory { id } => {
+            for m in mut s.ai.memories { if m.id == id { m.enabled = !m.enabled } }
+            s.effects.push(.Ai { work: .SaveMemories })
+        }
+        .DeleteMemory { id } => {
+            s.ai.memories.retain({ m => m.id != id })
+            s.effects.push(.Ai { work: .SaveMemories })
+            s.reindex(); s.refresh()
+        }
+        .ResetUsage => { s.ai.usage = []; s.effects.push(.Ai { work: .SaveUsage }) }
+        .BuildSemanticNow => s.trigger_semantic_build()
+    }
+}
+
+fn State.append_assistant_turn(mut s: State, chat_id: str, text: str, model: str) {
+    for c in mut s.ai.chats {
+        if c.id == chat_id {
+            c.turns.push(AiTurn { role: "assistant", text: text.clone(), model: model.clone(), at: s.now })
+            c.updated_at = s.now
+            let updated = c.clone()
+            upsert_chat(mut s.ai.chats, updated)
+            s.effects.push(.Ai { work: .SaveChats })
+            return
+        }
+    }
+}
+
+fn State.send_chat_window_turn(mut s: State) {
+    let prompt = s.ai.chat_draft.trim()
+    if prompt.is_empty() || s.ai.chat_busy || !s.ai.chat_open { return }
+    if s.ai.window_tool is .Some(_) { s.ai.chat_status = "Answer the question above first."; return }
+    let .Some(prov) = s.active_ai_provider() else { s.ai.chat_status = "Add an AI provider in Settings first."; return }
+    s.ensure_active_chat()
+    let cid = s.ai.active_chat_id.clone()
+    // Its answers can repeat what an app showed, and the yes was for one provider.
+    for c in s.ai.chats { if c.id == cid && c.plain && c.provider_id != prov.id { s.ai.chat_status = "This chat is about an app and stays with its provider. Start a new chat."; return } }
+    let attach = s.ai.chat_attach.trim()
+    let web = s.ai.chat_web
+    s.ai.chat_draft = ""
+    s.ai.chat_attach = ""
+    let turns: Vec<AiTurn> = []
+    for c in mut s.ai.chats {
+        if c.id == cid {
+            if c.turns.is_empty() { c.title = chat_title_from_prompt(prompt) }
+            c.model = prov.model.clone()
+            c.provider_id = prov.id.clone()
+            c.updated_at = s.now
+            c.turns.push(AiTurn { role: "user", text: prompt.clone(), model: prov.model.clone(), at: s.now, attachment_name: path_name(attach) })
+            turns = c.turns.clone()
+            let updated = c.clone()
+            upsert_chat(mut s.ai.chats, updated)
+            break
+        }
+    }
+    s.effects.push(.Ai { work: .SaveChats })
+    let sys = build_system_prompt(s.ai.profile, s.ai.memories, "")
+    s.dispatch_ai_chat(cid, prov, sys, turns, if web { prompt } else { "" }, AiAskOpts { attach, web, in_window: true, title: "AI Chat" })
+}
+
+fn State.cycle_active_model(mut s: State) {
+    let .Some(prov) = s.active_ai_provider() else { return }
+    if prov.models.len() <= 1 { return }
+    let at: u64 = 0
+    for i in 0..prov.models.len() { if prov.models[i] == prov.model { at = i } }
+    let next = prov.models[(at + 1) % prov.models.len()].clone()
+    for p in mut s.prefs.ai_providers { if p.id == prov.id { p.model = next.clone() } }
+    s.effects.push(.SavePrefs)
+    s.reindex(); s.refresh()
+}
+
+pub fn chat_field_id() -> ui.Id { ui.key("ai_chat").child("main").child("compose").child("row").child("input") }
+
+fn State.count_ai(mut s: State, provider: AiProvider, usage: AiTokenUsage) {
+    record_ai_usage(mut s.ai.usage, provider, usage)
+    s.effects.push(.Ai { work: .SaveUsage })
+}

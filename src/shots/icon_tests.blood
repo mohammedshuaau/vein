@@ -1,0 +1,49 @@
+/// Icons of web sites: what is read, and what is refused.
+namespace vein
+
+fn put_low(mut out: Vec<u8>, n: u64, bytes: u64) { for i in 0..bytes { out.push(if i < 8 { (n >> (8 * i) & 255).to_u8() } else { 0 }) } }
+
+/// An icon file around these pictures. Each says how large it is in the list, as real ones do.
+fn icon_around(pictures: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_low(mut out, 0, 2); put_low(mut out, 1, 2); put_low(mut out, pictures.len(), 2)
+    let from = 6 + 16 * pictures.len()
+    for p in pictures { put_low(mut out, 0, 8); put_low(mut out, p.len(), 4); put_low(mut out, from, 4); from += p.len() }
+    for p in pictures { for b in p { out.push(b) } }
+    out
+}
+
+/// Two dots beside each other over two others, blue first, from the bottom up.
+fn old_bitmap() -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_low(mut out, 40, 4); put_low(mut out, 2, 4); put_low(mut out, 4, 4); put_low(mut out, 1, 2); put_low(mut out, 32, 2); put_low(mut out, 0, 24)
+    for b in [1u8, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 128] { out.push(b) }
+    out
+}
+
+test "the icon of a site is read, the largest picture in it, of both kinds" {
+    let .Some(old) = pixels_of_icon(icon_around([old_bitmap()]).view_of()) else { assert false; return }
+    assert old.w == 2 && old.h == 2 && old.rgba == [9, 8, 7, 255, 12, 11, 10, 128, 3, 2, 1, 255, 6, 5, 4, 255]
+    let .Some(png) = png_of(Pixels { w: 5, h: 5, rgba: Vec.filled<u8>(100, 200) }) else { assert false; return }
+    let .Some(new) = pixels_of_icon(icon_around([old_bitmap(), png.clone(), old_bitmap()]).view_of()) else { assert false; return }
+    assert new.w == 5 && new.h == 5 && new.rgba[0] == 200
+}
+
+test "an icon that is broken, cut off or something else is refused" {
+    let good = icon_around([old_bitmap()])
+    assert pixels_of_icon([]) is .None && pixels_of_icon(std.bytes.of_str("<html>not found</html>")) is .None
+    for cut in [5u64, 20, 40, good.len() - 1] { assert pixels_of_icon(good.view_of()[0..cut]) is .None }
+    // A size and a place that lead outside.
+    for at in [14u64, 18] { let bad = good.clone(); for i in 0..4u64 { bad[at + i] = 255 }; assert pixels_of_icon(bad.view_of()) is .None }
+}
+
+test "an icon with thousands of pictures, or a very large one, keeps nobody busy" {
+    let .Some(large) = png_of(Pixels { w: 2_000, h: 2_000, rgba: Vec.filled<u8>(16_000_000, 90) }) else { assert false; return }
+    assert pixels_of_icon(icon_around([large]).view_of()) is .None
+    // Only the first ones are looked at, so a larger one behind them is not found.
+    let .Some(png) = png_of(Pixels { w: 5, h: 5, rgba: Vec.filled<u8>(100, 200) }) else { assert false; return }
+    let many: Vec<Vec<u8>> = [old_bitmap() for _ in 0..40u64]
+    many.push(png)
+    let .Some(got) = pixels_of_icon(icon_around(many).view_of()) else { assert false; return }
+    assert got.w == 2
+}

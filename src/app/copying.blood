@@ -1,0 +1,23 @@
+/// Putting text on the clipboard. What is secret, or looks like it, carries the marks that keep it out of clipboard histories.
+namespace vein
+
+/// False when nothing was copied.
+fn copy_out(text: str, how: CopyAs) -> bool needs { Native } {
+    let bytes = std.bytes.of_str(text)
+    (if how.hides(text) { Native.copy_secret(bytes) } else { Native.copy(bytes) }) == 1
+}
+
+/// The same from the loop, which says so when the desktop did not take it.
+fn copy_text(text: str, how: CopyAs, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> bool needs { ui.WindowHost, Native } {
+    let ok = copy_out(text, how)
+    if !ok { say_trouble("Nothing was copied, because the clipboard did not take it. Try again", mut r, mut s) }
+    ok
+}
+
+/// Says what went wrong where it can be seen, also after Vein has closed.
+fn say_trouble(what: str, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } { say_aside(Note { text: what.clone(), ok: false }, mut r, mut s) }
+
+/// Says something where the user looks: in the launcher, or on the screen when that is closed.
+fn say_aside(note: Note, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    if s.shown { tell(mut r, mut s, .Noted { note: note.clone() }) } else { s.hud = .Some(note.clone()); r.wake_now() }
+}

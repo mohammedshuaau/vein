@@ -1,0 +1,98 @@
+/// Cancellable launcher and Chat transport. Only an explicit stream rejection may trigger one JSON retry.
+namespace vein
+
+/// A model on this computer can think for a while before its first word, and between two.
+const SILENCE_NS: u64 = 120_000_000_000
+/// All of one answer.
+const ANSWER_SECONDS: u64 = 900
+
+fn rejects_stream(message: str) -> bool {
+    let m = lower(message)
+    m.contains("stream") && (m.contains("unsupported") || m.contains("not supported") || m.contains("does not support") || m.contains("unknown parameter") || m.contains("must be false"))
+}
+
+/// Some models on one's own computer know no tools and refuse a question that offers them.
+fn rejects_tools(message: str) -> bool {
+    let m = lower(message)
+    m.contains("tool") && (m.contains("not support") || m.contains("unsupported") || m.contains("no support"))
+}
+
+/// Far more than an answer needs, as a stream wraps every word in some hundred bytes.
+const STREAM_BYTES_MAX: u64 = 536_870_912
+
+fn streaming_request(home: str, path_list: str, env_vars: Vec<(str, str)>, p: AiProvider, auth: str, system_prompt: str,
+    messages: Vec<AiMessage>, tools: Vec<AiToolDef>, answers: std.sync.Channel<Answer>, stops: std.sync.Mutex<Vec<u64>>, run: u64, id: str)
+    -> AiReply needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let body = match p.protocol {
+        .OpenAi => build_openai_chat(p.model, system_prompt, messages, tools, true)
+        .Anthropic => build_anthropic_chat(p.model, system_prompt, messages, tools, true)
+        .Gemini => build_gemini_chat(system_prompt, messages, tools)
+    }
+    let url = if p.protocol == .Gemini { "${p.base_url}/models/${p.model}:streamGenerateContent?alt=sse" } else { chat_endpoint(p) }
+    let req = AiHttpReq { method: "POST", url, body, auth_cfg: auth.clone(), seconds: ANSWER_SECONDS, max_bytes: STREAM_BYTES_MAX }
+    let reply = read_chat_reply(home, path_list, env_vars, req, p, answers, stops, run, id)
+    if !tools.is_empty() && rejects_tools(reply.error) {
+        let none: Vec<AiToolDef> = []
+        return streaming_request(home, path_list, env_vars, p, auth, system_prompt, messages, none, answers, stops, run, id)
+    }
+    if !rejects_stream(reply.error) { return reply }
+    req.url = chat_endpoint(p)
+    req.body = build_chat_body(p, system_prompt, messages, tools)
+    read_chat_reply(home, path_list, env_vars, req, p, answers, stops, run, id)
+}
+
+/// The answer, or why there is none.
+fn read_chat_reply(home: str, path_list: str, env_vars: Vec<(str, str)>, req: AiHttpReq, p: AiProvider,
+    answers: std.sync.Channel<Answer>, stops: std.sync.Mutex<Vec<u64>>, run: u64, id: str)
+    -> AiReply needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if was_stopped(stops, run) { return AiReply { error: "Stopped" } }
+    let .Some(cfg) = ai_header_file(home, req) else { return AiReply { error: "The key could not be handed on safely. Check that the disk has free space." } }
+    defer wipe_ephemeral_file(cfg)
+    let started = ai_http_begin(home, path_list, env_vars, req, cfg)
+    let .Some(child) = move started else { return AiReply { error: "The question could not be sent. Check the address of ${p.name}, and that curl is installed." } }
+    let buf = std.bytes.Bytes.new()
+    let stream = AiStream { proto: p.protocol }
+    let deadline = std.sys.Clock.now() + ANSWER_SECONDS * 1_000_000_000
+    let quiet_until = std.sys.Clock.now() + SILENCE_NS
+    let next: u64 = 0
+    let shown: u64 = 0
+    let (complete, slow) = (false, false)
+    loop {
+        let now = std.sys.Clock.now()
+        if was_stopped(stops, run) { break }
+        if now >= deadline || now >= quiet_until { stream.reply.cut = "it took too long"; if stream.parts.is_empty() { slow = true } else { complete = true }; break }
+        if stream.size > ANSWER_LETTERS_MAX { stream.reply.cut = "it became too long"; complete = true; break }
+        if now >= next && shown < stream.parts.len() {
+            let text = std.text.join(stream.parts, "")
+            if text.len() <= AI_ATTACH_TEXT_MAX {
+                if answers.send(.AiProgress { run, chat_id: id.clone(), text }) is .Err { break }
+                Native.post(EV_WORK)
+            }
+            next = now + 70_000_000
+            shown = stream.parts.len()
+        }
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, std.num.min<u64>(deadline - now, 100_000_000))
+        match got {
+            .Ok(0) => { complete = true; break }
+            .Ok(_) => { quiet_until = now + SILENCE_NS; if !stream.consume(buf.view_of()) { break }; buf.consume(stream.used_up()); if buf.len() > AI_HTTP_MAX_BYTES { break } }
+            .Err(e) => if e.kind != .TimedOut { break }
+        }
+    }
+    child.abort()
+    if slow && !was_stopped(stops, run) {
+        return AiReply { error: "It took the question, and then said nothing for ${SILENCE_NS / 60_000_000_000} minutes. The model may be loading, or too large for that computer." }
+    }
+    if was_stopped(stops, run) { return AiReply { error: "Stopped", usage: stream.reply.usage } }
+    if !complete { return AiReply { error: "${p.name} answered with something that cannot be read. Try again, or choose another model.", usage: stream.reply.usage } }
+    if stream.events > 0 { return stream.result() }
+    if buf.is_empty() { return AiReply { error: "${p.name} at ${p.base_url} gave no answer. Check the address, the key and that it runs." } }
+    let raw: Option<str> = try buf.to_str()
+    let .Some(json) = raw else { return AiReply { error: "${p.name} answered with something that is no text." } }
+    parse_chat_reply(p.protocol, json)
+}
+
+fn chat_request(home: str, path_list: str, env_vars: Vec<(str, str)>, p: AiProvider, auth: str, sys: str, messages: Vec<AiMessage>,
+    tools: Vec<AiToolDef>, answers: std.sync.Channel<Answer>, stops: std.sync.Mutex<Vec<u64>>, run: u64, id: str)
+    -> AiReply needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    streaming_request(home, path_list, env_vars, p, auth, sys, messages, tools, answers, stops, run, id)
+}

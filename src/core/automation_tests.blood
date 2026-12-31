@@ -1,0 +1,67 @@
+/// Drive the normal launcher paths for automation consent, completion, failure and stale responses.
+namespace vein
+
+fn recipe_sample() -> State {
+    let s = sample()
+    s.shown = true
+    s.scripts = [Script { path: "echo", hash: "fixture", title: "Echo", arguments: [Argument { placeholder: "Word" }] }]
+    s.go(.Automations)
+    let r = Recipe { name: "Demo", steps: [RecipeStep { script: "Echo", inputs: ["test"], repeat: 2 }] }
+    send(mut s, .Recipes { msg: .Loaded { request: s.automations.request, found: [r], skipped: 0 } })
+    s.effects = []
+    s
+}
+
+test "each iteration needs review and a stale response cannot advance a run" {
+    let s = recipe_sample()
+    send(mut s, .Run)
+    assert s.page == .Ask && s.effects.is_empty()
+    send(mut s, .Escape)
+    assert s.page == .List && s.effects.is_empty() && s.automations.progress is .None
+    send(mut s, .Run)
+    send(mut s, .Run)
+    assert s.page == .Busy && s.effects.len() == 1
+    let run = s.run
+    send(mut s, .Recipes { msg: .Finished { run: run + 1, ok: true, text: "late" } })
+    assert s.page == .Busy && s.automations.history.is_empty()
+    send(mut s, .Recipes { msg: .Finished { run, ok: true, text: "sample output" } })
+    assert s.page == .Ask && s.automations.history.len() == 1 && !s.automations.history[0].contains("sample output")
+    send(mut s, .Run)
+    send(mut s, .Recipes { msg: .Finished { run: s.run, ok: false, text: "failed" } })
+    assert s.page == .Output && !s.worked && s.automations.history.len() == 2
+}
+
+test "leaving a running step prevents continuation and reloads ignore late answers" {
+    let s = recipe_sample()
+    send(mut s, .Recipes { msg: .Loaded { request: 0, found: [], skipped: 0 } })
+    assert s.automations.list.len() == 1
+    send(mut s, .Run)
+    send(mut s, .Run)
+    send(mut s, .Hide)
+    send(mut s, .Recipes { msg: .Finished { run: s.run, ok: true, text: "done" } })
+    assert s.page == .List && s.automations.history.len() == 1 && s.automations.running is .None
+}
+
+test "correcting a missing automation name removes the error before the input step" {
+    let s = recipe_sample()
+    let c = ui.Cmds.new<Msg>()
+    s.begin_recipe("auto:new", mut c)
+    send(mut s, .Run)
+    assert s.note is .Some(n) && !n.ok
+    send(mut s, .Value { at: 0, text: "Second" })
+    assert s.note is .None
+    send(mut s, .Run)
+    assert s.purpose is .AddRecipeStep { .. } && s.note is .None
+}
+
+test "templates preserve all steps without modifying the original" {
+    let s = recipe_sample()
+    let c = ui.Cmds.new<Msg>()
+    s.begin_recipe("auto:copy", mut c)
+    send(mut s, .Run)
+    send(mut s, .Value { at: 0, text: "Second" })
+    send(mut s, .Run)
+    assert s.page == .Busy
+    assert s.effects[0] is .Recipes { draft: .Some(copy), .. } && copy.name == "Second" && copy.steps[0].repeat == 2
+    assert s.automations.list[0].name == "Demo"
+}

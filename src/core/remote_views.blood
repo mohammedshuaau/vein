@@ -1,0 +1,84 @@
+/// Moving through the views of other machines, and asking for what they show.
+namespace vein
+
+fn State.show_remote(mut s: State, view: RemoteView, mut cmds: ui.Cmds<Msg>) {
+    if s.place != .Remote { s.go(.Remote) }
+    s.remote.view = view
+    s.clear()
+    s.focus_list(mut cmds)
+}
+
+fn State.enter_remote(mut s: State) {
+    s.remote.view = .Overview
+    s.forget_look()
+    s.effects.push(.Remote { work: .ReadSettings })
+}
+
+/// What was on the screen of another machine is not needed once nobody looks at it, and an answer on its way is dropped.
+fn State.forget_look(mut s: State) {
+    s.remote.asking = 0
+    s.remote.failed = false
+    s.remote.files = []
+    s.remote.boxes = []
+    s.remote.services = []
+    s.remote.trail = []
+    s.remote.folder = ""
+}
+
+/// One step back inside the place. False when it is at its beginning.
+fn State.remote_step_out(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool {
+    match s.remote.view {
+        .Overview => return false
+        .Machine => s.show_remote(.Overview, mut cmds)
+        .Files => if (try s.remote.trail.pop()) is .Ok(folder) { s.look_into(folder, mut cmds) } else { s.forget_look(); s.show_remote(.Machine, mut cmds) }
+        .Boxes | .Services => { s.forget_look(); s.show_remote(.Machine, mut cmds) }
+    }
+    true
+}
+
+fn State.open_machine(mut s: State, name: str, mut cmds: ui.Cmds<Msg>) {
+    if s.place != .Remote { s.go(.Remote) }
+    if s.remote.at != name { s.forget_look() }
+    s.remote.at = name.clone()
+    s.show_remote(.Machine, mut cmds)
+}
+
+fn State.new_look(mut s: State) -> u64 {
+    s.remote.runs += 1
+    s.remote.asking = s.remote.runs
+    s.remote.failed = false
+    s.remote.runs
+}
+
+/// Lists a folder there. The old list goes at once, so that nobody chooses from the wrong one.
+fn State.look_into(mut s: State, folder: str, mut cmds: ui.Cmds<Msg>) {
+    // Entering the place forgets every look, so that comes first.
+    if s.place != .Remote { s.go(.Remote) }
+    let .Some(m) = s.machine_named(s.remote.at) else { return }
+    s.remote.folder = folder.clone()
+    s.remote.files = []
+    let run = s.new_look()
+    s.effects.push(.Remote { work: .List { run, machine: m, folder: folder.clone() } })
+    s.show_remote(.Files, mut cmds)
+}
+
+fn State.look_at_remote(mut s: State, view: RemoteView, mut cmds: ui.Cmds<Msg>) {
+    if s.place != .Remote { s.go(.Remote) }
+    let .Some(m) = s.machine_named(s.remote.at) else { return }
+    if view == .Files { let folder = s.remote.folder.clone(); s.look_into(folder, mut cmds); return }
+    s.forget_look()
+    let run = s.new_look()
+    s.effects.push(.Remote { work: if view == .Boxes { .Boxes { run, machine: m } } else { .Services { run, machine: m } } })
+    s.show_remote(view, mut cmds)
+}
+
+/// Asks once more for what is showing, and leaves it there until the answer comes. What is typed and chosen stays.
+fn State.look_quietly(mut s: State) {
+    if !s.shown || s.place != .Remote || s.remote.asking != 0 { return }
+    let .Some(m) = s.machine_named(s.remote.at) else { return }
+    let run = s.new_look()
+    let work: RemoteEffect = match s.remote.view {
+        .Boxes => .Boxes { run, machine: m }, .Services => .Services { run, machine: m }, _ => .List { run, machine: m, folder: s.remote.folder.clone() }
+    }
+    s.effects.push(.Remote { work })
+}

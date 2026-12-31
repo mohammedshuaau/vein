@@ -1,0 +1,61 @@
+/// Scan bounded recipe files off the UI thread. The editor creates a new file and never overwrites another author's work.
+namespace vein
+
+fn recipe_folder(home: str) -> str { "${data_folder(home)}/automations" }
+
+fn recipe_directory(home: str) -> bool needs { std.sys.Fs } {
+    let folder = recipe_folder(home)
+    if !ensure_private_dir(data_folder(home)) || !ensure_private_dir(folder) { return false }
+    (try std.sys.Fs.lstat(folder)) is .Ok(st) && st.kind == .Dir
+}
+
+fn create_recipe(home: str, recipe: Recipe) -> bool needs { std.sys.Fs } {
+    if !valid_recipe(recipe) || !recipe_directory(home) { return false }
+    let key = sha256_hex(std.bytes.of_str(lower(recipe.name)))
+    let path = "${recipe_folder(home)}/$key.json"
+    let .Ok(fd) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, ONLY_OWNER_FILE) else { return false }
+    let result = try std.sys.Fs.write_all(fd, std.bytes.of_str(std.json.encode(recipe)))
+    std.sys.Fs.close_quiet(move fd)
+    // Half a file would keep the name for ever.
+    if result is .Err && (try std.sys.Fs.remove(path)) is .Err { return false }
+    result is .Ok
+}
+
+fn scan_recipes(home: str, request: u64) -> RecipeMsg needs { std.sys.Fs } {
+    let folder = recipe_folder(home)
+    if !(std.sys.Fs.exists(folder) ?? true) { return .Loaded { request, found: [], skipped: 0 } }
+    if !recipe_directory(home) { return .Problem { request, text: "Could not open the automations folder. Check its permissions." } }
+    let .Ok(entries) = try std.sys.Fs.list(folder) else { return .Problem { request, text: "Could not list automations. Check the folder." } }
+    let found: Vec<Recipe> = []
+    let skipped: u64 = 0
+    for file in entries {
+        if !file.name.ends_with(".json") || file.name.starts_with(".") { continue }
+        if found.len() + skipped >= RECIPE_LIMIT { return .Problem { request, text: "Keep at most $RECIPE_LIMIT JSON files in the automations folder." } }
+        if file.kind == .File && (try std.sys.Fs.read_regular_bounded_nofollow("$folder/${file.name}", RECIPE_BYTES)) is .Ok(bytes) {
+            if (try bytes.to_str()) is .Ok(text) && read_recipe(text) is .Some(recipe) { found.push(recipe); continue }
+        }
+        skipped += 1
+    }
+    found.sort_by { a, b => lower(a.name).cmp(lower(b.name)) }
+    for i in 1..found.len() {
+        if lower(found[i - 1].name) == lower(found[i].name) { return .Problem { request, text: "Two automations share a name. Rename one in the folder." } }
+    }
+    .Loaded { request, found, skipped }
+}
+
+fn recipe_work(home: str, request: u64, draft: Option<Recipe>) -> Answer needs { std.sys.Fs, Native } {
+    if draft is .Some(recipe) && !create_recipe(home, recipe) {
+        return .Recipes { msg: .Problem { request, text: "Could not save. Use a new name and check folder permissions." } }
+    }
+    let result = scan_recipes(home, request)
+    if result is .Loaded { request: token, found, skipped, .. } && !found.is_empty() && Native.battery_level() >= 0 {
+        return .Recipes { msg: .Loaded { request: token, found: found.clone(), skipped, battery: true } }
+    }
+    .Recipes { msg: result }
+}
+
+/// Re-read immediately before dispatch so a changed file cannot use the previous approval.
+fn unchanged_script(script: Script) -> bool needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(script.path, SCRIPT_MAX) else { return false }
+    !script.hash.is_empty() && sha256_hex(bytes.view_of()) == script.hash
+}

@@ -1,0 +1,264 @@
+/// Ultra-fast pure-Blood flat packed file index (`FIND-01`, `FIND-05`, `FIND-11`..`FIND-13`, `FIND-15`, `FIND-16`).
+/// Uses contiguous byte arenas, SIMD ASCII lowercasing, 64-bit char + trigram Bloom masks, and zero-alloc hot filtering.
+namespace vein
+
+/// Hard safety ceilings so RAM and disk usage always stay bounded (Rule F5).
+pub const FIND_MAX_ENTRIES: u64 = 250_000
+pub const FIND_MAX_POOL_BYTES: u64 = 32_000_000
+pub const FIND_FLAG_DIR: u8 = 1
+pub const FIND_FLAG_GIT: u8 = 2
+
+/// Lightweight summary sent to UI state so `State` stays tiny and never copies the arena.
+@derive(Copy, Eq) pub struct FindStats {
+    entries: u64 = 0
+    dirs: u64 = 0
+    git_repos: u64 = 0
+    disk_bytes: u64 = 0
+    updated_at: u64 = 0
+    build_ms: u64 = 0
+    indexing: bool = false
+    ready: bool = false
+}
+
+/// One search hit returned from the flat arena.
+@derive(Eq) pub struct FindHit {
+    path: str
+    name: str
+    dir: str
+    size: u64
+    mtime: i64
+    is_dir: bool
+    is_git: bool
+    score: i64
+}
+
+/// Structure-of-Arrays flat packed arena: zero per-file heap allocations, cache-linear search.
+pub struct FindIndex {
+    dir_pool: Vec<u8> = []
+    dir_off: Vec<u32> = []
+    dir_len: Vec<u32> = []
+    dir_mtime: Vec<i64> = []
+    name_pool: Vec<u8> = []
+    /// The names in the form of `folded`, which can be shorter or longer than what is on the disk.
+    lower_pool: Vec<u8> = []
+    low_off: Vec<u32> = []
+    low_len: Vec<u16> = []
+    name_off: Vec<u32> = []
+    name_len: Vec<u16> = []
+    dir_id: Vec<u32> = []
+    char_mask: Vec<u64> = []
+    tri_mask: Vec<u64> = []
+    size: Vec<u64> = []
+    mtime: Vec<i64> = []
+    flags: Vec<u8> = []
+    updated_at: u64 = 0
+    disk_bytes: u64 = 0
+    build_ms: u64 = 0
+}
+
+pub fn FindIndex.new() -> FindIndex { FindIndex {} }
+
+pub fn FindIndex.len(idx: FindIndex) -> u64 { idx.name_off.len() }
+
+pub fn FindIndex.dir_count(idx: FindIndex) -> u64 { idx.dir_off.len() }
+
+pub fn FindIndex.stats(idx: FindIndex) -> FindStats {
+    let repos: u64 = 0
+    for f in idx.flags { if (f & FIND_FLAG_GIT) != 0 { repos += 1 } }
+    FindStats {
+        entries: idx.len(), dirs: idx.dir_count(), git_repos: repos
+        disk_bytes: idx.disk_bytes, updated_at: idx.updated_at, build_ms: idx.build_ms
+        indexing: false, ready: idx.len() > 0 || idx.updated_at > 0
+    }
+}
+
+/// Appends one directory path once into `dir_pool` and returns its compact `u32` id.
+pub fn FindIndex.add_dir(mut idx: FindIndex, path: str, mtime: i64) -> u32 {
+    let id = idx.dir_off.len().to_u32()
+    let raw = std.bytes.of_str(path)
+    let off = idx.dir_pool.len().to_u32()
+    idx.dir_pool.reserve(raw.len())
+    for b in raw { idx.dir_pool.push(b) }
+    idx.dir_off.push(off)
+    idx.dir_len.push(raw.len().to_u32())
+    idx.dir_mtime.push(mtime)
+    id
+}
+
+/// Packs one file/directory entry into the flat arena using SIMD ASCII lowercasing and 64-bit Bloom masks.
+pub fn FindIndex.add_entry(mut idx: FindIndex, dir_id: u32, name: str, size: u64, mtime: i64, flags: u8) -> bool {
+    if idx.name_off.len() >= FIND_MAX_ENTRIES { return false }
+    let raw = std.bytes.of_str(name)
+    if raw.is_empty() || raw.len() > 65535 || idx.name_pool.len() + raw.len() > FIND_MAX_POOL_BYTES { return false }
+    let off = idx.name_pool.len().to_u32()
+    let n = raw.len()
+    idx.name_pool.reserve(n)
+    for b in raw { idx.name_pool.push(b) }
+    idx.name_off.push(off)
+    idx.name_len.push(n.to_u16())
+    idx.dir_id.push(dir_id)
+    idx.size.push(size)
+    idx.mtime.push(mtime)
+    idx.flags.push(flags)
+    idx.add_folded(raw)
+    true
+}
+
+/// Keeps the name of the newest entry as it is compared, and its masks.
+fn FindIndex.add_folded(mut idx: FindIndex, raw: [u8]) {
+    let from = idx.lower_pool.len()
+    let plain = for b in raw { if b >= 128 { break false } } else { true }
+    if plain { push_lower_simd(raw, mut idx.lower_pool) } else {
+        let text = std.bytes.of_str(folded(std.text.from_utf8_slice(raw) ?? ""))
+        // A name that is no text is compared as it is.
+        if text.is_empty() || text.len() > 65_535 { push_lower_simd(raw, mut idx.lower_pool) } else { for b in text { idx.lower_pool.push(b) } }
+    }
+    let (cm, tm) = compute_masks(idx.lower_pool.view_of()[from..idx.lower_pool.len()])
+    idx.low_off.push(from.to_u32())
+    idx.low_len.push((idx.lower_pool.len() - from).to_u16())
+    idx.char_mask.push(cm)
+    idx.tri_mask.push(tm)
+}
+
+/// Reconstructs the directory string for `dir_id`.
+pub fn FindIndex.dir_str(idx: FindIndex, id: u32) -> str {
+    let i = id.to_u64()
+    if i >= idx.dir_off.len() { return "" }
+    let off = idx.dir_off[i].to_u64()
+    let len = idx.dir_len[i].to_u64()
+    std.text.from_utf8_slice(idx.dir_pool.view_of()[off..off + len]) ?? ""
+}
+
+/// Reconstructs the leaf filename for entry `i`.
+pub fn FindIndex.name_str(idx: FindIndex, i: u64) -> str {
+    let off = idx.name_off[i].to_u64()
+    let len = idx.name_len[i].to_u64()
+    std.text.from_utf8_slice(idx.name_pool.view_of()[off..off + len]) ?? ""
+}
+
+/// Reconstructs the full path (`dir/name`) for entry `i`.
+pub fn FindIndex.full_path(idx: FindIndex, i: u64) -> str {
+    let d = idx.dir_str(idx.dir_id[i])
+    let n = idx.name_str(i)
+    if d.is_empty() { n } else if d.ends_with("/") || d.ends_with("\\") { "$d$n" } else { "$d/$n" }
+}
+
+/// What fits a query, first the files whose names hold every word as it was typed.
+pub fn FindIndex.search(idx: FindIndex, q: FindQuery, limit: u64) -> Vec<FindHit> {
+    let out = if q.typed.is_empty() { [] } else { idx.search_for(FindQuery { terms: q.typed.clone() }, limit) }
+    if !q.asks() { return out }
+    for h in idx.search_for(q, limit) {
+        if out.len() >= limit { break }
+        let known = for o in out { if o.path == h.path { break true } } else { false }
+        if !known { out.push(h.clone()) }
+    }
+    out
+}
+
+/// Blazing-fast search over the flat arena: 2-instruction bitmask+trigram pre-filter + SIMD verify + top-K ranking.
+/// Long, because it is one loop over every file. A call for each of them would cost more than the work.
+fn FindIndex.search_for(idx: FindIndex, q: FindQuery, limit: u64) -> Vec<FindHit> {
+    let n = idx.len()
+    if n == 0 || limit == 0 { return [] }
+    let tok_bytes: Vec<Vec<u8>> = []
+    let q_cm: u64 = 0
+    let q_tm: u64 = 0
+    for t in q.terms {
+        let tb = std.bytes.of_str(t)
+        if tb.is_empty() { continue }
+        let (cm, tm) = compute_masks(tb)
+        q_cm |= cm
+        q_tm |= tm
+        tok_bytes.push(tb)
+    }
+    let ext_lows: Vec<Vec<u8>> = [std.bytes.of_str(e) for e in q.exts]
+    if q.exts.len() == 1 {
+        // The masks skip most names of another kind, so that `*.zip` alone can look at every file and still be quick.
+        let (cm, tm) = compute_masks(ext_lows[0])
+        q_cm |= cm
+        q_tm |= tm
+    }
+    let folder_low = std.bytes.of_str(q.folder_hint)
+    let has_folder = !folder_low.is_empty()
+    let cands: Vec<(u64, i64)> = []
+    let lo_pool = idx.lower_pool.view_of()
+    let metric_mode = q.sort_by_size || q.sort_by_mtime
+    let top_floor: i64 = -9_000_000_000_000_000_000
+    let i: u64 = 0
+    while i < n {
+        if q_cm != 0 {
+            if (idx.char_mask[i] & q_cm) != q_cm || (idx.tri_mask[i] & q_tm) != q_tm { i += 1; continue }
+        }
+        let fl = idx.flags[i]
+        let is_dir = (fl & FIND_FLAG_DIR) != 0
+        if q.only_git && (fl & FIND_FLAG_GIT) == 0 { i += 1; continue }
+        if q.only_files && is_dir { i += 1; continue }
+        if q.min_size > 0 && (is_dir || idx.size[i] < q.min_size) { i += 1; continue }
+        if q.max_size > 0 && (is_dir || idx.size[i] > q.max_size) { i += 1; continue }
+        if q.min_mtime > 0 && idx.mtime[i] < q.min_mtime { i += 1; continue }
+        if q.max_mtime > 0 && idx.mtime[i] > q.max_mtime { i += 1; continue }
+        let metric: i64 = if q.sort_by_size { idx.size[i].to_i64() } else if q.sort_by_mtime { idx.mtime[i] } else { 0 }
+        if metric_mode && metric <= top_floor { i += 1; continue }
+        let off = idx.low_off[i].to_u64()
+        let len = idx.low_len[i].to_u64()
+        let name_lo = lo_pool[off..off + len]
+        if !ext_lows.is_empty() && !matches_any_ext(name_lo, ext_lows) { i += 1; continue }
+        let score: i64 = 100
+        let ok = for tb in tok_bytes {
+            match simd_find_sub(name_lo, tb) {
+                .Some(pos) => {
+                    if pos == 0 { score += if tb.len() == len { 300 } else { 180 } }
+                    else if name_lo[pos - 1] == '-' || name_lo[pos - 1] == '_' || name_lo[pos - 1] == ' ' || name_lo[pos - 1] == '.' { score += 120 }
+                    else { score += 60 }
+                }
+                .None => break false
+            }
+        } else { true }
+        if !ok { i += 1; continue }
+        if has_folder {
+            let d_id = idx.dir_id[i].to_u64()
+            let d_off = idx.dir_off[d_id].to_u64()
+            let d_len = idx.dir_len[d_id].to_u64()
+            let dir_raw = idx.dir_pool.view_of()[d_off..d_off + d_len]
+            if !ascii_contains_ci(dir_raw, folder_low) { i += 1; continue }
+        }
+        if !is_dir { score += 5 }
+        if len < 40 { score += (40 - len).to_i64() }
+        if metric_mode {
+            cands.push((i, metric))
+            // Only the best are kept, looked through once in a while and not after each one.
+            if cands.len() >= limit * 8 {
+                cands.sort_by { a, b => b.1.cmp(a.1) }
+                cands.truncate(limit)
+                top_floor = cands[limit - 1].1
+            }
+        } else {
+            cands.push((i, score))
+        }
+        i += 1
+    }
+    if q.sort_by_size {
+        cands.sort_by { a, b => idx.size[b.0].cmp(idx.size[a.0]) }
+    } else if q.sort_by_mtime {
+        cands.sort_by { a, b => idx.mtime[b.0].cmp(idx.mtime[a.0]) }
+    } else {
+        cands.sort_by { a, b =>
+            let by = b.1.cmp(a.1)
+            if by == .Equal { idx.mtime[b.0].cmp(idx.mtime[a.0]) } else { by }
+        }
+    }
+    let out: Vec<FindHit> = []
+    let take = if cands.len() < limit { cands.len() } else { limit }
+    for k in 0..take {
+        let id = cands[k].0
+        let d = idx.dir_str(idx.dir_id[id])
+        let nm = idx.name_str(id)
+        let path = if d.is_empty() { nm.clone() } else if d.ends_with("/") || d.ends_with("\\") { "$d$nm" } else { "$d/$nm" }
+        let fl = idx.flags[id]
+        out.push(FindHit {
+            path, name: nm, dir: d, size: idx.size[id], mtime: idx.mtime[id]
+            is_dir: (fl & FIND_FLAG_DIR) != 0, is_git: (fl & FIND_FLAG_GIT) != 0, score: cands[k].1
+        })
+    }
+    out
+}

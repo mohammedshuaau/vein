@@ -1,0 +1,52 @@
+/// Pieces that every screen draws with.
+namespace vein
+
+fn type_of(size: f32, face: u8, color: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, face), color: .Some(color) }
+}
+
+/// The place among a window's fonts for the one with symbols.
+const SYMBOL_FACE: u8 = ui.FACE_USER
+
+/// A symbol in the middle of a square. Every symbol is drawn here, because not every system knows it by its name.
+fn draw_symbol(mut v: ui.View<Msg>, key: str, name: str, square: f32, size: f32, weight: u8, color: ui.Color) {
+    let .Some(glyph) = symbol_glyph(name) else { v.system_symbol(key, name, square, size, weight, .Color { color }); return }
+    let st = v.style(ui.Style { font: ui.Font.aligned(size, SYMBOL_FACE, .Center), color: .Some(color) })
+    v.row(key, ui.Box { w: .Fixed(square), h: .Fixed(square), align: .Center, justify: .Center }) { mut v => v.text("g", glyph, st) }
+    v.decorative()
+}
+
+/// A coloured tile with a white symbol, in the manner of System Settings.
+fn tile(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, top: u32, bottom: u32) {
+    let st = v.style(ui.Style {
+        radius: size * 0.27, corners: .Squircle, color: .Some(ink(WHITE, 1.0))
+        gradient: .Some(ui.Gradient { from: ink(top, 1.0), to: ink(bottom, 1.0), vertical: true, rim_alpha: 0.12 })
+    })
+    v.row(key, ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: st }) { mut v =>
+        draw_symbol(mut v, "s", symbol, size * 0.72, size * 0.5, 2, ink(WHITE, 1.0))
+    }
+    v.decorative()
+}
+
+/// A keyboard key.
+fn cap(mut v: ui.View<Msg>, key: str, label: str, p: Pal) {
+    let box_st = v.style(ui.Style { bg: .Some(p.chip), radius: 5.0, corners: .Squircle })
+    let st = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center), color: .Some(p.soft), text_trim: .Cap })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(20.0), min_w: 20.0, align: .Center, justify: .Center, pad: ui.Insets.xy(5.0, 0.0), style: box_st }) { mut v =>
+        if arrow_symbol(label) is .Some(arrow) { draw_symbol(mut v, "a", arrow, 12.0, 12.0, 1, p.soft) } else { v.text("t", drawable(label), st) }
+    }
+}
+
+/// A number that moves smoothly to `target`, but only while the panel shows. A hidden window draws no
+/// frames, so an animation there would never end and would keep waking the processor.
+fn glide(s: State, name: str, target: f32, token: ui.motion.Token, mut v: ui.View<Msg>) -> f32 {
+    if s.shown { v.spring(name, target, token) } else { target }
+}
+
+/// Same as `glide`, for controls inside the Settings window (never animates when Settings is closed).
+fn glide_settings(s: State, name: str, target: f32, token: ui.motion.Token, mut v: ui.View<Msg>) -> f32 {
+    if s.settings { v.spring(name, target, token) } else { target }
+}
+
+/// Turns while something is on its way. Nothing may turn while Vein is hidden, because that alone keeps the computer awake.
+fn wait_mark(seen: bool, id: str, size: f32, p: Pal, mut v: ui.View<Msg>) { if seen { ui.kit.spinner(mut v, id, size, p.accent) } }

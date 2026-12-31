@@ -1,0 +1,191 @@
+/// Tests of days and times as people write them, reminders, timers, habits, money and app use.
+namespace vein
+
+/// Wednesday, December 30, 2026.
+const WED: u64 = 20_817
+
+fn at(hour: u64, minute: u64) -> u64 { WED * 86_400 + hour * 3600 + minute * 60 }
+
+fn timed(text: str) -> str {
+    match read_timed(text, at(14, 30), fixed_zone(0)) { .Some(t) => "${t.words}|${iso_day(t.day)}|${match t.minute { .Some(m) => minute_words(m), .None => "-" }}", .None => "none" }
+}
+
+test "a day is read in the words people use, and a day that does not exist is refused" {
+    assert iso_day(WED) == "2026-12-30" && weekday(WED) == 3
+    assert read_day("Tomorrow", WED) == .Some(WED + 1) && read_day("fri", WED) == .Some(WED + 2)
+    // Today's own name means next week.
+    assert read_day("wednesday", WED) == .Some(WED + 7) && read_day("tuesday", WED) == .Some(WED + 6)
+    assert read_day("2027-01-02", WED) == .Some(WED + 3) && read_day("31 dec", WED) == .Some(WED + 1) && read_day("in 2 weeks", WED) == .Some(WED + 14)
+    for bad in ["", "2027-02-30", "2027-13-01", "in 99999999999999999999 days", "in -1 days", "soon", "1969-12-31", "އަންގާރަ"] { assert read_day(bad, WED) is .None }
+    assert on_day(WED, WED) == "Today" && on_day(WED + 2, WED) == "Friday" && on_day(WED + 40, WED) == "Feb 8, 2027" && on_day(WED - 1, WED) == "Yesterday"
+}
+
+test "a reminder is read from one line, with its day and time at the end" {
+    assert timed("remind me to call mum tomorrow at 5 pm") == "call mum|2026-12-31|5:00 PM"
+    assert timed("tea in 20 minutes") == "tea|2026-12-30|2:50 PM"
+    assert timed("stand up 3pm friday") == "stand up|2027-01-01|3:00 PM"
+    assert timed("pay rent on 1 jan") == "pay rent|2027-01-01|-"
+    // It is half past two, so nine in the morning is tomorrow.
+    assert timed("water plants 9:00") == "water plants|2026-12-31|9:00 AM"
+    assert timed("late shift in 10 hours") == "late shift|2026-12-31|12:30 AM"
+}
+
+test "a line without a moment, or with nothing to do, is no reminder" {
+    for text in ["", "buy milk", "tomorrow", "tomorrow 5pm", "in 20 minutes", "meet at", "tea in 0 minutes", "remind me", "remind me to", "remind me tomorrow", "    "] { assert timed(text) == "none" }
+    assert read_timed("x ".repeat(400), at(9, 0), fixed_zone(0)) is .None
+    // Letters of any script, and numbers that are no time.
+    assert timed("ކޮފީ tomorrow") == "ކޮފީ|2026-12-31|-" && timed("buy 12 eggs") == "none"
+}
+
+test "a reminder becomes due once, and says how long until the next" {
+    let list: Vec<Reminder> = [Reminder { id: 1, text: "tea", day: WED, minute: 600 }, Reminder { id: 2, text: "walk", day: WED, minute: 900 }, Reminder { id: 3, text: "bed", day: WED, minute: 1300 }]
+    let (news, wait) = look_at_reminders(mut list, at(10, 0))
+    assert news == ["tea"] && wait == .Some(5 * 3600)
+    let (again, _) = look_at_reminders(mut list, at(10, 5))
+    assert again.is_empty() && list[0].due && !list[1].due
+    // After a long sleep all that was missed is told at once.
+    let (late, none) = look_at_reminders(mut list, at(23, 59) + 5 * 86_400)
+    assert late == ["walk", "bed"] && none is .None
+}
+
+test "what repeats comes again at its next moment, also when it is ticked off late" {
+    let r = Reminder { text: "x", day: WED, minute: 1260, repeat: "daily" }
+    assert r.next_day(at(21, 5)) == WED + 1
+    // Ticked off the next morning, it still comes that evening.
+    assert r.next_day(at(32, 0)) == WED + 1 && r.next_day(at(45, 0)) == WED + 2 && r.next_day(at(24 * 90 + 8, 0)) == WED + 90
+    r.repeat = "weekdays"
+    assert r.next_day(at(21, 5)) == WED + 1 && r.next_day(at(48 + 21, 5)) == WED + 5
+    r.repeat = "weekly"
+    assert r.next_day(at(21, 5)) == WED + 7 && r.next_day(at(7 * 24 + 8, 0)) == WED + 7 && r.next_day(at(7 * 24 + 21, 0)) == WED + 14
+}
+
+test "a yearly day comes round again, also from a leap year" {
+    let born = BigDay { name: "Ada", day: (days_from_civil(1990, 1, 2)).to_u64(), yearly: true }
+    assert born.left(WED) == 3 && left_words(born.left(WED)) == "3 days left"
+    let leap = BigDay { name: "Leap", day: (days_from_civil(2024, 2, 29)).to_u64(), yearly: true }
+    assert leap.left((days_from_civil(2027, 2, 28)).to_u64()) == 1
+    assert (BigDay { name: "Gone", day: WED - 4 }).left(WED) == -4 && left_words(-4) == "4 days ago" && left_words(0) == "Today"
+}
+
+test "a stopwatch counts only while it runs, and laps are the time since the last" {
+    let w = Stopwatch {}
+    assert !w.lap(5)
+    w.turn(100)
+    assert w.lap(160) && w.lap(190) && w.total(200) == 100
+    w.turn(200)
+    assert w.total(9999) == 100
+    w.turn(1000)
+    // A clock that was set back takes nothing away.
+    assert w.total(500) == 100 && w.total(1010) == 110
+    assert w.page(1010).contains("Lap 2  0:30  at 1:30")
+}
+
+test "a pomodoro goes from work to a break, longer after the fourth, and never begins work by itself" {
+    let (p, prefs) = (Pomodoro {}, DayPrefs {})
+    p.start(25, 1000, WED)
+    assert p.advance(prefs, 1000 + 25 * 60 - 1, WED).is_empty() && p.phase == "work"
+    assert p.advance(prefs, 1000 + 25 * 60, WED) == "Time for a break of 5 minutes" && p.phase == "rest" && p.rounds == 1
+    assert p.advance(prefs, 1000 + 30 * 60, WED) == "The break is over" && p.phase.is_empty()
+    p.rounds = 3
+    p.start(25, 5000, WED)
+    assert p.advance(prefs, 5000 + 25 * 60, WED).contains("15 minutes")
+    // The computer slept through the end: the round counts, but nobody is told to take a break.
+    p.start(25, 90_000, WED)
+    assert p.advance(prefs, 190_000, WED + 1).is_empty() && p.phase.is_empty() && p.rounds == 1
+}
+
+test "only one project runs, and its time falls on the days it was spent" {
+    let b = DayBook { projects: [Project { id: 1, name: "Site", goal: 10 }, Project { id: 2, name: "=Book, two" }] }
+    assert b.track(1, "design", at(23, 0)) && b.track(2, "", at(23, 30))
+    assert (b.running() ?? Stretch {}).project == 2 && b.stretches[0].to == at(23, 30)
+    b.stop_tracking(at(24, 45))
+    assert b.running() is .None
+    assert b.spent(2, fixed_zone(0).day_start(WED), fixed_zone(0).day_start(WED + 1), at(30, 0)) == 1800 && b.spent(2, fixed_zone(0).day_start(WED + 1), fixed_zone(0).day_start(WED + 2), at(30, 0)) == 45 * 60
+    let page = b.time_page(at(30, 0), fixed_zone(0))
+    assert page.contains("Site  30 min of 10 h") && page.contains("Together  1 h 45 min")
+    // Under a project stand the days with time, and no others.
+    assert page.contains("    Wednesday  30 min") && page.contains("    Thursday  45 min") && !page.contains("Monday")
+    // A name that a spreadsheet would run stays a name.
+    assert b.time_csv(at(30, 0), fixed_zone(0)).contains("\"'=Book, two\",2026-12-30,11:30 PM,12:45 AM,75,")
+}
+
+test "a habit counts days in a row, and today does not break it before it is over" {
+    let h = Habit { name: "Run", days: [WED - 1, WED - 2, WED - 4] }
+    assert h.streak(WED) == 2 && h.turn(WED) && h.streak(WED) == 3 && h.week(WED) == "○○●○●●●"
+    assert !h.turn(WED) && h.streak(WED + 1) == 0
+}
+
+test "money is read exactly, and what could mean two sums is refused" {
+    assert read_cents("12.5") == .Some(1250) && read_cents("1,299.00") == .Some(129_900) && read_cents("0.07") == .Some(7)
+    for bad in ["", "0", "12,50", "1.234", "-5", "1e9", "12.", "١٢", "99999999999999999999", "1,2,3", ".", ",", "12.5.1"] { assert read_cents(bad) is .None }
+    assert money_words(129_905, "MVR") == "MVR 1,299.05" && money_words(7, "") == "0.07"
+    let e = read_expense("12.50 lunch with Ada #Food") ?? Expense {}
+    assert e.cents == 1250 && e.what == "lunch with Ada" && e.tag == "food"
+    assert read_expense("lunch 12") is .None && read_expense("12") is .None
+}
+
+test "a month of expenses adds up by kind" {
+    let first = month_first(WED, 0)
+    let b = DayBook { expenses: [Expense { id: 1, cents: 1000, what: "lunch", tag: "food", day: WED }, Expense { id: 2, cents: 3000, what: "bus", day: first }, Expense { id: 3, cents: 99, what: "old", day: first - 1 }] }
+    let page = b.money_page(first, "$")
+    assert page.contains("Dec 2026  $ 40.00") && page.contains("food  $ 10.00  25%") && page.contains("other  $ 30.00  75%") && !page.contains("old")
+    let uneven = DayBook { expenses: [Expense { id: 1, cents: 1250, what: "a", tag: "a", day: WED }, Expense { id: 2, cents: 129_900, what: "b", tag: "b", day: WED }] }.money_page(first, "")
+    assert uneven.contains("  99%") && uneven.contains("  1%")
+    assert b.money_page(month_first(WED, 1), "$").contains("Nothing was written down") && b.money_csv().contains("2026-12-30,10.00,lunch,food")
+}
+
+test "a month begins on its weekday, marks today and lists what is on" {
+    let page = month_page(month_first(WED, 0), WED, [(WED * 1440 + 900, "Later"), (WED * 1440 + 600, "Standup"), ((WED + 5) * 1440, "Next month")])
+    // December 1, 2026 is a Tuesday.
+    assert page.contains("Dec 2026\n\n Mo   Tu   We   Th   Fr   Sa   Su\n       1 ") && page.contains("[30]") && page.contains("Today  Standup\nToday  Later") && !page.contains("Next month")
+    assert month_first(WED, 14) == (days_from_civil(2028, 2, 1)).to_u64() && month_first(5, -9) == 1
+}
+
+test "time in front of an app is split at midnight and has a limit" {
+    let list: Vec<AppDay> = []
+    add_app_time(mut list, "Editor", at(23, 50), at(24, 10))
+    add_app_time(mut list, "Editor", at(24, 10), at(24, 15))
+    add_app_time(mut list, "Mail", at(24, 15), at(24, 16))
+    assert list.len() == 2 && list[0].day == WED + 1 && list[0].apps[0].seconds == 900
+    assert app_totals(list, WED + 1, 1)[0].seconds == 900 && app_totals(list, WED + 1, 7)[0].seconds == 1500
+    // A clock that jumped, or went back, adds nothing.
+    add_app_time(mut list, "Editor", at(1, 0), at(90, 0))
+    add_app_time(mut list, "Editor", at(5, 0), at(1, 0))
+    assert app_totals(list, WED + 1, 7)[0].seconds == 1500
+    for d in 0..100u64 { add_app_time(mut list, "Mail", at(24 * (d + 3), 0), at(24 * (d + 3), 5)) }
+    assert list.len() == APP_DAYS_MAX
+}
+
+test "a file that was edited by hand loses only what cannot be used" {
+    let raw = DayBook {
+        tasks: [DayTask { id: 3, text: "one" }, DayTask { id: 3, text: "two" }, DayTask { id: 0, text: " " }, DayTask { id: 18_000_000_000_000_000_000, text: "three", day: 99_999_999 }]
+        reminders: [Reminder { id: 4, text: "x", day: WED, minute: 9999 }, Reminder { id: 5, text: "y", day: WED, minute: 5, repeat: "hourly" }]
+        projects: [Project { id: 7, name: "P", goal: 9999 }]
+        stretches: [Stretch { project: 7, from: 10 }, Stretch { project: 7, from: 20 }, Stretch { project: 99, from: 5, to: 6 }, Stretch { project: 7, from: 9, to: 2 }]
+        expenses: [Expense { id: 8, cents: 18_000_000_000_000_000_000, what: "z", day: WED }]
+        stickies: [Sticky { id: 9, text: "s", colour: "gold", x: 9_000_000_000_000 }]
+        pomodoro: Pomodoro { phase: "party" }
+    }
+    let b = tidy_day_book(raw)
+    assert b.tasks.len() == 2 && b.tasks[0].id != b.tasks[1].id && b.next_id() > b.tasks[1].id
+    assert b.reminders.len() == 1 && b.reminders[0].repeat.is_empty() && b.projects[0].goal == 168
+    assert b.stretches == [Stretch { project: 7, from: 10 }] && b.expenses.is_empty() && b.stickies[0].colour == "yellow" && b.stickies[0].x == 20_000 && b.pomodoro.phase.is_empty()
+    // What is in order stays exactly as it is.
+    assert tidy_day_book(b) == b
+}
+
+test "a birthday long ago is the next one, also on February 29" {
+    let today = days_from_civil(2026, 12, 31).to_u64()
+    assert next_such_day("1958-03-05", today) == .Some(days_from_civil(2027, 3, 5).to_u64()) && next_such_day("1960-02-29", today) == .Some(days_from_civil(2028, 2, 29).to_u64())
+    assert next_such_day("1961-02-29", today) is .None && next_such_day("x", today) is .None
+}
+
+test "days begin at midnight on both sides of a clock change, also where midnight is skipped" {
+    // Berlin, October 25, 2026: two hours ahead before 01:00 UTC, one after.
+    let berlin = LocalZone { turns: [(0, 7200), (1_792_890_000, 3600)] }
+    let sunday = 1_792_890_000 / 86_400
+    assert berlin.day_start(sunday) == sunday * 86_400 - 7200 && berlin.day_start(sunday + 1) == (sunday + 1) * 86_400 - 3600
+    // Chile, September 6, 2026: from midnight to one at 04:00 UTC.
+    let chile = LocalZone { turns: [(0, -14_400), (1_788_667_200, -10_800)] }
+    assert chile.day_start(1_788_667_200 / 86_400) == 1_788_667_200
+}

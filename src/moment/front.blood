@@ -1,0 +1,115 @@
+/// The app in front, and what it told about itself when a command asked. Nothing here touches the computer.
+namespace vein
+
+/// What an app is for, which decides what is offered.
+@derive(Copy, Eq) pub enum Family { Other, Files, Browser, Editor, Terminal, Mail, Pictures, Godot }
+
+/// `at` is the number by which the system finds it again: a process or a window.
+@derive(Eq) pub struct FrontApp { name: str = "", id: str = "", path: str = "", program: str = "", at: u64 = 0 }
+
+/// What can be read from an app. The numbers are those of src/platform/*/moment.*.
+pub const READ_APP: u32 = 1
+pub const READ_WINDOW: u32 = 2
+pub const READ_FILES: u32 = 4
+pub const READ_TEXT: u32 = 8
+pub const READ_TABS: u32 = 16
+
+const TABS_MAX: u64 = 500
+const CHOSEN_MAX: u64 = 1000
+
+@derive(Eq) pub struct Tab { at: u64, title: str, on: bool = false }
+
+/// `doc` is a path or an address, whichever the window shows.
+@derive(Eq) pub struct MomentRead {
+    app: FrontApp = FrontApp {}, title: str = "", doc: str = "", folder: str = "", files: Vec<str> = [], text: str = "", tabs: Vec<Tab> = []
+    /// How many things were selected, also those that could not be read, and what kept the app from telling everything.
+    count: u64 = 0, trouble: str = ""
+    /// The system wants the user's permission first.
+    denied: bool = false
+}
+
+/// Takes back what kept a value on one line.
+pub fn unescape_line(text: str) -> str {
+    if !text.contains("\\") { return text.clone() }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if text.byte(i) != '\\' { i += 1; continue }
+        out.push(text[from..i])
+        // Only these letters are ever written after the mark, and all of them take one byte.
+        match text.byte(i + 1) { 'n' => out.push("\n"), 't' => out.push("\t"), '\\' => out.push("\\"), _ => { out.push("\\"); from = i + 1; i += 1; continue } }
+        i += 2
+        from = i
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// A name without the invisible marks that some apps put into theirs, which would keep it from being found.
+fn without_marks(name: str) -> str { visible(name).replace("\u{FFFD}", "").trim() }
+
+/// Why an answer cannot be used, or nothing.
+pub fn MomentRead.problem(r: MomentRead, readable: u64) -> Option<str> {
+    let name = if r.app.name.is_empty() { "The app" } else { r.app.name }
+    if r.trouble == "slow" { return .Some("$name takes too long to answer") }
+    if r.trouble == "tabs" { return .Some("This window has several tabs, and it does not say which one shows") }
+    if r.count > CHOSEN_MAX { return .Some("${r.count} things are selected. Vein takes $CHOSEN_MAX at most") }
+    if r.count > readable { return .Some("${r.count - readable} of ${r.count} selected things could not be read, so nothing was done") }
+    .None
+}
+
+pub fn read_moment(said: str) -> MomentRead {
+    let r = MomentRead {}
+    for line in said.lines() {
+        let parts = line.split("\t")
+        let value = if parts.len() > 1 { unescape_line(parts[1]) } else { "" }
+        match parts[0] {
+            "app" => if parts.len() == 6 { r.app = FrontApp { name: without_marks(value), id: unescape_line(parts[2]), path: unescape_line(parts[3]), program: unescape_line(parts[4]), at: amount(parts[5]) ?? 0 } }
+            "title" => r.title = value
+            "doc" => r.doc = value
+            "folder" => if is_abs_path(value) { r.folder = value }
+            "file" => if is_abs_path(value) && r.files.len() < CHOSEN_MAX { r.files.push(value) }
+            "text" => r.text = value
+            "count" => r.count = amount(value) ?? 0
+            "trouble" => r.trouble = value
+            "tab" => if parts.len() == 3 && r.tabs.len() < TABS_MAX { r.tabs.push(Tab { at: r.tabs.len(), title: unescape_line(parts[2]), on: value == "1" }) }
+            "denied" => r.denied = true
+            _ => {}
+        }
+    }
+    r
+}
+
+/// Which app is meant when the name is that of a kind: `kind:browser`.
+fn family_word(f: Family) -> str {
+    match f { .Other => "", .Files => "kind:files", .Browser => "kind:browser", .Editor => "kind:editor", .Terminal => "kind:terminal", .Mail => "kind:mail", .Pictures => "kind:pictures", .Godot => "kind:godot" }
+}
+
+/// Whether an app is among those that an extension names: by its name, by its identifier, or by its kind.
+pub fn suits(apps: Vec<str>, app: FrontApp) -> bool {
+    if app.at == 0 { return false }
+    let (name, id, kind) = (lower(app.name), lower(app.id), family_word(family_of(app)))
+    for a in apps {
+        let want = lower(a.trim())
+        if want.is_empty() { continue }
+        if want == name || want == id || want == kind || (id.ends_with(".exe") && "$want.exe" == id) { return true }
+    }
+    false
+}
+
+/// The parts of a window's title, which apps put together in different ways.
+pub fn title_parts(title: str) -> Vec<str> {
+    let plain = title.replace(" — ", "\n").replace(" – ", "\n").replace(" - ", "\n").replace(" | ", "\n")
+    let out: Vec<str> = []
+    for l in plain.lines() {
+        // A mark in front says that something is not saved.
+        let part = l.trim()
+        loop {
+            let cut: u64 = if part.starts_with("● ") || part.starts_with("• ") || part.starts_with("(*) ") { 4 } else if part.starts_with("*") { 1 } else { break }
+            part = part[cut..part.len()].trim()
+        }
+        if !part.is_empty() && !out.contains(part) { out.push(part) }
+    }
+    out
+}

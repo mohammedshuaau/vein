@@ -1,0 +1,258 @@
+/// Redesigned Floating Notes window (`Win.Notes`, `TOOLS-01`): searchable sidebar, interactive checklists, rich Markdown blocks & multi-line composer.
+namespace vein
+
+pub const NOTES_WIN_W: f32 = 760.0
+pub const NOTES_WIN_H: f32 = 540.0
+
+pub fn notes_draft_field_id() -> ui.Id { ui.key("notes_win").child("nedit").child("compose").child("row").child("draft") }
+
+/// Dedicated Floating Notes scratchpad window (`Win.Notes`, `TOOLS-01`).
+pub fn draw_notes_window(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let root_bg = if p.dark { ink(0x16161a, 1.0) } else { ink(0xf8f8fa, 1.0) }
+    let side_bg = if p.dark { ink(0x1d1d23, 1.0) } else { ink(0xeeeef2, 1.0) }
+    v.row("notes_win", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(root_bg) }) }) { mut v =>
+        draw_notes_sidebar(s, p, side_bg, mut v)
+        v.rect("div", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.line) }) })
+        draw_notes_editor(s, p, mut v)
+    }
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Tools { msg: .CloseNotesWindow })
+    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .Tools { msg: .NewBlankNote })
+    v.key(.Enter, ui.Mods {}, .Tools { msg: .NoteSubmitLine })
+    if s.tools.note_edit_line is .Some(_) { v.key(.Escape, ui.Mods {}, .Tools { msg: .NoteCancelEdit }) }
+}
+
+fn draw_notes_sidebar(s: State, p: Pal, side_bg: ui.Color, mut v: ui.View<Msg>) {
+    let btn_st = v.style(ui.Style { bg: .Some(p.accent), hover_bg: .Some(p.accent), radius: 8.0, corners: .Squircle })
+    let srch_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(if s.tools.note_search.is_empty() { p.faint } else { p.text })
+        caret_ink: .Some(p.accent), bg: .Some(if p.dark { ink(0x282830, 1.0) } else { ink(0xe2e2e8, 1.0) })
+        radius: 8.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 5.0), border: .Some(ui.Color.clear())
+    })
+    let row_on = v.style(ui.Style { bg: .Some(if p.dark { ink(0x2c2c36, 1.0) } else { ink(0xffffff, 1.0) }), radius: 10.0, corners: .Squircle, border_w: 1.0, border: .Some(p.line) })
+    let row_off = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), radius: 10.0, corners: .Squircle })
+    let q = lower(s.tools.note_search.trim())
+    let shown: Vec<u64> = [i for i in 0..s.tools.notes.len() if q.is_empty() || lower(s.tools.notes[i].title).contains(q) || lower(s.tools.notes[i].body).contains(q)]
+    v.col("nside", ui.Box { w: .Fixed(236.0), h: .Fill, gap: 10.0, pad: ui.Insets { left: 12.0, top: 38.0, right: 12.0, bottom: 14.0 }, style: v.style(ui.Style { bg: .Some(side_bg) }) }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("h", "Notes", v.style(type_of(14.0, ui.FACE_BOLD, p.text)))
+            v.text("cnt", "${s.tools.notes.len()}", v.style(type_of(12.0, ui.FACE_MEDIUM, p.faint)))
+            v.space()
+            v.row("new", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0, 0.0), style: btn_st }) { mut v =>
+                v.on_click(.Tools { msg: .NewBlankNote })
+                draw_symbol(mut v, "pl", "plus", 11.0, 10.5, 2, p.on_accent())
+                v.text("l", "New", v.style(type_of(12.0, ui.FACE_SEMIBOLD, p.on_accent())))
+            }
+        }
+        v.field("nfind", "Search notes…", s.tools.note_search, ui.FieldSpec { h: .Fixed(28.0), style: srch_st }) { move text => .Tools { msg: .NoteSearchTyped { text } } }
+        v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }) { mut v =>
+            if shown.is_empty() {
+                v.text("em", "No matching notes.", v.style(type_of(12.0, ui.FACE_REGULAR, p.faint)))
+            }
+            for i in shown {
+                let on = s.tools.notes[i].id == s.tools.active_note_id
+                let n = s.tools.notes[i]
+                let rev = drawn_as("$on ${n.pinned} ${n.title} ${n.body}", p)
+                v.row_rev("n_${n.id}", rev, ui.Box { w: .Fill, h: .Fixed(58.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 8.0), style: if on { row_on } else { row_off } }) { mut v =>
+                    v.on_click(.Tools { msg: .SelectNote { id: n.id.clone() } })
+                    if on { v.describe(ui.SELECTED, "") }
+                    if on {
+                        v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(34.0), style: v.style(ui.Style { bg: .Some(ink(0xffb340, 1.0)), corners: .Capsule }) })
+                    }
+                    v.col("tx", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.row("hd", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                            if n.pinned { named_symbol(mut v, "pin", "Pinned,", "pin.fill", 11.0, 10.0, 1, ink(0xffb340, 1.0)) }
+                            v.text_box("t", n.title, .Fill, .Fixed(16.0), v.style(type_of(13.0, ui.FACE_SEMIBOLD, p.text)))
+                        }
+                        let snip = if n.body.trim().is_empty() { "Empty scratchpad" } else { shorten(n.body.replace("\n", " · "), 30) }
+                        v.text_box("b", snip, .Fill, .Fixed(14.0), v.style(type_of(11.5, ui.FACE_REGULAR, p.soft)))
+                        let words = note_word_count(n.body)
+                        let lines_n = note_lines(n.body).len()
+                        v.text_box("m", "$lines_n lines · $words words", .Fill, .Fixed(13.0), v.style(type_of(10.5, ui.FACE_REGULAR, p.faint)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_notes_editor(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let cur = s.current_note()
+    let (title_val, body_val, pinned) = match cur {
+        .Some(n) => (n.title.clone(), n.body.clone(), n.pinned)
+        .None => ("", "", false)
+    }
+    let words = note_word_count(body_val)
+    let lines = note_lines(body_val)
+    let pill = v.style(ui.Style { bg: .Some(p.chip), hover_bg: .Some(p.pick), radius: 8.0, corners: .Squircle })
+    let pin_on = v.style(ui.Style { bg: .Some(ink(0xf08a00, 0.2)), hover_bg: .Some(ink(0xf08a00, 0.3)), radius: 8.0, corners: .Squircle, border_w: 1.0, border: .Some(ink(0xffb340, 0.6)) })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(21.0, ui.FACE_BOLD), color: .Some(if title_val.is_empty() { p.faint } else { p.text })
+        caret_ink: .Some(ink(0xffb340, 1.0)), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), border: .Some(ui.Color.clear())
+    })
+    v.col("nedit", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Top toolbar
+        v.row("bar", ui.Box { w: .Fill, h: .Fixed(50.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+            tile(mut v, "ic", "note.text", 22.0, 0xffb340, 0xf08a00)
+            let meta = s.note_state(words)
+            v.text("meta", meta, v.style(type_of(12.0, ui.FACE_MEDIUM, if s.tools.note_copied || s.tools.note_full || s.notes_locked() { p.accent } else { p.soft })))
+            v.space()
+            v.row("pin", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(10.0, 0.0), style: if pinned { pin_on } else { pill } }) { mut v =>
+                v.on_click(.Tools { msg: .TogglePinNote })
+                draw_symbol(mut v, "pi", "pin.fill", 12.0, 10.5, 1, if pinned { ink(0xffb340, 1.0) } else { p.soft })
+                v.text("l", if pinned { "Pinned" } else { "Pin" }, v.style(type_of(12.0, ui.FACE_MEDIUM, p.text)))
+            }
+            v.row("cp", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(10.0, 0.0), style: pill }) { mut v =>
+                v.on_click(.Tools { msg: .CopyActiveNote })
+                draw_symbol(mut v, "ci", "doc.on.doc", 12.0, 10.5, 1, p.soft)
+                v.text("l", "Copy", v.style(type_of(12.0, ui.FACE_MEDIUM, p.text)))
+            }
+            if s.tools.confirm_delete_note {
+                let red_st = v.style(ui.Style { bg: .Some(p.accent), radius: 8.0, corners: .Squircle })
+                v.row("cdel", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: red_st }) { mut v =>
+                    v.on_click(.Tools { msg: .DeleteActiveNote })
+                    v.text("l", "Confirm delete", v.style(type_of(12.0, ui.FACE_SEMIBOLD, p.on_accent())))
+                }
+                v.row("kdel", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: pill }) { mut v =>
+                    v.on_click(.Tools { msg: .CancelDeleteNote })
+                    v.text("l", "Cancel", v.style(type_of(12.0, ui.FACE_MEDIUM, p.soft)))
+                }
+            } else {
+                v.row("del", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: pill }) { mut v =>
+                    v.on_click(.Tools { msg: .AskDeleteNote })
+                    named_symbol(mut v, "di", "Delete note", "trash", 12.0, 11.0, 1, p.soft)
+                }
+            }
+        }
+        v.rect("r1", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.line) }) })
+        // Editable Title + Interactive Document Canvas
+        v.col("doc", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { left: 24.0, top: 18.0, right: 24.0, bottom: 12.0 } }) { mut v =>
+            v.field("ntitle", "Untitled Note", title_val, ui.FieldSpec { h: .Fixed(32.0), style: title_st }) { move text => .Tools { msg: .NoteTitleTyped { text } } }
+            v.rect("r2", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.line) }) })
+            v.scroll("canvas", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                if lines.is_empty() {
+                    v.col("empty", ui.Box { w: .Fill, pad: ui.Insets.xy(4.0, 22.0), gap: 6.0 }) { mut v =>
+                        v.text("e1", "Start writing below and press Return to add lines.", v.style(type_of(13.5, ui.FACE_MEDIUM, p.soft)))
+                        v.text("e2", "Use the buttons below for headings, checklists (- [ ]), bullets, quotes, or code. Click any line to edit it.", v.style(type_of(12.0, ui.FACE_REGULAR, p.faint)))
+                    }
+                }
+                for i in 0..lines.len() {
+                    let editing = s.tools.note_edit_line == .Some(i)
+                    v.col_rev("l$i", drawn_as("$editing ${lines[i]}", p), ui.Box { w: .Fill }) { mut v => draw_note_line(lines[i], i, editing, p, mut v) }
+                }
+            }
+        }
+        v.rect("r3", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.line) }) })
+        draw_notes_composer(s, p, mut v)
+    }
+}
+
+fn draw_note_line(raw: str, ix: u64, editing: bool, p: Pal, mut v: ui.View<Msg>) {
+    let t = raw.trim()
+    let row_st = v.style(if editing {
+        ui.Style { bg: .Some(ink(0xf08a00, 0.14)), radius: 8.0, corners: .Squircle, border_w: 1.0, border: .Some(ink(0xffb340, 0.6)) }
+    } else {
+        ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), radius: 8.0, corners: .Squircle }
+    })
+    let del_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.chip), radius: 6.0, corners: .Squircle })
+    v.row_ix(ix, ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 5.0), style: row_st }) { mut v =>
+        if t.is_empty() {
+            // A gap can be written on or taken away, as any other line.
+            v.row("txt", ui.Box { w: .Fill, h: .Fixed(12.0), align: .Center }) { mut v =>
+                v.on_click(.Tools { msg: .NoteEditLine { line: ix } })
+                say(mut v, "n", "Empty line ${ix + 1}")
+            }
+        } else if t.starts_with("- [ ] ") || t.starts_with("- [x] ") || t.starts_with("- [X] ") {
+            let done = !t.starts_with("- [ ] ")
+            let label = t[6..t.len()].clone()
+            let box_st = v.style(if done {
+                ui.Style { bg: .Some(ink(0x22c55e, 1.0)), radius: 5.0, corners: .Squircle }
+            } else {
+                ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.pick), radius: 5.0, corners: .Squircle, border_w: 1.5, border: .Some(p.soft) }
+            })
+            v.row("chk", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: box_st }) { mut v =>
+                v.on_click(.Tools { msg: .NoteToggleTodo { line: ix } })
+                say(mut v, "n", if done { "Done, $label" } else { "Not done, $label" })
+                if done { draw_symbol(mut v, "ck", "checkmark", 10.0, 9.5, 2, p.on_accent()) }
+            }
+            v.row("txt", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.on_click(.Tools { msg: .NoteEditLine { line: ix } })
+                v.text_box("l", label, .Fill, .Fixed(19.0), v.style(type_of(13.5, ui.FACE_REGULAR, if done { p.faint } else { p.text })))
+            }
+        } else if t.starts_with("# ") {
+            v.row("txt", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.on_click(.Tools { msg: .NoteEditLine { line: ix } })
+                v.text_box("l", t[2..t.len()].clone(), .Fill, .Fixed(24.0), v.style(type_of(18.0, ui.FACE_BOLD, p.text)))
+            }
+        } else if t.starts_with("## ") {
+            v.row("txt", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.on_click(.Tools { msg: .NoteEditLine { line: ix } })
+                v.text_box("l", t[3..t.len()].clone(), .Fill, .Fixed(21.0), v.style(type_of(15.0, ui.FACE_SEMIBOLD, p.text)))
+            }
+        } else if t.starts_with("- ") || t.starts_with("* ") {
+            v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(ink(0xffb340, 1.0)), corners: .Circle }) })
+            v.row("txt", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.on_click(.Tools { msg: .NoteEditLine { line: ix } })
+                v.text_box("l", t[2..t.len()].clone(), .Fill, .Fixed(19.0), v.style(type_of(13.5, ui.FACE_REGULAR, p.text)))
+            }
+        } else if t.starts_with("> ") {
+            v.rect("qbar", ui.Box { w: .Fixed(3.0), h: .Fixed(20.0), style: v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule }) })
+            v.row("txt", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.on_click(.Tools { msg: .NoteEditLine { line: ix } })
+                v.text_box("l", t[2..t.len()].clone(), .Fill, .Fixed(19.0), v.style(type_of(13.0, ui.FACE_REGULAR, p.soft)))
+            }
+        } else if t.starts_with("`") && t.ends_with("`") && t.len() >= 2 {
+            let code_st = v.style(ui.Style { bg: .Some(p.card), radius: 6.0, corners: .Squircle, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(8.0, 4.0) })
+            v.row("txt", ui.Box { w: .Fill, align: .Center, gap: 0.0, style: code_st }) { mut v =>
+                v.on_click(.Tools { msg: .NoteEditLine { line: ix } })
+                draw_code_line(t[1..t.len() - 1].clone(), "", 12.5, p, mut v)
+            }
+        } else {
+            v.row("txt", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.on_click(.Tools { msg: .NoteEditLine { line: ix } })
+                v.text_box("l", raw, .Fill, .Fixed(19.0), v.style(type_of(13.5, ui.FACE_REGULAR, p.text)))
+            }
+        }
+        v.row("rm", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: del_st }) { mut v =>
+            v.on_click(.Tools { msg: .NoteDeleteLine { line: ix } })
+            named_symbol(mut v, "x", "Delete line ${ix + 1}", "xmark", 10.0, 9.0, 1, p.faint)
+        }
+    }
+}
+
+fn draw_notes_composer(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let chip = v.style(ui.Style { bg: .Some(p.chip), hover_bg: .Some(p.pick), radius: 6.0, corners: .Squircle })
+    let field_st = v.style(ui.Style {
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(if s.tools.note_draft.is_empty() { p.faint } else { p.text })
+        caret_ink: .Some(ink(0xffb340, 1.0)), bg: .Some(p.card), radius: 9.0, corners: .Squircle, border_w: 1.0, border: .Some(p.line)
+        pad: ui.Insets.xy(12.0, 7.0)
+    })
+    let go_st = v.style(ui.Style { bg: .Some(p.accent), hover_bg: .Some(p.accent), radius: 9.0, corners: .Squircle })
+    let editing = s.tools.note_edit_line is .Some(_)
+    v.col("compose", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+        v.row("fmt", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            let btns: Vec<(str, str)> = [("H1", "# "), ("H2", "## "), ("• List", "- "), (drawable("☐ Todo"), "- [ ] "), (drawable("❝ Quote"), "> "), ("</> Code", "`")]
+            for i in 0..btns.len() {
+                let (lbl, pre) = btns[i].clone()
+                v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: chip }) { mut v =>
+                    v.on_click(.Tools { msg: .NotePrefix { prefix: pre } })
+                    v.text("l", lbl, v.style(type_of(11.0, ui.FACE_MEDIUM, p.soft)))
+                }
+            }
+            v.space()
+            if s.tools.note_edit_line is .Some(lx) {
+                v.row("ed", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0), style: chip }) { mut v =>
+                    v.on_click(.Tools { msg: .NoteCancelEdit })
+                    v.text("l", "Editing line ${lx + 1} · Cancel", v.style(type_of(11.0, ui.FACE_MEDIUM, p.wary())))
+                }
+            }
+        }
+        v.row("row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            let ph = if editing { "Edit line and press Return to save…" } else { "Type a line and press Return to add…" }
+            v.field("draft", ph, s.tools.note_draft, ui.FieldSpec { h: .Fixed(36.0), style: field_st }) { move text => .Tools { msg: .NoteDraftTyped { text } } }
+            v.row("go", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: go_st }) { mut v =>
+                v.on_click(.Tools { msg: .NoteSubmitLine })
+                v.text("l", if editing { "Save" } else { "Add" }, v.style(type_of(12.5, ui.FACE_SEMIBOLD, p.on_accent())))
+            }
+        }
+    }
+}

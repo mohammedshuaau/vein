@@ -1,0 +1,28 @@
+/// What the dashboard costs with as much in it as it holds: typing, the overview, and the second hand.
+namespace vein
+
+fn bench_day() needs { std.sys.Clock, std.sys.Stdio } {
+    let s = State.new(Prefs {}, [])
+    s.now = 1_798_621_800
+    let (now, day) = (s.now, s.today())
+    s.day.book = DayBook {
+        count: 1_000_000
+        tasks: [DayTask { id: i + 1, text: "orchid task $i", day: if i % 3 == 0 { day } else { 0 }, done: if i % 2 == 0 { now } else { 0 } } for i in 0..TASKS_MAX]
+        projects: [Project { id: 10_000 + i, name: "orchid project $i" } for i in 0..PROJECTS_MAX]
+        stretches: [Stretch { project: 10_000 + i % PROJECTS_MAX, from: now - i * 600 - 600, to: if i == 0 { 0 } else { now - i * 600 } } for i in 0..STRETCHES_MAX]
+        expenses: [Expense { id: 20_000 + i, cents: i + 1, what: "orchid lunch $i", day } for i in 0..EXPENSES_MAX]
+    }
+    s.place = .Day
+    let typed: Vec<u64> = []
+    for _ in 0..20u64 { for query in ["o", "orchid 3", "tea in 20 minutes", "zzzz", ""] {
+        s.query = query.clone()
+        let from = std.sys.Clock.now()
+        s.refresh()
+        typed.push(std.sys.Clock.now() - from)
+    } }
+    typed.sort()
+    let from = std.sys.Clock.now()
+    s.renew_day()
+    let renewed = std.sys.Clock.now() - from
+    std.sys.Stdio.eprintln("one key press in a full dashboard: median ${typed[50] / 1000} µs, slowest 1% ${typed[98] / 1000} µs. A change to it: ${renewed / 1000} µs")
+}

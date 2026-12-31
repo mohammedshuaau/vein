@@ -1,0 +1,40 @@
+/// Writes pixels as a PNG, so that a drawing is saved the same way on every system.
+namespace vein
+
+/// Pictures with more pixels than this are refused, because all of them are in memory at once.
+pub const SHOT_PIXELS_MAX: u64 = 67_108_864
+
+fn push_number(mut out: Vec<u8>, n: u32) { for by in [24u32, 16, 8, 0] { out.push((n >> by & 255).to_u8()) } }
+
+fn push_chunk(mut out: Vec<u8>, name: str, data: Vec<u8>) {
+    push_number(mut out, data.len().to_u32())
+    for b in std.bytes.of_str(name) { out.push(b) }
+    out.append_copy(data)
+    push_number(mut out, std.hash.crc32_from(std.hash.crc32(std.bytes.of_str(name)), data.view_of()))
+}
+
+/// None when the numbers do not fit together. Colours are sRGB.
+pub fn png_of(p: Pixels) -> Option<Vec<u8>> {
+    if p.w == 0 || p.h == 0 || p.w > 65_535 || p.h > 65_535 || p.w * p.h > SHOT_PIXELS_MAX || p.rgba.len() < p.w * p.h * 4 { return .None }
+    let clear = for i in 0..p.w * p.h { if p.rgba[i * 4 + 3] < 255 { break true } } else { false }
+    let each: u64 = if clear { 4 } else { 3 }
+    // Each row says how it differs from the one above, which makes screenshots much smaller.
+    let raw: Vec<u8> = Vec.with_capacity((p.w * each + 1) * p.h)
+    for row in 0..p.h {
+        raw.push(if row == 0 { 0u8 } else { 2 })
+        for col in 0..p.w {
+            let at = (row * p.w + col) * 4
+            for k in 0..each { raw.push(if row == 0 { p.rgba[at + k] } else { p.rgba[at + k].wrapping_sub(p.rgba[at + k - p.w * 4]) }) }
+        }
+    }
+    let out: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    let head: Vec<u8> = []
+    push_number(mut head, p.w.to_u32())
+    push_number(mut head, p.h.to_u32())
+    for b in [8u8, if clear { 6 } else { 2 }, 0, 0, 0] { head.push(b) }
+    push_chunk(mut out, "IHDR", head)
+    push_chunk(mut out, "sRGB", [0u8])
+    push_chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(raw.view_of()))
+    push_chunk(mut out, "IEND", [])
+    .Some(out)
+}

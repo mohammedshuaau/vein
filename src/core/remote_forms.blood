@@ -1,0 +1,292 @@
+/// The forms and questions about other machines, and tunnels with what waits for them.
+namespace vein
+
+fn State.machine_choices(s: State) -> Vec<Choice> { [Choice { title: m.name.clone(), value: m.name.clone() } for m in s.machines()] }
+
+fn State.edit_machine(mut s: State, m: OwnMachine, old: str, mut cmds: ui.Cmds<Msg>) {
+    s.show_form(.Remote { op: .Machine { old: old.clone() } }, if old.is_empty() { "Add a Machine" } else { "Edit Machine" }, [
+        Argument { placeholder: "Name, such as nas" }, Argument { placeholder: "Address, such as nas.local" }, Argument { placeholder: "User there", optional: true }
+        Argument { placeholder: "Port, if not 22", optional: true }, Argument { placeholder: "Network card address, to wake it", optional: true }
+    ], [m.name.clone(), m.host.clone(), m.user.clone(), if m.port == 0 { "" } else { "${m.port}" }, m.wake.clone()], mut cmds)
+}
+
+/// For a machine from the settings of `ssh`, which stay as they are.
+fn State.edit_details(mut s: State, m: Machine, mut cmds: ui.Cmds<Msg>) {
+    s.show_form(.Remote { op: .Details { name: m.name.clone() } }, "Waking ${m.name}", [Argument { placeholder: "Network card address, such as a4:83:e7:12:34:56", optional: true }], [m.wake.clone()], mut cmds)
+}
+
+fn State.edit_command(mut s: State, c: RemoteCommand, old: str, mut cmds: ui.Cmds<Msg>) {
+    let all = s.machine_choices()
+    if all.is_empty() { return }
+    let ask: Vec<Choice> = [Choice { title: "No", value: "no" }, Choice { title: "Yes", value: "yes" }]
+    s.show_form(.Remote { op: .EditCommand { old: old.clone() } }, if old.is_empty() { "New Remote Command" } else { "Edit Command" }, [
+        Argument { placeholder: "Name, such as Update the server" }, choices("On", all), Argument { placeholder: "Command, one line" }, choices("Ask before it runs", ask)
+    ], [c.name.clone(), if s.machine_named(c.machine) is .Some(_) { c.machine.clone() } else { all[0].value.clone() }, c.run.clone(), if c.ask { "yes" } else { "no" }], mut cmds)
+}
+
+fn State.edit_tunnel(mut s: State, t: Tunnel, old: str, mut cmds: ui.Cmds<Msg>) {
+    let all = s.machine_choices()
+    if all.is_empty() { return }
+    s.show_form(.Remote { op: .Tunnel { old: old.clone(), machine: "" } }, if old.is_empty() { "New Tunnel" } else { "Edit Tunnel" }, [
+        Argument { placeholder: "Name, such as Database" }, choices("Through", all), Argument { placeholder: "Port there, such as 5432" }
+        Argument { placeholder: "Port here. Empty uses the same", optional: true }, Argument { placeholder: "Computer behind it, if not itself", optional: true }
+    ], [t.name.clone(), if s.machine_named(t.machine) is .Some(_) { t.machine.clone() } else { all[0].value.clone() }, if t.to == 0 { "" } else { "${t.to}" }, if t.port == 0 { "" } else { "${t.port}" }
+        if t.host == "127.0.0.1" { "" } else { t.host.clone() }], mut cmds)
+}
+
+fn State.ask_models(mut s: State, m: Machine, mut cmds: ui.Cmds<Msg>) {
+    let kinds = [Choice { title: "${k.0}, port ${k.1}", value: k.0.clone() } for k in MODEL_PORTS]
+    s.show_form(.Remote { op: .Models { machine: m.name.clone() } }, "AI Models on ${m.name}", [
+        choices("What runs there", kinds), Argument { placeholder: "Another port", optional: true }, Argument { placeholder: "Model. Empty takes the first", optional: true }
+    ], [MODEL_PORTS[0].0.clone(), "", ""], mut cmds)
+}
+
+fn State.ask_send(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let where = if s.remote.folder.is_empty() { "home" } else { visible(shorten(file_name(s.remote.folder), 30)) }
+    s.show_form(.Remote { op: .SendHere { machine: s.remote.at.clone(), folder: s.remote.folder.clone() } }, "Copy to $where on ${s.remote.at}",
+        [Argument { placeholder: "File or folder here, such as ~/notes.txt" }], [""], mut cmds)
+}
+
+fn State.ask_send_file(mut s: State, item: Item, mut cmds: ui.Cmds<Msg>) {
+    let all = s.machine_choices()
+    if all.is_empty() || !is_path(item.target) { return }
+    s.show_form(.Remote { op: .SendFile { from: item.target.clone() } }, "Copy ${visible(shorten(item.title, 40))}", [choices("To", all), Argument { placeholder: "Folder there. Empty is your home",
+        optional: true }], [all[0].value.clone(), ""], mut cmds)
+}
+
+fn State.wrong_field(mut s: State, at: u64, why: str, mut cmds: ui.Cmds<Msg>) { s.media_problem(at, why, mut cmds) }
+
+/// Return on a form or question about other machines.
+fn State.submit_remote(mut s: State, op: RemoteForm, mut cmds: ui.Cmds<Msg>) {
+    let v = s.values.clone()
+    match op {
+        .Wait { .. } => {}
+        .Run { machine } => {
+            let command = match usable_command(v[0]) { .Ok(c) => c, .Err(why) => { s.wrong_field(0, why, mut cmds); return } }
+            let name = v[1].trim()
+            if !name.is_empty() && !s.keep_command(RemoteCommand { name: name.clone(), machine: machine.clone(), run: command.clone() }, "", 1, mut cmds) { return }
+            s.leave_page()
+            s.run_there(machine, if name.is_empty() { shorten(command, 40) } else { name }, command)
+        }
+        .AskRun { name } => { s.leave_page(); if s.command_named(name) is .Some(c) { s.run_saved(c) } }
+        .EditCommand { old } => {
+            let command = match usable_command(v[2]) { .Ok(c) => c, .Err(why) => { s.wrong_field(2, why, mut cmds); return } }
+            if s.keep_command(RemoteCommand { name: v[0].trim(), machine: v[1].clone(), run: command, ask: v[3] == "yes" }, old, 0, mut cmds) { s.settle("Saved"); s.focus_list(mut cmds) }
+        }
+        .Machine { old } => s.save_machine(v, old, mut cmds)
+        .Details { name } => {
+            let card = v[0].trim()
+            let good = read_card(card)
+            if !card.is_empty() && good is .None { s.wrong_field(0, CARD_WORDS, mut cmds); return }
+            let wake = good ?? ""
+            s.change_own(name, { mut o => o.wake = wake.clone() })
+            s.settle("Saved")
+            s.focus_list(mut cmds)
+        }
+        .Tunnel { old, .. } => s.save_tunnel(v, old, mut cmds)
+        .Models { machine } => s.add_models(v, machine, mut cmds)
+        .SendHere { machine, folder } => match read_paths(v[0]) {
+            .Ok(paths) => if paths.len() == 1 { s.send_there(paths[0], machine, folder, mut cmds) } else { s.wrong_field(0, "One file or folder at a time", mut cmds) }
+            .Err(why) => s.wrong_field(0, why, mut cmds)
+        }
+        .SendFile { from } => {
+            let folder = from_home(v[1].trim())
+            if !folder.is_empty() && sftp_word(folder) is .Err(why) { s.wrong_field(1, why, mut cmds) } else { s.send_there(from, v[0], folder, mut cmds) }
+        }
+        .Change { service, name, verb } => { s.leave_page(); s.change_remote(service, name, verb) }
+        .KeepSecret { name } => {
+            s.leave_page()
+            if s.machine_named(name) is .Some(m) { s.effects.push(.Remote { work: .KeepSecret { machine: m, kind: v[0].clone() } }) }
+            s.focus_list(mut cmds)
+        }
+        .DropSecret { name } => { s.leave_page(); s.effects.push(.Remote { work: .DropSecret { name: name.clone() } }); s.focus_list(mut cmds) }
+        .DeleteMachine { name } => {
+            for t in s.remote.book.tunnels.clone() { if t.machine == name { s.close_tunnel(t.name) } }
+            s.remote.view = .Overview
+            if s.machine_named(name) is .Some(m) && !m.secret.is_empty() {
+                // Without its entry nobody could take the secret away later.
+                if !s.remote.leaving.contains(name) { s.remote.leaving.push(name.clone()) }
+                s.effects.push(.Remote { work: .DropSecret { name: name.clone() } })
+                s.settle("Deleting $name")
+                s.focus_list(mut cmds)
+                return
+            }
+            s.forget_machine(name)
+            s.settle("$name deleted")
+            s.focus_list(mut cmds)
+        }
+        .DeleteCommand { name } => { s.remote.book.commands.retain({ c => c.name != name }); s.gone_from_book("ssh:cmd:$name", name, mut cmds) }
+        .DeleteTunnel { name } => { s.close_tunnel(name); s.remote.book.tunnels.retain({ t => t.name != name }); s.gone_from_book("ssh:tun:$name", name, mut cmds) }
+    }
+}
+
+const CARD_WORDS: str = "That is not the address of a network card. It has 12 letters and digits, such as a4:83:e7:12:34:56"
+
+fn State.forget_machine(mut s: State, name: str) {
+    s.remote.book.machines.retain({ o => o.name != name })
+    s.forget_target("ssh:of:$name")
+    s.save_book()
+}
+
+fn State.gone_from_book(mut s: State, target: str, name: str, mut cmds: ui.Cmds<Msg>) {
+    s.forget_target(target)
+    s.save_book()
+    s.settle("$name deleted")
+    s.focus_list(mut cmds)
+}
+
+fn is_free(names: Vec<str>, name: str, old: str) -> bool { for n in names { if lower(n) == lower(name) && n != old { break false } } else { true } }
+
+/// Keeps a command under its name. Says what is wrong at field `at`.
+fn State.keep_command(mut s: State, c: RemoteCommand, old: str, at: u64, mut cmds: ui.Cmds<Msg>) -> bool {
+    if c.name.is_empty() || c.name.len() > 80 || has_control_chars(c.name) { s.wrong_field(at, "Use a shorter name", mut cmds); return false }
+    if !is_free([x.name.clone() for x in s.remote.book.commands], c.name, old) { s.wrong_field(at, "There is already a command called ${c.name}", mut cmds); return false }
+    if old.is_empty() && s.remote.book.commands.len() >= SAVED_COMMANDS_MAX { s.wrong_field(at, "Vein keeps $SAVED_COMMANDS_MAX commands. Delete one first", mut cmds); return false }
+    let replaced = false
+    for i in 0..s.remote.book.commands.len() { if s.remote.book.commands[i].name == old { s.remote.book.commands[i] = c.clone(); replaced = true } }
+    if !replaced { s.remote.book.commands.push(c.clone()) } else if old != c.name { s.rename_target("ssh:cmd:$old", "ssh:cmd:${c.name}") }
+    s.save_book()
+    true
+}
+
+fn State.save_machine(mut s: State, v: Vec<str>, old: str, mut cmds: ui.Cmds<Msg>) {
+    let (name, host, user) = (v[0].trim(), v[1].trim(), v[2].trim())
+    if !valid_machine_name(name) { s.wrong_field(0, "Use letters, digits, dots and dashes for the name", mut cmds); return }
+    if !is_free([m.name.clone() for m in s.machines()], name, old) { s.wrong_field(0, "There is already a machine called $name", mut cmds); return }
+    if !valid_host(host) { s.wrong_field(1, "Write only its name or address, such as nas.local", mut cmds); return }
+    if !user.is_empty() && !valid_user(user) { s.wrong_field(2, "That user name cannot be used", mut cmds); return }
+    let port = if v[3].trim().is_empty() { 0 } else { whole(v[3].trim()) ?? 65_536 }
+    if port != 0 && !valid_port(port) { s.wrong_field(3, "A port is a number up to 65535", mut cmds); return }
+    let card = read_card(v[4])
+    if !v[4].trim().is_empty() && card is .None { s.wrong_field(4, CARD_WORDS, mut cmds); return }
+    let next = OwnMachine { name: name.clone(), host: host.clone(), user, port, wake: card ?? "" }
+    let replaced = false
+    for i in 0..s.remote.book.machines.len() {
+        if s.remote.book.machines[i].name != old || old.is_empty() { continue }
+        let was = s.remote.book.machines[i].clone()
+        // A secret belongs to the place it was saved for, so it never goes along to another one.
+        if was.name == next.name && was.host == next.host && was.user == next.user && was.port == next.port { next.secret = was.secret.clone(); next.secret_for = was.secret_for.clone() }
+        else if !was.secret.is_empty() { s.effects.push(.Remote { work: .DropSecret { name: old.clone() } }) }
+        s.remote.book.machines[i] = next.clone()
+        replaced = true
+    }
+    if !replaced { s.remote.book.machines.push(next) } else if old != name {
+        s.rename_target("ssh:of:$old", "ssh:of:$name")
+        for i in 0..s.remote.book.commands.len() { if s.remote.book.commands[i].machine == old { s.remote.book.commands[i].machine = name.clone() } }
+        for i in 0..s.remote.book.tunnels.len() { if s.remote.book.tunnels[i].machine == old { s.remote.book.tunnels[i].machine = name.clone() } }
+        if s.remote.at == old { s.remote.at = name.clone() }
+    }
+    s.remote.up.remove(name)
+    s.save_book()
+    s.settle("$name saved")
+    s.focus_list(mut cmds)
+}
+
+fn State.save_tunnel(mut s: State, v: Vec<str>, old: str, mut cmds: ui.Cmds<Msg>) {
+    let to = whole(v[2].trim()) ?? 0
+    if !valid_port(to) { s.wrong_field(2, "A port is a number from 1 to 65535", mut cmds); return }
+    // Low ports here belong to the system.
+    let port = if v[3].trim().is_empty() { if to < 1024 { to + 8000 } else { to } } else { whole(v[3].trim()) ?? 0 }
+    if !valid_port(port) || port < 1024 { s.wrong_field(3, "Use a port from 1024 to 65535", mut cmds); return }
+    let t = Tunnel { name: v[0].trim(), machine: v[1].clone(), port, host: if v[4].trim().is_empty() { "127.0.0.1" } else { v[4].trim() }, to }
+    if !valid_host(t.host) { s.wrong_field(4, "Write only its name or address", mut cmds); return }
+    if !t.is_good() { s.wrong_field(0, "Use a shorter name", mut cmds); return }
+    if !is_free([x.name.clone() for x in s.remote.book.tunnels], t.name, old) { s.wrong_field(0, "There is already a tunnel called ${t.name}", mut cmds); return }
+    for x in s.remote.book.tunnels { if x.port == port && x.name != old { s.wrong_field(3, "${x.name} already uses port $port here", mut cmds); return } }
+    if old.is_empty() && s.remote.book.tunnels.len() >= TUNNELS_MAX { s.wrong_field(0, "Vein keeps $TUNNELS_MAX tunnels. Delete one first", mut cmds); return }
+    if !old.is_empty() { s.close_tunnel(old) }
+    s.put_tunnel(t, old)
+    s.settle("${t.name} saved")
+    s.flip_tunnel(t.name)
+    s.focus_list(mut cmds)
+}
+
+fn State.put_tunnel(mut s: State, t: Tunnel, old: str) {
+    let replaced = false
+    for i in 0..s.remote.book.tunnels.len() { if s.remote.book.tunnels[i].name == old { s.remote.book.tunnels[i] = t.clone(); replaced = true } }
+    if !replaced { s.remote.book.tunnels.push(t.clone()) } else if old != t.name { s.rename_target("ssh:tun:$old", "ssh:tun:${t.name}") }
+    s.save_book()
+}
+
+/// `path` is exactly the file, with every mark in its name.
+fn State.send_there(mut s: State, path: str, machine: str, folder: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some(m) = s.machine_named(machine) else { s.wrong_field(0, "$machine is not in the list any more", mut cmds); return }
+    if s.is_copying() { return }
+    s.leave_page()
+    let run = s.start_copy("Copying ${visible(shorten(file_name(path), 40))}", true)
+    s.effects.push(.Remote { work: .Send { run, machine: m, from: path.clone(), folder: folder.clone() } })
+    s.focus_list(mut cmds)
+}
+
+/// A tunnel to the port where the models are, and a provider at the near end of it.
+fn State.add_models(mut s: State, v: Vec<str>, machine: str, mut cmds: ui.Cmds<Msg>) {
+    let to = for k in MODEL_PORTS { if k.0 == v[0] { break k.1 } } else { MODEL_PORTS[0].1 }
+    if !v[1].trim().is_empty() { to = whole(v[1].trim()) ?? 0; if !valid_port(to) { s.wrong_field(1, "A port is a number from 1 to 65535", mut cmds); return } }
+    let known: Option<Tunnel> = .None
+    for t in s.remote.book.tunnels { if t.machine == machine && t.to == to && t.host == "127.0.0.1" { known = .Some(t.clone()) } }
+    let t = match known {
+        .Some(old) => old
+        .None => {
+            if s.remote.book.tunnels.len() >= TUNNELS_MAX { s.wrong_field(0, "Vein keeps $TUNNELS_MAX tunnels. Delete one first", mut cmds); return }
+            // The usual port may be taken by the same program on this computer.
+            let port = 20_000 + to % 40_000
+            while for x in s.remote.book.tunnels { if x.port == port { break true } } else { false } { port += 1 }
+            let name = "${v[0]} on ${cap_str(machine, 50)}"
+            if !is_free([x.name.clone() for x in s.remote.book.tunnels], name, "") { name = "$name, port $to" }
+            let made = Tunnel { name, machine: machine.clone(), port, to }
+            s.put_tunnel(made, "")
+            made
+        }
+    }
+    let model = if v[2].trim().is_empty() { "default" } else { v[2].trim() }
+    let next = AiProvider { id: slugify_provider_id(t.name), name: t.name.clone(), base_url: "http://${t.address()}/v1", model: model.clone(), models: [model], needs_key: false }
+    if !provider_problem(next).is_empty() { s.wrong_field(2, provider_problem(next), mut cmds); return }
+    next.id = own_provider_id(next, s.prefs.ai_providers)
+    let id = next.id.clone()
+    s.prefs.ai_providers.retain({ p => p.id != id })
+    s.prefs.ai_providers.push(next.clone())
+    s.prefs.ai_active = id
+    s.effects.push(.SavePrefs)
+    s.settle("${t.name} is ready to use under AI")
+    s.push_ai(next, .FetchModels { provider: next.clone() })
+    s.focus_list(mut cmds)
+}
+
+/// The tunnel that leads to this provider, when one does.
+fn State.tunnel_behind(s: State, provider: AiProvider) -> Option<Tunnel> {
+    for t in s.remote.book.tunnels { if leads_to_port(provider.base_url, t.port.to_u32()) { return .Some(t.clone()) } }
+    .None
+}
+
+/// Sends work to a provider. When that is at the end of a tunnel which is closed, the tunnel is opened first and the work waits.
+fn State.push_ai(mut s: State, provider: AiProvider, work: AiEffect) {
+    if s.tunnel_behind(provider) is .Some(t) && !s.remote.open.contains(t.name) {
+        s.remote.held.push((t.name.clone(), work.clone()))
+        if !s.remote.opening.contains(t.name) { s.flip_tunnel(t.name) }
+        return
+    }
+    s.effects.push(.Ai { work: work.clone() })
+}
+
+fn State.flip_tunnel(mut s: State, name: str) {
+    if s.remote.open.contains(name) || s.remote.opening.contains(name) { s.close_tunnel(name); s.reindex_remote(); return }
+    let .Some(t) = s.tunnel_named(name) else { return }
+    // One that is not in the list any more has no name here. Opening the tunnel fails then, and says so like every other failure.
+    let m = s.machine_named(t.machine) ?? Machine { name: "" }
+    s.remote.opening.push(name.clone())
+    s.remote.runs += 1
+    s.remote.gates.insert(name.clone(), s.remote.runs)
+    s.effects.push(.Remote { work: .OpenTunnel { run: s.remote.runs, tunnel: t, machine: m } })
+    s.reindex_remote()
+}
+
+fn State.close_tunnel(mut s: State, name: str) {
+    if !s.remote.open.contains(name) && !s.remote.opening.contains(name) { return }
+    s.remote.open.retain({ n => n != name })
+    s.remote.opening.retain({ n => n != name })
+    s.remote.gates.remove(name)
+    s.effects.push(.Remote { work: .CloseTunnel { name: name.clone() } })
+    // The user did that in a list, so no field waits for the keyboard.
+    let cmds = ui.Cmds.new<Msg>()
+    s.tunnel_failed(name, "The tunnel was closed", mut cmds)
+}

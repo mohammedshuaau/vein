@@ -1,0 +1,137 @@
+/// How `ssh` and `sftp` are asked, and what their answers mean. Everything is a separate argument, and Vein never answers a question of
+/// `ssh` for the user, such as whether a new machine is the right one.
+namespace vein
+
+/// What a tunnel says on this computer when it stands.
+pub const TUNNEL_READY: str = "vein-ready"
+
+/// Settings that every connection of Vein has. `BatchMode` makes `ssh` fail instead of asking, unless there is a secret to answer with.
+fn base_options(m: Machine) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = [
+        "ConnectTimeout=8", "ServerAliveInterval=5", "ServerAliveCountMax=3", "ForwardAgent=no", "ForwardX11=no", "RemoteCommand=none", "ControlMaster=no", "LogLevel=ERROR"
+        if m.secret.is_empty() { "BatchMode=yes" } else { "BatchMode=no" }
+    ]
+    for o in all { out.push("-o"); out.push(o.clone()) }
+    if !m.secret.is_empty() { for o in ["NumberOfPasswordPrompts=1", "StrictHostKeyChecking=yes"] { out.push("-o"); out.push(o.clone()) } }
+    if !m.configured {
+        if m.port != 0 { out.push("-o"); out.push("Port=${m.port}") }
+        if !m.user.is_empty() { out.push("-o"); out.push("User=${m.user}") }
+    }
+    out
+}
+
+fn target_of(m: Machine) -> str { if m.configured || m.host.is_empty() { m.name.clone() } else { m.host.clone() } }
+
+/// Runs `command` there. `own` are settings that come first, which only tests have.
+pub fn ssh_run(m: Machine, own: Vec<str>, command: str) -> Vec<str> {
+    let out = own.clone()
+    for a in base_options(m) { out.push(a.clone()) }
+    for a in ["-T", "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no", "--", target_of(m), command.clone()] { out.push(a.clone()) }
+    out
+}
+
+/// Asks `ssh` what it would do for this machine, without connecting.
+pub fn ssh_settings(m: Machine, own: Vec<str>) -> Vec<str> {
+    let out = own.clone()
+    for a in base_options(m) { out.push(a.clone()) }
+    for a in ["-G", "--", target_of(m)] { out.push(a.clone()) }
+    out
+}
+
+/// Reads its steps from standard input.
+pub fn sftp_run(m: Machine, own: Vec<str>) -> Vec<str> {
+    let out = own.clone()
+    // `-b` turns questions off by itself, and the first of two values counts.
+    for a in base_options(m) { out.push(a.clone()) }
+    let host = target_of(m)
+    for a in ["-b", "-", "--", if host.contains(":") { "[$host]" } else { host }] { out.push(a.clone()) }
+    out
+}
+
+/// Only this computer can use the near end. It has a connection of its own, so that it ends with this process.
+pub fn ssh_tunnel(m: Machine, own: Vec<str>, t: Tunnel) -> Vec<str> {
+    let out = own.clone()
+    for a in base_options(m) { out.push(a.clone()) }
+    let far = if t.host.contains(":") { "[${t.host}]" } else { t.host.clone() }
+    for a in [
+        "-N", "-T", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes", "-o", "PermitLocalCommand=yes", "-o", "LocalCommand=echo $TUNNEL_READY"
+        "-L", "127.0.0.1:${t.port}:$far:${t.to}", "--", target_of(m)
+    ] { out.push(a.clone()) }
+    out
+}
+
+/// Where a machine really is, as `ssh -G` says. `through` means that it cannot be reached directly.
+@derive(Eq) pub struct Reach { host: str = "", user: str = "", port: u64 = 22, through: bool = false, alias: str = "" }
+
+/// What a secret is saved for.
+pub fn Reach.place(r: Reach) -> str { "${r.user}@${r.host}:${r.port}" }
+
+/// The user and machine as `ssh` writes them when it asks. Another name for the key of the machine takes the place of its address.
+pub fn Reach.asked_as(r: Reach) -> str { "${r.user}@${if r.alias.is_empty() { r.host } else { r.alias }}" }
+
+pub fn read_reach(said: str) -> Reach {
+    let out = Reach {}
+    for line in said.lines() {
+        let (key, value) = split_key_val(line.trim())
+        match lower(key) {
+            "hostname" => out.host = value
+            "user" => out.user = value
+            "hostkeyalias" => if lower(value) != "none" { out.alias = value }
+            "port" => out.port = whole(value) ?? 22
+            "proxyjump" | "proxycommand" => if !value.is_empty() && lower(value) != "none" { out.through = true }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether `ssh` is asking for exactly the secret that belongs to this machine. A machine on the way there also asks, and must not get it.
+pub fn answers_prompt(prompt: str, secret: str, who: str) -> bool {
+    let p = lower(prompt.trim())
+    let own = lower(who)
+    if own.is_empty() || !own.contains("@") { return false }
+    match secret {
+        "passphrase" => p.starts_with("enter passphrase for key ")
+        "password" => p == "$own's password:" || (p.starts_with("($own) ") && p.contains("password"))
+        _ => false
+    }
+}
+
+/// The name under which a secret is in the keychain.
+pub fn machine_account(name: str) -> str { "ssh:$name" }
+
+/// What went wrong, in words that say what to do next.
+pub fn explain_ssh(said: str, m: Machine) -> str { explain_tunnel(said, m, 0) }
+
+/// The same for a tunnel whose near end is `port`.
+pub fn explain_tunnel(said: str, m: Machine, port: u64) -> str {
+    let low = lower(said)
+    let name = m.name.clone()
+    if low.contains("host identification has changed") { return "$name shows another key than before. It may have been set up again, or something is in between. Check before you connect" }
+    if low.contains("host key verification failed") || low.contains("host key is known for") { return "This computer does not know $name yet. Open it in a terminal once and check its key" }
+    if low.contains("permission denied") || low.contains("too many authentication failures") {
+        return if m.secret.is_empty() { "$name did not accept your key. Try it in a terminal, or save its password" } else { "$name did not accept the saved ${m.secret}" }
+    }
+    if low.contains("could not resolve hostname") { return "The address of $name was not found" }
+    // A forwarding from the settings of `ssh` that another connection already has. Another port in Vein would not help.
+    if low.contains("cannot listen to port: ") && !low.contains("cannot listen to port: $port") {
+        return "The SSH settings of $name open a port of their own, which is taken. Close the other connection to $name, or make an entry without it"
+    }
+    if low.contains("cannot listen to port") || low.contains("address already in use") { return "The port on this computer is taken. Choose another" }
+    if low.contains("connection refused") { return "$name is there, but does not take SSH connections" }
+    if low.contains("timed out") || low.contains("no route to host") || low.contains("network is unreachable") || low.contains("host is down") { return "$name does not answer" }
+    if low.contains("connection closed") || low.contains("connection reset") || low.contains("broken pipe") { return "$name ended the connection" }
+    let last = visible(shorten(last_line(said), 120))
+    if last.is_empty() { "$name did not answer" } else { last }
+}
+
+/// How a machine is doing, as far as anybody asked.
+@derive(Copy, Eq) pub enum UpState { Up { ms: u64 }, NoSsh, Silent, Unknown }
+
+pub fn UpState.words(u: UpState) -> str {
+    match u { .Up { ms } => if ms == 0 { "Up" } else { "Up, $ms ms" }, .NoSsh => "On, but no SSH there", .Silent => "No answer", .Unknown => "Address not found" }
+}
+
+/// Programs that offer AI models, by the port they use.
+pub const MODEL_PORTS: [(str, u64); 4] = [("Ollama", 11434), ("LM Studio", 1234), ("llama.cpp", 8080), ("vLLM", 8000)]

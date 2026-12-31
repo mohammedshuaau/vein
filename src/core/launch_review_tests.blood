@@ -1,0 +1,81 @@
+/// A review is bound to the exact indexed item and decoded recipe, never just a display name.
+namespace vein
+
+fn launch_sample() -> State {
+    let s = recipe_sample()
+    s.apps = [Item { kind: .App, title: "Orchid", detail: "", target: "fixture:one" }]
+    let commands = ui.Cmds.new<Msg>()
+    s.begin_recipe("auto:launch", mut commands)
+    send(mut s, .Value { at: 1, text: "Orch" })
+    send(mut s, .Run)
+    assert s.page == .Arguments && s.note is .Some(n) && !n.ok && s.effects.is_empty()
+    send(mut s, .Value { at: 1, text: "orchid" })
+    send(mut s, .Run)
+    assert s.automations.launch is .Some(watch) && watch.target == "fixture:one"
+    s.effects = []
+    s
+}
+
+test "app launch notices are one shot and require approval even when hidden" {
+    let s = launch_sample()
+    let id = s.automations.launch_id
+    send(mut s, .Hide)
+    s.effects = []
+    send(mut s, .Recipes { msg: .Launched { id: id + 1 } })
+    assert s.effects.is_empty() && s.hud is .None
+    send(mut s, .Recipes { msg: .Launched { id } })
+    assert !s.shown && s.page == .List && s.automations.running is .None
+    assert s.recipe_items()[0].title.starts_with("Review due")
+    s.effects = []
+    send(mut s, .Recipes { msg: .Launched { id } })
+    assert s.effects.is_empty()
+    s.shown = true
+    send(mut s, .Run)
+    assert s.page == .Ask && s.automations.launch is .None && s.effects.is_empty()
+}
+
+test "a cancelled app watch ignores late replies and ambiguous app names are refused" {
+    let s = launch_sample()
+    let commands = ui.Cmds.new<Msg>()
+    s.begin_recipe("auto:unlaunch", mut commands)
+    send(mut s, .Recipes { msg: .Launched { id: s.automations.launch_id } })
+    assert s.automations.launch is .None && s.hud is .None
+    s.apps.push(Item { kind: .App, title: "ORCHID", detail: "", target: "fixture:two" })
+    s.begin_recipe("auto:launch", mut commands)
+    send(mut s, .Value { at: 1, text: "Orchid" })
+    send(mut s, .Run)
+    assert s.automations.launch is .None && s.page == .Arguments
+}
+
+test "a changed workflow cannot inherit an app launch binding" {
+    let s = launch_sample()
+    let changed = s.automations.list.clone()
+    changed[0].steps[0].inputs = ["changed"]
+    send(mut s, .Recipes { msg: .Loaded { request: s.automations.request, found: changed, skipped: 0 } })
+    assert s.automations.launch is .None
+}
+
+test "registration errors and catalogue replacement clear the app watch" {
+    let failed = launch_sample()
+    send(mut failed, .Recipes { msg: .Launched { id: failed.automations.launch_id, ok: false } })
+    assert failed.automations.launch is .None && failed.note is .Some(problem) && !problem.ok
+    let changed = launch_sample()
+    send(mut changed, .Apps { found: [Item { kind: .App, title: "Orchid", detail: "", target: "fixture:replacement" }] })
+    assert changed.automations.launch is .None
+    send(mut changed, .Recipes { msg: .Launched { id: changed.automations.launch_id } })
+    assert changed.hud is .None
+}
+
+test "an app review and a file review can coexist and be dismissed independently" {
+    let s = launch_sample()
+    let commands = ui.Cmds.new<Msg>()
+    s.begin_recipe("auto:watch", mut commands)
+    send(mut s, .Value { at: 1, text: file_review_example() })
+    send(mut s, .Run)
+    send(mut s, .Recipes { msg: .WatchReady { id: s.automations.watch_id, ok: true } })
+    send(mut s, .Recipes { msg: .Launched { id: s.automations.launch_id } })
+    send(mut s, .Recipes { msg: .FileChanged { id: s.automations.watch_id } })
+    s.begin_recipe("auto:unlaunch", mut commands)
+    assert s.automations.launch is .None && s.automations.watch is .Some(w) && w.phase == .Due
+    assert s.recipe_items()[0].title.starts_with("Review due")
+}

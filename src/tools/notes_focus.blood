@@ -1,0 +1,164 @@
+/// Floating Notes (`TOOLS-01`), Focus Sessions with OS app blocking (`TOOLS-02`), and Panel Widgets (`TOOLS-12`).
+namespace vein
+
+pub const NOTES_MAX: u64 = 200
+pub const NOTE_BODY_MAX: u64 = 65_536
+pub const FOCUS_RULES_MAX: u64 = 200
+
+/// One local floating note persisted in `notes.json` (`0600`, `TOOLS-01`).
+@derive(Eq, std.Json) pub struct NoteDoc {
+    id: str = ""
+    title: str = "Untitled Note"
+    body: str = ""
+    pinned: bool = false
+    updated_at: u64 = 0
+}
+
+/// Persisted Focus Session configuration & statistics (`focus.json`, `0600`, `TOOLS-02`).
+@derive(Eq, std.Json) pub struct FocusConfig {
+    blocked_apps: Vec<str> = ["Discord", "Slack", "Messages"]
+    default_minutes: u64 = 25
+    sessions_completed: u64 = 0
+    total_minutes: u64 = 0
+    blocked_hits: u64 = 0
+}
+
+/// Active Focus Session runtime state (zero timers run when `active == false`).
+@derive(Eq) pub struct FocusSession {
+    active: bool = false
+    goal: str = ""
+    started_at: u64 = 0
+    ends_at: u64 = 0
+    duration_min: u64 = 25
+}
+
+/// Inserts or updates a floating note, keeping pinned notes first and taking nothing new above `NOTES_MAX`.
+pub fn upsert_note(mut notes: Vec<NoteDoc>, note: NoteDoc) {
+    let clipped = note.clone()
+    clipped.body = cap_str(clipped.body, NOTE_BODY_MAX)
+    if clipped.title.trim().is_empty() { clipped.title = note_title_from_body(clipped.body) }
+    notes.retain({ n => n.id != clipped.id })
+    // An older note is never pushed out for a new one.
+    if notes.len() >= NOTES_MAX { return }
+    let next: Vec<NoteDoc> = [clipped]
+    for n in notes { next.push(n.clone()) }
+    next.sort_by { a, b =>
+        if a.pinned != b.pinned { if a.pinned { .Less } else { .Greater } }
+        else { b.updated_at.cmp(a.updated_at) }
+    }
+    notes = next
+}
+
+pub fn note_title_from_body(body: str) -> str {
+    let first = body.trim().split("\n")[0].trim()
+    if first.is_empty() { "Untitled Note" } else { shorten(first, 40) }
+}
+
+/// Returns the highest-priority pinned note (or most recent note) for the panel widget (`TOOLS-12`).
+pub fn widget_pinned_note(notes: Vec<NoteDoc>) -> Option<NoteDoc> {
+    for n in notes { if n.pinned { return .Some(n.clone()) } }
+    if notes.is_empty() { .None } else { .Some(notes[0].clone()) }
+}
+
+/// Validates an application name for the Focus Session app blocklist (never empty, never control chars).
+pub fn normalize_block_app(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 80 || has_control_chars(s) { return .None }
+    let low = lower(s)
+    // Never allow blocking Vein itself or core OS shells/compositors.
+    for keep in protected_system_apps() {
+        if low == keep { return .None }
+    }
+    .Some(s)
+}
+
+/// Checks whether an app title or path is blocked by an active Focus Session (`TOOLS-02`).
+pub fn focus_blocked_app(session: FocusSession, cfg: FocusConfig, now_s: u64, app_title: str) -> Option<str> {
+    if !session.active || (session.ends_at > 0 && now_s >= session.ends_at) { return .None }
+    let low = lower(app_title.trim())
+    if low.is_empty() { return .None }
+    for blocked in cfg.blocked_apps {
+        let b = lower(blocked.trim())
+        if !b.is_empty() && (low == b || low.contains(b)) { return .Some(blocked.clone()) }
+    }
+    .None
+}
+
+/// Formats remaining time in an active Focus Session (`24m 15s left`, or `Completed`).
+pub fn focus_remaining_label(session: FocusSession, now_s: u64) -> str {
+    if !session.active { return "Off" }
+    if session.ends_at <= now_s { return "Done" }
+    let rem = session.ends_at - now_s
+    let mins = rem / 60
+    let secs = rem % 60
+    if mins > 0 { "${mins}m ${secs}s left" } else { "${secs}s left" }
+}
+
+/// Formats a crisp `MM:SS` live countdown label for the Focus widget (`24:58`, `00:42`, or `Done`).
+pub fn focus_live_label(session: FocusSession, now_s: u64) -> str {
+    if !session.active { return "Off" }
+    if session.ends_at <= now_s { return "Done" }
+    let rem = session.ends_at - now_s
+    let mins = rem / 60
+    let secs = rem % 60
+    let ss = if secs < 10 { "0$secs" } else { "$secs" }
+    "$mins:$ss"
+}
+
+/// Splits a Floating Note body into editable lines (empty vec for an empty note).
+pub fn note_lines(body: str) -> Vec<str> {
+    if body.is_empty() { return [] }
+    [l.clone() for l in body.replace("\r\n", "\n").split("\n")]
+}
+
+/// Toggles a Markdown checklist line (`- [ ] ` ↔ `- [x] `) at `line_ix` inside a note body.
+pub fn note_toggle_todo(body: str, line_ix: u64) -> str {
+    let lines = note_lines(body)
+    if line_ix >= lines.len() { return body.clone() }
+    let t = lines[line_ix].trim()
+    let line = lines[line_ix].clone()
+    // An item below another one stays below it.
+    let room = line[0..line.len() - line.trim_start().len()].clone()
+    if t.starts_with("- [ ] ") { lines[line_ix] = "$room- [x] ${t[6..t.len()]}" }
+    else if t.starts_with("- [x] ") || t.starts_with("- [X] ") { lines[line_ix] = "$room- [ ] ${t[6..t.len()]}" }
+    else if t.starts_with("[] ") { lines[line_ix] = "$room- [x] ${t[3..t.len()]}" }
+    std.text.join(lines, "\n")
+}
+
+/// Updates an existing line (when `line_ix` is `.Some`) or appends a new line (when `.None`) in a note body.
+pub fn note_set_line(body: str, line_ix: Option<u64>, text: str) -> str {
+    let lines = note_lines(body)
+    match line_ix {
+        .Some(i) => if i < lines.len() { lines[i] = text.clone() } else { lines.push(text.clone()) }
+        .None => lines.push(text.clone())
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Removes line `line_ix` from a note body.
+pub fn note_remove_line(body: str, line_ix: u64) -> str {
+    let lines = note_lines(body)
+    if line_ix >= lines.len() { return body.clone() }
+    let out: Vec<str> = [lines[i].clone() for i in 0..lines.len() if i != line_ix]
+    std.text.join(out, "\n")
+}
+
+/// Counts words in a note body for the Floating Notes metadata bar.
+pub fn note_word_count(body: str) -> u64 {
+    let n: u64 = 0
+    for w in body.replace("\n", " ").split(" ") { if !w.trim().is_empty() { n += 1 } }
+    n
+}
+
+/// Formats a readable Focus Session status & blocklist summary.
+pub fn format_focus_summary(session: FocusSession, cfg: FocusConfig, now_s: u64) -> str {
+    let lines: Vec<str> = [
+        "Focus Session Status", ""
+        "State: ${if session.active { "Active (${focus_remaining_label(session, now_s)})" } else { "Idle" }}"
+    ]
+    if session.active && !session.goal.is_empty() { lines.push("Goal: ${session.goal}") }
+    lines.push("Completed sessions: ${cfg.sessions_completed} · Total focused: ${cfg.total_minutes} min · Apps hidden: ${cfg.blocked_hits}")
+    lines.push("")
+    lines.push("Blocked apps (${cfg.blocked_apps.len()}): ${std.text.join(cfg.blocked_apps, ", ")}")
+    std.text.join(lines, "\n")
+}

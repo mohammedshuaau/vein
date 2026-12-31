@@ -1,0 +1,28 @@
+{
+  "name": "Ember",
+  "author": "Vein",
+  "description": "Warm terracotta gradient with glowing amber accents",
+  "glass": "none",
+  "radius": 22,
+  "pick_radius": 11,
+  "kinds": true,
+  "dark": {
+    "solid": "#2A1A17",
+    "solid_low": "#140D0F",
+    "rim": "#FF9A6A30",
+    "pick": "#FF7A4022",
+    "accent": "#FF8A4C",
+    "soft": "#D9B8AB",
+    "faint": "#B8968A"
+  },
+  "light": {
+    "solid": "#FFF8F3",
+    "solid_low": "#F7E9DF",
+    "rim": "#8A3A1828",
+    "pick": "#D95D2622",
+    "accent": "#D95D26",
+    "text": "#261610",
+    "soft": "#6B4536",
+    "faint": "#8A6354"
+  }
+}

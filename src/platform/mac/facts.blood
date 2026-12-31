@@ -1,0 +1,21 @@
+/// Small facts about the Mac.
+namespace vein
+
+fn mac_data_folder(home: str) -> str { "$home/Library/Application Support/Vein" }
+
+/// Programs opened from Finder do not see Homebrew and similar folders. User-writable `~/.local/bin` comes last.
+fn mac_tool_path(home: str, given: str) -> str { "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$given:$home/.local/bin" }
+
+/// Password managers, by bundle identifier.
+fn mac_private_apps() -> Vec<str> {
+    [
+        "com.apple.Passwords", "com.apple.keychainaccess", "com.bitwarden.desktop", "com.1password.1password", "com.agilebits.onepassword7",
+        "org.keepassxc.keepassxc", "com.dashlane.dashlanephonefinal", "com.lastpass.LastPass", "me.proton.pass.electron", "com.callpod.keepermac.lite"
+    ]
+}
+
+/// Helpers live inside the bundle of their app, so the outermost bundle is the app.
+fn mac_owner_app(path: str) -> str {
+    let at: Option<u64> = try path.find(".app/")
+    match at { .Some(i) => path[0..i + 4].clone(), .None => path.clone() }
+}

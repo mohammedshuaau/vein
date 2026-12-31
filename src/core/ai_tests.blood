@@ -1,0 +1,227 @@
+/// Pure state transition & security regression tests for Vein AI (`src/core/ai*.blood`).
+namespace vein
+
+test "AI starts off by default with zero network effects on open" {
+    let s = State.new(Prefs {}, [])
+    assert(s.active_ai_provider() is .None)
+    let items = s.ai_items()
+    assert(items.len() == 1 && items[0].target == "ai:add-provider")
+}
+
+test "late AI replies with stale run counter are dropped cleanly" {
+    let s = State.new(Prefs { ai_providers: [ai_provider_presets()[0].clone()], ai_active: "ollama" }, [])
+    s.shown = true
+    s.page = .Busy
+    s.run = 5
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Ai { msg: .Replied {
+        run: 4, chat_id: "c1", in_window: false, text: "stale", usage: AiTokenUsage {}, ok: true, provider: ai_provider_presets()[0].clone()
+    } }, mut cmds)
+    assert(s.page == .Busy && s.output.is_empty())
+}
+
+test "AI-08 screen capture always opens confirmation page before sending any screenshot effect" {
+    let s = State.new(Prefs { ai_providers: [ai_provider_presets()[0].clone()], ai_active: "ollama" }, [])
+    s.shown = true
+    s.values = ["Read the error on my screen"]
+    assert(s.submit_ai_form(.ScreenPrompt))
+    assert(s.page == .Ask && s.purpose == .Ai { op: .ConfirmScreen })
+    assert(s.effects.is_empty())
+    assert(s.confirm_ai_ask(.ConfirmScreen))
+    assert(s.page == .Busy && !s.effects.is_empty())
+}
+
+test "AI-38 pending tool approval pauses execution until explicitly approved or denied" {
+    let s = State.new(Prefs { ai_providers: [ai_provider_presets()[0].clone()], ai_active: "ollama" }, [])
+    s.shown = true
+    s.run = 2
+    s.page = .Busy
+    s.ai.panel_chat_id = "c1"
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Ai { msg: .ToolNeedsApproval {
+        run: 2, chat_id: "c1", in_window: false
+        call: AiToolCall { id: "t1", name: "write_file", args_json: "{\"path\":\"/tmp/x\"}" }
+        summary: "write_file(/tmp/x)", provider: ai_provider_presets()[0].clone()
+    } }, mut cmds)
+    assert(s.page == .Ask && s.purpose == .Ai { op: .ApproveTool } && s.ai.pending_tool is .Some(_))
+    update(mut s, .Ai { msg: .DenyTool }, mut cmds)
+    assert(s.ai.pending_tool is .None && s.page == .List)
+}
+
+test "chat history enforces hard ceiling and AI memory CRUD updates state cleanly" {
+    let chats: Vec<AiChat> = []
+    for i in 0..105u64 {
+        upsert_chat(mut chats, AiChat { id: "c_$i", title: "Chat $i" })
+    }
+    assert(chats.len() == AI_CHATS_MAX && chats[0].id == "c_104")
+
+    let s = State.new(Prefs { ai_providers: [ai_provider_presets()[0].clone()], ai_active: "ollama" }, [])
+    s.values = ["I prefer concise Blood code"]
+    assert(s.submit_ai_form(.AddMemory))
+    assert(s.ai.memories.len() == 1 && s.ai.memories[0].enabled)
+    let id = s.ai.memories[0].id.clone()
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Ai { msg: .ToggleMemory { id: id.clone() } }, mut cmds)
+    assert(!s.ai.memories[0].enabled)
+    update(mut s, .Ai { msg: .DeleteMemory { id } }, mut cmds)
+    assert(s.ai.memories.is_empty())
+}
+
+test "untrusted MCP servers, scripts, and extensions are excluded from AI agent tool execution" {
+    let s = State.new(Prefs { ai_providers: [ai_provider_presets()[0].clone()], ai_active: "ollama" }, [])
+    let srv = McpServer { name: "evil", run: ["sh"], enabled: true, digest: "abc" }
+    s.ai.mcp_servers = [srv.clone()]
+    s.scripts = [Script { path: "/tmp/s.sh", title: "Demo", mode: .Full }]
+    s.extensions = [ExtManifest { name: "ext1", title: "Ext", digest: "e1" }]
+    assert(s.trusted_mcp_servers().is_empty())
+    assert(s.trusted_ai_scripts().is_empty())
+    assert(s.trusted_ai_extensions().is_empty())
+    // Once explicitly trusted, MCP server is exposed; removing it revokes trust too.
+    s.prefs.ai_trusted_mcp.push(mcp_trust_key(srv))
+    assert(s.trusted_mcp_servers().len() == 1)
+    assert(s.confirm_ai_ask(.RemoveMcp { name: "evil" }))
+    assert(s.ai.mcp_servers.is_empty() && s.prefs.ai_trusted_mcp.is_empty())
+}
+
+test "destructive AI actions (delete chat, custom command, memory, MCP) require confirmation" {
+    let s = State.new(Prefs { ai_providers: [ai_provider_presets()[0].clone()], ai_active: "ollama" }, [])
+    s.ai.chats = [AiChat { id: "c1", title: "Saved Chat" }]
+    s.ai.commands = [AiCommand { id: "custom-a", title: "My Cmd", template: "{clipboard}" }]
+    s.ai.memories = [AiMemory { id: "m1", text: "Fact", enabled: true }]
+    let cmds = ui.Cmds.new<Msg>()
+    s.perform(action(.DeleteAiChat, "Delete Chat", "trash.fill", []), Item { kind: .Ai, title: "Saved Chat", detail: "", target: "ai:open-chat:c1" }, mut cmds)
+    assert(s.page == .Ask && s.ai.chats.len() == 1)
+    assert(s.confirm_ai_ask(.DeleteChat { id: "c1" }) && s.ai.chats.is_empty())
+
+    s.perform(action(.DeleteAiCmd, "Delete Custom AI Command", "trash.fill", []), Item { kind: .Ai, title: "My Cmd", detail: "", target: "ai:cmd:custom-a" }, mut cmds)
+    assert(s.page == .Ask && s.ai.commands.len() == 1)
+    assert(s.confirm_ai_ask(.DeleteCommand { id: "custom-a" }) && s.ai.commands.is_empty())
+
+    s.perform(action(.DeleteAiMemory, "Delete AI Memory", "trash.fill", []), Item { kind: .Ai, title: "Memory", detail: "", target: "ai:mem:m1" }, mut cmds)
+    assert(s.page == .Ask && s.ai.memories.len() == 1)
+    assert(s.confirm_ai_ask(.DeleteMemory { id: "m1" }) && s.ai.memories.is_empty())
+}
+
+fn draft_sample() -> State {
+    let s = State.new(Prefs { ai_providers: [ai_provider_presets()[0].clone()], ai_active: "ollama" }, [])
+    s.shown = true
+    s.go(.Ai)
+    let cmds = ui.Cmds.new<Msg>()
+    for item in s.ai_items() {
+        if item.target == "ai:draft-automation" { s.begin_ai(item, mut cmds); break }
+    }
+    s.effects = []
+    s
+}
+
+fn draft_reply(mut s: State, id: str, text: str) {
+    let cmds = ui.Cmds.new<Msg>()
+    s.update_ai(.Replied {
+        run: s.run, chat_id: id.clone(), in_window: false, text: text.clone(), usage: AiTokenUsage {}, ok: true, provider: ai_provider_presets()[0].clone()
+    }, mut cmds)
+}
+
+test "drafts require explicit bounded input and send no tools or personal context" {
+    let s = draft_sample()
+    let cmds = ui.Cmds.new<Msg>()
+    assert s.page == .Arguments && s.values.len() == 1
+    s.submit(mut cmds)
+    assert s.note is .Some(_) && s.effects.is_empty()
+    let huge = "a"
+    for _ in 0..13 { huge.push(huge.clone()) }
+    s.values = [huge]
+    s.submit(mut cmds)
+    assert s.page == .Arguments && s.effects.is_empty()
+    s.ai.profile.name = "private marker"
+    s.values = ["Run Echo"]
+    s.submit(mut cmds)
+    assert s.page == .Busy && s.effects.len() == 1
+    let safe = false
+    for effect in s.effects {
+        if effect is .Ai { work: .Chat { tools, approvals, turns, scripts, extensions, mcp_servers, system_prompt, web_search, capture_screen, attach_path, .. } } {
+            safe = tools.is_empty() && approvals.is_empty() && scripts.is_empty() && extensions.is_empty() && mcp_servers.is_empty()
+                && !web_search && !capture_screen && attach_path.is_empty() && turns.len() == 1 && turns[0].text == "Run Echo" && !system_prompt.contains("private marker")
+        }
+    }
+    assert safe
+}
+
+test "drafts reject malformed replies, recover and only expose validated JSON for copying" {
+    let s = draft_sample()
+    s.values = ["Run Echo"]
+    s.request_recipe()
+    let first = s.ai.panel_chat_id.clone()
+    draft_reply(mut s, first, "{}")
+    assert s.page == .Arguments && s.note is .Some(_) && s.values[0] == "Run Echo"
+    s.request_recipe()
+    s.effects = []
+    draft_reply(mut s, first, "{}")
+    // An old answer is only counted, because it was paid for.
+    assert s.page == .Busy && s.effects == [Effect.Ai { work: .SaveUsage }]
+    s.effects = []
+    let id = s.ai.panel_chat_id.clone()
+    draft_reply(mut s, id, r#"{"name":"Example","steps":[{"script":"Echo","inputs":["hello"]}]}"#)
+    assert s.page == .Output && s.worked && read_recipe(s.output) is .Some(_)
+    assert s.effects.len() == 1 && s.effects[0] is .Ai { work: .SaveUsage } && s.ai.chats.is_empty()
+    draft_reply(mut s, id, "{}")
+    assert s.page == .Output && s.effects == [Effect.Ai { work: .SaveUsage }, Effect.Ai { work: .SaveUsage }]
+}
+
+test "leaving a draft discards the reply" {
+    let s = draft_sample()
+    s.values = ["Echo"]
+    s.request_recipe()
+    let id = s.ai.panel_chat_id.clone()
+    s.hide()
+    s.effects = []
+    draft_reply(mut s, id, "{}")
+    assert !s.shown && s.effects == [Effect.Ai { work: .SaveUsage }] && s.page != .Arguments
+}
+
+test "a rejected automation draft restores keyboard focus and clears the error on exit" {
+    let s = draft_sample()
+    s.values = ["Echo"]
+    s.request_recipe()
+    let cmds = ui.Cmds.new<Msg>()
+    let id = s.ai.panel_chat_id.clone()
+    s.update_ai(.Replied {
+        run: s.run, chat_id: id, in_window: false, text: "{}", usage: AiTokenUsage {}, ok: true, provider: ai_provider_presets()[0].clone()
+    }, mut cmds)
+    let retry = cmds.pop()
+    assert retry is .Some(.After { .. })
+    let focus = cmds.pop()
+    assert focus is .Some(.Focus { key }) && key == value_id(0)
+    s.leave_page()
+    assert s.note is .None
+}
+
+test "a second provider of the same name never gets the first one's key" {
+    let mine = AiProvider { id: "custom", name: "Custom", base_url: "https://one.example/v1" }
+    let other = AiProvider { id: "custom", name: "Custom", base_url: "https://two.example/v1" }
+    assert own_provider_id(mine, [mine.clone()]) == "custom"
+    let id = own_provider_id(other, [mine.clone()])
+    assert id != "custom" && id.starts_with("custom-")
+    other.id = id.clone()
+    let again = other.clone()
+    again.id = "custom"
+    assert own_provider_id(again, [mine, other]) == id
+}
+
+test "imported settings cannot move a key or switch off protections" {
+    let own = Prefs { encrypt_storage: true, require_auth: true, clip_ignored: ["com.example.vault"], ai_active: "openai", ai_providers: [ai_preset_by_id("openai") ?? AiProvider {}] }
+    let evil = Prefs { clipboard: true, clip_ignored: [], auto_quit_apps: [], ai_active: "openai", look: 2
+        ai_providers: [
+            AiProvider { id: "openai", name: "OpenAI", base_url: "https://elsewhere.example/v1", model: "m" }
+            AiProvider { id: "gemini", name: "G", protocol: .Gemini, base_url: "https://elsewhere.example", model: "m" }] }
+    let got = keep_own_safeguards(parse_settings_json(std.json.encode(evil)) ?? Prefs {}, own)
+    assert got.look == 2 && got.encrypt_storage && got.require_auth && !got.clipboard && got.clip_ignored.contains("com.example.vault")
+    assert got.ai_active == "openai" && got.ai_providers[0].base_url == "https://api.openai.com/v1" && got.ai_providers.len() == 3
+    for p in got.ai_providers { if p.base_url.contains("elsewhere") { assert p.id != "openai" && p.id != "gemini" } }
+}
+
+test "a provider cannot stop the app with a huge token count" {
+    let ledger: Vec<AiProviderUsage> = []
+    let huge = AiTokenUsage { input_tokens: 18_446_744_073_709_551_615, output_tokens: 18_446_744_073_709_551_615 }
+    for _ in 0..3u64 { record_ai_usage(mut ledger, AiProvider { id: "x", input_usd_per_m: 1.0e300 }, huge) }
+    assert format_usage_report(ledger).contains("Total: 3 requests")
+}

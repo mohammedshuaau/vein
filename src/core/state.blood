@@ -1,0 +1,347 @@
+/// Everything the launcher knows, and the sizes that follow from it.
+namespace vein
+
+pub const HEAD_H: f32 = 30.0
+
+/// Space above the first heading and below the last result.
+pub const LIST_PAD: f32 = 8.0
+/// The rows of tiles on the home screen (1 row for ≤ 6 tiles, 2 rows for 7–12 tiles).
+pub const TILES_H_ONE: f32 = 76.0
+pub const TILES_H_TWO: f32 = 148.0
+pub const TILES_PILL_H_ONE: f32 = 38.0
+pub const TILES_PILL_H_TWO: f32 = 72.0
+pub const LINE_H: f32 = 18.0
+pub const ACTION_H: f32 = 42.0
+
+/// The height of a list with nothing in it, of a question, and of a page that only waits.
+const EMPTY_H: f32 = 150.0
+const ASK_H: f32 = 168.0
+const REVIEW_H: f32 = 250.0
+/// One field of a form, with the space under it.
+const FIELD_H: f32 = 62.0
+const WAIT_H: f32 = 120.0
+const LIST_MAX: u64 = 500
+
+/// What the panel shows under its top bar.
+@derive(Copy, Eq) pub enum Page { List, Actions, Ask, Arguments, Keys, Busy, Output, Picture, Ext, Ai }
+
+/// A short message, and whether it is good news.
+@derive(Eq) pub struct Note {
+    text: str, ok: bool = true
+    /// A brief message that stays longer, because it was not asked for.
+    long: bool = false
+    /// It was there before the last message. Only a screen reader asks, to say the same words again when they are said anew.
+    old: bool = false
+}
+
+/// One line of the list: a heading (no `item`) or a result.
+pub struct Row { item: Option<u64>, heading: str = "", y: f32 }
+
+pub struct State {
+    automations: Automations = Automations {}
+    spaces: Spaces = Spaces {}
+    monitor: Monitor = Monitor {}, reach: Reaching = Reaching {}
+    media: Media = Media {}
+    manager: Manager = Manager {}
+    shots: Shots = Shots {}
+    remote: Remote = Remote {}
+    day: Day = Day {}
+    moment: Moment = Moment {}
+    sync: Sync = Sync {}
+    shelf: Shelf = Shelf {}
+    speech: Speech = Speech {}
+    side: Side = .None
+    prefs: Prefs = Prefs {}
+    query: str = ""
+    page: Page = .List
+    place: Place = .Home
+    /// The chosen tile, while the arrows are on the tiles.
+    tile: Option<u64> = .None
+    /// The chosen Home panel widget (`0` = Calendar, `1` = Focus, `2` = Floating Notes) while arrows are on the widget strip.
+    widget: Option<u64> = .None
+    /// Draggable panel offset from default home spot (`0, 0` = centered home position; magnetic snap resets to `0, 0`).
+    panel_dx: f32 = 0.0
+    panel_dy: f32 = 0.0
+    panel_dragging: bool = false
+    panel_snapped: bool = false
+    /// Calculator answer history (`CALC-07`), persisted in `calc-history.json`.
+    calc_history: Vec<CalcEntry> = []
+    /// Closed in the middle of something, which is still there when it opens.
+    paused_panel: bool = false
+    /// When the panel was hidden last, in seconds.
+    last_hide_at: u64 = 0
+    /// The time above still has to be read, and what was searched before is kept if that was not long ago.
+    just_hidden: bool = false
+    /// What the saving thread gets next (`src/core/outbox.blood`).
+    outbox: Vec<SaveJob> = []
+    held_jobs: Vec<SaveJob> = []
+    /// How often each list was saved.
+    links_saved: u64 = 0
+    snippets_saved: u64 = 0
+    /// Counts what somebody did with the clipboard, so that a slow answer is not pasted into something else.
+    clip_use: u64 = 0
+    /// The history that was asked for last, and all of the long text that `{clipboard}` stands for now.
+    clip_turn: u64 = 0
+    clip_whole: Option<(u64, str)> = .None
+    /// What the user copied last, on this computer.
+    copied: LastCopy = .Unknown
+    /// Entries that went since the history was read last.
+    clips_gone: Vec<u64> = []
+    may_keep: bool = false
+    /// Private clipboard pause expiry (`SAFE-12`): `0` active, `> now` paused until timestamp (pending duration if clock not synced).
+    clip_paused_until: u64 = 0
+    /// Files that could not be read since the start.
+    broken: Vec<str> = []
+    broken_told: bool = false
+    /// Kinds of shared things that were not read since the start. Sync waits for them, because what is missing was not deleted.
+    awaited: Vec<str> = []
+    /// Files of the user's that have not been opened. They are never written, so nothing in them can be lost.
+    locked: Vec<str> = []
+    clip_pause_pending_s: u64 = 0
+    /// Ordered IDs queued for sequential pasting (`CLIP-20`, `CLIP-21`).
+    clip_queue: Vec<u64> = []
+    /// The copied picture whose words are being read, or 0.
+    clip_reading: u64 = 0
+    /// Copied pictures that could not be read, not tried again until Vein is reopened, and those whose words were forgotten but are still on disk.
+    clip_unread: Vec<u64> = []
+    clip_forgets: Vec<u64> = []
+    /// While everything is being deleted, nothing that was read is saved.
+    deleting: bool = false
+    /// Settings from a file that wait for a yes.
+    importing: Option<Prefs> = .None
+    /// The system was asked who is there.
+    auth_asked: bool = false
+    /// Repeat-shortcut window size cycling state (`WIN-13`) and live open windows / menu bar items (`WIN-15`, `WIN-16`).
+    last_win_action: u32 = 0
+    last_win_at: u64 = 0
+    win_cycle_step: u32 = 0
+    open_windows: Vec<OpenWin> = []
+    app_menus: Vec<MenuBarItem> = []
+    /// The app those menus belong to.
+    menus_app: str = ""
+    /// Last active timestamp per watched app for opt-in Auto-Quit Idle Apps (`SYS-26`).
+    app_seen_at: Map<str, u64> = Map.new()
+    app_in_front: str = ""
+    /// Per-extension timing/data stats (`EXT-36`), dev protocol log (`EXT-43`), and live search source items (`EXT-24`).
+    ext_stats: Vec<ExtStat> = []
+    ext_logs: Vec<ExtLogEntry> = []
+    ext_source_items: Vec<Item> = []
+    scripts: Vec<Script> = []
+    extensions: Vec<ExtManifest> = []
+    /// Active interactive extension session, its request counter, and a pending permission prompt.
+    ext: Option<ExtSession> = .None
+    ext_req: u64 = 0
+    ask_ext: Option<ExtManifest> = .None
+    /// An extension is being installed or updated.
+    ext_working: bool = false
+    /// What inline scripts last said, by path, plus their last run timestamp and timer generation.
+    inline: Map<str, str> = Map.new()
+    inline_at: Map<str, u64> = Map.new()
+    inline_gen: u64 = 0
+    /// The action menu: what it is about, what is typed in it, and what it shows.
+    subject: Option<Item> = .None
+    menu_query: str = ""
+    menu: Vec<Action> = []
+    menu_at: u64 = 0
+    /// The script being asked about, filled in or run, and its answers.
+    script: Option<Script> = .None
+    values: Vec<str> = []
+    /// The form on screen: what it is for, its title and its fields.
+    purpose: Purpose = .Script
+    heading: str = ""
+    /// The question on screen came from a link outside Vein, so it is asked even about what is trusted.
+    from_link: bool = false
+    ext_menu: HeldMenu = HeldMenu {}
+    fields: Vec<Argument> = []
+    links: Vec<Link> = starter_links()
+    snippets: Vec<Snippet> = starter_snippets()
+    /// What was copied, newest first; the time, in seconds; local timezone offset; and whether Return may paste.
+    clips: Vec<Held> = []
+    now: u64 = 0
+    tz_offset: i64 = 0
+    /// When that was or will be another one. Empty until the app side has looked.
+    zone_turns: LocalZone = LocalZone {}
+    rates: RateTable = default_rates()
+    /// When rates were last asked for, also without an answer.
+    rates_asked: Option<u64> = .None
+    can_paste: bool = false
+    /// Whether other windows can be arranged here at all, now or after a yes.
+    windows_here: bool = true
+    clip_access: u32 = 2
+    thumbs: Map<u64, ui.ImageId> = Map.new()
+    /// What the schedule for dark mode asked the system for last. It asks once for each change, so neither a refusal nor the choice of the user is overruled.
+    dark_asked: Option<bool> = .None
+    /// Icons of web sites, by host.
+    site_icons: Map<str, ui.ImageId> = Map.new()
+    previewed: u64 = 0
+    picture: Option<ui.ImageId> = .None
+    picture_w: f32 = 0.0
+    picture_h: f32 = 0.0
+    /// What to do as soon as the panel shows, after a shortcut that needs it.
+    pending: Option<str> = .None
+    held_link: str = ""
+    value_at: u64 = 0
+    /// Counts runs, so that a late answer is not taken for the current one.
+    run: u64 = 0
+    output: str = ""
+    /// Whether it is a secret, such as a new password.
+    output_secret: bool = false
+    lines: Vec<str> = []
+    worked: bool = true
+    /// A line in the footer, and a message shown after the panel has closed.
+    note: Option<Note> = .None
+    hud: Option<Note> = .None
+    shown: bool = false
+    /// Whether the panel has had the keyboard since it opened, so only losing it closes the panel.
+    focused: bool = false
+    settings: bool = false
+    /// The panel shows but never takes the keyboard, for checks that must not disturb anyone.
+    aloof: bool = false
+    recording: bool = false
+    /// The keys being recorded are those of the icon, and not those that open Vein.
+    recording_icon: bool = false
+    /// The system gave the keys that open Vein to nobody or to another app.
+    own_keys_refused: bool = false
+    /// The first keys of the icon were just tried. When another app has them, that is no news to somebody who never asked for them.
+    icon_keys_new: bool = false
+    /// Opening at login: 0 off, 1 on, 2 waiting for approval, 3 not possible. The system keeps it, not Vein.
+    login: u32 = 0
+    /// Why the keys that were pressed cannot be used.
+    key_problem: str = ""
+    system_dark: bool = true
+    /// Counts edits, so that a slow file search cannot answer for an older query.
+    turn: u64 = 0
+    sel: u64 = 0
+    /// How far the list has moved up, in points, and whether a wheel moved it last.
+    offset: f32 = 0.0
+    /// How far the details of a question are scrolled.
+    review_offset: f32 = 0.0
+    wheel: bool = false
+    /// The arrow keys opened the list with nothing typed.
+    peek: bool = false
+    skins: Vec<Skin> = []
+    skin_entries: Vec<SkinEntry> = []
+    /// Name of the skin currently being previewed live in `Place.Skins`, if any.
+    preview_skin: Option<str> = .None
+    /// Last pointer position for hover preview and whether hover is paused after scrolling or a layout flip.
+    hover_x: f32 = -1.0
+    hover_y: f32 = -1.0
+    hover_locked: bool = false
+    /// Active drag-to-reorder gesture in Settings -> "What to show".
+    settings_tab: SettingsTab = .General
+    quick_row: u64 = 0
+    tile_drag: Option<TileDrag> = .None
+    /// Live status of Vein's opt-in fast file index (arena itself stays on the worker thread).
+    find_stats: FindStats = FindStats {}
+    find_confirm_delete: bool = false
+    pictures: PictureReading = PictureReading {}
+    /// Runtime AI state (providers live in Prefs; keys live ONLY in OS keychain).
+    ai: AiState = AiState {}
+    /// Everyday Tools state: floating notes, focus sessions, calendar, contacts (`TOOLS`).
+    tools: ToolsState = ToolsState {}
+    /// Scripted themes already evaluated during this opening.
+    themes_ran: Vec<str> = []
+    ask_theme: Option<SkinEntry> = .None
+    skin: Skin = liquid()
+    dark_pal: Pal
+    light_pal: Pal
+    /// Everything searched by name in memory, kept ready between key presses.
+    index: Vec<Entry> = []
+    apps: Vec<Item> = []
+    files: Vec<Item> = []
+    uses: Vec<Use> = []
+    results: Vec<Item> = []
+    rows: Vec<Row> = []
+    clock: u64 = 0
+    effects: Vec<Effect> = []
+    matcher: fuzzy.Matcher
+}
+
+pub fn State.new(prefs: Prefs, uses: Vec<Use>) -> State {
+    let counted = [Use { target: u.target.clone(), last: std.num.min<u64>(u.last, USES_MOST), count: std.num.min<u64>(u.count, USES_MOST) } for u in uses]
+    let s = State { prefs: prefs.clone(), uses: move counted, matcher: fuzzy.Matcher.new(.Smart)
+        dark_pal: Pal.of(liquid().dark, true), light_pal: Pal.of(liquid().light, false) }
+    for u in s.uses { if u.last > s.clock { s.clock = u.last } }
+    s.set_skins([])
+    s.reindex()
+    s.refresh()
+    s
+}
+
+/// Whether anything shows below the search bar.
+pub fn State.open(s: State) -> bool { !s.skin.bar_first || s.peek || !s.query.is_empty() || s.place != .Home || s.page != .List }
+
+pub fn State.tiles_h(s: State) -> f32 {
+    let tc = s.tiles().len()
+    if !s.at_home() || tc == 0 || s.skin.tile_style == "hidden" { return 0.0 }
+    let two = tile_split(tc) < tc
+    if s.skin.tile_style == "pills" { if two { TILES_PILL_H_TWO } else { TILES_PILL_H_ONE } }
+    else { if two { TILES_H_TWO } else { TILES_H_ONE } }
+}
+
+pub fn State.foot_h(s: State) -> f32 { if s.skin.footer == "hidden" { 0.0 } else { s.skin.foot } }
+
+pub fn State.content_h(s: State) -> f32 {
+    if s.rows.is_empty() { 0.0 } else { s.rows[s.rows.len() - 1].y + s.skin.row }
+}
+
+/// The height the results get.
+pub fn State.list_h(s: State) -> f32 {
+    let most = s.skin.list - s.tiles_h() - s.widgets_h()
+    let want = match s.page {
+        .List => if !s.results.is_empty() { s.content_h() + LIST_PAD * 2.0 } else if s.at_home() { 0.0 } else { EMPTY_H }
+        .Actions => if s.menu.is_empty() { WAIT_H } else { s.menu.len().to_f32() * ACTION_H + LIST_PAD * 2.0 }
+        .Ask => if s.asks_with_details() { REVIEW_H } else { ASK_H }
+        .Arguments => s.values.len().to_f32() * FIELD_H + 20.0
+        .Busy | .Keys => WAIT_H
+        .Picture => if s.picture_h > 0.0 { s.picture_h + 28.0 } else { EMPTY_H }
+        .Output => s.lines.len().to_f32() * LINE_H + 24.0
+        .Ai => {
+            let h: f32 = 28.0 + s.composer_h() + md_total_h(s.ai.panel_md)
+            if h < EMPTY_H { EMPTY_H } else { h }
+        }
+        .Ext => s.ext_want_h()
+    }
+    if s.skin.fit && want < most { want } else { most }
+}
+
+pub fn State.rules_h(s: State) -> f32 {
+    if !s.skin.lines || !s.open() { 0.0 } else if s.skin.footer == "hidden" { 1.0 } else { 2.0 }
+}
+
+/// How far a form is scrolled: just enough to have the field in use in the middle, and never past an end.
+pub fn State.form_offset(s: State) -> f32 {
+    let most = s.values.len().to_f32() * FIELD_H + 12.0 - s.list_h()
+    let want = s.value_at.to_f32() * FIELD_H - (s.list_h() - FIELD_H) / 2.0
+    if most <= 0.0 || want <= 0.0 { 0.0 } else if want > most { most } else { want }
+}
+
+/// Where result `at` starts, from the top of the list.
+pub fn State.row_y(s: State, at: u64) -> f32 {
+    for r in s.rows { if r.item is .Some(i) && i == at { return r.y } }
+    0.0
+}
+
+fn State.top(mut s: State) { s.sel = 0; s.offset = 0.0; s.wheel = false }
+
+fn State.bound(s: State, y: f32) -> f32 {
+    let all = match s.page {
+        .Output => s.lines.len().to_f32() * LINE_H + 24.0
+        .Ai => 28.0 + s.composer_h() + md_total_h(s.ai.panel_md)
+        .Actions => s.menu.len().to_f32() * ACTION_H + LIST_PAD * 2.0
+        _ => s.content_h() + LIST_PAD * 2.0
+    }
+    let most = all - s.list_h()
+    if y < 0.0 || most <= 0.0 { 0.0 } else if y > most { most } else { y }
+}
+
+/// Scrolls just enough to show the whole selected row; the first one brings its heading.
+fn State.follow(mut s: State) {
+    s.wheel = false
+    let y = s.row_y(s.sel) + LIST_PAD
+    let above = if s.sel == 0 { 0.0 } else { y - LIST_PAD }
+    let below = y + s.skin.row + LIST_PAD - s.list_h()
+    if s.offset > above { s.offset = above }
+    if s.offset < below { s.offset = below }
+    s.offset = s.bound(s.offset)
+}

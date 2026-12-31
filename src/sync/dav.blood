@@ -1,0 +1,50 @@
+/// A server of the user's own that speaks WebDAV, as Nextcloud, most network disks and many web servers do. What is asked of it, and what it answers.
+namespace vein
+
+/// The address of the server, ready to be used. Without encryption on the way only for computers at home, because a password goes along.
+pub fn good_server(typed: str) -> Result<str, str> {
+    let t = typed.trim()
+    let .Some(url) = validate_ai_url(if t.contains("://") { t } else { "https://$t" }) else { return .Err("Write its address, such as https://cloud.example.org/dav. The name and password go in their own places") }
+    if url.contains("?") || url.contains("#") { return .Err("Use the address without ? or #") }
+    if lower(url).starts_with("http://") && !is_private_or_special_host(url_host(url)) { return .Err("Use https://, because your password is sent there") }
+    .Ok(url)
+}
+
+/// The name of the user on the server. A colon would end it.
+pub fn good_server_user(name: str) -> bool { name.len() <= 200 && !has_control_chars(name) && !name.contains(":") }
+
+pub fn server_folder(place: str) -> str { "$place/${escape(SYNC_FOLDER)}/" }
+
+/// The settings that `curl` reads from a file, so that the password is never on a command line.
+pub fn server_login(user: str, password: str) -> str {
+    if user.is_empty() && password.is_empty() { return "" }
+    let both = "$user:$password".replace("\\", "\\\\").replace("\"", "\\\"")
+    "user = \"$both\"\n"
+}
+
+/// The files of Vein's in the answer to “what is in this folder”. Only their names are used, never the addresses, so a server cannot lead elsewhere.
+pub fn names_from_server(xml: str) -> Vec<str> {
+    let out: Vec<str> = []
+    // Every server chooses its own word before the colon, such as <d:href> or <D:href>.
+    let parts = xml.split("href>")
+    for i in 1..parts.len() {
+        let inside = parts[i].split("<")[0].trim()
+        if inside.is_empty() { continue }
+        let steps = inside.split("/")
+        let name = percent_decode_simple(steps[steps.len() - 1])
+        if is_shared_file(name) && !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+/// Why the server did not do it, for people. `0` is no answer at all.
+pub fn server_trouble(code: u64) -> str {
+    match code {
+        0 => "The server did not answer. Check the address and your connection"
+        401 | 403 => "The server refused the name or password"
+        404 | 409 => "The server has no such folder. Check the address"
+        405 | 501 => "That address does not take files. It has to be the WebDAV address"
+        413 | 507 => "The server has no room for it"
+        _ => if code >= 300 && code < 400 { "The server sends Vein to another address. Use that one instead" } else { "The server answered with the number $code" }
+    }
+}

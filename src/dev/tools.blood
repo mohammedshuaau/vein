@@ -1,0 +1,205 @@
+/// Developer Toolkit (`DEV-01`..`DEV-24`): catalogue, target ids, and pure offline dispatch.
+namespace vein
+
+/// Result of running a developer tool: human-readable output and crisp copyable payload.
+@derive(Eq) pub struct DevOut { ok: bool, text: str, copy: str, secret: bool = false }
+
+/// Every built-in developer tool, grouped cleanly across offline data, crypto/IDs, and network/machines.
+@derive(Copy, Eq) pub enum DevTool {
+    JsonFormat, JsonMinify, JsonCheck, JsonCompare
+    XmlFormat, XmlCheck
+    JwtRead
+    Base64Encode, Base64Decode
+    UrlEncode, UrlDecode, UrlInspect
+    Hashes
+    UuidGen, UuidInspect
+    UlidGen, UlidInspect
+    RegexTest
+    CronExplain
+    Timestamp
+    ColourConvert
+    PasswordGen
+    DiffTexts
+    SqlFormat
+    QrCode
+    HttpRequest
+    OpenPorts
+    DnsLookup
+    OwnIps
+    SshConfig
+    DockerList
+    GitRepos
+    Processes
+}
+
+pub fn dev_target(t: DevTool) -> str {
+    let key = match t {
+        .JsonFormat => "json-format", .JsonMinify => "json-minify", .JsonCheck => "json-check", .JsonCompare => "json-compare"
+        .XmlFormat => "xml-format", .XmlCheck => "xml-check"
+        .JwtRead => "jwt-read"
+        .Base64Encode => "base64-encode", .Base64Decode => "base64-decode"
+        .UrlEncode => "url-encode", .UrlDecode => "url-decode", .UrlInspect => "url-inspect"
+        .Hashes => "hashes"
+        .UuidGen => "uuid-gen", .UuidInspect => "uuid-inspect"
+        .UlidGen => "ulid-gen", .UlidInspect => "ulid-inspect"
+        .RegexTest => "regex-test"
+        .CronExplain => "cron-explain"
+        .Timestamp => "timestamp"
+        .ColourConvert => "colour-convert"
+        .PasswordGen => "password-gen"
+        .DiffTexts => "diff-texts"
+        .SqlFormat => "sql-format"
+        .QrCode => "qr-code"
+        .HttpRequest => "http-request"
+        .OpenPorts => "open-ports"
+        .DnsLookup => "dns-lookup"
+        .OwnIps => "own-ips"
+        .SshConfig => "ssh-config"
+        .DockerList => "docker-list"
+        .GitRepos => "git-repos"
+        .Processes => "processes"
+    }
+    "dev:$key"
+}
+
+pub fn parse_dev_target(target: str) -> Option<DevTool> {
+    if !target.starts_with("dev:") { return .None }
+    match target[4..target.len()].clone() {
+        "json-format" => .Some(.JsonFormat), "json-minify" => .Some(.JsonMinify)
+        "json-check" => .Some(.JsonCheck), "json-compare" => .Some(.JsonCompare)
+        "xml-format" => .Some(.XmlFormat), "xml-check" => .Some(.XmlCheck)
+        "jwt-read" => .Some(.JwtRead)
+        "base64-encode" => .Some(.Base64Encode), "base64-decode" => .Some(.Base64Decode)
+        "url-encode" => .Some(.UrlEncode), "url-decode" => .Some(.UrlDecode), "url-inspect" => .Some(.UrlInspect)
+        "hashes" => .Some(.Hashes)
+        "uuid-gen" => .Some(.UuidGen), "uuid-inspect" => .Some(.UuidInspect)
+        "ulid-gen" => .Some(.UlidGen), "ulid-inspect" => .Some(.UlidInspect)
+        "regex-test" => .Some(.RegexTest)
+        "cron-explain" => .Some(.CronExplain)
+        "timestamp" => .Some(.Timestamp)
+        "colour-convert" => .Some(.ColourConvert)
+        "password-gen" => .Some(.PasswordGen)
+        "diff-texts" => .Some(.DiffTexts)
+        "sql-format" => .Some(.SqlFormat)
+        "qr-code" => .Some(.QrCode)
+        "http-request" => .Some(.HttpRequest)
+        "open-ports" => .Some(.OpenPorts)
+        "dns-lookup" => .Some(.DnsLookup)
+        "own-ips" => .Some(.OwnIps)
+        "ssh-config" => .Some(.SshConfig)
+        "docker-list" => .Some(.DockerList)
+        "git-repos" => .Some(.GitRepos)
+        "processes" => .Some(.Processes)
+        _ => .None
+    }
+}
+
+pub fn dev_tool_title(t: DevTool) -> str {
+    match t {
+        .JsonFormat => "Format JSON", .JsonMinify => "Shrink JSON", .JsonCheck => "Validate JSON", .JsonCompare => "Compare JSON"
+        .XmlFormat => "Format XML", .XmlCheck => "Validate XML"
+        .JwtRead => "Decode JWT"
+        .Base64Encode => "Encode Base64", .Base64Decode => "Decode Base64"
+        .UrlEncode => "Encode URL", .UrlDecode => "Decode URL", .UrlInspect => "Inspect URL"
+        .Hashes => "Hash Text (MD5 / SHA-256 / SHA-512)"
+        .UuidGen => "Generate UUID (v4 & v7)", .UuidInspect => "Inspect UUID"
+        .UlidGen => "Generate ULID", .UlidInspect => "Inspect ULID"
+        .RegexTest => "Test Regular Expression"
+        .CronExplain => "Cron Writer & Explainer"
+        .Timestamp => "Convert Timestamp"
+        .ColourConvert => "Convert Colour (HEX / RGB / HSL / OKLCH)"
+        .PasswordGen => "Generate Password"
+        .DiffTexts => "Compare Two Texts"
+        .SqlFormat => "Format SQL"
+        .QrCode => "Generate QR Code"
+        .HttpRequest => "Send HTTP Request"
+        .OpenPorts => "Open Local Ports"
+        .DnsLookup => "DNS Lookup"
+        .OwnIps => "Own IP Addresses"
+        .SshConfig => "SSH Connections"
+        .DockerList => "Docker Containers & Images"
+        .GitRepos => "Git Repositories & Branches"
+        .Processes => "Running Processes"
+    }
+}
+
+pub fn dev_is_network_tool(t: DevTool) -> bool {
+    match t {
+        .HttpRequest | .OpenPorts | .DnsLookup | .OwnIps | .SshConfig | .DockerList | .GitRepos | .Processes => true
+        _ => false
+    }
+}
+
+/// Every developer tool item for the `Dev` place and global Home search.
+pub fn dev_items() -> Vec<Item> {
+    [
+        dev_item(.JsonFormat, "Pretty-print JSON with 2-space indent", "curlybraces", "json format pretty beautify dev")
+        dev_item(.JsonCheck, "Check JSON syntax with exact line & column", "checkmark.seal.fill", "json validate lint check dev")
+        dev_item(.JsonMinify, "Compact JSON into one line", "arrow.down.right.and.arrow.up.left", "json minify shrink compact dev")
+        dev_item(.JsonCompare, "Semantic diff of two JSON documents", "arrow.left.arrow.right", "json compare diff dev")
+        dev_item(.XmlFormat, "Validate and pretty-print XML", "chevron.left.forwardslash.chevron.right", "xml format pretty html dev")
+        dev_item(.XmlCheck, "Check XML well-formedness & nesting", "checkmark.seal", "xml validate check lint dev")
+        dev_item(.JwtRead, "Decode JWT header, payload & expiry offline", "key.horizontal.fill", "jwt token decode claims bearer dev")
+        dev_item(.Base64Encode, "Encode text to Base64 & Base64URL", "textformat.abc", "base64 b64 encode dev")
+        dev_item(.Base64Decode, "Decode Base64 or Base64URL text/hex", "textformat.123", "base64 b64 decode dev")
+        dev_item(.UrlInspect, "Break URL into scheme, host, path & params", "globe", "url uri parse inspect query dev")
+        dev_item(.UrlEncode, "Percent-encode text for URLs", "percent", "url uri encode escape dev")
+        dev_item(.UrlDecode, "Percent-decode a URL or query string", "link", "url uri decode unescape dev")
+        dev_item(.Hashes, "Compute MD5, SHA-256 and SHA-512 digests", "number.square.fill", "hash md5 sha256 sha512 checksum digest dev")
+        dev_item(.UuidGen, "Generate cryptographic UUID v4 and v7", "sparkles", "uuid guid v4 v7 id generate dev")
+        dev_item(.UuidInspect, "Read UUID version and v7 timestamp", "magnifyingglass", "uuid inspect decode parse dev")
+        dev_item(.UlidGen, "Generate sortable Crockford Base32 ULID", "bolt.fill", "ulid id generate sortable dev")
+        dev_item(.UlidInspect, "Validate ULID and decode its UTC time", "clock.fill", "ulid inspect decode parse dev")
+        dev_item(.PasswordGen, "Generate secure random password or passphrase", "lock.shield.fill", "password passphrase secret random generate dev")
+        dev_item(.RegexTest, "Linear-time NFA regex matcher (ReDoS-safe)", "text.magnifyingglass", "regex regexp pattern match test dev")
+        dev_item(.CronExplain, "Explain cron schedules & preview next 5 runs", "calendar.badge.clock", "cron schedule crontab next runs dev")
+        dev_item(.Timestamp, "Convert Unix seconds/ms and ISO-8601 dates", "clock.arrow.circlepath", "timestamp unix epoch iso date time dev")
+        dev_item(.ColourConvert, "Convert HEX, RGB, HSL, OKLCH & WCAG contrast", "paintpalette.fill", "color colour oklch hex rgb hsl contrast dev")
+        dev_item(.DiffTexts, "Unified line-by-line diff of two texts", "doc.text.magnifyingglass", "diff compare text patch dev")
+        dev_item(.SqlFormat, "Format SQL clauses and keywords cleanly", "cylinder.split.1x2.fill", "sql format query database postgres dev")
+        dev_item(.QrCode, "Generate a scannable QR code offline", "qrcode", "qr qrcode barcode scan dev")
+        dev_item(.HttpRequest, "Run a GET/POST/PUT/DELETE HTTP(S) request", "network", "http https api curl request fetch rest dev")
+        dev_item(.OpenPorts, "List listening local TCP ports and processes", "antenna.radiowaves.left.and.right", "ports listening tcp localhost netstat lsof ss dev")
+        dev_item(.DnsLookup, "Resolve DNS A/AAAA records for a hostname", "globe.americas.fill", "dns lookup resolve host ip domain dev")
+        dev_item(.OwnIps, "Show local network interface IP addresses", "wifi", "ip address local network interface ifconfig dev")
+        dev_item(.SshConfig, "List hosts from your ~/.ssh/config", "terminal.fill", "ssh hosts config server remote dev")
+        dev_item(.DockerList, "List Docker containers and local images", "shippingbox.fill", "docker containers images compose dev")
+        dev_item(.GitRepos, "Inspect local Git repositories and branches", "arrow.triangle.branch", "git repos branches status dev")
+        dev_item(.Processes, "Show top running processes by CPU and memory", "cpu", "processes ps top cpu memory tasklist dev")
+    ]
+}
+
+fn dev_item(t: DevTool, detail: str, symbol: str, words: str) -> Item {
+    Item { kind: .Dev, title: dev_tool_title(t), detail: detail.clone(), target: dev_target(t), symbol: symbol.clone(), words: words.clone() }
+}
+
+/// Runs a pure stateless offline developer tool with its form values.
+pub fn run_pure_dev_tool(t: DevTool, values: Vec<str>, now_s: u64, zone: LocalZone) -> Option<DevOut> {
+    let v0 = if values.len() > 0 { values[0].clone() } else { "" }
+    let v1 = if values.len() > 1 { values[1].clone() } else { "" }
+    let v2 = if values.len() > 2 { values[2].clone() } else { "" }
+    match t {
+        .JsonFormat => .Some(dev_json_format(v0))
+        .JsonMinify => .Some(dev_json_minify(v0))
+        .JsonCheck => .Some(dev_json_check(v0))
+        .JsonCompare => .Some(dev_json_compare(v0, v1))
+        .XmlFormat => .Some(dev_xml_format(v0, false))
+        .XmlCheck => .Some(dev_xml_format(v0, true))
+        .JwtRead => .Some(dev_jwt_read(v0, now_s))
+        .Base64Encode => .Some(dev_base64_encode(v0))
+        .Base64Decode => .Some(dev_base64_decode(v0))
+        .UrlEncode => .Some(dev_url_encode(v0))
+        .UrlDecode => .Some(dev_url_decode(v0))
+        .UrlInspect => .Some(dev_url_inspect(v0))
+        .Hashes => .Some(dev_hashes(v0))
+        .UuidInspect => .Some(dev_uuid_inspect(v0))
+        .UlidInspect => .Some(dev_ulid_inspect(v0))
+        .RegexTest => .Some(dev_regex_test(v0, v1, v2))
+        .CronExplain => .Some(dev_cron_explain(v0, now_s, zone.ahead(now_s.to_i64())))
+        .Timestamp => .Some(dev_timestamp(v0, now_s, zone))
+        .ColourConvert => .Some(dev_colour_convert(v0))
+        .DiffTexts => .Some(dev_diff_texts(v0, v1))
+        .SqlFormat => .Some(dev_sql_format(v0))
+        _ => .None
+    }
+}

@@ -1,0 +1,177 @@
+/// Offline JWT reader (`DEV-03`), Base64 codec (`DEV-04`), and URL encode/decode/inspector (`DEV-05`).
+namespace vein
+
+/// Decodes a JWT offline without sending it over the network or verifying its cryptographic signature.
+pub fn dev_jwt_read(raw_in: str, now_s: u64) -> DevOut {
+    let raw = raw_in.trim()
+    let token = if lower(raw).starts_with("bearer ") { raw[7..raw.len()].trim() } else { raw.clone() }
+    let parts = token.split(".")
+    if parts.len() != 3 || parts[0].is_empty() || parts[1].is_empty() {
+        return DevOut { ok: false, text: "Invalid JWT: expected 3 dot-separated parts (header.payload.signature).", copy: "" }
+    }
+    let hdr_bytes = match decode_base64url(parts[0]) {
+        .Some(b) => b
+        .None => return DevOut { ok: false, text: "Invalid JWT header: malformed Base64URL.", copy: "" }
+    }
+    let pay_bytes = match decode_base64url(parts[1]) {
+        .Some(b) => b
+        .None => return DevOut { ok: false, text: "Invalid JWT payload: malformed Base64URL.", copy: "" }
+    }
+    let hdr_str = match try std.text.from_utf8(hdr_bytes) {
+        .Ok(s) => s
+        .Err(_) => return DevOut { ok: false, text: "Invalid JWT header: not valid UTF-8.", copy: "" }
+    }
+    let pay_str = match try std.text.from_utf8(pay_bytes) {
+        .Ok(s) => s
+        .Err(_) => return DevOut { ok: false, text: "Invalid JWT payload: not valid UTF-8.", copy: "" }
+    }
+    let hdr_pretty = match try std.json.format_pretty(hdr_str) {
+        .Ok(p) => p
+        .Err(_) => return DevOut { ok: false, text: "Invalid JWT header: not valid JSON.", copy: "" }
+    }
+    let pay_pretty = match try std.json.format_pretty(pay_str) {
+        .Ok(p) => p
+        .Err(_) => return DevOut { ok: false, text: "Invalid JWT payload: not valid JSON.", copy: "" }
+    }
+    let claims: Vec<str> = []
+    if (try std.json.Value.parse(hdr_str)) is .Ok(hv) {
+        if hv.get_view("alg") is .Some(a) && a.as_str() is .Some(alg) { claims.push("Algorithm: $alg") }
+    }
+    if (try std.json.Value.parse(pay_str)) is .Ok(pv) {
+        if pv.get_view("sub") is .Some(v) && v.as_str() is .Some(sub) { claims.push("Subject: $sub") }
+        if pv.get_view("iss") is .Some(v) && v.as_str() is .Some(iss) { claims.push("Issuer: $iss") }
+        if pv.get_view("iat") is .Some(v) && v.as_i64() is .Some(t) { claims.push("Issued at: ${iso_utc_from_unix(t)}") }
+        if pv.get_view("nbf") is .Some(v) && v.as_i64() is .Some(t) {
+            let note = if now_s > 0 && now_s.to_i64() < t { " (not valid yet)" } else { "" }
+            claims.push("Not before: ${iso_utc_from_unix(t)}$note")
+        }
+        if pv.get_view("exp") is .Some(v) && v.as_i64() is .Some(t) {
+            let status = if now_s == 0 { "" } else if now_s.to_i64() >= t { " (EXPIRED)" } else { " (active)" }
+            claims.push("Expires: ${iso_utc_from_unix(t)}$status")
+        }
+    }
+    let sig_note = if parts[2].is_empty() { "Signature: none (unsigned token)" } else { "Signature: present (${parts[2].len()} chars, not verified offline)" }
+    claims.push(sig_note)
+    let out = "${std.text.join(claims, "\n")}\n\nHeader:\n$hdr_pretty\n\nPayload:\n$pay_pretty"
+    DevOut { ok: true, text: out, copy: pay_pretty }
+}
+
+/// Encodes text as standard Base64 and URL-safe Base64 without padding.
+pub fn dev_base64_encode(text: str) -> DevOut {
+    let raw = std.bytes.of_str(text)
+    let std_b64 = std.enc.base64_str(raw, .Standard)
+    let url_b64 = std.enc.base64_str(raw, .UrlNoPad)
+    let out = "Standard:\n$std_b64\n\nURL-safe (no padding):\n$url_b64"
+    DevOut { ok: true, text: out, copy: std_b64 }
+}
+
+/// Decodes standard or URL-safe Base64 (with or without padding), displaying UTF-8 or hex for binary.
+pub fn dev_base64_decode(input: str) -> DevOut {
+    let clean = strip_ws(input)
+    if clean.is_empty() { return DevOut { ok: false, text: "Paste Base64 text to decode.", copy: "" } }
+    let bytes = if clean.contains("-") || clean.contains("_") {
+        match decode_base64url(clean) {
+            .Some(b) => b
+            .None => return DevOut { ok: false, text: "Invalid Base64URL input.", copy: "" }
+        }
+    } else {
+        match try std.enc.base64_decode_vec_with(std.bytes.of_str(clean), .Standard, .Lenient) {
+            .Ok(b) => b
+            .Err(_) => return DevOut { ok: false, text: "Invalid Base64 input.", copy: "" }
+        }
+    }
+    match try std.text.from_utf8_slice(bytes) {
+        .Ok(s) => DevOut { ok: true, text: s.clone(), copy: s }
+        .Err(_) => {
+            let hex = std.enc.hex_str(bytes)
+            DevOut { ok: true, text: "Binary (${bytes.len()} bytes, hex):\n$hex", copy: hex }
+        }
+    }
+}
+
+/// Percent-encodes a URL component.
+pub fn dev_url_encode(text: str) -> DevOut {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    DevOut { ok: true, text: out.clone(), copy: out }
+}
+
+/// Percent-decodes a URL or query component.
+pub fn dev_url_decode(text: str) -> DevOut {
+    let out = ""
+    match try std.url.decode_component(text.trim(), mut out) {
+        .Ok(_) => DevOut { ok: true, text: out.clone(), copy: out }
+        .Err(_) => DevOut { ok: false, text: "Invalid percent-encoding in URL text.", copy: "" }
+    }
+}
+
+/// Breaks a URL into scheme, host, port, path, decoded query parameters, and fragment.
+pub fn dev_url_inspect(raw_in: str) -> DevOut {
+    let raw = raw_in.trim()
+    if raw.is_empty() { return DevOut { ok: false, text: "Paste a URL to inspect.", copy: "" } }
+    let parsed = match try std.url.parse(raw) {
+        .Ok(u) => u
+        .Err(_) => return DevOut { ok: false, text: "Invalid URL: include a scheme such as https://example.com/path?a=1", copy: "" }
+    }
+    let lines: Vec<str> = []
+    lines.push("Scheme:   ${parsed.scheme}")
+    if !parsed.userinfo.is_empty() {
+        let user: str = "${parsed.username()}"
+        let has_pw = !parsed.password().is_empty()
+        lines.push("Userinfo: ${if has_pw { "$user:*** (password masked)" } else { user }}")
+    }
+    if !parsed.host.is_empty() { lines.push("Host:     ${parsed.host}") }
+    if parsed.port is .Some(pt) { lines.push("Port:     $pt") }
+    lines.push("Path:     ${if parsed.path.is_empty() { "/" } else { parsed.path.clone() }}")
+    if parsed.fragment is .Some(frag) { lines.push("Fragment: #$frag") }
+    if parsed.query is .Some(q) && !q.is_empty() {
+        lines.push("")
+        lines.push("Query parameters:")
+        let at: u64 = 0
+        let count: u64 = 0
+        while at < q.len() && count < 64 {
+            let next: Option<std.url.Param> = try std.url.next_param(q, mut at)
+            match next {
+                .Some(param) => {
+                    let k = param.key.clone()
+                    let v = if looks_secret_param(k) { "*** (masked)" } else { param.value.clone() }
+                    lines.push("  $k = $v")
+                    count += 1
+                }
+                .None => break
+            }
+        }
+    }
+    let text = std.text.join(lines, "\n")
+    DevOut { ok: true, text: text.clone(), copy: text }
+}
+
+fn looks_secret_param(key: str) -> bool {
+    let k = lower(key)
+    k.contains("token") || k.contains("secret") || k.contains("password") || k == "key" || k == "api_key" || k == "apikey" || k == "auth"
+}
+
+fn decode_base64url(s: str) -> Option<Vec<u8>> {
+    let clean = strip_ws(s)
+    match try std.enc.base64_decode_vec_with(std.bytes.of_str(clean), .Url, .Lenient) {
+        .Ok(b) => .Some(b)
+        .Err(_) => .None
+    }
+}
+
+fn strip_ws(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for byte in std.bytes.of_str(s) {
+        if byte != ' ' && byte != '\t' && byte != '\n' && byte != '\r' { b.push_byte(byte) }
+    }
+    b.to_str() ?? ""
+}
+
+/// Formats a Unix timestamp in seconds as `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn iso_utc_from_unix(raw: i64) -> str {
+    let secs = clamp_seconds(raw)
+    let days = if secs >= 0 { secs / 86400 } else { (secs - 86399) / 86400 }
+    let rem = ((secs % 86400) + 86400) % 86400
+    let d = civil_from_days(days)
+    "${format_iso_date(d)}T${pad2(rem / 3600)}:${pad2((rem % 3600) / 60)}:${pad2(rem % 60)}Z"
+}

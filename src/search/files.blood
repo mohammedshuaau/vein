@@ -1,0 +1,38 @@
+/// Files and folders, by name.
+namespace vein
+
+/// Without a last line that was cut in the middle.
+pub fn whole_lines(text: str) -> str {
+    let cut: u64 = 0
+    for i in 0..text.len() { if text.byte(i) == 10 { cut = i + 1 } }
+    text[0..cut].clone()
+}
+
+/// The best twelve files in `listing`: no hidden folders, caches or package innards, and names
+/// that start with the query, near the top of the home folder, first.
+pub fn pick_files(home: str, query: str, listing: str) -> Vec<Item> {
+    let found: Vec<Hit> = []
+    let want = lower(query)
+    let home_norm = home.replace("\\", "/")
+    let prefix = if home_norm.ends_with("/") { home_norm.clone() } else { "$home_norm/" }
+    for path in listing.lines() {
+        let norm = path.replace("\\", "/")
+        if !norm.starts_with(prefix) || norm.len() <= prefix.len() { continue }
+        let rest = "/${norm[prefix.len()..norm.len()]}"
+        if rest.contains("/.") || hidden_system_path(rest) || rest.contains("/node_modules/") || rest.contains("/vendor/") { continue }
+        let cut: u64 = 0
+        let depth: i64 = 0
+        for i in 0..rest.len() { if rest.byte(i) == '/' { cut = i; depth += 1 } }
+        let folder = if cut == 0 { "Home" } else { rest[1..cut].clone() }
+        let name = rest[cut + 1..rest.len()].clone()
+        let bonus: i64 = if lower(name).starts_with(want) { 4 } else { 0 }
+        found.push(Hit { item: Item { kind: .File, title: name, detail: folder.replace("/", " › "), target: path.clone() }, score: bonus - depth })
+    }
+    found.sort_by { a, b =>
+        let by = b.score.cmp(a.score)
+        if by == .Equal { a.item.title.len().cmp(b.item.title.len()) } else { by }
+    }
+    let out: Vec<Item> = []
+    for h in found { if out.len() < 12 { out.push(h.item.clone()) } }
+    out
+}

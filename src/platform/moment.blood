@@ -1,0 +1,84 @@
+/// What each system calls its apps and where they keep things, for the commands that fit the app in front.
+namespace vein
+
+/// What an app is for, by the name that the system gives it. In lower case.
+const BROWSERS: [str; 32] = ["com.apple.safari", "com.apple.safaritechnologypreview", "com.google.chrome", "com.google.chrome.beta", "com.google.chrome.canary", "org.chromium.chromium", "org.mozilla.firefox",
+    "org.mozilla.firefoxdeveloperedition", "app.zen-browser.zen", "company.thebrowser.browser", "company.thebrowser.dia", "com.microsoft.edgemac", "com.brave.browser", "com.vivaldi.vivaldi", "com.operasoftware.opera",
+    "com.kagi.kagimacos", "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "vivaldi.exe", "opera.exe", "zen.exe", "arc.exe", "chrome", "chromium", "firefox", "firefox-bin", "brave", "vivaldi-bin", "msedge", "zen"]
+const EDITORS: [str; 30] = ["com.microsoft.vscode", "com.microsoft.vscodeinsiders", "com.vscodium", "com.todesktop.230313mzl4w4u92", "com.exafunction.windsurf", "dev.zed.zed", "com.apple.dt.xcode",
+    "com.sublimetext.4", "com.sublimetext.3",
+    "com.panic.nova", "com.jetbrains.intellij", "com.jetbrains.intellij.ce", "com.jetbrains.pycharm", "com.jetbrains.pycharm.ce", "com.jetbrains.webstorm", "com.jetbrains.phpstorm", "com.jetbrains.goland",
+    "com.jetbrains.rustrover", "com.jetbrains.clion", "com.jetbrains.rider", "com.google.android.studio", "code.exe", "cursor.exe", "devenv.exe", "sublime_text.exe", "code", "codium", "cursor",
+    "sublime_text", "zed-editor"]
+const TERMINALS: [str; 24] = ["com.apple.terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "net.kovidgoyal.kitty", "org.alacritty", "io.alacritty", "com.github.wez.wezterm",
+    "dev.warp.warp-stable", "co.zeit.hyper",
+    "windowsterminal.exe", "powershell.exe", "pwsh.exe", "cmd.exe", "alacritty.exe", "wezterm-gui.exe", "gnome-terminal-server", "ptyxis", "konsole", "xterm", "kitty", "alacritty", "foot", "ghostty", "wezterm-gui"]
+const MAILS: [str; 11] = ["com.apple.mail", "com.microsoft.outlook", "org.mozilla.thunderbird", "com.readdle.smartemail-mac", "com.readdle.sparkdesktop", "com.mimestream.mimestream", "ch.protonmail.desktop",
+    "outlook.exe", "olk.exe", "thunderbird.exe", "thunderbird"]
+const PICTURE_APPS: [str; 14] = ["com.apple.preview", "com.pixelmatorteam.pixelmator.x", "com.adobe.photoshop", "com.seriflabs.affinityphoto2", "com.seriflabs.affinitydesigner2", "org.gimp.gimp",
+    "org.gimp.gimp-2.10", "org.krita",
+    "com.bohemiancoding.sketch3", "com.flyingmeat.acorn7", "photoshop.exe", "krita.exe", "gimp", "krita"]
+
+pub fn family_of(app: FrontApp) -> Family {
+    let id = lower(app.id)
+    if id.is_empty() { return .Other }
+    // Godot has its version in the name of its file, except on a Mac.
+    if id.starts_with("org.godotengine.godot") || id.starts_with("godot") { return .Godot }
+    if id == "com.apple.finder" || id == "explorer.exe" || is_one_of(id, ["nautilus", "org.gnome.nautilus", "dolphin", "thunar", "nemo", "pcmanfm", "com.cocoatech.pathfinder"]) { return .Files }
+    for b in BROWSERS { if b == id { return .Browser } }
+    for e in EDITORS { if e == id { return .Editor } }
+    for t in TERMINALS { if t == id { return .Terminal } }
+    for m in MAILS { if m == id { return .Mail } }
+    for p in PICTURE_APPS { if p == id { return .Pictures } }
+    .Other
+}
+
+/// What an app can be asked here: the numbers of `src/moment/front.blood`.
+pub fn moment_powers() -> u32 {
+    match std.os.target() {
+        .MacOs => READ_APP | READ_WINDOW | READ_FILES | READ_TEXT | READ_TABS
+        .Windows => READ_APP | READ_WINDOW | READ_FILES
+        _ => READ_APP | READ_WINDOW
+    }
+}
+
+/// Whether the app in front is told at once. Elsewhere a program has to be asked, which the loop must not wait for.
+pub fn tells_front_at_once() -> bool { std.os.target() is .MacOs || std.os.target() is .Windows }
+
+/// Whether a window tells which file or page it shows. Elsewhere there is only its title, which can name a project.
+pub fn tells_document() -> bool { std.os.target() is .MacOs }
+
+/// A program that says what is open and selected in the file manager's window `at`, where the system itself has no quicker way. Same lines as `Native.moment`.
+pub fn chosen_files_command(at: u64) -> Option<(str, Vec<str>, Vec<str>)> {
+    if !(std.os.target() is .Windows) { return .None }
+    let ps = "[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding $$false; "
+    // The tabs of a window all have its number, and nothing here says which one shows.
+    ps.push("$$all=@((New-Object -ComObject Shell.Application).Windows() | Where-Object { [string]$$_.HWND -eq $$env:VEIN_WINDOW }); ")
+    ps.push("if($$all.Count -gt 1){ 'trouble'+[char]9+'tabs' } elseif($$all.Count -eq 1){ $$d=$$all[0].Document; ")
+    ps.push("'count'+[char]9+$$d.SelectedItems().Count; 'folder'+[char]9+$$d.Folder.Self.Path.Replace('\\','\\\\'); foreach($$i in $$d.SelectedItems()){ 'file'+[char]9+$$i.Path.Replace('\\','\\\\') } }")
+    .Some(("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], ["VEIN_WINDOW=$at"]))
+}
+
+/// Where shells keep what was typed, and how each writes it.
+pub fn history_files(home: str) -> Vec<(str, HistoryKind)> {
+    match std.os.target() {
+        .Windows => [("$home/AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt", .Plain)]
+        _ => [("$home/.zsh_history", .Zsh), ("$home/.bash_history", .Plain), ("$home/.local/share/fish/fish_history", .Fish)]
+    }
+}
+
+/// Godot's list of projects.
+pub fn godot_list_file(home: str) -> str {
+    match std.os.target() {
+        .MacOs => "$home/Library/Application Support/Godot/projects.cfg", .Windows => "$home/AppData/Roaming/Godot/projects.cfg", _ => "$home/.local/share/godot/projects.cfg"
+    }
+}
+
+/// Where people keep their projects.
+pub fn project_places(home: str) -> Vec<str> { ["$home/Projects", "$home/projects", "$home/Developer", "$home/src", "$home/code", "$home/Workspace", "$home/Documents"] }
+
+/// How Python is called here.
+pub fn python_name() -> str { if std.os.target() is .Windows { "py" } else { "python3" } }
+
+/// Why Vein was not allowed to look, and what helps.
+pub fn moment_request() -> str { permission_request("see what you selected in other apps") }

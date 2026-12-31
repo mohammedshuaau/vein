@@ -1,0 +1,187 @@
+/// Cross-platform MCP stdio Client (`AI-27`) and MCP stdio Server (`vein --mcp`, `AI-28`).
+namespace vein
+
+const MCP_TIMEOUT_NS: u64 = 10_000_000_000
+const MCP_OUT_MAX: u64 = 1_048_576
+
+/// Connects to an external stdio MCP server, initializes it, and discovers its tools (`AI-27`).
+fn probe_mcp_server(home: str, path_list: str, env_vars: Vec<(str, str)>, srv: McpServer) -> (bool, Vec<AiToolDef>, str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    if srv.run.is_empty() { return (false, [], "Empty MCP command.") }
+    let payload = "${mcp_init_request(1)}\n${mcp_initialized_note()}\n${mcp_list_tools_request(2)}\n"
+    let raw = match run_mcp_stdio(home, path_list, env_vars, srv, payload) {
+        .Said { text } => text
+        .Changed => return (false, [], "its program changed. Allow it again in AI")
+        .Silent => return (false, [], "MCP server did not respond or timed out.")
+        .Stopped { why } => return (false, [], why)
+    }
+    for line in raw.split("\n") {
+        let trimmed = line.trim()
+        if !is_mcp_answer(trimmed, 2) { continue }
+        return match mcp_result(trimmed) { .Ok(_) => (true, parse_mcp_tools_reply(srv.name, 2, trimmed), ""), .Err(why) => (false, [], why) }
+    }
+    (false, [], "it ended without an answer. Check the command")
+}
+
+/// Calls a namespaced `mcp_<server>__<tool>` tool on its configured stdio MCP server (`AI-27`).
+fn run_mcp_namespaced_tool(home: str, path_list: str, env_vars: Vec<(str, str)>, servers: Vec<McpServer>, call: AiToolCall) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let sep_opt: Option<u64> = try call.name.find("__")
+    let .Some(sep) = sep_opt else { return "Malformed MCP tool name." }
+    if sep <= 4 || sep + 2 >= call.name.len() { return "Malformed MCP tool name." }
+    let srv_slug = call.name[4..sep].clone()
+    let tool_name = call.name[sep + 2..call.name.len()].clone()
+    for srv in servers {
+        if srv.enabled && mcp_slug(srv.name) == srv_slug {
+            let payload = "${mcp_init_request(1)}\n${mcp_initialized_note()}\n${mcp_call_tool_request(2, tool_name, call.args_json)}\n"
+            let raw = match run_mcp_stdio(home, path_list, env_vars, srv, payload) {
+                .Said { text } => text
+                .Changed => return "The program of “${srv.name}” changed. It has to be allowed again."
+                .Silent => return "MCP server “${srv.name}” failed or timed out."
+                .Stopped { why } => return why
+            }
+            for line in raw.split("\n") {
+                let trimmed = line.trim()
+                if !is_mcp_answer(trimmed, 2) { continue }
+                let (_, text) = parse_mcp_call_reply(2, trimmed)
+                return text
+            }
+            return "No matching MCP response from “${srv.name}”."
+        }
+    }
+    "MCP server not found for ${call.name}."
+}
+
+/// A fingerprint of a server's command and the files it names.
+fn mcp_digest(home: str, path_list: str, srv: McpServer) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let folder = if srv.folder.trim().is_empty() { "" } else { expand(home, srv.folder.trim()) }
+    let beside = match extension_of(home, srv) { .Some(m) => std.text.join([x.digest.clone() for x in m.beside], ""), .None => "" }
+    // A program that is given by its name is looked up as it would be started, so that another one under that name asks again.
+    let named = srv.run.clone()
+    if !named.is_empty() && !named[0].contains("/") && !named[0].contains("\\") { named[0] = resolve_program(named[0], tool_path(home, path_list)) }
+    if named.is_empty() || named[0].is_empty() { return "" }
+    "${code_digest(folder, std.json.encode(srv.run), named)}$beside"
+}
+
+/// What a server answered. `Changed` means its program is not the one that was allowed, so it was not started.
+enum McpAnswer { Said { text: str }, Changed, Silent, Stopped { why: str } }
+
+fn mcp_answered(said: str) -> bool { for line in said.lines() { if is_mcp_answer(line.trim(), 2) { break true } } else { false } }
+
+fn run_mcp_stdio(home: str, path_list: str, env_vars: Vec<(str, str)>, srv: McpServer, stdin_lines: str) -> McpAnswer
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let paths = tool_path(home, path_list)
+    let program = resolve_program(srv.run[0], paths)
+    if program.is_empty() { return .Silent }
+    let own = extension_of(home, srv)
+    let data = "${data_folder(home)}/extension-data/${match own { .Some(m) => m.name.clone(), .None => "" }}"
+    if own is .Some(_) && (!ensure_private_dir("$data/tmp") || !is_real_folder(data) || !is_real_folder("$data/tmp")) { return .Silent }
+    let line: Vec<str> = match own { .Some(m) => fence_for(home, m, program, data), .None => [] }
+    line.push(program)
+    for i in 1..srv.run.len() { line.push(srv.run[i].clone()) }
+    let cmd = std.sys.command(line[0].clone())
+    cmd.args = [line[i].clone() for i in 1..line.len()]
+    if !srv.folder.trim().is_empty() {
+        let dir = expand(home, srv.folder.trim())
+        if !is_unc_path(dir) { cmd.cwd = dir }
+    }
+    cmd.env = .Some(match own { .Some(m) => ext_env(paths, env_vars, m, data, .None), .None => safe_child_env(paths, env_vars, ["HOME=$home"]) })
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false, detached: false }
+    // An update of the extension behind this server waits until the check and the start are done.
+    if !ensure_private_dir(data_folder(home)) { return .Silent }
+    let .Some(held) = hold_code(home) else { return .Silent }
+    if mcp_digest(home, path_list, srv) != srv.digest { std.sys.Fs.close_quiet(move held); return .Changed }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    std.sys.Fs.close_quiet(move held)
+    let .Ok(child) = move started else { return .Silent }
+    if (try child.write_all(std.bytes.of_str(stdin_lines))) is .Err { child.abort(); return .Silent }
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + MCP_TIMEOUT_NS
+    let weight = Weight {}
+    // Why Vein ended it, so that nobody looks for a fault in its command.
+    let why = ""
+    loop {
+        let now = std.sys.Clock.now()
+        if buf.len() >= MCP_OUT_MAX { why = "Stopped: ${srv.name} said more than ${format_bytes(MCP_OUT_MAX)}."; break }
+        if now >= deadline { why = "Stopped: ${srv.name} took longer than ${MCP_TIMEOUT_NS / 1_000_000_000} seconds to answer."; break }
+        // An extension keeps its limits here too. A server that the user added has none, because a large one can be what they want.
+        if own is .Some(_) && !weight.look(child.pid()) { why = too_heavy(srv.name); break }
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, std.num.min<u64>(deadline - now, EXT_WEIGH_NS))
+        match got { .Ok(0) => break, .Ok(_) => {}, .Err(e) => { if e.kind == .TimedOut { continue }; break } }
+        // Many servers stay open after their answer, which is always number 2.
+        if buf.view_of()[buf.len() - 1] == '\n' && mcp_answered(buf.to_str() ?? "") { break }
+    }
+    // Not before the answer: for a server the end of its input means that nobody needs it any more, and many stop in the middle of their work then.
+    child.close_stdin()
+    child.abort()
+    if !why.is_empty() { return .Stopped { why } }
+    let said: Option<str> = try buf.to_str()
+    match said { .Some(text) => .Said { text }, .None => .Silent }
+}
+
+/// Runs Vein as a headless stdio MCP server (`vein --mcp`, `AI-28`): exposes only safe read-only & pure Vein tools.
+fn run_mcp_server() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let home = user_home(std.sys.Env.var("HOME") ?? "", std.sys.Env.var("USERPROFILE") ?? "")
+    let pending = std.bytes.Bytes.new()
+    let zone = read_zone()
+    loop {
+        let n_res: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut pending)
+        let .Ok(n) = n_res else { break }
+        if n == 0 { break }
+        while extract_line(mut pending) is .Some(raw) {
+            let line = raw.trim()
+            if line.is_empty() { continue }
+            // It can run for days, so each request sees what is true now.
+            let now_s = (std.sys.Clock.wall().ns / SECOND).to_u64()
+            let prefs = load<Prefs>("${data_folder(home)}/settings.json") ?? Prefs {}
+            let links = load<Vec<Link>>("${data_folder(home)}/links.json") ?? starter_links()
+            let snippets = load<Vec<Snippet>>("${data_folder(home)}/snippets.json") ?? starter_snippets()
+            let find_idx = if prefs.find_index && line.contains("vein_search_files") { load_find_index(home) } else { FindIndex.new() }
+            let reply = handle_mcp_server_line(line, home, prefs, links, snippets, find_idx, now_s, zone)
+            if !reply.is_empty() && (try std.sys.Stdio.write_out("$reply\n")) is .Err { return 1 }
+        }
+    }
+    0
+}
+
+fn extract_line(mut buf: std.bytes.Bytes) -> Option<str> {
+    let view = buf.view_of()
+    let nl: Option<u64> = for i in 0..view.len() { if view[i] == '\n' { break .Some(i) } } else { .None }
+    let .Some(at) = nl else { return .None }
+    let line_opt: Option<str> = try std.text.from_utf8_slice(view[0..at])
+    let rest = std.bytes.Bytes.new()
+    if at + 1 < view.len() { rest.push_bytes(view[at + 1..view.len()]) }
+    buf = rest
+    .Some(line_opt ?? "")
+}
+
+fn handle_mcp_server_line(line: str, home: str, prefs: Prefs, links: Vec<Link>, snippets: Vec<Snippet>, find_idx: FindIndex, now_s: u64, zone: LocalZone) -> str
+    needs { std.sys.Clock, std.sys.Fs } {
+    let req = parse_mcp_server_req(line)
+    if req.bad { return mcp_server_err("", -32700, "Parse error") }
+    if !req.has_id { return "" }
+    match req.method {
+        "initialize" => mcp_server_ok(req.id_raw, mcp_server_init_result())
+        "ping" => mcp_server_ok(req.id_raw, "{}")
+        "tools/list" => mcp_server_ok(req.id_raw, mcp_server_tools_result())
+        "tools/call" => {
+            if req.tool_name == "vein_search_files" {
+                let q = json_arg_str(req.args_json, "query")
+                if !prefs.find_index || find_idx.len() == 0 {
+                    mcp_server_ok(req.id_raw, mcp_server_tool_text("Vein Fast File Index is currently off (opt-in).", false))
+                } else {
+                    if parse_find_query(q, now_s).mode != .Names { return mcp_server_ok(req.id_raw, mcp_server_tool_text("This tool only searches names.", true)) }
+                    let hits = [it.clone() for it in search_find_index(home, find_idx, q, now_s) if !is_private_place(home, it.target)]
+                    let lines = ["${it.title} — ${it.target}" for it in hits]
+                    let body = if lines.is_empty() { "No indexed files matched '$q'." } else { std.text.join(lines, "\n") }
+                    mcp_server_ok(req.id_raw, mcp_server_tool_text(body, false))
+                }
+            } else if handle_pure_mcp_tool(req.tool_name, req.args_json, links, snippets, now_s, zone) is .Some((ok, text)) {
+                mcp_server_ok(req.id_raw, mcp_server_tool_text(text, !ok))
+            } else {
+                mcp_server_err(req.id_raw, -32601, "Unknown tool: ${req.tool_name}")
+            }
+        }
+        _ => mcp_server_err(req.id_raw, -32601, "Method not found: ${req.method}")
+    }
+}

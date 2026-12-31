@@ -1,0 +1,325 @@
+/// Pure state management for AI providers, models, profile, memories, custom commands, MCP, approvals, and Chat Window.
+namespace vein
+
+/// Handles AI management commands (`ai:add-provider`, `ai:switch-model`, profile, memory, usage, MCP, approvals, semantic).
+fn State.begin_ai_manage(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) {
+    match target {
+        "ai:add-provider" => {
+            let preset_choices = [Choice { title: p.name.clone(), value: p.id.clone() } for p in ai_provider_presets()]
+            s.show_form(.Ai { op: .AddProvider }, "Add AI Provider", [
+                Argument { placeholder: "Preset", kind: "dropdown", data: preset_choices }
+                Argument { placeholder: "Display name", optional: true }
+                Argument { placeholder: "Base URL", optional: true }
+                Argument { placeholder: "Model name", optional: true }
+            ], ["ollama", "", "", ""], mut cmds)
+        }
+        "ai:switch-model" => {
+            let prov_choices = [Choice { title: "${p.name} (${p.model})", value: p.id.clone() } for p in s.prefs.ai_providers]
+            let cur = s.active_ai_provider()
+            let cur_id = match cur { .Some(p) => p.id.clone(), .None => "" }
+            let cur_model = match cur { .Some(p) => p.model.clone(), .None => "" }
+            if cur is .Some(p) { s.effects.push(.Ai { work: .FetchModels { provider: p } }) }
+            s.show_form(.Ai { op: .SwitchModel }, "Switch AI Provider / Model", [
+                Argument { placeholder: "Provider", kind: "dropdown", data: prov_choices }
+                Argument { placeholder: "Model name", optional: true }
+            ], [cur_id, cur_model], mut cmds)
+        }
+        "ai:save-key-clip" => {
+            let .Some(p) = s.active_ai_provider() else { s.note = .Some(Note { text: "Add an AI provider first", ok: false }); return }
+            s.save_copied_key(p.id)
+        }
+        "ai:del-key" => {
+            let .Some(p) = s.active_ai_provider() else { return }
+            s.ask_about_key(.DropKey { provider_id: p.id }, p.name)
+        }
+        "ai:new-cmd" => s.show_form(.Ai { op: .NewCommand }, "New Custom AI Command", [
+            Argument { placeholder: "Command name" }
+            Argument { placeholder: "System instructions", optional: true }
+            Argument { placeholder: "Prompt template ({clipboard}, {argument}, {date})" }
+            Argument { placeholder: "Model override", optional: true }
+        ], ["", "Be clear and concise.", "{clipboard}", ""], mut cmds)
+        "ai:edit-profile" => s.show_form(.Ai { op: .EditProfile }, "Personal AI Profile", [
+            Argument { placeholder: "Your name", optional: true }
+            Argument { placeholder: "Your role / background", optional: true }
+            Argument { placeholder: "Preferred style (e.g. concise, bullet points)", optional: true }
+            Argument { placeholder: "Extra notes", optional: true }
+        ], [s.ai.profile.name.clone(), s.ai.profile.role.clone(), s.ai.profile.style.clone(), s.ai.profile.notes.clone()], mut cmds)
+        "ai:memories" => {
+            let lines: Vec<str> = ["AI Memory (${s.ai.memories.len()} notes — visible and editable)", ""]
+            if s.ai.memories.is_empty() { lines.push("No memories saved yet. Run “Add AI Memory Note” to save one.") }
+            for i in 0..s.ai.memories.len() {
+                let m = s.ai.memories[i].clone()
+                lines.push("${i + 1}. [${if m.enabled { "on" } else { "off" }}] ${m.text}")
+            }
+            s.show_dev_output("AI Memory", DevOut { ok: true, text: std.text.join(lines, "\n"), copy: std.text.join(lines, "\n") })
+        }
+        "ai:add-memory" => s.show_form(.Ai { op: .AddMemory }, "Add AI Memory Note", [
+            Argument { placeholder: "Fact to remember (e.g. I write Blood and Rust)" }
+        ], [""], mut cmds)
+        "ai:usage" => {
+            let text = format_usage_report(s.ai.usage)
+            s.show_dev_output("AI Usage & Cost", DevOut { ok: true, text: text.clone(), copy: text })
+        }
+        "ai:add-mcp" => s.show_form(.Ai { op: .AddMcp }, "Add Stdio MCP Server", [
+            Argument { placeholder: "Server name (e.g. filesystem)" }
+            Argument { placeholder: "Command and arguments (e.g. npx @modelcontextprotocol/server-memory)" }
+            Argument { placeholder: "Working folder", optional: true }
+        ], ["", "", "~"], mut cmds)
+        "ai:approvals" => s.show_form(.Ai { op: .SetApproval }, "AI Tool Approval Rules", [
+            Argument {
+                placeholder: "Tool", kind: "dropdown"
+                data: s.tool_choices()
+            }
+            Argument {
+                placeholder: "Policy", kind: "dropdown"
+                data: [
+                    Choice { title: "Ask every time", value: "ask" }
+                    Choice { title: "Allow automatically", value: "allow" }
+                    Choice { title: "Deny (hide from AI)", value: "deny" }
+                ]
+            }
+        ], ["write_file", "ask"], mut cmds)
+        "ai:build-semantic" => s.trigger_semantic_build()
+        "ai:clear-chats" => { s.ask_about(.Ai { op: .ClearChats }, "Clear AI Chat History") }
+        _ => {}
+    }
+}
+
+/// Shows a question about the key of a provider, also when it was asked in Settings.
+fn State.ask_about_key(mut s: State, move op: AiForm, name: str) {
+    s.settings = false
+    s.leave_page()
+    s.ask_about(.Ai { op }, name)
+    if !s.shown { s.effects.push(.Place) }
+}
+
+/// A key that is there already works, perhaps, so what was copied takes its place only after a question.
+fn State.save_copied_key(mut s: State, id: str) {
+    let name = for p in s.prefs.ai_providers { if p.id == id { break p.name.clone() } } else { return }
+    // Some keychains do not say whether there is one.
+    if s.ai.has_key.get_cloned(id) != .Some(false) { s.ask_about_key(.SwapKey { provider_id: id.clone() }, name); return }
+    s.effects.push(.Ai { work: .SaveKeyFromClipboard { provider_id: id.clone() } })
+    s.note = .Some(Note { text: "Saving the copied key in the keychain…" })
+}
+
+/// Where a question goes: the name, the address, and the machine when that is only the near end of a tunnel.
+pub fn State.goes_to(s: State, p: AiProvider) -> str {
+    match s.tunnel_behind(p) { .Some(t) => "${visible(p.name)} at ${p.base_url}, which is on ${visible(t.machine)}", .None => "${visible(p.name)} at ${p.base_url}" }
+}
+
+pub fn State.present_goal(s: State) -> str { match s.active_ai_provider() { .Some(p) => s.goes_to(p), .None => "no provider" } }
+
+/// The model in the form belongs to the provider above it.
+fn State.follow_provider(mut s: State) {
+    if s.value_at != 0 || !(s.purpose is .Ai { op: .SwitchModel }) { return }
+    for p in s.prefs.ai_providers { if p.id == s.values[0] { s.values[1] = p.model.clone() } }
+}
+
+/// Handles form submissions for all AI `AiForm` variants; returns `true` if handled.
+fn State.submit_ai_form(mut s: State, op: AiForm) -> bool {
+    match op {
+        .Ask { web } => { s.start_quick_ask(s.values[0].trim(), AiAskOpts { web }); true }
+        .AttachAsk => { s.start_quick_ask(s.values[1].trim(), AiAskOpts { attach: s.values[0].trim() }); true }
+        .ScreenPrompt => {
+            // AI-08: Screen capture MUST ask for explicit confirmation every single time.
+            s.ai.pending_screen_prompt = s.values[0].trim()
+            s.ask_about(.Ai { op: .ConfirmScreen }, "Capture Screen for AI?")
+            true
+        }
+        .SummarizeUrl => {
+            let .Some(prov) = s.active_ai_provider() else { s.note = .Some(Note { text: "Add an AI provider first", ok: false }); return true }
+            let url = s.values[0].trim()
+            if validate_web_fetch_url(url) is .None {
+                s.note = .Some(Note { text: "Use a public http:// or https:// web address", ok: false })
+                return true
+            }
+            s.summarize_page(prov, url)
+            true
+        }
+        .GenImage => {
+            let .Some(prov) = s.active_ai_provider() else { s.note = .Some(Note { text: "Add an AI provider first", ok: false }); return true }
+            if prov.protocol != .OpenAi { s.note = .Some(Note { text: "${prov.name} makes no pictures this way. Choose a provider that works like OpenAI", ok: false }); return true }
+            s.run += 1; s.heading = "Generate Image"; s.wait_for_ai()
+            let work: AiEffect = .GenerateImage { run: s.run, provider: prov.clone(), prompt: s.values[0].trim(), size: s.values[1].trim() }
+            s.push_ai(prov, work)
+            true
+        }
+        .ComfyImage => {
+            let url_raw = if s.values[1].trim().is_empty() { s.prefs.ai_comfy_url.clone() } else { s.values[1].trim() }
+            let .Some(base) = validate_ai_url(url_raw) else { s.note = .Some(Note { text: "Enter a valid http:// or https:// ComfyUI server URL", ok: false }); return true }
+            let ckpt = if s.values[2].trim().is_empty() { s.prefs.ai_comfy_checkpoint.clone() } else { s.values[2].trim() }
+            s.prefs.ai_comfy_url = base.clone()
+            s.prefs.ai_comfy_checkpoint = ckpt.clone()
+            s.effects.push(.SavePrefs)
+            s.run += 1; s.heading = "ComfyUI Image"; s.wait_for_ai()
+            s.effects.push(.Ai { work: .GenerateComfy { run: s.run, base_url: base, checkpoint: ckpt, prompt: s.values[0].trim(), seed: s.now + s.run } })
+            true
+        }
+        .DraftAutomation => { s.request_recipe(); true }
+        .SuggestCmds => {
+            let .Some(prov) = s.active_ai_provider() else { s.note = .Some(Note { text: "Add an AI provider first", ok: false }); return true }
+            let titles = [e.item.title.clone() for e in s.index]
+            let (sys, user) = build_suggest_commands_prompt(s.values[0].trim(), titles)
+            let turns: Vec<AiTurn> = [AiTurn { role: "user", text: user, model: prov.model.clone(), at: s.now }]
+            s.dispatch_ai_chat("suggest_${s.run + 1}", prov, sys, turns, "", AiAskOpts { title: "Suggested Vein Commands" })
+            true
+        }
+        .CodingAgent => {
+            s.ai.pending_coding = .Some((s.values[0].trim(), s.values[1].trim(), s.values[2].trim()))
+            s.ask_about(.Ai { op: .ConfirmCoding }, "Run Coding Agent?")
+            true
+        }
+        .RunCommand { id } => {
+            let .Some(cmd) = s.find_ai_command(id) else { return true }
+            s.start_command_prompt(cmd, s.values.clone())
+            true
+        }
+        .AddProvider => { s.save_added_provider(); true }
+        .SwitchModel => { s.save_switched_model(); true }
+        .NewCommand => { s.save_new_ai_command(); true }
+        .EditProfile => {
+            s.ai.profile = AiProfile { name: s.values[0].trim(), role: s.values[1].trim(), style: s.values[2].trim(), notes: s.values[3].trim() }
+            s.effects.push(.Ai { work: .SaveProfile })
+            s.settle("Personal AI profile saved")
+            true
+        }
+        .AddMemory => {
+            let txt = s.values[0].trim()
+            if s.ai.memories.len() >= AI_MEMORIES_MAX { s.note = .Some(Note { text: "Memory limit reached ($AI_MEMORIES_MAX notes)", ok: false }); return true }
+            s.ai.memories.push(AiMemory { id: "mem_${s.now}_${s.ai.memories.len()}", text: txt, enabled: true, created_at: s.now })
+            s.effects.push(.Ai { work: .SaveMemories })
+            s.settle("Saved to AI memory")
+            true
+        }
+        .AddMcp => { s.save_added_mcp(); true }
+        .SetApproval => {
+            let tool = s.values[0].trim()
+            let pol = parse_policy(s.values[1])
+            set_tool_policy(mut s.ai.approvals, tool, pol)
+            s.effects.push(.Ai { work: .SaveApprovals })
+            s.settle("$tool set to ${policy_label(pol)}")
+            true
+        }
+        _ => false
+    }
+}
+
+fn State.save_added_provider(mut s: State) {
+    let preset = ai_preset_by_id(s.values[0].trim()) ?? ai_provider_presets()[0].clone()
+    let name = if s.values[1].trim().is_empty() { preset.name.clone() } else { s.values[1].trim() }
+    let url_in = if s.values[2].trim().is_empty() { preset.base_url.clone() } else { s.values[2].trim() }
+    let .Some(clean_url) = validate_ai_url(url_in) else {
+        s.note = .Some(Note { text: "Enter a valid http:// or https:// base URL without embedded credentials", ok: false })
+        return
+    }
+    let model = if s.values[3].trim().is_empty() { preset.model.clone() } else { s.values[3].trim() }
+    let next = AiProvider { id: slugify_provider_id(name), name: name.clone(), base_url: clean_url, model: model.clone(), ..preset }
+    let id = own_provider_id(next, s.prefs.ai_providers)
+    next.id = id.clone()
+    if !next.models.contains(model) { next.models.push(model.clone()) }
+    s.prefs.ai_providers.retain({ p => p.id != id })
+    s.prefs.ai_providers.push(next.clone())
+    s.prefs.ai_active = id.clone()
+    s.effects.push(.SavePrefs)
+    s.effects.push(.Ai { work: .CheckKeys { provider_ids: [p.id.clone() for p in s.prefs.ai_providers] } })
+    s.effects.push(.Ai { work: .FetchModels { provider: next } })
+    s.settle("Added $name ($model)")
+}
+
+fn State.save_switched_model(mut s: State) {
+    let pid = s.values[0].trim()
+    let model = s.values[1].trim()
+    s.prefs.ai_active = pid.clone()
+    for p in mut s.prefs.ai_providers {
+        if p.id == pid && !model.is_empty() {
+            p.model = model.clone()
+            if !p.models.contains(model) { p.models.push(model.clone()) }
+        }
+    }
+    s.effects.push(.SavePrefs)
+    s.settle("Active AI model updated")
+}
+
+fn State.save_new_ai_command(mut s: State) {
+    let title = s.values[0].trim()
+    let sys = s.values[1].trim()
+    let tpl = s.values[2].trim()
+    let model = s.values[3].trim()
+    if validate_ai_command(title, tpl) is .Some(err) { s.note = .Some(Note { text: err, ok: false }); return }
+    if s.ai.commands.len() >= AI_COMMANDS_MAX { s.note = .Some(Note { text: "Maximum $AI_COMMANDS_MAX custom AI commands reached", ok: false }); return }
+    for c in s.ai.commands { if lower(c.title) == lower(title) { s.note = .Some(Note { text: "“$title” exists already. Choose another title", ok: false }); return } }
+    let base = "custom-${slugify_provider_id(title)}"
+    // Titles without Latin letters all become the same word.
+    let (id, n): (str, u64) = (base.clone(), 2)
+    while for c in s.ai.commands { if c.id == id { break true } } else { false } { id = "$base-$n"; n += 1 }
+    s.ai.commands.push(AiCommand { id, title: title.clone(), detail: "Custom AI command", system_prompt: sys, template: tpl, model })
+    s.effects.push(.Ai { work: .SaveCommands })
+    s.settle("Saved AI command “$title”")
+}
+
+fn State.save_added_mcp(mut s: State) {
+    let name = s.values[0].trim()
+    let cmd_raw = s.values[1].trim()
+    let folder = s.values[2].trim()
+    if !valid_safe_name(name) { s.note = .Some(Note { text: "Server name contains invalid characters", ok: false }); return }
+    for m in s.ai.mcp_servers {
+        if lower(m.name) == lower(name) { s.note = .Some(Note { text: "“${m.name}” exists already. Remove it first, or choose another name", ok: false }); return }
+    }
+    let .Some(argv) = split_command(cmd_raw) else { s.note = .Some(Note { text: "A quotation mark in the command has no end", ok: false }); return }
+    if argv.is_empty() { s.note = .Some(Note { text: "Enter a command to launch the MCP server", ok: false }); return }
+    let srv = McpServer { name: name.clone(), run: argv, folder, enabled: true, digest: "" }
+    s.forget_tool_rules(name)
+    s.ai.mcp_servers.push(srv.clone())
+    s.effects.push(.Ai { work: .SaveMcp })
+    s.ask_about(.Ai { op: .TrustMcp { name: name.clone() } }, "Trust MCP Server “$name”?")
+}
+
+/// Reading files for search by meaning. A provider on this computer starts at once, any other one only after a question.
+fn State.trigger_semantic_build(mut s: State) {
+    if s.ai.semantic.building { s.say("The index is being built already", true); return }
+    let .Some(prov) = s.active_ai_provider() else { s.note = .Some(Note { text: "Add an AI provider first", ok: false }); return }
+    if !prov.can_embed() { s.say("${prov.name} cannot search by meaning. Give it a model for that in Settings, or choose another provider", false); return }
+    // The end of a tunnel has an address of this computer, and the files would still leave it.
+    if stays_here(prov.base_url) && s.tunnel_behind(prov) is .None { s.build_semantic(); return }
+    s.settings = false
+    s.leave_page()
+    s.ask_about(.Ai { op: .ConfirmSemantic }, "Search files by meaning")
+    if !s.shown { s.effects.push(.Place) }
+}
+
+fn State.build_semantic(mut s: State) {
+    let .Some(prov) = s.active_ai_provider() else { return }
+    let pname = prov.name.clone()
+    s.ai.semantic.building = true
+    // Before the work, which can say at once why it does not begin.
+    s.say_late("Building semantic file index with $pname…", true)
+    s.ai.build_run += 1
+    let work: AiEffect = .BuildSemantic { run: s.ai.build_run, provider: prov.clone() }
+    s.push_ai(prov, work)
+}
+
+fn State.ensure_active_chat(mut s: State) {
+    if !s.ai.active_chat_id.is_empty() {
+        for c in s.ai.chats { if c.id == s.ai.active_chat_id { return } }
+    }
+    if !s.ai.chats.is_empty() { s.ai.active_chat_id = s.ai.chats[0].id.clone(); return }
+    let id = s.new_chat_id()
+    let prov = s.active_ai_provider()
+    let chat = AiChat {
+        id: id.clone(), title: "New Chat"
+        provider_id: match prov { .Some(p) => p.id.clone(), .None => "" }
+        model: match prov { .Some(p) => p.model.clone(), .None => "" }
+        updated_at: s.now
+    }
+    s.ai.chats.push(chat)
+    s.ai.active_chat_id = id
+}
+
+/// Returns the active chat for the Chat Window (`Win.AiChat`).
+pub fn State.current_chat(s: State) -> Option<AiChat> { match s.current_chat_at() { .Some(at) => .Some(s.ai.chats[at].clone()), .None => .None } }
+
+/// Its place in the list, for drawing, which must not copy every answer in it.
+pub fn State.current_chat_at(s: State) -> Option<u64> {
+    for i in 0..s.ai.chats.len() { if s.ai.chats[i].id == s.ai.active_chat_id { return .Some(i) } }
+    if s.ai.chats.is_empty() { .None } else { .Some(0) }
+}

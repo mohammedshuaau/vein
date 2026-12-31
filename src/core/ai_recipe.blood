@@ -1,0 +1,48 @@
+/// AI-35 uses the provider transport without sharing personal context or granting tools.
+namespace vein
+
+const DRAFT_PREFIX: str = "recipe_"
+const DRAFT_REQUEST_BYTES: u64 = 4096
+
+fn State.request_recipe(mut s: State) {
+    let .Some(provider) = s.active_ai_provider() else {
+        s.note = .Some(Note { text: "Add an AI provider first", ok: false })
+        return
+    }
+    if s.values.len() != 1 || s.values[0].len() > DRAFT_REQUEST_BYTES || s.values[0].trim().is_empty() {
+        s.note = .Some(Note { text: "Describe the steps in 1 to 4096 bytes", ok: false })
+        return
+    }
+    let instructions = """
+Return only one Vein JSON recipe, without markdown or commentary. Example:
+{"version":1,"name":"Count","steps":[{"script":"Echo","inputs":["{iteration}"],"repeat":2},{"script":"Echo","inputs":["{previous}"],"after":"2"}]}
+Use exact script titles supplied by the user. Never include shell commands, paths or secrets.
+Use 1 to 80 bytes for names and titles. Supply one string per argument, up to 8 inputs of 1024 bytes each. No control characters.
+Use {iteration} or {previous} only as whole inputs. Optional repeat defaults to 1. Allow at most 16 invocations total.
+Optional after matches the preceding output exactly and cannot appear on the first step.
+"""
+    s.run += 1
+    s.ai.pending_tool = .None
+    s.ai.panel_chat_id = "${DRAFT_PREFIX}${s.run}"
+    s.wait_for_ai()
+    s.note = .None
+    s.push_ai(provider, .Chat {
+        run: s.run, chat_id: s.ai.panel_chat_id.clone(), in_window: false, provider: provider.clone(), system_prompt: instructions
+        turns: [AiTurn { role: "user", text: s.values[0].trim(), at: s.now }]
+    })
+}
+
+fn State.review_recipe(mut s: State, text: str, ok: bool) {
+    let draft: Option<Recipe> = if ok { read_recipe(text) } else { .None }
+    let .Some(recipe) = draft else {
+        s.page = .Arguments
+        let why = if ok { "Invalid recipe. Check the steps and try again" } else if text.trim().is_empty() { "The provider gave no answer. Try again" } else { shorten(visible(first_line(text.trim())), 160) }
+        s.note = .Some(Note { text: why, ok: false })
+        return
+    }
+    // Copy only recognized fields. Pretty printing can push a valid file over the size limit.
+    let compact = std.json.encode(recipe)
+    let output = dev_json_format(compact)
+    if output.text.len() > RECIPE_BYTES { output.text = compact.clone(); output.copy = compact }
+    s.show_dev_output("Automation draft · Review before saving", output)
+}

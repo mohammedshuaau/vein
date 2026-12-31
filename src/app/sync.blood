@@ -1,0 +1,321 @@
+/// The sync thread. It does one thing at a time and sleeps until it is asked. A round reads what the others wrote, works out what follows, and waits
+/// for the loop to save that before it writes this computer's own file, so nothing is told to others that is not safe here.
+namespace vein
+
+const SYNC_KEY_ACCOUNT: str = "vein.sync.key"
+const SYNC_PASSWORD_ACCOUNT: str = "vein.sync.server"
+const SYNC_AAD: str = "vein-sync-v1"
+
+/// What a round found out and the loop has not saved yet.
+struct SyncHeld { run: u64, setup: SyncSetup, book: SyncBook, encrypt: bool }
+
+/// Whether saving this can be news for another computer.
+fn goes_along(e: Effect) -> bool {
+    match e {
+        .SavePrefs | .SaveLinks | .SaveSnippets | .Ai { work: .SaveCommands } => true
+        .Tools { work } => match work { .SaveNotes | .SaveCalendar | .SaveContacts => true, _ => false }
+        _ => false
+    }
+}
+
+/// What saving this means for the other computers.
+fn news_for_others(e: Effect) -> Option<SyncMsg> { if goes_along(e) { .Some(.Changed) } else { .None } }
+
+fn carry_sync(home: str, work: SyncEffect, syncs: std.sync.Channel<SyncEffect>, desk: std.sync.Channel<DeskJob>, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost, Native } {
+    match work {
+        // What was copied for them is read first. Everything else that changes the keys goes the same way, so that it stays in order.
+        .CopyCode => { let _ = desk.send(.CopyCode) }
+        .KeepPassword { setup, .. } if !setup.user.is_empty() => { let _ = desk.send(.KeepServer { setup: setup.clone() }) }
+        .Begin { setup, key, .. } if setup.sealed && key == .Copied => { let _ = desk.send(.BeginSync { setup: setup.clone() }) }
+        .Stop { .. } | .KeepPassword { .. } | .Begin { .. } => { let _ = desk.send(.ToSync { work: work.clone() }) }
+        .Save => s.keep_file("sync.json", std.json.encode(s.sync.setup))
+        .SaveTeams => s.keep_file("teams.json", std.json.encode(s.sync.teams))
+        .KeepClips { run, mine, encrypt } => s.keep(.Copies { run, mine: mine.clone(), encrypt })
+        .Install { run, parts } => {
+            for p in parts { s.list_saved(match p { .Links => "links.json", .Snippets => "snippets.json", _ => "" }) }
+            let files = [part_file(p, s) for p in parts]; s.keep(.Parts { run, files })
+        }
+        .ClipNews => tell(mut r, mut s, .Sync { msg: .ClipsChanged })
+        _ => if syncs.send(work.clone()) is .Err { tell(mut r, mut s, .Noted { note: Note { text: "Could not start. Reopen Vein.", ok: false } }) }
+    }
+}
+
+/// What was put in place, as the file it belongs to. Kinds whose file is locked take no part in a round.
+fn part_file(p: GoodsPart, s: State) -> SaveJob {
+    match p {
+        .Settings => s.file_job("settings.json", std.json.encode(s.prefs)), .Links => s.file_job("links.json", std.json.encode(s.links))
+        .Snippets => s.file_job("snippets.json", std.json.encode(s.snippets)), .Commands => s.file_job("ai-commands.json", std.json.encode(s.ai.commands))
+        .Notes => s.file_job("notes.json", std.json.encode(s.tools.notes)), .Calendar => s.file_job("calendar.json", std.json.encode(s.tools.events))
+        .Contacts => s.file_job("contacts.json", std.json.encode(s.tools.contacts))
+    }
+}
+
+/// False when Vein quits.
+fn tell_sync(move msg: SyncMsg, answers: std.sync.Channel<Answer>) -> bool needs { Native } {
+    if answers.send(.Sync { msg: move msg }) is .Err { return false }
+    Native.post(EV_WORK)
+    true
+}
+
+fn run_sync(room: MediaRoom, syncs: std.sync.Channel<SyncEffect>, answers: std.sync.Channel<Answer>)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, Native } {
+    let held: Option<SyncHeld> = .None
+    let copies: Option<ClipsHeld> = .None
+    loop {
+        let next: Option<SyncEffect> = try syncs.recv()
+        let .Some(work) = move next else { return }
+        let msg: SyncMsg = match move work {
+            .Load => {
+                let unopened = Unopened {}
+                let setup = load_plain<SyncSetup>(room.home, "sync.json", mut unopened) ?? SyncSetup {}
+                let teams = load_plain<Vec<Team>>(room.home, "teams.json", mut unopened) ?? []
+                if !unopened.broken.is_empty() { let _ = answers.send(.Told { msg: .Polish { msg: .FilesOpened { names: [], unopened } } }) }
+                .Loaded { setup, teams }
+            }
+            .Begin { setup, key, code } => match begin_sharing(room, setup, key, code) { .Ok(ready) => .Began { setup: ready, why: "" }, .Err(why) => .Began { setup, why } }
+            .KeepPassword { setup, secret } => .PasswordKept { why: keep_server_password(room, setup, secret) }
+            .Round { run, setup, goods, losses, encrypt, clips } => { held = .None; one_round(room, SyncAsk { run, setup, goods, losses, encrypt, clips }, mut held) }
+            .Keep { run } => {
+                let ready = std.mem.take(mut held)
+                match ready { .Some(h) => if h.run == run { finish_round(room, h) } else { continue }, .None => continue }
+            }
+            .SealBook => {
+                for name in ["sync-book.json", CLIPS_BOOK] { seal_book(room.home, name) }
+                // A round that began before writes the book again at its end.
+                if held is .Some(h) { held = .Some(SyncHeld { run: h.run, setup: h.setup.clone(), book: h.book.clone(), encrypt: true }) }
+                continue
+            }
+            .LookAtClips { run, setup, oldest, read, have } => {
+                copies = .None
+                let ask = ClipsAsk { run, setup, oldest, read, have, key: sync_key() }
+                let said = look_at_clips(room, ask, mut copies)
+                drop_key(mut ask.key)
+                said
+            }
+            .KeepClips { run, mine, encrypt } => {
+                let ready = std.mem.take(mut copies)
+                match ready { .Some(h) => if h.run == run { let key = sync_key(); let said = keep_clips(room, h, key, ClipsOwn { mine, encrypt }); drop_key(mut key); said } else { continue }, .None => continue }
+            }
+            .TellGone { gone, encrypt } => { if tell_gone(room.home, gone, encrypt) { continue }; .ClipsTrouble { why: "Deleted only here. Vein could not note it for your other computers" } }
+            .WithdrawClips { setup } => {
+                copies = .None
+                match withdraw_clips(room, setup) { .Ok(_) => continue, .Err(why) => .ClipsTrouble { why: "Your copies could not be taken out of the shared folder. Vein tries again. $why" } }
+            }
+            .CopyCode => continue
+            .DeleteEverything { require_auth, provider_ids } => {
+                let said = delete_all_vein_data(room, require_auth, provider_ids)
+                // After a no the round goes on.
+                if said is .EverythingDeleted { ok: true, .. } { held = .None; copies = .None }
+                if answers.send(move said) is .Err { return }
+                Native.post(EV_WORK)
+                continue
+            }
+            .Stop { setup } => { held = .None; copies = .None; .Stopped { why: stop_sharing(room, setup) } }
+            .Forget { setup, device } => .Forgotten { device: device.clone(), why: forget_computer(room, setup, device) }
+            .ReadTeam { run, source } => read_team_files(room, run, source)
+            .KeepTeam { run } => .TeamKept { run, why: keep_team_files(room) }
+            .DropTeam { slug } => { if valid_safe_name(slug) { remove_dir_safe("${teams_dir(room.home)}/$slug") }; continue }
+            .LookForTeam { folder, text } => look_for_team(room, folder, text)
+            .WriteTeam { folder, text } => .TeamWritten { folder: folder.clone(), why: write_team(room, folder, text) }
+            _ => continue
+        }
+        if !tell_sync(move msg, answers) { return }
+    }
+}
+
+struct SyncAsk { run: u64, setup: SyncSetup, goods: Goods, losses: LossAnswer, encrypt: bool, clips: bool = true }
+
+/// The key from the keychain.
+fn sync_key() -> Option<Vec<u8>> needs { Native } {
+    let buf: Vec<u8> = [0u8 for _ in 0..256]
+    defer wipe_key_vec(mut buf)
+    let got = Native.secret_get(std.bytes.of_str(SYNC_KEY_ACCOUNT), mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { return .None }
+    read_sync_code(std.text.from_utf8_lossy(buf.view_of()[0..got]))
+}
+
+fn copy_sync_code() -> bool needs { Native } {
+    let .Some(key) = sync_key() else { return false }
+    let ok = Native.copy_secret(std.bytes.of_str(sync_code(key.view_of()))) == 1
+    wipe_key_vec(mut key)
+    ok
+}
+
+/// Wipes the key itself. Wiping a copy of it would leave this one behind.
+fn drop_key(mut key: Option<Vec<u8>>) { let taken = std.mem.take(mut key); if move taken is .Some(k) { let own = move k; wipe_key_vec(mut own) } }
+
+fn keep_sync_key(key: [u8]) -> bool needs { Native } { Native.secret_set(std.bytes.of_str(SYNC_KEY_ACCOUNT), std.bytes.of_str(sync_code(key))) == 1 }
+
+fn new_device() -> Option<str> needs { std.sys.Random } {
+    let .Ok(b) = try std.sys.Random.bytes(8) else { return .None }
+    if b.len() == 8 { .Some(hex_text(b.view_of())) } else { .None }
+}
+
+/// The text in a file from the folder, or why it cannot be used. A file that anyone could have written is not taken when the others are encrypted.
+fn open_sync_file(name: str, raw: [u8], key: Option<Vec<u8>>) -> Result<str, str> {
+    if name.ends_with(".vault") {
+        let .Some(k) = key else { return .Err("Is encrypted, and this computer is not") }
+        let .Some(plain) = vault_open(k.view_of(), SYNC_AAD, raw) else { return .Err("Cannot be opened with the code used here") }
+        let text: Option<str> = try plain.to_str()
+        return match text { .Some(t) => .Ok(t), .None => .Err("Its file is damaged") }
+    }
+    if key is .Some(_) { return .Err("Is not encrypted, so it is left out") }
+    if is_vault_blob(raw) { return .Err("Its file is damaged") }
+    let text: Option<str> = try std.text.from_utf8_slice(raw)
+    match text { .Some(t) => .Ok(t), .None => .Err("Its file is damaged") }
+}
+
+/// Checks the place before anything is kept, makes or takes the key, and gives this computer a name that no other has.
+fn begin_sharing(room: MediaRoom, asked: SyncSetup, key: KeyFrom, code: str) -> Result<SyncSetup, str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, Native } {
+    let setup = SyncSetup { place: if asked.kind == "folder" { expand(room.home, asked.place) } else { asked.place.clone() }, ..asked.clone() }
+    let found: Option<Vec<u8>> = .None
+    if setup.sealed && key == .Copied {
+        found = read_sync_code(code)
+        if found is .None { return .Err("The clipboard does not hold a sync code. On your other computer, choose Copy the Sync Code") }
+    }
+    let names = match list_place(room, setup) { .Ok(list) => list, .Err(why) => return .Err(why) }
+    let closed = for n in names { if n.ends_with(".vault") { break true } } else { false }
+    if setup.sealed && key == .New && closed { return .Err("Encrypted files are there already. Copy the sync code there, and choose “with the code I copied”. If they are all old, remove the folder $SYNC_FOLDER") }
+    if !setup.sealed && closed { return .Err("Your other computers encrypt there. Copy the sync code on one of them, and choose “with the code I copied”") }
+    if setup.sealed && !closed { for n in names { if n.ends_with(".json") { return .Err("Another computer shares there without encryption. Turn sync off there first, or choose not encrypted") } } }
+    if key == .Copied {
+        // One file that opens is enough. One that was damaged on the way must not keep the others out.
+        let opened = false
+        for n in names { if n.ends_with(".vault") && !opened { if read_place(room, setup, n) is .Ok(raw) { opened = open_sync_file(n, raw.view_of(), found) is .Ok(_) } } }
+        if !opened { return .Err(if closed { "That code does not open the files there" } else { "There is nothing of another computer there yet. If its files are still on their way, try again later" }) }
+    }
+    if setup.sealed && key == .New {
+        let .Ok(fresh) = try std.sys.Random.bytes(32) else { return .Err("The system gave no random numbers") }
+        found = .Some(fresh)
+    }
+    if found is .Some(k) {
+        let kept = k.len() == 32 && keep_sync_key(k.view_of())
+        wipe_key_vec(mut k)
+        if !kept { return .Err("The keychain did not take the key, so nothing was turned on") }
+    }
+    let .Some(device) = new_device() else { return .Err("The system gave no random numbers") }
+    // What an earlier time knew belongs to another name and perhaps to another place.
+    for name in ["sync-book.json", CLIPS_BOOK] {
+        let old = "${data_folder(room.home)}/$name"
+        if (std.sys.Fs.exists(old) ?? false) && (try std.sys.Fs.remove(old)) is .Err { return .Err("Vein could not begin anew. Check the rights of its folder") }
+    }
+    .Ok(SyncSetup { device, last: 0, ..setup })
+}
+
+/// Reads everything in the shared place, and works out what this computer should have.
+fn one_round(room: MediaRoom, ask: SyncAsk, mut held: Option<SyncHeld>) -> SyncMsg needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, Native } {
+    let run = ask.run
+    let key: Option<Vec<u8>> = if ask.setup.sealed { sync_key() } else { .None }
+    defer drop_key(mut key)
+    if ask.setup.sealed && key is .None { return .Failed { run, why: "The keychain did not give the sync key" } }
+    let unopened = Unopened {}
+    let book = load_vault<SyncBook>(room.home, "sync-book.json", mut unopened) ?? SyncBook {}
+    if !unopened.locked.is_empty() { return .Failed { run, why: "Saved items are locked. Allow the keychain and reopen Vein" } }
+    let all = match list_shared(room, ask.setup) { .Ok(list) => list, .Err(why) => return .Failed { run, why } }
+    // Copies that could not be taken back earlier.
+    if !ask.clips { for n in all { if n.starts_with(ask.setup.device) && !is_sync_file(n) && remove_place(room, ask.setup, n) is .Err(_) { break } } }
+    let names = [n.clone() for n in all if is_sync_file(n)]
+    if names.len() > SYNC_FILES_MAX { return .Failed { run, why: TOO_MANY_FILES } }
+    let (theirs, others): (Vec<Vec<Record>>, Vec<SyncOther>) = ([], [])
+    let me = ask.setup.device.clone()
+    for name in names {
+        let known = name[0..16].clone()
+        let raw = match read_place(room, ask.setup, name) { .Ok(b) => b, .Err(why) => { if known != me { note_other(mut others, SyncOther { device: known, trouble: why }) }; continue } }
+        let text = match open_sync_file(name, raw.view_of(), key) { .Ok(t) => t, .Err(why) => { if known != me { note_other(mut others, SyncOther { device: known, trouble: why }) }; continue } }
+        let .Some(file) = read_sync_file(text) else { note_other(mut others, SyncOther { device: known, trouble: "Its file cannot be read by this version of Vein" }); continue }
+        if file.device == ask.setup.device {
+            // Written here. If it is not what was written last, this computer was copied or put back from a backup, and two would count as one.
+            let mark = mark_of(text)
+            if name == sync_file_name(ask.setup.device, ask.setup.sealed) && mark != book.written && mark != book.before { if new_device() is .Some(d) { me = d } }
+        } else { note_other(mut others, SyncOther { device: file.device.clone(), name: file.name.clone(), saved: file.saved }) }
+        theirs.push(file.records)
+    }
+    others.retain({ o => o.device != me })
+    let alone = others.is_empty()
+    // A computer that left without its copies can still be forgotten.
+    for n in all { if is_clips_file(n) && n[0..16] != me { note_other(mut others, SyncOther { device: n[0..16].clone(), trouble: "Only what it copied is still there" }) } }
+    let now = (std.sys.Clock.wall().ns / SECOND).to_u64()
+    match meet(book, theirs, Round { goods: with_lost_files(room.home, ask.goods, book), me: me.clone(), now, alone, chosen: ask.setup.kinds.clone(), losses: ask.losses }) {
+        .Asks { losses } => .Asks { run, losses }
+        .Done { met } => {
+            held = .Some(SyncHeld { run, setup: SyncSetup { device: me, ..ask.setup.clone() }, book: met.book.clone(), encrypt: ask.encrypt })
+            .Met { run, next: met.next.clone(), news: met.news.clone(), copies: met.copies.clone(), others }
+        }
+    }
+}
+
+/// A file that could not be read was set aside or does not decode. If the book knows things of that kind, they were not deleted.
+fn with_lost_files(home: str, goods: Goods, book: SyncBook) -> Goods needs { std.sys.Fs } {
+    let out = goods.clone()
+    for (kind, name) in GOODS_FILES {
+        if !goods.kinds.contains(kind) || goods.unread.contains(kind) { continue }
+        let knew = for k in book.kept { if kind_of(k.rec.key) == kind && !k.here.is_empty() { break true } } else { false }
+        if knew && !(std.sys.Fs.exists("${data_folder(home)}/$name") ?? true) { out.unread.push(kind.clone()) }
+    }
+    out
+}
+
+/// Encrypts what this computer knows of the others, whether or not they can be reached now.
+fn seal_book(home: str, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("${data_folder(home)}/$name", DATA_FILE_MAX)
+    let .Some(b) = raw else { return }
+    let text: Option<str> = try b.to_str()
+    if !is_vault_blob(b.view_of()) && text is .Some(t) { let _ = save_vault_text(home, name, t, true) }
+}
+
+/// One line for each computer. Its newest good file says more than a confused copy.
+fn note_other(mut list: Vec<SyncOther>, o: SyncOther) {
+    for i in 0..list.len() {
+        if list[i].device != o.device { continue }
+        if o.trouble.is_empty() && (!list[i].trouble.is_empty() || o.saved > list[i].saved) { list[i] = o.clone() }
+        return
+    }
+    if list.len() < SYNC_COMPUTERS_MAX { list.push(o.clone()) }
+}
+
+/// The loop has saved everything, so this computer may tell the others. The book knows the new file before it is written, and still knows the old one.
+fn finish_round(room: MediaRoom, h: SyncHeld) -> SyncMsg needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, Native } {
+    let run = h.run
+    let at = (std.sys.Clock.wall().ns / SECOND).to_u64()
+    let records = records_to_send(h.book.kept, h.setup)
+    let name = sync_file_name(h.setup.device, h.setup.sealed)
+    let key: Option<Vec<u8>> = if h.setup.sealed { sync_key() } else { .None }
+    defer drop_key(mut key)
+    let there: Option<str> = match read_place(room, h.setup, name) { .Ok(raw) => match open_sync_file(name, raw.view_of(), key) { .Ok(t) => .Some(t), .Err(_) => .None }, .Err(_) => .None }
+    let same = match there.clone() { .Some(t) => match read_sync_file(t) { .Some(f) => f.records == records && f.name == h.setup.name, .None => false }, .None => false }
+    let text = if same { there.clone() ?? "" } else { sync_file_text(SyncFile { device: h.setup.device.clone(), name: h.setup.name.clone(), saved: at, records }) }
+    if text.len() + 64 > SYNC_FILE_MAX || h.book.kept.len() > SYNC_RECORDS_MAX { return .Kept { run, device: h.setup.device.clone(), at, why: "There is more to sync than fits. Choose fewer kinds under What Is Synced" } }
+    let book = SyncBook { before: match there { .Some(t) => mark_of(t), .None => h.book.written.clone() }, written: mark_of(text), ..h.book.clone() }
+    if save_vault_text(room.home, "sync-book.json", std.json.encode(book), h.encrypt) != .Saved { return .Kept { run, device: h.setup.device.clone(), at, why: "Vein could not save what it knows of the others" } }
+    if same { return .Kept { run, device: h.setup.device.clone(), at, why: "" } }
+    let bytes = std.bytes.Bytes.new()
+    if h.setup.sealed {
+        let (Option.Some(k), Result.Ok(nonce)) = (key.clone(), try std.sys.Random.bytes(12)) else { return .Kept { run, device: h.setup.device.clone(), at, why: "The keychain did not give the sync key" } }
+        defer wipe_key_vec(mut k)
+        let .Some(sealed) = vault_seal(k.view_of(), nonce.view_of(), SYNC_AAD, std.bytes.of_str(text)) else { return .Kept { run, device: h.setup.device.clone(), at, why: "The file could not be encrypted" } }
+        bytes = move sealed
+    } else { for b in std.bytes.of_str(text) { bytes.push_byte(b) } }
+    let why = match write_place(room, h.setup, name, bytes.view_of()) { .Ok(_) => "", .Err(said) => said }
+    .Kept { run, device: h.setup.device.clone(), at, why }
+}
+
+/// Takes this computer out. The others keep what it shared.
+fn stop_sharing(room: MediaRoom, setup: SyncSetup) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let left: Vec<str> = []
+    if withdraw_clips(room, setup) is .Err(_) { left.push("its copies in the shared folder") }
+    if valid_device(setup.device) && remove_place(room, setup, sync_file_name(setup.device, setup.sealed)) is .Err(_) { left.push("its file in the shared folder") }
+    for account in [SYNC_KEY_ACCOUNT, SYNC_PASSWORD_ACCOUNT] { if Native.secret_del(std.bytes.of_str(account)) != 1 { left.push("a secret in the keychain") } }
+    for name in ["sync-book.json", CLIPS_BOOK] {
+        let book = "${data_folder(room.home)}/$name"
+        if (std.sys.Fs.exists(book) ?? false) && (try std.sys.Fs.remove(book)) is .Err { left.push(name.clone()) }
+    }
+    if left.is_empty() { "" } else { "Sync is off, but this could not be removed: ${std.text.join(left, ", ")}" }
+}
+
+fn forget_computer(room: MediaRoom, setup: SyncSetup, device: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if !valid_device(device) || device == setup.device { return "That computer cannot be forgotten" }
+    let names = match list_shared(room, setup) { .Ok(list) => list, .Err(why) => return why }
+    for n in names { if n.starts_with(device) { if remove_place(room, setup, n) is .Err(why) { return why } } }
+    ""
+}

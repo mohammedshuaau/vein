@@ -1,0 +1,40 @@
+/// The threads of AI. An answer can take minutes, so neither a search nor another question waits for it.
+namespace vein
+
+/// Stands for every run, when Vein quits.
+const ALL_STOPPED: u64 = 18_446_744_073_709_551_615
+/// More runs than this are never on their way at the same time.
+const STOPS_KEPT: u64 = 64
+
+/// Whether a run was stopped, also one that has not begun. Each thread looks for its own, so none takes the news from another.
+fn was_stopped(stops: std.sync.Mutex<Vec<u64>>, run: u64) -> bool { stops.with { v => v.contains(run) || v.contains(ALL_STOPPED) } }
+
+fn stop_run(stops: std.sync.Mutex<Vec<u64>>, run: u64) {
+    stops.with { mut v => v.push(run); if v.len() > STOPS_KEPT { v.reverse(); v.truncate(STOPS_KEPT); v.reverse() } }
+}
+
+/// Work that talks with a model for as long as it takes. The rest is short, or belongs to the thread that keeps the search by meaning.
+fn is_talk(work: AiEffect) -> bool {
+    match work { .Chat { .. } | .RunApprovedTool { .. } | .SummarizeUrl { .. } | .GenerateImage { .. } | .GenerateComfy { .. } | .CodingAgent { .. } => true, _ => false }
+}
+
+/// Work may have waited behind other work, and nobody wants it any more.
+fn unless_stopped(home: str, path_list: str, env_vars: Vec<(str, str)>, find_idx: std.sync.Mutex<FindIndex>, mut sem_idx: SemanticIndex, answers: std.sync.Channel<Answer>,
+    stops: std.sync.Mutex<Vec<u64>>, move work: AiEffect) -> Option<Answer> needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    if was_stopped(stops, held_run(work)) { return .None }
+    .Some(handle_ai_work(home, path_list, env_vars, find_idx, mut sem_idx, answers, stops, move work))
+}
+
+fn think(home: str, path_list: str, env_vars: Vec<(str, str)>, works: std.sync.Channel<AiEffect>, answers: std.sync.Channel<Answer>,
+    find_idx: std.sync.Mutex<FindIndex>, stops: std.sync.Mutex<Vec<u64>>)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let sem_idx = SemanticIndex.new()
+    loop {
+        let next: Option<AiEffect> = try works.recv()
+        let .Some(work) = move next else { return }
+        if unless_stopped(home, path_list, env_vars, find_idx, mut sem_idx, answers, stops, move work) is .Some(answer) {
+            if answers.send(move answer) is .Err { return }
+            Native.post(EV_WORK)
+        }
+    }
+}

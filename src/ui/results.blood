@@ -1,0 +1,246 @@
+/// The list (or two-column card grid / floating cards) of results. Only visible rows are drawn.
+namespace vein
+
+fn draw_list(s: State, p: Pal, mut v: ui.View<Msg>) {
+    if s.skin.layout == "grid" { draw_grid(s, p, mut v); return }
+    let view_h = s.list_h()
+    let k = s.skin.clone()
+    let gliding = glide(s, "offset", s.offset, ui.motion.SWIFT, mut v)
+    let offset = if s.wheel { s.offset } else { gliding }
+    let pick_y = glide(s, "pick", s.row_y(s.sel), ui.motion.SWIFT, mut v) + LIST_PAD - offset
+    let clip = v.style(ui.Style { clip_children: true })
+    let list_active = s.tile is .None && s.widget is .None
+    v.stack("list", ui.Box { w: .Fill, h: .Fixed(view_h), style: clip }) { mut v =>
+        if k.layout != "floating" && list_active {
+            let top = if pick_y < 0.0 { 0.0 } else { pick_y }
+            let bot = if pick_y + k.row > view_h { view_h } else { pick_y + k.row }
+            if bot > top {
+                let pick = v.style(ui.Style { bg: .Some(p.pick), radius: k.pick_radius, corners: k.pick_shape() })
+                v.col("under", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(LIST_PAD, 0.0) }) { mut v =>
+                    v.spacer("gap", .Fill, .Fixed(top))
+                    v.rect("pick", ui.Box { w: .Fill, h: .Fixed(bot - top), style: pick })
+                }
+            }
+        }
+        let first = s.rows.len() - 1
+        while first > 0 && s.rows[first].y + LIST_PAD > offset { first -= 1 }
+        let end = first
+        while end < s.rows.len() && s.rows[end].y + LIST_PAD < offset + view_h { end += 1 }
+        let at = ui.ListAt { first, end, anchor: first, top: s.rows[first].y + LIST_PAD - offset, sticky: .None, count: s.rows.len() }
+        v.list("rows", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(LIST_PAD, 0.0) }, at) { mut v =>
+            for i in first..end {
+                match s.rows[i].item {
+                    .None => draw_heading(s, s.rows[i].heading, i, p, mut v)
+                    .Some(n) => draw_row(s, n, i, list_active && n == s.sel, p, mut v)
+                }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll { by: dy }), _ => .Pass } }
+}
+
+struct GridLine { y: f32, heading: str = "", left: Option<u64> = .None, right: Option<u64> = .None }
+
+fn build_grid_lines(s: State) -> Vec<GridLine> {
+    let lines: Vec<GridLine> = []
+    let i: u64 = 0
+    while i < s.rows.len() {
+        let r = s.rows[i].clone()
+        match r.item {
+            .None => { lines.push(GridLine { y: r.y, heading: r.heading }); i += 1 }
+            .Some(left) => {
+                let right: Option<u64> = if i + 1 < s.rows.len() && s.rows[i + 1].y == r.y { s.rows[i + 1].item } else { .None }
+                lines.push(GridLine { y: r.y, left: .Some(left), right })
+                i += if right is .Some(_) { 2 } else { 1 }
+            }
+        }
+    }
+    lines
+}
+
+/// Two-column card grid layout (`layout: "grid"`), virtualized with `v.list` so scrolling works cleanly.
+fn draw_grid(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let lines = build_grid_lines(s)
+    if lines.is_empty() { return }
+    let view_h = s.list_h()
+    let k = s.skin.clone()
+    let gliding = glide(s, "offset", s.offset, ui.motion.SWIFT, mut v)
+    let offset = if s.wheel { s.offset } else { gliding }
+    let first = lines.len() - 1
+    while first > 0 && lines[first].y + LIST_PAD > offset { first -= 1 }
+    let end = first
+    while end < lines.len() && lines[end].y + LIST_PAD < offset + view_h { end += 1 }
+    let at = ui.ListAt { first, end, anchor: first, top: lines[first].y + LIST_PAD - offset, sticky: .None, count: lines.len() }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("list", ui.Box { w: .Fill, h: .Fixed(view_h), style: clip }) { mut v =>
+        v.list("grid_rows", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(LIST_PAD, 0.0) }, at) { mut v =>
+            for i in first..end {
+                match lines[i].left {
+                    .None => draw_heading(s, lines[i].heading, i, p, mut v)
+                    .Some(left) => {
+                        let right = lines[i].right
+                        let list_active = s.tile is .None && s.widget is .None
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(k.stride()), align: .Start, gap: 8.0 }) { mut v =>
+                            draw_grid_card(s, left, 0, list_active && left == s.sel, p, mut v)
+                            if right is .Some(r) { draw_grid_card(s, r, 1, list_active && r == s.sel, p, mut v) }
+                            else { v.spacer("empty", .Fill, .Fixed(1.0)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll { by: dy }), _ => .Pass } }
+}
+
+fn draw_lock_badge(p: Pal, mut v: ui.View<Msg>) {
+    let warn = p.wary()
+    let bg = v.style(ui.Style { bg: .Some(ink(0xf08a00, 0.14)), radius: 6.0, corners: .Squircle })
+    let lbl = permission_locked_label()
+    let tx = v.style(type_of(11.0, ui.FACE_SEMIBOLD, warn))
+    v.row("lock", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(7.0, 0.0), style: bg }) { mut v =>
+        named_symbol(mut v, "li", if lbl.is_empty() { "Needs permission" } else { "" }, "lock.fill", 12.0, 10.0, 1, warn)
+        if !lbl.is_empty() { v.text("lt", lbl, tx) }
+    }
+    let _ = p
+}
+
+fn draw_grid_card(s: State, at: u64, slot: u64, picked: bool, p: Pal, mut v: ui.View<Msg>) {
+    let item = s.results[at].clone()
+    let k = s.skin.clone()
+    let locked = item_locked(s, item)
+    let st = v.style(ui.Style {
+        radius: k.pick_radius, corners: k.pick_shape()
+        bg: .Some(if picked { p.pick } else { p.hover }), hover_bg: .Some(p.pick)
+        border_w: if picked { 1.5 } else { 1.0 }, border: .Some(if picked { p.accent } else { p.line })
+    })
+    let title = v.style(ui.Style { font: ui.Font.sized(k.title, k.face(ui.FACE_MEDIUM)), color: .Some(if locked { p.faint } else { p.text }) })
+    let soft = v.style(type_of(11.5, k.face(ui.FACE_REGULAR), if locked { p.faint } else { p.soft }))
+    v.row_ix(slot, ui.Box { w: .Fill, h: .Fixed(k.row), align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+        v.on_click(.Pick { at })
+        pulls_out(s, item, at, mut v)
+        if picked { v.describe(ui.SELECTED, "") }
+        if s.place == .Skins { v.on_input { move e => match e.kind { .Move => .Send(.Skin { msg: .Hover { at, x: e.rect.x + e.x, y: e.rect.y + e.y } }), _ => .Pass } } }
+        if k.icons { draw_item_icon(s, item, k.icon, mut v) }
+        v.col("text", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text_box("t", drawable(item.title), .Fill, .Fixed(18.0), title)
+            if !item.detail.is_empty() { v.text_box("d", if item.kind == .Link { brief(item.detail) } else { drawable(item.detail) }, .Fill, .Fixed(15.0), soft) }
+        }
+        if locked { named_symbol(mut v, "lk", "Needs permission", "lock.fill", 14.0, 11.5, 1, p.wary()) }
+    }
+}
+
+fn draw_empty(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let k = s.skin.clone()
+    let title = v.style(type_of(15.0, k.face(ui.FACE_SEMIBOLD), p.text))
+    let body = v.style(type_of(13.0, k.face(ui.FACE_REGULAR), p.soft))
+    v.col("none", ui.Box { h: .Fixed(s.list_h()), align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        draw_symbol(mut v, "i", "magnifyingglass", 36.0, 28.0, 0, p.faint)
+        let (head, below) = s.empty_words()
+        if !head.is_empty() { v.text("t", head, title) }
+        v.text("b", below, body)
+    }
+}
+
+fn draw_heading(s: State, text: str, ix: u64, p: Pal, mut v: ui.View<Msg>) {
+    let st = v.style(type_of(11.5, s.skin.face(ui.FACE_SEMIBOLD), p.faint))
+    v.row_ix(ix, ui.Box { h: .Fixed(HEAD_H), align: .End, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 7.0 } }) { mut v => v.text("h", text, st) }
+}
+
+fn draw_row(s: State, at: u64, ix: u64, picked: bool, p: Pal, mut v: ui.View<Msg>) {
+    let item = s.results[at].clone()
+    let k = s.skin.clone()
+    let locked = item_locked(s, item)
+    let floating = k.layout == "floating"
+    let word = s.alias_of(item.target)
+    let keys = s.keys_of(item.target)
+    let bg = if floating { if picked { p.pick } else { p.hover } } else { ui.Color.clear() }
+    let st = v.style(ui.Style {
+        radius: k.pick_radius, corners: k.pick_shape(), bg: .Some(bg)
+        hover_bg: .Some(if picked { bg } else { p.hover })
+        border_w: if floating { if picked { 1.5 } else { 1.0 } } else { 0.0 }
+        border: .Some(if picked { p.accent } else { p.line })
+    })
+    let title = v.style(ui.Style { font: ui.Font.sized(k.title, k.face(ui.FACE_MEDIUM)), color: .Some(if locked { p.faint } else { p.text }) })
+    let soft = v.style(type_of(12.5, k.face(ui.FACE_REGULAR), if locked { p.faint } else { p.soft }))
+    let result = v.style(type_of(k.title + 4.5, k.face(ui.FACE_SEMIBOLD), p.text))
+    v.col_ix(ix, ui.Box { w: .Fill, h: .Fixed(k.stride()) }) { mut v =>
+        v.row("inner", ui.Box { w: .Fill, h: .Fixed(k.row), align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+            v.on_click(.Pick { at })
+            pulls_out(s, item, at, mut v)
+            if s.place == .Skins { v.on_input { move e => match e.kind { .Move => .Send(.Skin { msg: .Hover { at, x: e.rect.x + e.x, y: e.rect.y + e.y } }), _ => .Pass } } }
+            if k.accent_bar {
+                let bar_bg = if picked { p.accent } else { ui.Color.clear() }
+                v.rect("ab", ui.Box { w: .Fixed(4.0), h: .Fixed(k.row * 0.56), style: v.style(ui.Style { bg: .Some(bar_bg), corners: k.pick_shape(), radius: 2.0 }) })
+            }
+            if k.icons { draw_item_icon(s, item, k.icon, mut v) }
+            if item.kind == .Calc {
+                if !item.swatch.is_empty() {
+                    v.text("t", item.title, title)
+                    v.text("x", drawable(item.detail), soft)
+                } else {
+                    v.text("x", "${drawable(item.detail)}  =", soft)
+                    v.text("t", item.title, result)
+                }
+            } else {
+                v.text("t", shorten(drawable(item.title), TITLE_LETTERS), title)
+                if !word.is_empty() { caps(mut v, "w", "Short word", [word], 4.0, p) }
+                if !item.detail.is_empty() { v.text_box("d", if item.kind == .Link { brief(item.detail) } else { drawable(item.detail) }, .Fill, .Fixed(18.0), soft) }
+            }
+            if item.detail.is_empty() || item.kind == .Calc { v.space() }
+            if s.place == .Monitor { draw_dial(s, item.target, p, mut v) }
+            if locked { draw_lock_badge(p, mut v) }
+            else if !keys.is_empty() { caps(mut v, "keys", "Shortcut", keys, 4.0, p) }
+            else if s.place == .Monitor || s.place == .Manager || s.place == .Remote {}
+            else if k.kinds || item.kind == .Pane || item.kind == .Script || item.kind == .Extension || item.kind == .Skin { v.text("k", kind_name(item.kind), soft) }
+        }
+    }
+    name_line(mut v, item.title, picked)
+}
+
+/// A line that is something of its own can be dragged into another app.
+fn pulls_out(s: State, item: Item, at: u64, mut v: ui.View<Msg>) {
+    if !drags_out() || s.gives(item) is .None { return }
+    v.on_drag(|e: ui.DragEvent| -> Option<Msg> {
+        match e.kind {
+            .Move => .Some(.Reach { msg: .Pulled { at, dx: e.dx, dy: e.dy } })
+            .End | .Cancel => .Some(.Reach { msg: .LetGo })
+            _ => .None
+        }
+    })
+}
+
+/// A longer name would take a second line, and the room of what stands behind it. Its details show the whole of it.
+const TITLE_LETTERS: u64 = 64
+
+fn draw_item_icon(s: State, item: Item, size: f32, mut v: ui.View<Msg>) {
+    if !item.swatch.is_empty() {
+        let st = v.style(ui.Style { bg: .Some(colour(full_hex(item.swatch))), radius: size * 0.27, corners: .Squircle, border_w: 1.0, border: .Some(s.pal().rim) })
+        v.row("i", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v => v.rect("c", ui.Box { w: .Fixed(size * 0.86), h: .Fixed(size * 0.86), style: st }) }
+        return
+    }
+    if draw_running_icon(s, item, size, mut v) { return }
+    let link = s.link_at(if item.kind == .Link { item.title } else { item.link })
+    if link is .Some(l) && l.site() is .Some(host) && s.site_icons.get_cloned(host) is .Some(image) { v.image("i", ui.Size { w: size, h: size }, image); return }
+    if item.kind == .Clip && draw_clip_icon(s, item, size, mut v) { return }
+    if (item.kind == .Skin || item.target.starts_with(SKIN_LINE)) && draw_skin_swatch(s, item, size, mut v) { return }
+    if item.kind == .Window && draw_window_glyph(s, item, size, mut v) { return }
+    if item.kind == .Place {
+        if parse_place_target(item.target) is .Some(pl) {
+            let sign = pl.sign()
+            let locked = item_locked(s, item)
+            v.row("i", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v =>
+                tile(mut v, "tile", sign.symbol, size * 0.86, if locked { 0x6e6e78 } else { sign.top }, if locked { 0x4b4b54 } else { sign.bottom })
+            }
+            return
+        }
+    }
+    if item_locked(s, item) {
+        v.row("i", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v =>
+            tile(mut v, "tile", item.symbol, size * 0.86, 0x6e6e78, 0x4b4b54)
+        }
+        return
+    }
+    if s.own_picture(item) is .Some(image) { v.image("i", ui.Size { w: size, h: size }, image); return }
+    draw_icon(item, size, mut v)
+}

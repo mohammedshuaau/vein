@@ -1,0 +1,114 @@
+/// JSON format, validate, shrink, semantic compare (`DEV-01`).
+namespace vein
+
+const JSON_DIFF_MAX_DEPTH: u64 = 64
+const JSON_DIFF_MAX_LINES: u64 = 200
+
+/// Pretty-prints JSON with 2-space indentation, or reports exact syntax error location.
+pub fn dev_json_format(input: str) -> DevOut {
+    let raw = input.trim()
+    if raw.is_empty() { return DevOut { ok: false, text: "Paste JSON text to format.", copy: "" } }
+    match try std.json.format_pretty(raw) {
+        .Ok(pretty) => DevOut { ok: true, text: pretty.clone(), copy: pretty }
+        .Err(bad) => DevOut { ok: false, text: "Invalid JSON: ${bad.format_in(std.bytes.of_str(raw))}", copy: "" }
+    }
+}
+
+/// Validates JSON and reports root type, size summary, or exact error line and column.
+pub fn dev_json_check(input: str) -> DevOut {
+    let raw = input.trim()
+    if raw.is_empty() { return DevOut { ok: false, text: "Paste JSON text to check.", copy: "" } }
+    match try std.json.Value.parse(raw) {
+        .Ok(v) => {
+            let summary = json_summary(v)
+            DevOut { ok: true, text: "Valid JSON\n$summary\nBytes: ${raw.len()}", copy: "Valid JSON ($summary)" }
+        }
+        .Err(bad) => DevOut { ok: false, text: "Invalid JSON\n${bad.format_in(std.bytes.of_str(raw))}", copy: "" }
+    }
+}
+
+/// Minifies JSON to its compact RFC 8259 representation.
+pub fn dev_json_minify(input: str) -> DevOut {
+    let raw = input.trim()
+    if raw.is_empty() { return DevOut { ok: false, text: "Paste JSON text to shrink.", copy: "" } }
+    match try std.json.Value.parse(raw) {
+        .Ok(v) => {
+            let compact = v.encode()
+            DevOut { ok: true, text: compact.clone(), copy: compact }
+        }
+        .Err(bad) => DevOut { ok: false, text: "Invalid JSON: ${bad.format_in(std.bytes.of_str(raw))}", copy: "" }
+    }
+}
+
+/// Compares two JSON documents semantically (ignoring object key order and whitespace).
+pub fn dev_json_compare(left: str, right: str) -> DevOut {
+    let a = match try std.json.Value.parse(left.trim()) {
+        .Ok(v) => v
+        .Err(bad) => return DevOut { ok: false, text: "Left JSON invalid: ${bad.format_in(std.bytes.of_str(left.trim()))}", copy: "" }
+    }
+    let b = match try std.json.Value.parse(right.trim()) {
+        .Ok(v) => v
+        .Err(bad) => return DevOut { ok: false, text: "Right JSON invalid: ${bad.format_in(std.bytes.of_str(right.trim()))}", copy: "" }
+    }
+    let diffs: Vec<str> = []
+    diff_json_values("$", a, b, 0, mut diffs)
+    if diffs.is_empty() { return DevOut { ok: true, text: "Identical JSON values (no semantic differences).", copy: "Identical" } }
+    // One more than is shown tells that there are more.
+    let more = diffs.len() > JSON_DIFF_MAX_LINES
+    if more { diffs.truncate(JSON_DIFF_MAX_LINES) }
+    let header = "${if more { "The first " } else { "" }}${diffs.len()} difference${if diffs.len() == 1 { "" } else { "s" }}:\n"
+    let body = "$header${std.text.join(diffs, "\n")}"
+    DevOut { ok: true, text: body.clone(), copy: body }
+}
+
+fn json_summary(v: std.json.Value) -> str {
+    match v {
+        .Null => "Root: null"
+        .Bool { value } => "Root: boolean ($value)"
+        .Number { .. } => "Root: number (${v.encode()})"
+        .Str { value } => "Root: string (${value.len()} bytes)"
+        .List { items } => "Root: array (${items.len()} item${if items.len() == 1 { "" } else { "s" }})"
+        .Object { keys, .. } => "Root: object (${keys.len()} key${if keys.len() == 1 { "" } else { "s" }})"
+    }
+}
+
+fn diff_json_values(path: str, a: std.json.Value, b: std.json.Value, depth: u64, mut out: Vec<str>) {
+    if out.len() > JSON_DIFF_MAX_LINES { return }
+    if depth >= JSON_DIFF_MAX_DEPTH {
+        if a != b { out.push("~ $path: (max depth reached)") }
+        return
+    }
+    match (a, b) {
+        (.Object { keys: ka, values: va }, .Object { keys: kb, values: vb }) => {
+            let there: Map<str, u64> = Map.new()
+            for j in 0..kb.len() { if there.get_cloned(kb[j]) is .None { there.insert(kb[j].clone(), j) } }
+            let here: Map<str, bool> = Map.new()
+            for i in 0..ka.len() { here.insert(ka[i].clone(), true) }
+            for i in 0..ka.len() {
+                if out.len() > JSON_DIFF_MAX_LINES { return }
+                let key = ka[i].clone()
+                let child_path = "$path.$key"
+                match there.get_cloned(key) {
+                    .Some(j) => diff_json_values(child_path, va[i].clone(), vb[j].clone(), depth + 1, mut out)
+                    .None => out.push("- $child_path: ${va[i].encode()}")
+                }
+            }
+            for j in 0..kb.len() {
+                if out.len() > JSON_DIFF_MAX_LINES { return }
+                let key = kb[j].clone()
+                if here.get_cloned(key) is .None { out.push("+ $path.$key: ${vb[j].encode()}") }
+            }
+        }
+        (.List { items: la }, .List { items: lb }) => {
+            let most = if la.len() > lb.len() { la.len() } else { lb.len() }
+            for i in 0..most {
+                if out.len() > JSON_DIFF_MAX_LINES { return }
+                let child_path = "$path[$i]"
+                if i >= la.len() { out.push("+ $child_path: ${lb[i].encode()}") }
+                else if i >= lb.len() { out.push("- $child_path: ${la[i].encode()}") }
+                else { diff_json_values(child_path, la[i].clone(), lb[i].clone(), depth + 1, mut out) }
+            }
+        }
+        _ => if a != b { out.push("~ $path: ${a.encode()}  ->  ${b.encode()}") }
+    }
+}

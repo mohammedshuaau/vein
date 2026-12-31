@@ -1,0 +1,115 @@
+/// Files on another machine: the steps that `sftp` is given, and reading its lists.
+namespace vein
+
+pub const REMOTE_FILES_MAX: u64 = 5000
+const REMOTE_PATH_MAX: u64 = 1000
+
+/// `size` is 0 for a folder. `when` is as the list says it, such as `Dec 29 12:00`.
+@derive(Eq) pub struct RemoteFile { name: str, folder: bool = false, link: bool = false, size: u64 = 0, when: str = "" }
+
+/// A path in a step for `sftp`. Inside the quotes only these two marks mean something, and a line can hold only one step.
+pub fn sftp_word(path: str) -> Result<str, str> {
+    if path.is_empty() || path.len() > REMOTE_PATH_MAX || has_control_chars(path) { return .Err("That path cannot be used") }
+    // sftp would read the mark that ends the word as part of it.
+    if path.ends_with("\\") { return .Err("sftp cannot use a name that ends in a backslash") }
+    .Ok("\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+}
+
+/// `~` is where the user begins there. `sftp` begins there too, and does not know the mark.
+pub fn from_home(folder: str) -> str { if folder == "~" || folder == "~/" { "" } else if folder.starts_with("~/") { folder[2..folder.len()].clone() } else { folder.clone() } }
+
+/// Goes to `folder`, says where that is, and lists it. Empty is where the user begins there.
+pub fn list_steps(folder: str) -> Result<str, str> {
+    if folder.is_empty() { return .Ok("pwd\nls -lan\n") }
+    match sftp_word(folder) { .Ok(word) => .Ok("cd $word\npwd\nls -lan\n"), .Err(why) => .Err(why) }
+}
+
+pub fn fetch_steps(from: str, to: str, folder: bool) -> Result<str, str> {
+    let (a, b) = (sftp_word(from)?, sftp_word(to)?)
+    .Ok("get ${if folder { "-R " } else { "" }}$a $b\n")
+}
+
+/// Sends under a hidden name first. The old kind of renaming fails when the name is taken, so nothing there is ever replaced.
+pub fn send_steps(from: str, hidden: str, to: str, folder: bool) -> Result<str, str> {
+    match (sftp_word(from), sftp_word(hidden), sftp_word(to)) {
+        (.Ok(a), .Ok(b), .Ok(c)) => .Ok("put ${if folder { "-R " } else { "" }}$a $b\nrename -l $b $c\n")
+        _ => .Err("That name cannot be used")
+    }
+}
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// `-rw-r--r--    ? me staff   6 Dec 29 02:49 my file`. Owners can have any name, so the size is found by the date after it.
+fn read_listed(line: str) -> Option<RemoteFile> {
+    if line.len() < 12 { return .None }
+    let kind = line.byte(0)
+    if !(kind == '-' || kind == 'd' || kind == 'l') { return .None }
+    let words: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < line.len() && words.len() < 24 {
+        while i < line.len() && line.byte(i) == ' ' { i += 1 }
+        let start = i
+        while i < line.len() && line.byte(i) != ' ' { i += 1 }
+        if i > start { words.push((start, i)) }
+    }
+    for at in 2..words.len() {
+        if at + 3 >= words.len() { break }
+        let size = amount(line[words[at].0..words[at].1].clone())
+        if size is .None || !is_one_of(line[words[at + 1].0..words[at + 1].1].clone(), MONTHS) || amount(line[words[at + 2].0..words[at + 2].1].clone()) is .None { continue }
+        // One space after the date, and then the name with all of its own spaces.
+        let cut = words[at + 3].1 + 1
+        if cut >= line.len() { return .None }
+        let name = line[cut..line.len()].clone()
+        if name == "." || name == ".." || name.contains("/") { return .None }
+        return .Some(RemoteFile { name, folder: kind == 'd', link: kind == 'l', size: if kind == '-' { size ?? 0 } else { 0 }, when: line[words[at + 1].0..words[at + 3].1].clone() })
+    }
+    .None
+}
+
+/// Where the list is of, and what is in it: folders first, then by name.
+pub fn read_listing(said: str) -> (str, Vec<RemoteFile>) {
+    let place = ""
+    let out: Vec<RemoteFile> = []
+    for raw in said.split("\n") {
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if line.starts_with("Remote working directory: ") { place = line[26..line.len()].clone(); continue }
+        if out.len() >= REMOTE_FILES_MAX { break }
+        if read_listed(line) is .Some(f) { out.push(f) }
+    }
+    out.sort_by { a, b => if a.folder != b.folder { if a.folder { .Less } else { .Greater } } else { lower(a.name).cmp(lower(b.name)) } }
+    (place, out)
+}
+
+/// Paths on other machines are written with `/`, whatever system they have.
+pub fn remote_inside(folder: str, name: str) -> str { if folder.is_empty() { name.clone() } else if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" } }
+
+pub fn remote_parent(folder: str) -> str {
+    let cut: u64 = 0
+    for i in 0..folder.len() { if folder.byte(i) == '/' && i + 1 < folder.len() { cut = i } }
+    if cut == 0 { "/" } else { folder[0..cut].clone() }
+}
+
+/// `Dec 29 14:05` as people here read it.
+fn day_words(when: str) -> str {
+    let w = split_ws(when)
+    if w.len() != 3 || !w[2].contains(":") { return if w.len() == 3 { "${w[0]} ${w[1]}, ${w[2]}" } else { when.clone() } }
+    let t = w[2].split(":")
+    let (.Some(hour), .Some(minute)) = (amount(t[0]), amount(t[1])) else { return when.clone() }
+    if hour > 23 || minute > 59 { when.clone() } else { "${w[0]} ${w[1]}, ${format_time_12h(hour.to_i64(), minute.to_i64())}" }
+}
+
+pub fn remote_file_line(f: RemoteFile) -> str {
+    let when = day_words(visible(f.when))
+    if f.folder { "Folder · $when" } else if f.link { "Link · $when" } else { "${disk_size(f.size)} · $when" }
+}
+
+pub fn sftp_trouble(said: str, m: Machine) -> str {
+    let low = lower(said)
+    if low.contains("no such file") || low.contains("not found") { return "That is not there any more" }
+    if low.contains("remote rename") { return "Something with that name is already there. Nothing was replaced" }
+    if low.contains("not a directory") || low.contains("can't change directory") { return "That is not a folder. If it is a link to a file, copy it with the actions" }
+    if low.contains("subsystem request failed") { return "${m.name} does not offer its files" }
+    if low.contains("no space left") { return "The disk is full" }
+    if low.contains("permission denied") && (low.contains("remote ") || low.contains("sftp> ls") || low.contains("open \"")) && !low.contains("publickey") { return "You may not open that on ${m.name}" }
+    explain_ssh(said, m)
+}

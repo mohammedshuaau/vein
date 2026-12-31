@@ -1,0 +1,35 @@
+/// Skins for dark and light, and the size of the interface.
+namespace vein
+
+fn two_skins() -> State { State.new(Prefs { skin_dark: "Terminal", skin_light: "Classic", ui_scale: "large" }, []) }
+
+test "a system that turns dark changes the skin at once" {
+    let s = two_skins()
+    s.system_dark = false; s.wear()
+    send(mut s, .SystemDark { on: true })
+    assert s.skin.name == "Terminal"
+    send(mut s, .Look { choice: 2 })
+    assert s.skin.name == "Classic"
+}
+
+test "a skin that is chosen takes the place of the one worn now" {
+    let s = two_skins()
+    s.system_dark = true; s.wear()
+    send(mut s, .Shown)
+    s.go(.Skins)
+    for i in 0..s.results.len() { if s.results[i].target == skin_target("Arcade") { s.sel = i } }
+    s.preview_selected_skin()
+    send(mut s, .Run)
+    assert s.prefs.skin_dark == "Arcade" && s.prefs.skin_light == "Classic" && s.skin.name == "Arcade"
+    send(mut s, .SystemDark { on: false })
+    send(mut s, .SystemDark { on: true })
+    assert s.skin.name == "Arcade"
+}
+
+test "a skin that is tried on keeps the size of the interface" {
+    let s = two_skins()
+    s.wear()
+    let row = s.skin.row
+    s.dress(classic())
+    assert s.skin.row == (classic().row * 1.12).round() && row > 0.0
+}

@@ -1,0 +1,120 @@
+/// What a system says about itself, read from the lines of `vein_monitor` and `vein_processes`. A line that cannot be read is left out.
+namespace vein
+
+/// The parts that can be asked for. The files in platform/ have the same bits.
+pub const PART_CPU: u32 = 1
+pub const PART_MEMORY: u32 = 2
+pub const PART_GRAPHICS: u32 = 4
+pub const PART_BATTERY: u32 = 8
+pub const PART_STORAGE: u32 = 16
+pub const PART_HEAT: u32 = 32
+pub const PART_NETWORK: u32 = 64
+pub const PART_ALL: u32 = 127
+
+const NANO: f64 = 1000000000.0
+const CORES_MAX: u64 = 1024
+const PROCESSES_MAX: u64 = 8192
+/// Nothing real is larger, and sums of such numbers cannot overflow.
+const AMOUNT_MAX: u64 = 1_000_000_000_000_000_000
+
+/// Two counters that only grow: the time a core was busy, and all of its time.
+@derive(Copy, Eq) pub struct CoreCount { busy: u64, total: u64 }
+
+/// Bytes through one connection. `wrap` is where the counter starts again at zero, or 0 when it does not.
+@derive(Eq) pub struct LinkCount { name: str, received: u64, sent: u64, wrap: u64 }
+
+/// How hard the system is looking for memory. Not every system says.
+@derive(Copy, Eq) pub enum Pressure { Unknown, Fine, Tight, Critical }
+
+@derive(Copy, Eq) pub struct MemoryNow { total: u64, used: u64, apps: u64 = 0, wired: u64 = 0, compressed: u64 = 0, cached: u64 = 0, swap: u64 = 0, pressure: Pressure = .Unknown }
+
+@derive(Eq) pub struct GraphicsNow { name: str, busy: u64, memory: u64 }
+
+@derive(Copy, Eq) pub enum Charge { Used, Charging, PluggedIn }
+
+/// `None` is what this system does not tell.
+@derive(Eq) pub struct BatteryNow { level: u64, charge: Charge, cycles: Option<u64> = .None, health: Option<u64> = .None, minutes: Option<u64> = .None, milliwatts: Option<u64> = .None }
+
+@derive(Eq) pub struct DiskNow { name: str, path: str, total: u64, free: u64 }
+
+/// Hundredths of a degree Celsius.
+@derive(Eq) pub struct WarmNow { name: str, value: u64 }
+
+/// Whether the system slows itself down to stay cool.
+@derive(Copy, Eq) pub enum Heat { Unknown, Fine, Warm, Hot, Critical }
+
+/// One moment, with counters as they are.
+pub struct Sample {
+    /// Nanoseconds, on a clock that only grows.
+    at: u64 = 0
+    cores: Vec<CoreCount> = []
+    links: Vec<LinkCount> = []
+    load: Option<f64> = .None
+    up: u64 = 0
+    memory: Option<MemoryNow> = .None
+    graphics: Vec<GraphicsNow> = []
+    battery: Option<BatteryNow> = .None
+    disks: Vec<DiskNow> = []
+    warm: Vec<WarmNow> = []
+    heat: Heat = .Unknown
+}
+
+/// One process. `used` is its processor time in nanoseconds. Of other users' processes the system tells only the name.
+@derive(Eq) pub struct ProcessCount { pid: u64, start: u64, used: Option<u64>, memory: Option<u64>, path: str, name: str }
+
+fn amount(text: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    if n is .Some(v) && v <= AMOUNT_MAX { n } else { .None }
+}
+
+pub fn read_sample(text: str) -> Sample {
+    let s = Sample {}
+    for line in text.split("\n") {
+        let p = line.split("\t")
+        // The first word names the line. The numbers of a line are read together, so one that is missing leaves the line out.
+        match p[0] {
+            "time" => if p.len() == 2 { s.at = amount(p[1]) ?? 0 }
+            "core" => if p.len() == 3 && s.cores.len() < CORES_MAX && amount(p[1]) is .Some(busy) && amount(p[2]) is .Some(total) { s.cores.push(CoreCount { busy, total }) }
+            "load" => if p.len() == 2 { let n: Option<f64> = try std.num.parse_f64(p[1]); s.load = n }
+            "up" => if p.len() == 2 { s.up = amount(p[1]) ?? 0 }
+            "memory" => if p.len() == 9 { s.memory = read_memory(p) }
+            "graphics" => if p.len() == 4 && amount(p[2]) is .Some(busy) && busy <= 100 { s.graphics.push(GraphicsNow { name: p[1].clone(), busy, memory: amount(p[3]) ?? 0 }) }
+            "battery" => if p.len() == 7 && amount(p[1]) is .Some(level) && level <= 100 {
+                let charge: Charge = match p[2] { "1" => .Charging, "2" => .PluggedIn, _ => .Used }
+                s.battery = .Some(BatteryNow { level, charge, cycles: amount(p[3]), health: amount(p[4]), minutes: amount(p[5]), milliwatts: amount(p[6]) })
+            }
+            "disk" => if p.len() == 5 && amount(p[3]) is .Some(total) && amount(p[4]) is .Some(free) && total > 0 && free <= total {
+                s.disks.push(DiskNow { name: p[1].clone(), path: p[2].clone(), total, free })
+            }
+            "warm" => if p.len() == 3 && amount(p[2]) is .Some(value) && value <= 15000 { s.warm.push(WarmNow { name: p[1].clone(), value }) }
+            "heat" => if p.len() == 2 { s.heat = match p[1] { "1" => .Fine, "2" => .Warm, "3" => .Hot, "4" => .Critical, _ => .Unknown } }
+            "network" => if p.len() == 5 && amount(p[2]) is .Some(received) && amount(p[3]) is .Some(sent) {
+                s.links.push(LinkCount { name: p[1].clone(), received, sent, wrap: amount(p[4]) ?? 0 })
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+fn read_memory(p: Vec<str>) -> Option<MemoryNow> {
+    let n: Vec<u64> = []
+    for i in 1..8 { if amount(p[i]) is .Some(v) { n.push(v) } else { return .None } }
+    if n[0] == 0 || n[1] > n[0] { return .None }
+    let pressure: Pressure = match p[8] { "1" => .Fine, "2" => .Tight, "4" => .Critical, _ => .Unknown }
+    .Some(MemoryNow { total: n[0], used: n[1], apps: n[2], wired: n[3], compressed: n[4], cached: n[5], swap: n[6], pressure })
+}
+
+/// The time of the list and everything on it.
+pub fn read_processes(text: str) -> (u64, Vec<ProcessCount>) {
+    let at: u64 = 0
+    let out: Vec<ProcessCount> = []
+    for line in text.split("\n") {
+        let p = line.split("\t")
+        if p.len() == 2 && p[0] == "time" { at = amount(p[1]) ?? 0; continue }
+        if p.len() != 6 || out.len() >= PROCESSES_MAX { continue }
+        let .Some(pid) = amount(p[0]) else { continue }
+        out.push(ProcessCount { pid, start: amount(p[1]) ?? 0, used: amount(p[2]), memory: amount(p[3]), path: p[4].clone(), name: p[5].clone() })
+    }
+    (at, out)
+}

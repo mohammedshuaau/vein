@@ -1,0 +1,8 @@
+/// When a part of a window has to be drawn again. Long notes and chats keep what did not change, so that a key press costs the same in any of them.
+namespace vein
+
+/// A number for some words in the colours of the moment. It changes when either does.
+fn drawn_as(words: str, p: Pal) -> u64 {
+    let colours = "${p.dark} ${p.text.r} ${p.text.b} ${p.soft.g} ${p.faint.r} ${p.accent.r} ${p.accent.g} ${p.accent.b} ${p.card.a} ${p.card.r} ${p.pick.a} ${p.hover.a} ${p.chip.a} ${p.line.a}"
+    std.hash.crc32(std.bytes.of_str(words)).to_u64() | (std.hash.crc32(std.bytes.of_str(colours)).to_u64() << 32)
+}

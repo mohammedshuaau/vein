@@ -1,0 +1,84 @@
+/// Carries out what the clipboard history asks for.
+namespace vein
+
+fn carry_clip(e: Effect, home: str, jobs: std.sync.Channel<Job>, desk: std.sync.Channel<DeskJob>, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, Native } {
+    match e {
+        .WatchClips { on } => Native.clip_watch(if on { 1 } else { 0 })
+        .ReadClips => { s.clip_turn += 1; let turn = s.clip_turn; s.keep(.ReadClips { turn }) }
+        .SaveClip { clip, full_text, replaces } => { let encrypt = s.prefs.encrypt_storage; s.keep(.Clip { clip: clip.clone(), full: full_text.clone(), encrypt, replaces }) }
+        .DropClip { id } => {
+            s.keep(.DropClip { id })
+            if s.thumbs.remove(id) is .Some(image) { let _ = r.with_window(.Panel) { mut w => w.release_image(image) } }
+        }
+        .ClearClips => { let pinned = [h.clip.id for h in s.clips if h.clip.pinned]; s.keep(.ClearClips { pinned }) }
+        .UseClip { clip, paste } => if clip.long {
+            let turn = s.clip_use; s.keep(.ReadTexts { clips: [clip.clone()], then: .Put { paste }, turn, asked: std.sys.Clock.now() })
+        } else { let _ = desk.send(.PutClip { clip: clip.clone(), paste, home: home.clone(), asked: std.sys.Clock.now(), turn: s.clip_use }) }
+        .LoadClip { id } => if s.clip_at(clip_target(id)) is .Some(c) { s.keep(.ReadTexts { clips: [c], then: .Show }) }
+        .LoadWholeClip { clip } => s.keep(.ReadTexts { clips: [clip.clone()], then: .Now })
+        .DropThumbs => {
+            for image in s.thumbs.values() { let _ = r.with_window(.Panel) { mut w => w.release_image(image) } }
+            s.thumbs = Map.new()
+        }
+        .LoadThumbs => for id in s.missing_thumbs() {
+            let bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("${clips_dir(home)}/$id.thumb", THUMB_BYTES)
+            let .Some(b) = bytes else { continue }
+            if b.len() != THUMB_BYTES { continue }
+            let image = ui.ImageId.none()
+            r.with_window(.Panel) { mut w => image = w.upload_image(b.view_of(), THUMB_SIDE, THUMB_SIDE) }
+            if !image.is_none() { tell(mut r, mut s, .Thumb { id, image }) }
+        }
+        .ShowPicture { id } => { let _ = jobs.send(.Picture { id, side: picture_side(s) }) }
+        .CanPaste { ask } => tell(mut r, mut s, .PasteAllowed { yes: Native.can_paste(ask) == 1, access: Native.clip_access() })
+        _ => {}
+    }
+}
+
+/// When the text is there and the app in front takes no paste.
+const COPIED_ONLY: str = "Copied. The app in front takes no paste from Vein, so press the keys for it yourself"
+
+/// Puts an entry back on the clipboard, then presses paste in the app that had the keyboard.
+/// Not in the loop: files can be on a disk that does not answer, and a large picture takes its time.
+fn put_clip(home: str, c: Clip, paste: bool, asked: u64, turn: u64, answers: std.sync.Channel<Answer>) needs { std.sys.Clock, Native } {
+    let done = match c.kind {
+        "image" => Native.clip_put_image(std.bytes.of_str("${clips_dir(home)}/${c.id}.png"))
+        "files" => Native.clip_put_files(std.bytes.of_str(c.text))
+        _ => Native.copy(std.bytes.of_str(c.text))
+    }
+    // What was there before may still be, or nothing.
+    if answers.send(.Told { msg: if done == 1 { .ClipPut { id: c.id, turn } } else { .CopyNotKept } }) is .Ok(_) { Native.post(EV_WORK) }
+    let why = if done != 1 { "This copy could not be put back. Its files may be gone" }
+        else if !paste || (std.sys.Clock.now() - asked < PASTE_WITHIN_NS && paste_now(0)) { return }
+        else { COPIED_ONLY }
+    if answers.send(.Said { note: Note { text: why, ok: done == 1 } }) is .Ok(_) { Native.post(EV_WORK) }
+}
+
+/// The room a preview has, in points, and the pixels that fill it on a sharp screen.
+fn picture_room(s: State) -> (f32, f32) { (s.skin.width - 48.0, s.skin.list - 28.0) }
+
+fn picture_side(s: State) -> u64 {
+    let (w, h) = picture_room(s)
+    ((if w > h { w } else { h }) * 2.0).to_u64()
+}
+
+/// Decodes a saved image, no larger than `side` pixels. Runs on the search thread.
+fn read_picture(home: str, id: u64, side: u64) -> Answer needs { std.sys.Fs, Native } {
+    let rgba = Vec.filled<u8>(side * side * 4, 0)
+    let (w, h) = two(picture_pixels("${clips_dir(home)}/$id.png", side.to_u32(), mut rgba))
+    .Pixels { id, w, h, rgba }
+}
+
+/// Gives a decoded picture to the graphics card and shows it, at most at its own size.
+fn show_pixels(id: u64, w: u64, h: u64, rgba: Vec<u8>, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    if s.previewed != id || s.page != .Picture { return }
+    if w == 0 || h == 0 { tell(mut r, mut s, .NoPicture); return }
+    let image = ui.ImageId.none()
+    r.with_window(.Panel) { mut win =>
+        if s.picture is .Some(old) { win.release_image(old) }
+        image = win.upload_image(rgba.view_of()[0..w * h * 4], w, h)
+    }
+    if image.is_none() { tell(mut r, mut s, .NoPicture); return }
+    let (wide, high) = picture_room(s)
+    let fit = std.num.min<f32>(std.num.min<f32>(wide / w.to_f32(), high / h.to_f32()), 0.5)
+    tell(mut r, mut s, .Picture { id, image, w: w.to_f32() * fit, h: h.to_f32() * fit })
+}

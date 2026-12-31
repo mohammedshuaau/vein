@@ -1,0 +1,268 @@
+/// What comes back while nobody has the keyboard, what is not known yet, and what must not be taken for something older.
+namespace vein
+
+fn gives_focus(mut s: State, move m: Msg) -> bool {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, move m, mut cmds)
+    let found = false
+    while cmds.pop() is .Some(c) { if c is .Focus { key } && key == field_id() { found = true } }
+    found
+}
+
+test "after a script with an answer in one line, and after a picture that cannot be read, typing goes on" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.page = .Busy
+    s.run = 7
+    assert gives_focus(mut s, .Ran { run: 7, path: "/s/a.sh", text: "done", ok: true }) && s.page == .List
+    s.page = .Picture
+    assert gives_focus(mut s, .NoPicture) && s.page == .List
+}
+
+test "a link from outside that opens a place over a form gives the search field the keyboard" {
+    let s = sample()
+    send(mut s, .Shown)
+    let cmds = ui.Cmds.new<Msg>()
+    s.show_form(.OpenLink { name: "Look" }, "New", [Argument { placeholder: "Name" }], [""], mut cmds)
+    assert gives_focus(mut s, .Polish { msg: .DeepLink { url: "vein://search/saf" } }) && s.query == "saf"
+}
+
+test "a line that belongs to no quicklink never takes one without a name" {
+    let s = sample()
+    send(mut s, .Links { found: [Link { name: "", link: "https://x.example", app: "Firefox" }] })
+    assert s.link_at("") is .None
+}
+
+test "Tab keeps the folder of a path with the other kind of slash" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "~\\Pro" })
+    send(mut s, .Files { turn: s.turn, found: [Item { kind: .File, title: "Projects", detail: "Folder", target: "/u/me/Projects" }] })
+    send(mut s, .Complete)
+    assert s.query == "~\\Projects/"
+}
+
+test "a snippet or link for the copied text does nothing when nobody knows that text" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.effects = []
+    s.use_snippet(Snippet { name: "Re", text: "Re: {clipboard}" }, [], true)
+    s.follow_link(Link { name: "Look", link: "https://x.example/?q={clipboard}" }, [])
+    assert note_of(s) == s.copy_unknown() && !(for e in s.effects { if e is .Open { .. } || e is .CopyText { .. } || e is .Polish { .. } { break true } } else { false })
+    s.prefs.clipboard = true
+    s.note_own_copy("tea", .Judged)
+    s.follow_link(Link { name: "Look", link: "https://x.example/?q={clipboard}" }, [])
+    assert s.effects.contains(.Open { target: "https://x.example/?q=tea" })
+}
+
+test "a copied drawing, and a desktop that stops showing its clipboard, leave no older text behind" {
+    let s = sample()
+    s.prefs.clipboard = true
+    s.note_own_copy("older", .Judged)
+    send(mut s, .Shots { msg: .Draw { msg: .Copied { run: 99, ok: false } } })
+    assert s.copied_now() == "older"
+    send(mut s, .Shots { msg: .Draw { msg: .Copied { run: 99, ok: true } } })
+    assert s.copied_now().is_empty()
+    s.note_own_copy("later", .Judged)
+    send(mut s, .PasteAllowed { yes: false, access: CLIPS_NOT_HERE })
+    assert s.copied_now().is_empty()
+}
+
+test "a picture that is saved late does not take the place of what was copied after it" {
+    let s = sample()
+    s.prefs.clipboard = true
+    s.note_own_copy("42", .Judged)
+    s.add_clip(Clip { id: 4, at: 4, kind: "image", text: "" }, "", "")
+    assert s.copied_now() == "42" && s.clips.len() == 1
+}
+
+test "sync waits until quicklinks and snippets were read, and sends what changed meanwhile again" {
+    let s = sample()
+    s.sync.setup.on = true
+    s.sync.setup.kinds = ["link", "snip"]
+    s.awaited = ["link", "snip"]
+    s.start_sync(.Ask)
+    assert s.sync.run == 0
+    s.was_read("link")
+    assert s.sync.run == 0
+    s.was_read("snip")
+    assert s.sync.run != 0
+    // An alarm about something that is here again by now is none.
+    s.links.push(Link { name: "New", link: "https://n.example" })
+    let run = s.sync.run
+    s.sync_asks(run, [])
+    assert s.sync.run != 0 && s.sync.tries == 1 && !note_of(s).contains("Much is gone")
+}
+
+test "a mistake in a file that was read before does not make its things unknown to sync" {
+    let s = sample()
+    send(mut s, .Polish { msg: .FilesOpened { names: [], unopened: Unopened { broken: ["links.json"] } } })
+    assert s.sync.unread.is_empty()
+    s.awaited = ["snip"]
+    send(mut s, .Polish { msg: .FilesOpened { names: [], unopened: Unopened { broken: ["snippets.json"] } } })
+    assert s.sync.unread == ["snip"]
+}
+
+test "locked chats do not keep AI commands from being shared" {
+    let s = sample()
+    s.sync.setup.kinds = ["aicmd"]
+    s.locked = ["ai-chats.json"]
+    assert s.goods().kinds == ["aicmd"]
+}
+
+test "word of a damaged file waits when something else opens first" {
+    let s = sample()
+    s.broken = ["notes.json"]
+    s.pending = .Some("place:files")
+    send(mut s, .Shown)
+    assert !s.broken_told
+    send(mut s, .Hide)
+    send(mut s, .Shown)
+    assert s.broken_told && note_of(s).contains("notes.json")
+}
+
+test "after everything was deleted the numbers of the Chat window go on" {
+    let s = sample()
+    s.ai.window_run = 12
+    send(mut s, .Polish { msg: .EverythingDeleted { ok: true, reason: "" } })
+    assert s.ai.window_run == 12 && !s.ai.chat_busy
+}
+
+test "a scripted theme keeps the look it gave last until it answers again" {
+    let s = sample()
+    let shown = SkinEntry { skin: Skin { name: "Clocky", ..s.skins[0].clone() }, source: .Script }
+    s.set_skin_entries([shown.clone()])
+    for e in mut s.skin_entries { if e.skin.name == "Clocky" { e.skin.width = 777.0 } }
+    s.set_skin_entries([shown])
+    assert s.skin_entry("Clocky") is .Some(e) && e.skin.width == 777.0
+}
+
+test "the keys for sections and pages move the choice" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.query = ""
+    s.sel = 0
+    s.results = [Item { kind: .App, title: "$i", detail: "", target: "/$i" } for i in 0..15u64]
+    s.rows = [Row { heading: "A", item: .None, y: 0.0 }]
+    for i in 0..15u64 { if i == 9 { s.rows.push(Row { heading: "B", item: .None, y: 0.0 }) }; s.rows.push(Row { heading: "", item: .Some(i), y: 0.0 }) }
+    send(mut s, .Polish { msg: .JumpSection { by: 1 } })
+    assert s.sel == 9
+    send(mut s, .Polish { msg: .PageBy { by: 1 } })
+    assert s.sel == 14
+    send(mut s, .Polish { msg: .PageBy { by: -1 } })
+    assert s.sel == 8
+    send(mut s, .Polish { msg: .JumpSection { by: -1 } })
+    assert s.sel == 0
+}
+
+test "an answer that ends a question or a wait gives the search field the keyboard, whatever it is" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.page = .Ask
+    assert gives_focus(mut s, .Escape) && s.page == .List
+    // Nothing takes the keyboard from somebody who is typing already.
+    assert !gives_focus(mut s, .Noted { note: Note { text: "x" } })
+}
+
+test "a line of the web asks for the copied text when it is opened, not when it was drawn" {
+    let s = sample()
+    s.prefs.clipboard = true
+    s.links = [Link { name: "Look", link: "https://x.example/?q={query}&c={clipboard}", keyword: "lo" }]
+    send(mut s, .Shown)
+    s.note_own_copy("old", .Judged)
+    send(mut s, .Typed { text: "lo tea" })
+    let line = for r in s.results { if r.kind == .Web && r.link == "Look" { break r.clone() } } else { Item { kind: .Web, title: "", detail: "", target: "" } }
+    assert line.target.contains("c=old")
+    s.note_own_copy("new", .Judged)
+    assert s.web_address(line) == .Some("https://x.example/?q=tea&c=new")
+    s.forget_now()
+    assert s.web_address(line) is .None
+}
+
+test "a sum of six digits is no secret, and typed text that looks like a code is" {
+    let s = sample()
+    s.prefs.clipboard = true
+    s.note_own_copy("150000", .Plain)
+    assert s.copied_now() == "150000"
+    s.note_own_copy("150000", .Judged)
+    assert s.copied_now().is_empty()
+}
+
+test "an entry that was put back late is what is on the clipboard" {
+    let s = sample()
+    s.prefs.clipboard = true
+    s.add_clip(Clip { id: 1, kind: "text", text: "A" }, "", "")
+    s.use_clip(s.clips[0].clip.clone(), false)
+    let turn = s.clip_use
+    s.add_clip(Clip { id: 2, kind: "text", text: "B" }, "", "")
+    send(mut s, .ClipPut { id: 1, turn })
+    assert s.copied_now() == "A"
+}
+
+test "a line typed in the notes stays when another note is chosen, and a changed line does not go along" {
+    let s = sample()
+    send(mut s, .Tools { msg: .NewBlankNote })
+    send(mut s, .Tools { msg: .NoteDraftTyped { text: "half a line" } })
+    s.tools.note_full = true
+    send(mut s, .Tools { msg: .NewBlankNote })
+    assert s.tools.note_draft == "half a line" && !s.tools.note_full
+    s.tools.note_edit_line = .Some(0)
+    send(mut s, .Tools { msg: .SelectNote { id: s.tools.notes[0].id.clone() } })
+    assert s.tools.note_draft.is_empty() && s.tools.note_edit_line is .None
+}
+
+test "deleting everything stops the index by meaning, and numbers of the file tools go on" {
+    let s = sample()
+    s.media.runs = 5
+    s.media.working = .Some(MediaRun { run: 5, tool: .Trim, count: 1 })
+    s.ai.build_run += 1
+    let run = s.ai.build_run
+    send(mut s, .Polish { msg: .EverythingDeleted { ok: true, reason: "" } })
+    assert s.effects.contains(.CancelAi { run }) && s.effects.contains(.Ai { work: .ForgetSemantic }) && s.effects.contains(.Media { work: .Stop })
+    assert s.media.runs == 5 && s.ai.build_run == run
+}
+
+test "a new note made in the launcher does not get the line that is being changed in another one" {
+    let s = sample()
+    send(mut s, .Tools { msg: .NewBlankNote })
+    send(mut s, .Tools { msg: .NoteBodyTyped { text: "old line" } })
+    send(mut s, .Tools { msg: .NoteDraftTyped { text: "begun" } })
+    send(mut s, .Tools { msg: .NoteEditLine { line: 0 } })
+    assert s.tools.note_draft == "old line"
+    let c = ui.Cmds.new<Msg>()
+    s.values = ["New", "first"]
+    let _ = s.submit_tools_form(.NewNote, mut c)
+    // The line that was begun comes back, and the change does not go into the new note.
+    assert s.tools.note_edit_line is .None && s.tools.note_draft == "begun" && s.current_note() is .Some(n) && n.body == "first"
+}
+
+test "what is asked for in Settings leaves a form in the launcher as it is" {
+    let s = sample()
+    send(mut s, .Shown)
+    let c = ui.Cmds.new<Msg>()
+    s.show_form(.OpenLink { name: "Look" }, "New", [Argument { placeholder: "Name" }], ["half"], mut c)
+    s.pause_panel()
+    s.confirm_delete_find_index()
+    assert s.page == .Arguments && s.values == ["half"]
+}
+
+test "a snippet that was copied late leaves no older text, and one in time is known" {
+    let s = sample()
+    s.prefs.clipboard = true
+    s.note_own_copy("older", .Plain)
+    s.snippet_copied("late", s.clip_use + 1)
+    assert s.copied_now().is_empty()
+    s.snippet_copied("in time", s.clip_use)
+    assert s.copied_now() == "in time"
+}
+
+test "when nobody knows what was copied last, Vein says what helps" {
+    let s = sample()
+    s.prefs.clipboard = true
+    s.clip_pause_pending_s = 60
+    assert s.copy_unknown().contains("paused")
+    s.clip_pause_pending_s = 0
+    assert s.copy_unknown().contains("Copy the text again")
+    s.clip_access = CLIPS_NOT_HERE
+    assert s.copy_unknown().contains("This desktop")
+}

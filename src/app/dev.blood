@@ -1,0 +1,244 @@
+/// Cross-platform worker execution for CSPRNG, QR, network, and machine developer tools (`DEV-07`, `DEV-08`, `DEV-13`, `DEV-16`..`DEV-24`).
+namespace vein
+
+const DEV_CMD_TIMEOUT_NS: u64 = 5_000_000_000
+const DEV_HTTP_TIMEOUT_NS: u64 = 9_000_000_000
+const DEV_OUT_MAX: u64 = 262_144
+
+/// Executes an async/CSPRNG/QR developer tool on the background worker thread (never blocks the UI loop).
+fn run_dev_job(
+    home: str,
+    path_list: str,
+    env_vars: Vec<(str, str)>,
+    run: u64,
+    tool: DevTool,
+    values: Vec<str>,
+) -> Answer needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let title = dev_tool_title(tool)
+    let v0 = if values.len() > 0 { values[0].clone() } else { "" }
+    let v1 = if values.len() > 1 { values[1].clone() } else { "" }
+    let v2 = if values.len() > 2 { values[2].clone() } else { "" }
+    if tool == .QrCode {
+        let raw = v0.trim()
+        if raw.is_empty() { return .DevDone { run, title, out: DevOut { ok: false, text: "Enter text or a URL to encode.", copy: "" } } }
+        match qr_encode(raw) {
+            .Some(qr) => {
+                let (w, h, rgba) = qr_to_rgba(qr, 240)
+                return .DevQr { run, title, w, h, rgba, copy: qr_to_unicode(qr) }
+            }
+            .None => return .DevDone { run, title, out: DevOut { ok: false, text: "Input is too long for a QR code (maximum 213 UTF-8 bytes).", copy: "" } }
+        }
+    }
+    let out: DevOut = match tool {
+        .UuidGen => run_uuid_gen()
+        .UlidGen => run_ulid_gen()
+        .PasswordGen => run_password_gen(v0, v1)
+        .HttpRequest => run_http_dev(home, path_list, env_vars, v0, v1, v2)
+        .OpenPorts => run_ports_dev(home, path_list, env_vars)
+        .DnsLookup => run_dns_dev(v0)
+        .OwnIps => run_ips_dev(home, path_list, env_vars)
+        .SshConfig => run_ssh_dev(home)
+        .DockerList => run_docker_dev(home, path_list, env_vars)
+        .GitRepos => run_git_dev(home, v0)
+        .Processes => run_processes_dev(home, path_list, env_vars)
+        _ => DevOut { ok: false, text: "Unsupported tool.", copy: "" }
+    }
+    .DevDone { run, title, out }
+}
+
+fn run_uuid_gen() -> DevOut needs { std.sys.Clock, std.sys.Random } {
+    let b4 = match try std.sys.Random.bytes(16) {
+        .Ok(b) => b
+        .Err(_) => return DevOut { ok: false, text: "Could not read OS random bytes.", copy: "" }
+    }
+    let b7 = match try std.sys.Random.bytes(10) {
+        .Ok(b) => b
+        .Err(_) => return DevOut { ok: false, text: "Could not read OS random bytes.", copy: "" }
+    }
+    let now_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    let u4 = uuid_v4_from_bytes(b4)
+    let u7 = uuid_v7_from_bytes(now_ms, b7)
+    DevOut { ok: true, text: "UUID v4 (random):\n$u4\n\nUUID v7 (time-sortable):\n$u7", copy: u4 }
+}
+
+fn run_ulid_gen() -> DevOut needs { std.sys.Clock, std.sys.Random } {
+    let rnd = match try std.sys.Random.bytes(10) {
+        .Ok(b) => b
+        .Err(_) => return DevOut { ok: false, text: "Could not read OS random bytes.", copy: "" }
+    }
+    let now_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    let id = ulid_from_bytes(now_ms, rnd)
+    DevOut { ok: true, text: "ULID:\n$id\n\nUTC: ${iso_utc_from_unix((now_ms / 1000).to_i64())}", copy: id }
+}
+
+fn run_password_gen(len_str: str, mode: str) -> DevOut needs { std.sys.Random } {
+    let parsed: Option<u64> = try std.num.parse_u64(len_str.trim())
+    let len = parsed ?? 20
+    let rnd = match try std.sys.Random.bytes(256) {
+        .Ok(b) => b
+        .Err(_) => return DevOut { ok: false, text: "Could not read OS random bytes.", copy: "" }
+    }
+    password_from_bytes(len, mode, rnd)
+}
+
+fn run_http_dev(home: str, path_list: str, env_vars: Vec<(str, str)>, method_in: str, url_in: str, header_in: str) -> DevOut
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let .Some((method, url, headers)) = validate_http_request(method_in, url_in, header_in) else {
+        return DevOut { ok: false, text: "Invalid HTTP request: use http:// or https:// with a valid hostname and headers.", copy: "" }
+    }
+    let args: Vec<str> = [
+        "-q", "--globoff", "--silent", "--show-error", "--include", "--max-time", "8", "--max-filesize", "262144"
+        "--proto", "=http,https", "--proto-redir", "=http,https"
+    ]
+    // Asked for as a method, curl would wait for a body that never comes.
+    if method == "HEAD" { args.push("--head") } else { args.push("-X"); args.push(method.clone()) }
+    // Headers often hold a key, and arguments can be read by every program on the computer.
+    let quoted: Vec<str> = []
+    for h in headers { quoted.push("header = \"${h.replace("\\", "\\\\").replace("\"", "\\\"")}\"") }
+    let made: Option<str> = if quoted.is_empty() { .Some("") } else { write_ephemeral_curl_cfg(home, "${std.text.join(quoted, "\n")}\n") }
+    let .Some(cfg) = made else {
+        return DevOut { ok: false, text: "Could not prepare the request.", copy: "" }
+    }
+    defer wipe_ephemeral_file(cfg)
+    if !cfg.is_empty() { args.push("-K"); args.push(cfg.clone()) }
+    args.push("--")
+    args.push(url.clone())
+    match run_dev_cmd(home, path_list, env_vars, "curl", args, DEV_HTTP_TIMEOUT_NS) {
+        .Some(raw) => format_http_response(method, url, raw)
+        .None => DevOut { ok: false, text: "HTTP request failed or timed out for $url.", copy: "" }
+    }
+}
+
+fn run_ports_dev(home: str, path_list: str, env_vars: Vec<(str, str)>) -> DevOut needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let (prog, args, fmt) = dev_ports_command()
+    match run_dev_cmd(home, path_list, env_vars, prog, args, DEV_CMD_TIMEOUT_NS) {
+        .Some(raw) => parse_open_ports(raw, fmt)
+        .None => DevOut { ok: false, text: "Could not query listening local ports ($prog).", copy: "" }
+    }
+}
+
+fn run_dns_dev(host_in: str) -> DevOut needs { std.sys.Dns } {
+    let host = host_in.trim()
+    if (try std.sys.dns_validate_host(host)) is .Err(_) {
+        return DevOut { ok: false, text: "Invalid hostname “$host”.", copy: "" }
+    }
+    match try std.sys.Dns.resolve(host) {
+        .Ok(addrs) => {
+            if addrs.is_empty() { return DevOut { ok: false, text: "No DNS records returned for $host.", copy: "" } }
+            let text = "DNS records for $host (${addrs.len()}):\n\n${std.text.join(addrs, "\n")}"
+            DevOut { ok: true, text, copy: addrs[0].clone() }
+        }
+        .Err(_) => DevOut { ok: false, text: "Could not resolve “$host”. Check the hostname or network connection.", copy: "" }
+    }
+}
+
+fn run_ips_dev(home: str, path_list: str, env_vars: Vec<(str, str)>) -> DevOut needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let (prog, args, fmt) = dev_ips_command()
+    match run_dev_cmd(home, path_list, env_vars, prog, args, DEV_CMD_TIMEOUT_NS) {
+        .Some(raw) => parse_local_ips(raw, fmt)
+        .None => DevOut { ok: false, text: "Could not read local network interfaces ($prog).", copy: "" }
+    }
+}
+
+fn run_ssh_dev(home: str) -> DevOut needs { std.sys.Fs } {
+    let path = "$home/.ssh/config"
+    let bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, DEV_OUT_MAX)
+    let .Some(b) = bytes else { return DevOut { ok: false, text: "No readable ~/.ssh/config file found.", copy: "" } }
+    match try b.to_str() {
+        .Ok(raw) => parse_ssh_config(raw)
+        .Err(_) => DevOut { ok: false, text: "~/.ssh/config is not valid UTF-8.", copy: "" }
+    }
+}
+
+fn run_docker_dev(home: str, path_list: str, env_vars: Vec<(str, str)>) -> DevOut needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let ps = run_dev_cmd(home, path_list, env_vars, "docker", ["ps", "-a", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"], DEV_CMD_TIMEOUT_NS)
+    let .Some(containers) = ps else {
+        return DevOut { ok: false, text: "Docker is not installed or the Docker daemon is not running.", copy: "" }
+    }
+    let imgs = run_dev_cmd(home, path_list, env_vars, "docker", ["images", "--format", "{{.Repository}}:{{.Tag}}\t{{.Size}}"], DEV_CMD_TIMEOUT_NS) ?? ""
+    format_docker_output(containers, imgs)
+}
+
+/// The branch, read from its file. Running Git here would obey settings inside each folder, and those can name programs to start.
+fn git_branch(repo: str) -> str needs { std.sys.Fs } {
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("$repo/.git/HEAD", 4096)
+    let .Some(b) = raw else { return "(another worktree)" }
+    let text = (b.to_str() ?? "").trim()
+    if text.starts_with("ref: refs/heads/") { visible(text[16..text.len()].clone()) } else { "detached at ${cap_str(visible(text), 10)}" }
+}
+
+fn run_git_dev(home: str, root_in: str) -> DevOut needs { std.sys.Fs } {
+    let root = if root_in.trim().is_empty() || root_in.trim() == "~" { home.clone() } else { expand(home, root_in.trim()) }
+    if is_unc_path(root) { return DevOut { ok: false, text: "Network UNC paths are not allowed.", copy: "" } }
+    let repos: Vec<str> = []
+    let visited: u64 = 0
+    let has_git: Option<bool> = try std.sys.Fs.exists("$root/.git")
+    if has_git == .Some(true) {
+        repos.push(root.clone())
+    } else {
+        let roots: Vec<str> = if root == home {
+            project_places(home)
+        } else { [root.clone()] }
+        for r in roots { find_git_dirs(r, 0, mut visited, mut repos) }
+    }
+    if repos.is_empty() { return DevOut { ok: true, text: "No Git repositories found under $root.", copy: "" } }
+    let lines: Vec<str> = ["Git repositories (${repos.len()}):", ""]
+    for repo in repos {
+        lines.push("  ${format_git_repo_line(repo, git_branch(repo))}")
+    }
+    let text = std.text.join(lines, "\n")
+    DevOut { ok: true, text, copy: repos[0].clone() }
+}
+
+fn find_git_dirs(dir: str, depth: u64, mut visited: u64, mut repos: Vec<str>) needs { std.sys.Fs } {
+    if depth > 3 || visited >= 2000 || repos.len() >= 20 { return }
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for e in entries ?? [] {
+        if visited >= 2000 || repos.len() >= 20 { return }
+        visited += 1
+        if e.kind != .Dir || e.name.starts_with(".") || e.name == "node_modules" || e.name == "target" || e.name == "build" || e.name == "vendor" { continue }
+        let full = "$dir/${e.name}"
+        let has_git: Option<bool> = try std.sys.Fs.exists("$full/.git")
+        if has_git == .Some(true) { repos.push(full) }
+        else { find_git_dirs(full, depth + 1, mut visited, mut repos) }
+    }
+}
+
+fn run_processes_dev(home: str, path_list: str, env_vars: Vec<(str, str)>) -> DevOut needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let (prog, args, fmt) = dev_processes_command()
+    match run_dev_cmd(home, path_list, env_vars, prog, args, DEV_CMD_TIMEOUT_NS) {
+        .Some(raw) => parse_processes(raw, fmt)
+        .None => DevOut { ok: false, text: "Could not read running processes ($prog).", copy: "" }
+    }
+}
+
+/// Runs a direct external command without a shell, using allowlisted `safe_child_env`, `own_group`, timeout, and output cap.
+fn run_dev_cmd(home: str, path_list: str, env_vars: Vec<(str, str)>, program: str, args: Vec<str>, timeout_ns: u64) -> Option<str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let paths = tool_path(home, path_list)
+    let resolved = resolve_program(program, paths)
+    let cmd = std.sys.command(resolved)
+    cmd.args = args.clone()
+    cmd.env = .Some(safe_child_env(paths, env_vars, ["HOME=$home"]))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false, detached: false }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else { return .None }
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let ok = true
+    loop {
+        if buf.len() >= DEV_OUT_MAX { break }
+        let now = std.sys.Clock.now()
+        if now >= deadline { ok = false; break }
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, deadline - now)
+        match got {
+            .Ok(0) => break
+            .Ok(_) => {}
+            .Err(_) => { ok = false; break }
+        }
+    }
+    child.abort()
+    if !ok { return .None }
+    // Other systems and old pages write in other code pages. What can be read is better than nothing.
+    .Some(std.text.from_utf8_lossy(buf.view_of()))
+}

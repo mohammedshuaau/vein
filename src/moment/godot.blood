@@ -1,0 +1,76 @@
+/// Godot's own files: which projects it knows, what they are called, and what they are built for.
+namespace vein
+
+@derive(Eq) pub struct GodotProject { name: str, folder: str }
+
+/// A preset from `export_presets.cfg`. `to` is empty when none was set in Godot.
+@derive(Eq) pub struct GodotPreset { name: str = "", platform: str = "", to: str = "" }
+
+const GODOT_MAX: u64 = 200
+
+/// The folders in Godot's list of projects, as headings in square brackets.
+pub fn godot_folders(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        let l = raw.trim()
+        if !l.starts_with("[") || !l.ends_with("]") || l.len() < 3 || out.len() >= GODOT_MAX { continue }
+        let folder = l[1..l.len() - 1].clone()
+        if is_abs_path(folder) && !has_control_chars(folder) && !out.contains(folder) { out.push(folder) }
+    }
+    out
+}
+
+/// What stands after `key=` in a settings file of Godot, without its quotes.
+fn godot_value(line: str, key: str) -> Option<str> {
+    if !line.starts_with("$key=") { return .None }
+    let v = line[key.len() + 1..line.len()].trim()
+    if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { v = v[1..v.len() - 1].clone().replace("\\\"", "\"").replace("\\\\", "\\") }
+    .Some(v)
+}
+
+pub fn godot_name(project_file: str) -> str {
+    for l in project_file.lines() { if godot_value(l.trim(), "config/name") is .Some(name) { return visible(name) } }
+    ""
+}
+
+pub fn godot_presets(text: str) -> Vec<GodotPreset> {
+    let out: Vec<GodotPreset> = []
+    let inside = false
+    for raw in text.lines() {
+        let l = raw.trim()
+        if l.starts_with("[") {
+            // Each preset has a second part with its options, which can use the same words.
+            inside = l.starts_with("[preset.") && !l.ends_with(".options]")
+            if inside { out.push(GodotPreset {}) }
+            continue
+        }
+        if !inside { continue }
+        let at = out.len() - 1
+        if godot_value(l, "name") is .Some(v) { out[at].name = v }
+        if godot_value(l, "platform") is .Some(v) { out[at].platform = v }
+        if godot_value(l, "export_path") is .Some(v) { out[at].to = v }
+    }
+    [p.clone() for p in out if !p.name.is_empty() && !has_control_chars(p.name) && !has_control_chars(p.to)]
+}
+
+/// The project that a window of Godot shows. None when no name fits, or more than one project has it.
+pub fn godot_in_front(title: str, list: Vec<GodotProject>) -> Option<GodotProject> {
+    let parts = title_parts(title)
+    let found: Option<GodotProject> = .None
+    for p in list {
+        if p.name.is_empty() || !parts.contains(p.name) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(p.clone())
+    }
+    found
+}
+
+/// `--debug` alone waits for someone to type after an error, and nobody can here.
+pub fn godot_task(program: str, folder: str, w: ProjectWork, preset: GodotPreset, release: bool) -> ProjectTask {
+    let args: Vec<str> = match w {
+        .Build => ["--headless", "--path", folder.clone(), if release { "--export-release" } else { "--export-debug" }, preset.name.clone()]
+        .Debug => ["--path", folder.clone(), "--debug", "--ignore-error-breaks", "--debug-collisions"]
+        _ => ["--path", folder.clone()]
+    }
+    ProjectTask { program: program.clone(), args }
+}

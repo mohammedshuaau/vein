@@ -1,0 +1,157 @@
+/// Thompson NFA simulation and kinds of letters for the linear-time regex tester (`DEV-09`). It goes letter by letter, not byte by byte.
+namespace vein
+
+fn digit_ranges() -> Vec<(u32, u32)> { [('0', '9')] }
+
+fn word_ranges() -> Vec<(u32, u32)> { [('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')] }
+
+/// Space and what else leaves a gap.
+fn space_ranges() -> Vec<(u32, u32)> { [(9, 13), (32, 32), (160, 160), (8192, 8202), (8232, 8233), (12288, 12288)] }
+
+/// The letter that begins at `at`, and how many bytes it has. A byte that is no text counts as a letter of its own, unlike any other.
+fn letter_at(b: [u8], at: u64) -> (u32, u64) {
+    if at >= b.len() { return (0, 1) }
+    let first = b[at].to_u32()
+    if first < 128 { return (first, 1) }
+    let size: u64 = if first >= 0xF0 && first < 0xF5 { 4 } else if first >= 0xE0 { 3 } else if first >= 0xC2 { 2 } else { 0 }
+    if size == 0 || first >= 0xF5 || at + size > b.len() { return (0x110000 + first, 1) }
+    let value = if size == 4 { first & 7 } else if size == 3 { first & 15 } else { first & 31 }
+    for i in 1..size {
+        let c = b[at + i].to_u32()
+        if c & 0xC0 != 0x80 { return (0x110000 + first, 1) }
+        value = value * 64 + (c & 63)
+    }
+    (value, size)
+}
+
+fn letters_of(text: str) -> Vec<u32> {
+    let b = std.bytes.of_str(text)
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < b.len() { let (c, n) = letter_at(b, at); out.push(c); at += n }
+    out
+}
+
+/// The small letter for a capital one, in Latin, Greek and Cyrillic.
+fn fold_letter(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    if c < 0xC0 { return c }
+    if (c <= 0xDE && c != 0xD7) || (c >= 0x391 && c <= 0x3A9) || (c >= 0x410 && c <= 0x42F) { c + 32 } else if c >= 0x400 && c <= 0x40F { c + 80 } else { c }
+}
+
+@derive(Copy, Eq) struct ReFlags { ci: bool = false, ml: bool = false }
+
+/// Reusable compiled Thompson NFA for fast repeated line/filename matching (`FIND-10`).
+pub struct CompiledRegex { states: Vec<ReState>, start: u64, ci: bool, ml: bool }
+
+/// Compiles `pattern` into a linear-time Thompson NFA once for repeated scanning.
+pub fn compile_regex(pattern: str, flags: str) -> Option<CompiledRegex> {
+    if pattern.is_empty() || pattern.len() > REGEX_MAX_PAT { return .None }
+    let ci = lower(flags).contains("i")
+    let ml = lower(flags).contains("m")
+    let p = ReParser { pat: letters_of(pattern), ci }
+    let .Some(frag) = p.parse_alt() else { return .None }
+    if p.pos < p.pat.len() { return .None }
+    let done_id = p.add(.Match)
+    p.patch(frag.outs, done_id)
+    .Some(CompiledRegex { states: p.states, start: frag.start, ci, ml })
+}
+
+/// Returns whether `hay` contains any match. One pass: a new attempt starts at every letter beside those already running,
+/// so the time grows with the text and not with its square.
+pub fn CompiledRegex.matches_bytes(re: CompiledRegex, hay: [u8]) -> bool {
+    let steps: u64 = 1_000_000_000_000
+    has_match_from(re.states, re.start, hay, ReFlags { ci: re.ci, ml: re.ml }, mut steps)
+}
+
+/// True also when `steps` ran out, because then nobody knows.
+fn has_match_from(states: Vec<ReState>, start: u64, hay: [u8], fl: ReFlags, mut steps: u64) -> bool {
+    let seen: Vec<u64> = [0 for _ in 0..states.len()]
+    let cur: Vec<u64> = []
+    let gen: u64 = 1
+    add_eps(states, start, hay, 0, fl.ml, gen, mut seen, mut cur)
+    let i: u64 = 0
+    while i < hay.len() {
+        if first_match(states, cur) is .Some(_) { return true }
+        let (ch, size) = letter_at(hay, i)
+        i += size
+        let next: Vec<u64> = []
+        gen += 1
+        for sid in cur { if letter_fits(states[sid].op, ch, fl.ci) && states[sid].out is .Some(dst) { add_eps(states, dst, hay, i, fl.ml, gen, mut seen, mut next) } }
+        add_eps(states, start, hay, i, fl.ml, gen, mut seen, mut next)
+        if spend(mut steps, cur.len()) { return true }
+        cur = next
+    }
+    first_match(states, cur) is .Some(_)
+}
+
+/// Takes from what may still be done. True when nothing is left.
+fn spend(mut steps: u64, cost: u64) -> bool { steps -= std.num.min<u64>(steps, cost + 1); steps == 0 }
+
+/// The end of the match that begins at `pos`. The states stand in the order in which another tool would try them, so once one of them has matched,
+/// those behind it do not count any more. At zero `steps` it gives up.
+fn nfa_match_at(states: Vec<ReState>, start: u64, hay: [u8], pos: u64, fl: ReFlags, mut steps: u64) -> Option<u64> {
+    let cur: Vec<u64> = []
+    let seen: Vec<u64> = [0 for _ in 0..states.len()]
+    let gen: u64 = 1
+    let best: Option<u64> = .None
+    let i = pos
+    add_eps(states, start, hay, pos, fl.ml, gen, mut seen, mut cur)
+    loop {
+        if first_match(states, cur) is .Some(k) { best = .Some(i); cur.truncate(k) }
+        if i >= hay.len() || cur.is_empty() || spend(mut steps, cur.len()) { return best }
+        let (ch, size) = letter_at(hay, i)
+        i += size
+        let next: Vec<u64> = []
+        gen += 1
+        for sid in cur { if letter_fits(states[sid].op, ch, fl.ci) && states[sid].out is .Some(dst) { add_eps(states, dst, hay, i, fl.ml, gen, mut seen, mut next) } }
+        cur = next
+    }
+}
+
+fn in_a_word(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' }
+
+fn at_word_edge(hay: [u8], pos: u64) -> bool { (pos > 0 && in_a_word(hay[pos - 1])) != (pos < hay.len() && in_a_word(hay[pos])) }
+
+fn add_eps(states: Vec<ReState>, start: u64, hay: [u8], pos: u64, ml: bool, gen: u64, mut seen: Vec<u64>, mut list: Vec<u64>) {
+    let stack: Vec<u64> = [start]
+    while !stack.is_empty() {
+        let id = match try stack.pop() { .Ok(v) => v, .Err(_) => break }
+        if id >= states.len() || seen[id] == gen { continue }
+        seen[id] = gen
+        match states[id].op {
+            .Split { a, b } => { stack.push(b); stack.push(a) }
+            .Start => if (pos == 0 || (ml && hay[pos - 1] == '\n')) && states[id].out is .Some(d) { stack.push(d) }
+            .End => if (pos == hay.len() || (ml && hay[pos] == '\n')) && states[id].out is .Some(d) { stack.push(d) }
+            .Edge { yes } => if at_word_edge(hay, pos) == yes && states[id].out is .Some(d) { stack.push(d) }
+            _ => list.push(id)
+        }
+    }
+}
+
+fn first_match(states: Vec<ReState>, list: Vec<u64>) -> Option<u64> {
+    for i in 0..list.len() { if states[list[i]].op == .Match { return .Some(i) } }
+    .None
+}
+
+fn letter_fits(op: ReOp, ch: u32, ci: bool) -> bool {
+    match op {
+        .Lit { ch: want } => want == ch || (ci && fold_letter(want) == fold_letter(ch))
+        .Dot => ch != 10
+        .Class { neg, ranges } => in_ranges(ranges, ch, ci) != neg
+        _ => false
+    }
+}
+
+fn in_ranges(ranges: Vec<(u32, u32)>, ch: u32, ci: bool) -> bool {
+    for (a, b) in ranges {
+        if ch >= a && ch <= b { return true }
+        // A small letter also stands for its capital, and the other way round.
+        if !ci { continue }
+        let low = fold_letter(ch)
+        // The capital of a small letter, where that is 32 before it.
+        let big = if low == ch && low >= 32 && fold_letter(low - 32) == low { low - 32 } else { low }
+        if (low >= a && low <= b) || (big >= a && big <= b) { return true }
+    }
+    false
+}

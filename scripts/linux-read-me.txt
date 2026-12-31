@@ -1,0 +1,42 @@
+VEIN for Linux, 64-bit Intel and AMD
+
+Hello, and thank you for trying it. It ran on GNOME in Fedora 44, in a virtual computer. You may be the first with a real one.
+
+HOW TO START
+1. Unpack it:           tar -xzf Vein-*-linux-x86_64.tar.gz
+2. Go inside:           cd Vein
+3. Try it:              ./bin/vein --show
+4. Do you like it?      ./install.sh
+   puts it into your menu of apps. It needs no password. "./install.sh remove" takes it out again.
+
+THE SHORTCUT
+install.sh takes care of it, or says what to do. The keys are Alt-Shift-Space at first:
+- KDE Plasma, and GNOME 48 or newer: Vein asks your desktop when it starts, and a window of the desktop asks you
+- Older GNOME, Ubuntu's, and Cinnamon: install.sh asks you, and "./install.sh remove" takes the shortcut out again
+- Sway, Hyprland and i3: install.sh prints the line for your settings
+- Others: give the command that it prints to the keyboard settings of your desktop
+Escape closes Vein. Starting it again brings it back.
+
+WHAT IT NEEDS
+- A processor with AVX2. Most have it since 2013, but some cheap Celerons and Pentiums do not
+- A system from 2024 or newer, such as Ubuntu 24.04, Linux Mint 22, Fedora 40, Debian 13 or Arch
+- A desktop with Wayland or X11, and drivers for Vulkan or OpenGL. An ordinary desktop has all of that
+- Some things use programs you may have: xdotool (pasting, X11 only), ffmpeg, grim, tesseract. Vein names what is missing
+- A computer that draws without a graphics card, such as a virtual one, needs the updates of its system. With Fedora 44 as it was
+  first published, the drawing of the system itself crashes
+
+THINGS TO TYPE
+  15% of 80             sums, units and money
+  clip:                 what you copied, once you switch it on
+  skin:                 other looks. Try them with the arrow keys
+  more:                 everything else
+
+GOOD TO KNOW
+- It is young. Keep copies of what you cannot lose.
+- There is no icon near the clock. To quit it, end the program "vein".
+- It does not move windows on Linux.
+- Letters that your ordinary font lacks, such as Chinese in the names of files, can be empty boxes. The font DejaVu helps with signs.
+- It does not update itself. Your data is in ~/.local/share/vein
+
+IT DOES NOT START?
+Run "./bin/vein --show" in a terminal and send what it says to whoever gave you this, with the name of your system.

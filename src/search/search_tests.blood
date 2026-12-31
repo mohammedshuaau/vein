@@ -1,0 +1,197 @@
+/// Finding, ranking and sums.
+namespace vein
+
+fn answer(text: str) -> str { if calculate(text) is .Some(x) { show_number(x) } else { "none" } }
+
+test "sums" {
+    assert answer("2 + 3 * 4") == "14"
+    assert answer("(2 + 3) x 4") == "20"
+    assert answer("-2^2") == "-4"
+    assert answer("10 / 4") == "2.5"
+    assert answer("0.1 + 0.2") == "0.3"
+    assert answer("1,250 * 1000") == "1,250,000"
+    assert answer("7 % 3") == "1"
+    assert answer("20% * 50") == "10"
+    assert answer("200 + 10%") == "220"
+}
+
+test "text that is not a sum" {
+    for t in ["42", "", "mail", "3 +", "1 / 0", "(1 + 2", "1 2", "7 % 0"] { assert answer(t) == "none" }
+    let deep = ""
+    for _ in 0..5000u64 { deep.push("(") }
+    assert answer(deep) == "none"
+}
+
+test "matching finds parts and initials, not scattered letters" {
+    assert matches("vsc", "Visual Studio Code")
+    assert matches("vis co", "Visual Studio Code")
+    assert matches("STUDIO", "Visual Studio Code")
+    assert matches("wifi", "Wi-Fi")
+    assert !matches("game", "Digital Color Meter")
+}
+
+test "typing shows the best app first and offers the web last" {
+    let s = sample()
+    send(mut s, .Typed { text: "vsc" })
+    assert s.results[0].title == "Visual Studio Code"
+    assert s.results[s.results.len() - 1].kind == .Web
+}
+
+test "files: near and well named first, clutter left out" {
+    let list = "/u/me/a/b/c/notes-old.txt\n/u/me/Library/notes\n/u/me/.cache/notes\n/u/me/x/node_modules/notes\n/u/me/Documents/notes.md\n"
+    let f = pick_files("/u/me", "notes", list)
+    // One of them is a folder of a system that only the Mac has.
+    assert f.len() == if hidden_system_path("/Library/notes") { 2 } else { 3 }
+    for i in f { if i.title == "notes.md" { assert i.detail == "Documents" } }
+    assert f[f.len() - 1].title == "notes-old.txt" && (f.len() == 3 || f[0].title == "notes.md")
+}
+
+test "web addresses are escaped" { assert escape("a b&c/é") == "a%20b%26c%2F%C3%A9" }
+
+test "word-start matching stays fast on adversarial input and file search enforces home boundary" {
+    let words = ""
+    for _ in 0..45u64 { words.push("a ") }
+    assert !matches("aaaaaaaaaaaaaaaaaaaab", words)
+    assert matches("aaaaaaaaaaaaaaaaaaaa", words)
+    // Home prefix /u/me must not match sibling directory /u/me2.
+    let listing = "/u/me2/secret-notes.txt\n/u/me/Documents/notes.txt\n"
+    let found = pick_files("/u/me", "notes", listing)
+    assert found.len() == 1 && found[0].target == "/u/me/Documents/notes.txt"
+}
+
+fn conv(q: str, now_s: u64) -> Option<ConvResult> { convert(q, now_s, 0, default_rates()) }
+
+test "calculator supports math functions, constants, plain-language percents, and number bases" {
+    assert answer("sqrt(144)") == "12"
+    assert answer("round(pi * 100) / 100") == "3.14"
+    assert answer("20% off 80") == "64"
+    assert answer("15% of 200") == "30"
+    assert (conv("255 to hex", 0) ?? ConvResult { title: "", detail: "", copy: "" }).title == "0xff"
+    assert (conv("255 to bin", 0) ?? ConvResult { title: "", detail: "", copy: "" }).title == "0b11111111"
+    assert (conv("255 to base 7", 0) ?? ConvResult { title: "", detail: "", copy: "" }).title == "513"
+    assert (conv("0xff to dec", 0) ?? ConvResult { title: "", detail: "", copy: "" }).title == "255"
+}
+
+test "unit, temperature, storage, currency, crypto, time-zone, date and colour conversions work offline" {
+    assert (conv("100 cm to m", 0) ?? ConvResult { title: "", detail: "", copy: "" }).title == "1 m"
+    assert (conv("1 kg to g", 0) ?? ConvResult { title: "", detail: "", copy: "" }).title == "1,000 g"
+    assert (conv("100 c to f", 0) ?? ConvResult { title: "", detail: "", copy: "" }).title == "212 °F"
+    assert (conv("32 f to c", 0) ?? ConvResult { title: "", detail: "", copy: "" }).title == "0 °C"
+    assert (conv("2 gb to mb", 0) ?? ConvResult { title: "", detail: "", copy: "" }).title == "2,000 MB"
+    assert (conv("100 usd to eur", 0) ?? ConvResult { title: "", detail: "", copy: "" }).title.ends_with("EUR")
+    assert (conv("1 btc to usd", 0) ?? ConvResult { title: "", detail: "", copy: "" }).title.ends_with("USD")
+    // 2026-12-26 12:00 UTC -> 9:00 PM in Tokyo (+9h), 5 days until 2026-12-31.
+    let now_s = (days_from_civil(2026, 12, 26) * 86400 + 12 * 3600).to_u64()
+    assert (conv("time in tokyo", now_s) ?? ConvResult { title: "", detail: "", copy: "" }).title == "9:00 PM"
+    assert (conv("14:30 utc to tokyo", now_s) ?? ConvResult { title: "", detail: "", copy: "" }).title == "11:30 PM"
+    assert (conv("days until 31 Dec", now_s) ?? ConvResult { title: "", detail: "", copy: "" }).title == "5 days"
+    assert (conv("today + 5 days", now_s) ?? ConvResult { title: "", detail: "", copy: "" }).copy == "2026-12-31"
+    let col = conv("#FF4D5E", 0) ?? ConvResult { title: "", detail: "", copy: "" }
+    assert col.swatch == "#FF4D5E" && col.title.contains("rgb(255, 77, 94)") && col.detail.contains(":1")
+    let from_rgb = conv("rgb(255, 77, 94)", 0) ?? ConvResult { title: "", detail: "", copy: "" }
+    assert from_rgb.copy == "#FF4D5E"
+}
+
+test "smart fuzzy search handles typos and out-of-order words without nonsense hits" {
+    assert matches("safrai", "Safari")
+    assert matches("calclator", "Calculator")
+    assert matches("teminal", "Terminal")
+    assert matches("code visual", "Visual Studio Code")
+    assert !matches("game", "Digital Color Meter")
+    assert !matches("xyz", "Safari")
+}
+
+test "live currency and crypto rate parsers update rates and record date" {
+    assert needs_live_rates("100 usd to eur") && needs_live_rates("0.5 btc in usd") && !needs_live_rates("100 cm to in")
+    let fiat_json = r##"{"result":"success","rates":{"USD":1,"EUR":0.80,"JPY":150.0}}"##
+    let crypto_json = r##"{"bitcoin":{"usd":100000},"ethereum":{"usd":4000}}"##
+    let base = default_rates()
+    let t1 = parse_fiat_rates_json(fiat_json, "2026-12-26", base) ?? default_rates()
+    let t2 = parse_crypto_rates_json(crypto_json, "2026-12-26", t1) ?? default_rates()
+    assert t2.live && t2.date == "2026-12-26"
+    let eur = convert("100 usd to eur", 0, 0, t2) ?? ConvResult { title: "", detail: "", copy: "" }
+    assert eur.title == "80 EUR" && eur.detail.contains("rates 2026-12-26") && !eur.detail.contains("offline")
+    let btc = convert("1 btc to usd", 0, 0, t2) ?? ConvResult { title: "", detail: "", copy: "" }
+    assert btc.title == "100,000 USD"
+}
+
+test "a short query finds names and keywords, not letters scattered over descriptions" {
+    let words = "synthwave ultraviolet gradient and floating cards"
+    assert !fits_words("saf", words) && fits_words("ultra", words) && fits_words("floating cards", words) && fits_words("cards synth", words)
+    assert !fits_words("wave", words) && !fits_words("日", words) && fits_words("日", "x 日本") && !fits_words("longer than all of it", "x")
+}
+
+test "a spelling is corrected only when nothing fits it as typed" {
+    let s = sample()
+    s.apps.push(Item { kind: .App, title: "Fire", target: "/x/fire", detail: "" })
+    s.apps.push(Item { kind: .App, title: "File", target: "/x/file", detail: "" })
+    s.reindex()
+    send(mut s, .Typed { text: "fire" })
+    assert s.results[0].title == "Fire"
+    for r in s.results { assert r.title != "File" }
+    send(mut s, .Typed { text: "fiire" })
+    assert s.results[0].title == "Fire"
+}
+
+test "a date is the one on the user's calendar, not the one in Greenwich" {
+    // December 26, 2026, 10:00 PM in Greenwich, which is 3:00 AM on the 27th five hours ahead.
+    let late: u64 = 1_798_322_400
+    let said = convert("today + 1 days", late, 5 * 3600, default_rates()) ?? ConvResult { title: "", detail: "", copy: "" }
+    assert said.copy == "2026-12-28"
+    let left = convert("days until 2026-12-28", late, 5 * 3600, default_rates()) ?? ConvResult { title: "", detail: "", copy: "" }
+    assert left.copy == "1"
+    let behind = convert("today + 1 days", late, -23 * 3600, default_rates()) ?? ConvResult { title: "", detail: "", copy: "" }
+    assert behind.copy == "2026-12-26"
+}
+
+test "a colour that is none is refused, whatever its letters and numbers are" {
+    for bad in ["#éabcé", "#aébcé", "#abcdé", "#é1", "#日", "#ghijkl", "rgb(1,2)", "rgb(256,0,0)", "hsl(nan,50%,50%)", "hsl(10,nan,50%)", "hsl(10,50%,nan)", "hsl(1e999,50%,50%)", "hsl(-1e999,50,50)", "oklch(nan 0.1 20)"
+        "oklch(0.5 nan 20)", "oklch(0.5 0.1 nan)", "oklch(0.5 0.1 1e999)", "oklch(50% 0.1 -1e999deg)"] { assert parse_colour_rgb(bad) == .None }
+    assert parse_colour_rgb("#0aF") == .Some((0, 170, 255)) && parse_colour_rgb("#00AAff") == .Some((0, 170, 255))
+    assert parse_colour_rgb("hsl(-160, 100%, 50%)") == parse_colour_rgb("hsl(200, 100%, 50%)")
+}
+
+test "a comma is never lost between two units" {
+    let rates = default_rates()
+    for q in ["1,5 km to m", "1,5 usd to eur", "2,75 kg to g"] { assert convert(q, 0, 0, rates) is .None && !needs_live_rates(q) }
+    assert convert("1,500 m to km", 0, 0, rates) is .Some(c) && c.copy == "1.5 km"
+}
+
+test "a colour comes back from OKLCH as it was" {
+    for hex in ["#0AFCE8", "#38BDF8", "#010203", "#FF0000", "#7F7F80", "#C0FFEE"] {
+        let .Some((r, g, b)) = parse_colour_rgb(hex) else { assert false; return }
+        assert parse_colour_rgb(rgb_to_oklch_str(r, g, b)) == .Some((r, g, b))
+    }
+}
+
+test "a percent sign belongs to the number before it" {
+    for (sum, want) in [("1000 + 500 * 20%", "1,100"), ("80 / 20%", "400"), ("100 - 10 * 5%", "99.5"), ("50 + 3 * 20%", "50.6"), ("100 + 80 / 20%", "500"), ("1000 + 20% * 500", "1,100"),
+        ("200 + 10%", "220"), ("200 - 10%", "180"), ("20% * 50", "10"), ("7 % 3", "1"), ("1000 + (500 * 20%)", "1,100"), ("100 + (5 + 5)%", "110"), ("50%", "0.5")] { assert "$sum = ${answer(sum)}" == "$sum = $want" }
+    // Where people leave out the nought.
+    assert convert(".5 km to m", 0, 0, default_rates()) is .Some(c) && c.title.contains("500") && answer(".5% of 200") == "1" && parse_colour_rgb("oklch(.75 .14 232)") == parse_colour_rgb("oklch(0.75 0.14 232)")
+    assert read_number("-.5") == .Some(-0.5) && read_number(".") is .None && read_number("") is .None
+}
+
+test "a very small number keeps its digits" {
+    assert answer("2500000000.55 * 2") == "5,000,000,001.1" && answer("123456789.1 + 0") == "123,456,789.1" && answer("1000000000.1 + 1") == "1,000,000,001.1"
+    assert answer("99999999.99 * 3") == "299,999,999.97" && show_number(999999999999999.0) == "999,999,999,999,999" && show_number(99999999999999.96) == "100,000,000,000,000"
+    assert show_number(0.000000015) == "0.000000015" && show_number(-0.00012345) == "-0.00012345" && show_number(0.00099999999999) == "0.001" && show_number(0.25) == "0.25" && show_number(0.0) == "0"
+}
+
+test "a sum of dates is refused where a part would be left out" {
+    for q in ["today + 2 weeks + 3 days", "today + 10 days - 3 days", "today + 1 day ago"] { assert convert(q, 1_798_675_200, 0, default_rates()) is .None }
+}
+
+test "contrast is cut, so that it never looks better than it is" {
+    assert dev_colour_convert("#777777").text.contains("4.47:1 (AA Large)")
+}
+
+test "an exact short word comes before a number of the same name" {
+    let s = sample()
+    s.prefs.aliases = [Alias { target: s.apps[0].target.clone(), word: "pi" }]
+    s.reindex()
+    send(mut s, .Typed { text: "pi" })
+    assert s.results[0].target == s.apps[0].target
+    let sum = for r in s.results { if r.kind == .Calc { break true } } else { false }
+    assert sum
+}

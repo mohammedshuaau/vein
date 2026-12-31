@@ -1,0 +1,248 @@
+/// Other machines without a machine: reading settings and answers, and that nothing a user or a server says can become an option or a command.
+namespace vein
+
+fn sample_settings() -> str { std.text.join([
+    "# mine",
+    "Include config.d/* ~/more",
+    "Host *",
+    "  User everyone",
+    "Host nas  \"web-1\" *.lan !old -oProxyCommand=x",
+    "  HostName 10.0.0.5",
+    "  HostName second",
+    "  Port=2222",
+    "  User me",
+    "Match host nas",
+    "  User other",
+    "host Rig",
+    "\tUser DOMAIN\\me",
+    ""
+], "\n") }
+
+fn nas() -> Machine { Machine { name: "nas", host: "nas.local", user: "me", port: 2222 } }
+
+test "machines are read from the settings of ssh, without patterns and options" {
+    let all = read_machines(sample_settings())
+    assert [m.name.clone() for m in all] == ["nas", "web-1", "Rig"]
+    assert all[1] == Machine { name: "web-1", host: "10.0.0.5", user: "me", port: 2222, configured: true }
+    assert all[2].user == "DOMAIN\\me" && all[2].host.is_empty()
+    assert included_files(sample_settings()) == ["config.d/*", "~/more"]
+    assert read_machines("").is_empty() && read_machines("HostName x\nPort 1").is_empty()
+    assert read_machines("Host ${std.text.repeat("a", 300)}").is_empty()
+}
+
+test "details beside a machine and own machines come together, each name once" {
+    let own: Vec<OwnMachine> = [OwnMachine { name: "nas", wake: "aa:bb:cc:dd:ee:ff", secret: "password" }, OwnMachine { name: "attic", host: "attic.local" }, OwnMachine { name: "gone",
+        wake: "aa:bb:cc:dd:ee:ff" }, OwnMachine { name: "web-1", host: "evil" }]
+    let all = all_machines(read_machines(sample_settings()), own)
+    assert [m.name.clone() for m in all] == ["attic", "nas", "Rig", "web-1"]
+    assert all[1].wake == "aa:bb:cc:dd:ee:ff" && all[1].secret == "password" && all[1].configured && all[3].host == "10.0.0.5"
+    assert nas().place() == "me@nas.local, port 2222" && Machine { name: "x", port: 22 }.place() == "x" && Machine { name: "x" }.place() == "From your SSH settings"
+}
+
+test "names and addresses cannot be options or carry a command" {
+    for bad in ["", "-oProxyCommand=x", "a b", "a;b", "a$(b)", "a\nb", "a/b", "é", "a:b"] { assert !valid_machine_name(bad) }
+    for bad in ["-l", "a b", "a|b", "user@host", "a'b"] { assert !valid_host(bad) }
+    assert valid_host("fe80::1") && valid_host("nas.local") && valid_user("DOMAIN\\me") && !valid_user("-l") && !valid_user("a b") && !valid_port(0) && !valid_port(65_536)
+}
+
+test "the address of a network card can be typed in every usual way" {
+    for good in ["A4:83:E7:12:34:56", "a4-83-e7-12-34-56", "a483.e712.3456", " a483e7123456 "] { assert read_card(good) == .Some("a4:83:e7:12:34:56") }
+    for bad in ["", "a4:83:e7:12:34", "a4:83:e7:12:34:5g", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "a4:83:e7:12:34:56:78"] { assert read_card(bad) is .None }
+    assert card_bytes("a4:83:e7:12:34:56") == [164u8, 131, 231, 18, 52, 86] && card_bytes("nonsense").is_empty()
+}
+
+test "a book changed by hand loses only what cannot be used" {
+    let good = Tunnel { name: "Database", machine: "nas", port: 5432, to: 5432 }
+    let raw = RemoteBook {
+        machines: [OwnMachine { name: "nas", host: "nas.local", secret: "letmein", wake: "zz" }, OwnMachine { name: "-x", host: "a" }, OwnMachine { name: "b", host: "-oProxyCommand=x" },
+            OwnMachine { name: "nas", host: "twice" }]
+        commands: [RemoteCommand { name: "Up", machine: "nas", run: "uptime" }, RemoteCommand { name: "Bad", machine: "nas", run: "a\nb" }, RemoteCommand { name: "Up", machine: "nas", run: "again" }]
+        tunnels: [good.clone(), Tunnel { name: "Same port", ..good.clone() }, Tunnel { name: "Low", port: 80, ..good.clone() }, Tunnel { name: "Host", port: 6000, host: "a b", ..good.clone() }]
+    }
+    let b = tidy_book(raw)
+    assert b.machines == [OwnMachine { name: "nas", host: "nas.local" }] && b.commands == [RemoteCommand { name: "Up", machine: "nas", run: "uptime" }] && b.tunnels == [good]
+    assert tidy_book(b) == b && usable_command("  uptime ") == .Ok("uptime") && usable_command(" ") is .Err(_) && usable_command(std.text.repeat("x", 5000)) is .Err(_)
+}
+
+test "the command stays one argument after the machine, and nothing is asked" {
+    let args = ssh_run(nas(), [], "echo $(whoami); rm x")
+    assert args[args.len() - 1] == "echo $(whoami); rm x" && args[args.len() - 2] == "nas.local" && args[args.len() - 3] == "--"
+    for want in ["BatchMode=yes", "ForwardAgent=no", "RemoteCommand=none", "ClearAllForwardings=yes", "Port=2222", "User=me"] { assert args.contains(want) }
+    // The settings of `ssh` know a configured machine better than Vein.
+    let known = ssh_run(Machine { configured: true, ..nas() }, ["-F", "/x"], "a")
+    assert known[0] == "-F" && known[known.len() - 2] == "nas" && !known.contains("User=me")
+    let secret = ssh_run(Machine { secret: "password", ..nas() }, [], "a")
+    assert secret.contains("BatchMode=no") && secret.contains("StrictHostKeyChecking=yes") && !secret.contains("BatchMode=yes")
+}
+
+test "a tunnel can only be used from this computer" {
+    let t = Tunnel { name: "Db", machine: "nas", port: 5432, host: "fe80::2", to: 5432 }
+    let args = ssh_tunnel(nas(), [], t)
+    assert args.contains("127.0.0.1:5432:[fe80::2]:5432") && args.contains("ExitOnForwardFailure=yes") && args[args.len() - 1] == "nas.local" && t.address() == "127.0.0.1:5432"
+    assert sftp_run(Machine { host: "fe80::1", ..nas() }, []).contains("[fe80::1]")
+}
+
+test "a secret answers only the question it is for" {
+    assert answers_prompt("me@nas.local's password: ", "password", "me@NAS.local") && answers_prompt("(me@nas.local) Password:", "password", "me@nas.local")
+    assert answers_prompt("Enter passphrase for key '/k': ", "passphrase", "me@nas.local")
+    // A machine on the way, a new key, a second factor, and the wrong kind of secret.
+    for bad in ["me@jump.local's password:", "(me@jump.local) Password:", "Are you sure you want to continue connecting (yes/no/[fingerprint])?", "(me@nas.local) Verification code:",
+        "Enter passphrase for key '/k':", "Password:", ""] {
+        assert !answers_prompt(bad, "password", "me@nas.local")
+    }
+    assert !answers_prompt("me@nas.local's password:", "passphrase", "me@nas.local") && !answers_prompt("@'s password:", "password", std.text.repeat("@", 0)) && !answers_prompt("me@nas.local's password:",
+        "", "me@nas.local")
+}
+
+test "what ssh would do is read, also when the way leads through another machine" {
+    assert read_reach("user me\nhostname 10.0.0.5\nport 2222\n") == Reach { host: "10.0.0.5", user: "me", port: 2222 }
+    assert read_reach("hostname a\nproxyjump jump\n").through && !read_reach("hostname a\nproxycommand none\n").through && read_reach("").host.is_empty()
+}
+
+test "problems say what to do" {
+    let m = nas()
+    assert explain_tunnel("cannot listen to port: 8080", m, 5432).contains("SSH settings") && explain_tunnel("cannot listen to port: 5432", m, 5432).contains("Choose another")
+    let r = read_reach("user me\nhostname 10.0.0.5\nport 22\nhostkeyalias nas\n")
+    assert r.place() == "me@10.0.0.5:22" && r.asked_as() == "me@nas" && from_home("~/a") == "a" && from_home("~").is_empty() && from_home("/a") == "/a"
+    assert explain_ssh("@@@\nWARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.", m).contains("another key")
+    assert explain_ssh("Host key verification failed.", m).contains("Open it in a terminal once")
+    assert explain_ssh("me@nas: Permission denied (publickey).", m).contains("save its password") && explain_ssh("Permission denied", Machine { secret: "password", ..m.clone() }).contains("saved password")
+    assert explain_ssh("ssh: connect to host x port 22: Connection refused", m).contains("does not take") && explain_ssh("Operation timed out", m).contains("does not answer")
+    assert explain_ssh("", m) == "nas did not answer" && !explain_ssh("odd\u{1b}[31m", m).contains("\u{1b}")
+}
+
+test "a path is one word for sftp, and a line break is refused" {
+    assert sftp_word("a \"b\" \\c *") == .Ok("\"a \\\"b\\\" \\\\c *\"")
+    for bad in ["", "a\nrm b", "a\rb", std.text.repeat("x", 2000)] { assert sftp_word(bad) is .Err(_) }
+    assert list_steps("") == .Ok("pwd\nls -lan\n") && list_steps("/a b") == .Ok("cd \"/a b\"\npwd\nls -lan\n")
+    assert fetch_steps("/a", "/b", true) == .Ok("get -R \"/a\" \"/b\"\n") && send_steps("/a", "/h", "/t", false) == .Ok("put \"/a\" \"/h\"\nrename -l \"/h\" \"/t\"\n") && send_steps("/a", "/h", "/t\n", false) is .Err(_)
+}
+
+fn listing() -> str { std.text.join([
+    "sftp> cd \"/srv\"",
+    "sftp> pwd",
+    "Remote working directory: /srv",
+    "sftp> ls -lan",
+    "drwxr-xr-x    ? me  staff   64 Dec 29 02:49 .",
+    "drwxr-xr-x    ? me  staff   64 Dec 29 02:49 ..",
+    "-rw-r--r--    ? me  staff   11 Dec  9  2025 two  spaces.txt",
+    "drwxr-xr-x    3 DOMAIN\\some one  64 Jan  1 00:00 z folder",
+    "lrwxr-xr-x    1 0 0   9 Dec 29 02:49 link",
+    "-rw-r--r--    1 0 0   9 Dec 29 02:49 ../evil",
+    "not a line\r",
+    ""
+], "\n") }
+
+test "a list keeps every space of a name and puts folders first" {
+    let (place, files) = read_listing(listing())
+    assert place == "/srv" && [f.name.clone() for f in files] == ["z folder", "link", "two  spaces.txt"]
+    assert files[0].folder && files[1].link && files[2].size == 11
+    assert read_listing("-rw-r--r-- 1 0 0 81604378624 Dec 1 2025 big").1[0].size == 81_604_378_624 && remote_file_line(files[2]) == "11 bytes · Dec 9, 2025" && remote_file_line(files[1]) == "Link · Dec 29, 2:49 AM"
+    assert read_listing("").1.is_empty() && read_listing("-rw-r--r-- 1 0 0 99999999999999999999999 Dec 1 2025 big").1.is_empty()
+}
+
+test "paths there are written with a slash on every system" {
+    assert remote_inside("/", "a") == "/a" && remote_inside("", "a") == "a" && remote_inside("/a", "b") == "/a/b"
+    assert remote_parent("/a/b") == "/a" && remote_parent("/a/") == "/" && remote_parent("/") == "/" && remote_parent("/C:/data/me") == "/C:/data"
+    assert sftp_trouble("remote rename \"/a\" to \"/b\": Failure", nas()).contains("Nothing was replaced") && sftp_trouble("stat remote: No such file or directory", nas()).contains("not there")
+    assert sftp_trouble("me@nas.local: Permission denied (publickey).", nas()).contains("did not accept your key")
+}
+
+const LINUX: str = """
+Welcome!
+==vein
+Linux 6.8.0
+==stat
+cpu  100 0 100 800 0 0 0 0 0 0
+cpu  150 0 150 900 0 0 0 0 0 0
+==mem
+MemTotal:       8000000 kB
+MemFree: 1 kB
+MemAvailable:   6000000 kB
+==load
+0.10 0.20 0.30 1/2 3
+==up
+93784.12 1.0
+==cores
+4
+==name
+PRETTY_NAME="Debian 13"
+==cards
+00:00:00:00:00:00
+a4:83:e7:12:34:56
+==disk
+Filesystem 1024-blocks Used Available Capacity Mounted on
+/dev/sda1 1000000 250000 750000 25% /
+tmpfs 5 5 5 5% /run
+/dev/loop3 1 1 0 100% /snap/x
+==end
+"""
+
+test "a Linux machine tells its load" {
+    let f = read_machine_facts(LINUX)
+    assert f.system == "Debian 13 (Linux 6.8.0)" && f.cores == 4 && f.use == .Some(500) && f.total == 8_192_000_000 && f.used == 2_048_000_000 && f.up == 93_784
+    assert f.disks == [("/", 1_024_000_000, 256_000_000)] && f.cards == ["a4:83:e7:12:34:56"]
+    let page = machine_page(f)
+    assert page.contains("50") && page.contains("Debian") && page.contains("a4:83:e7:12:34:56") && !page.contains("Welcome")
+}
+
+const MAC: str = """
+==vein
+Darwin 25.5.0
+==cores
+10
+==total
+17179869184
+==load
+{ 1.5 2.0 2.5 }
+==boot
+{ sec = 1000, usec = 5 } Tue
+4600
+==name
+macOS
+26.5
+==vm
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages wired down:  100000.
+Anonymous pages:   200000.
+Pages occupied by compressor: 100000.
+==top
+CPU usage: 1.0% user, 1.0% sys, 98.0% idle
+CPU usage: 50.0% user, 20.2% sys, 29.78% idle
+==disk
+/dev/disk3s1 100 50 50 50% /
+/dev/disk3s6 1 1 1 1% /System/Volumes/VM
+==end
+"""
+
+test "a Mac tells its load, and nonsense tells nothing" {
+    let f = read_machine_facts(MAC)
+    assert f.system == "macOS 26.5 (Darwin 25.5.0)" && f.use == .Some(703) && f.used == 400_000 * 16_384 && f.up == 3600 && f.disks.len() == 1 && f.load == "1.5  2.0  2.5"
+    let odd = read_machine_facts("==stat\ncpu 99999999999999999999 1 1 1 1\ncpu x\n==mem\nMemTotal: 18446744073709551615 kB\n==vm\nPages wired down: 18446744073709551615.\n==total\n5\n==up\n-3")
+    assert odd.use is .None && odd.used <= odd.total && read_machine_facts("") == MachineFacts {}
+}
+
+test "containers and services with strange names are left out" {
+    let boxes = read_boxes("==vein\nweb|nginx:1|Up 2 days\nold|redis|Exited (0) 3 weeks ago\n--rm|x|Up\n$(x)|y|Up\nhalf|line\n==end")
+    assert [b.name.clone() for b in boxes] == ["web", "old"] && boxes[0].runs && !boxes[1].runs
+    let list = read_services(std.text.join([
+        "==vein", "ssh.service loaded active running OpenBSD Secure Shell server", "bad.service loaded failed failed Broken thing"
+        "cron.service loaded inactive dead Cron", "gone.service not-found inactive dead x", "*.service loaded active running x", "-x.service loaded active running x", "==end"
+    ], "\n"))
+    assert [v.name.clone() for v in list] == ["bad.service", "ssh.service", "cron.service"] && list[1].about == "OpenBSD Secure Shell server"
+    assert said_words("hello\n==vein\none\n two\n==end\nx") == "one\n two" && !has_mark("==veins", "vein")
+}
+
+test "the scripts for other machines are fixed, and every shell can pass them on" {
+    let all = [facts_script(), containers_script(), services_script(), container_script("logs"), container_script("start"), container_script("stop"), container_script("restart"), service_script("status"),
+        service_script("start"), service_script("stop"), service_script("restart")]
+    for script in all {
+        let inner = script[7..script.len() - 1].clone()
+        assert script.starts_with("sh -c '") && script.ends_with("'")
+        for mark in ["'", "\\", "\n", "!"] { assert !inner.contains(mark) }
+    }
+    // A log can end without a line break, and then the end would hang on its last word.
+    assert container_script("logs").contains("{ echo; echo ==end; }")
+    // A verb that nobody knows does not reach the machine as it is.
+    assert !service_script("x; rm").contains("rm") && !container_script("x; rm").contains("; rm")
+}

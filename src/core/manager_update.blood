@@ -1,0 +1,315 @@
+/// The app manager at work: opening its views, asking before something ends or goes, and what follows from the answers.
+namespace vein
+
+/// Shows one of the lists, and has read what it needs.
+fn State.show_apps(mut s: State, view: ManagerView, mut cmds: ui.Cmds<Msg>) {
+    if s.place != .Manager { s.go(.Manager) }
+    if view != .Updates { s.stop_looking_up() }
+    s.manager.view = view
+    if view == .Starters { s.effects.push(.Manage { work: .Starters }) }
+    if view == .Leftovers && s.manager.looked { s.look_for_remains() }
+    s.clear()
+    s.measure_next()
+    s.focus_list(mut cmds)
+}
+
+fn State.enter_manager(mut s: State) {
+    s.manager.view = .Overview
+    s.effects.push(.ReadClock)
+    s.look_at_apps()
+}
+
+fn State.look_at_apps(mut s: State) {
+    if app_powers() & APPS_FACTS != 0 { s.effects.push(.Manage { work: .Look { apps: [(a.target.clone(), a.title.clone()) for a in s.apps] } }) }
+}
+
+/// Nobody waits for the answers any more, so nobody else is asked.
+fn State.stop_looking_up(mut s: State) {
+    if s.manager.asking == 0 { return }
+    s.manager.asking = 0
+    s.effects.push(.Manage { work: .StopLookUp })
+}
+
+fn State.look_for_remains(mut s: State) {
+    if s.manager.seeking != 0 { return }
+    s.manager.tasks += 1
+    s.manager.seeking = s.manager.tasks
+    s.effects.push(.Manage { work: .Orphans { run: s.manager.seeking, ids: [a.facts.id.clone() for a in s.manager.apps if !a.facts.id.is_empty()] } })
+}
+
+/// Sizes take a while, so they are added up only while they can be seen, one app after the other.
+fn State.measure_next(mut s: State) {
+    if !s.shown || s.place != .Manager || (s.manager.view != .Installed && s.manager.view != .Unused) || !s.manager.measuring.is_empty() { return }
+    for a in s.manager.apps {
+        if a.size is .Some(_) || a.system { continue }
+        s.manager.measuring = a.path.clone()
+        s.effects.push(.Manage { work: .Measure { path: a.path.clone() } })
+        return
+    }
+}
+
+fn State.managed(s: State, path: str) -> ManagedApp {
+    for a in s.manager.apps { if a.path == path { return a.clone() } }
+    ManagedApp { path: path.clone(), name: program_name(path), system: is_system_app(path) }
+}
+
+fn State.begin_manager(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) {
+    if managed_path(target) is .Some(path) { s.show_details(path); return }
+    if target.starts_with("apps:start:") {
+        for t in s.manager.starters { if t.file == target[11..target.len()] { let text = starter_page(t); s.show_dev_output(visible(t.name), DevOut { ok: true, text: text.clone(), copy: text }); return } }
+        return
+    }
+    if target.starts_with("apps:left:") {
+        let list = s.manager.remains.clone()
+        for r in list { if r.id == target[10..target.len()] { s.ask_removal(Removal { name: r.id.clone(), app: "", parts: r.parts.clone() }) } }
+        return
+    }
+    if target.starts_with("apps:new:") { s.open_newer(target); return }
+    if target.starts_with("apps:undo:") {
+        let list = s.manager.gone.clone()
+        for g in list { if "${g.id}" == target[10..target.len()] && !s.is_removing() {
+            s.manager.removing = true
+            s.effects.push(.Manage { work: .PutBack { id: g.id, moves: undo_moves(g.moves) } })
+            s.note = .Some(Note { text: "Putting it back…" })
+        } }
+        return
+    }
+    match target {
+        "apps:home" => s.show_apps(.Overview, mut cmds)
+        "apps:installed" => s.show_apps(.Installed, mut cmds)
+        "apps:unused" => s.show_apps(.Unused, mut cmds)
+        "apps:starters" => s.show_apps(.Starters, mut cmds)
+        "apps:leftovers" => s.show_apps(.Leftovers, mut cmds)
+        "apps:updates" => if s.manager.seen_newer { s.show_apps(.Updates, mut cmds) } else { s.ask_about(.Manage { op: .LookUp }, "Look for App Updates") }
+        "apps:again" => s.ask_about(.Manage { op: .LookUp }, "Look for App Updates")
+        "apps:startpage" => if starters_page() is .Some((_, address)) { s.effects.push(.Open { target: address }); s.hide() }
+        _ => {}
+    }
+}
+
+fn State.show_details(mut s: State, path: str) {
+    if app_powers() & APPS_FACTS == 0 {
+        let a = s.managed(path)
+        let text = managed_page(a, s.now, AppNow { running: s.runs_now(path), use: s.use_words(path) })
+        s.show_dev_output(visible(a.name), DevOut { ok: true, text: text.clone(), copy: text })
+        return
+    }
+    s.run += 1
+    s.wait_for_apps("Looking at the app…")
+    s.effects.push(.Manage { work: .Page { run: s.run, app: s.managed(path) } })
+}
+
+fn State.wait_for_apps(mut s: State, says: str) {
+    s.note = .None
+    s.purpose = .Manage { op: .Remove }
+    s.manager.waiting = says.clone()
+    s.page = .Busy
+}
+
+/// A maker's app updates itself once it is open. The others are updated where they came from.
+fn State.open_newer(mut s: State, target: str) {
+    let rest = target[9..target.len()].clone()
+    let .Some(at) = amount(rest.split(":")[0]) else { return }
+    if at >= s.manager.newer.len() { return }
+    let u = s.manager.newer[at].clone()
+    match u.from {
+        .Packages => { s.effects.push(.CopyText { text: package_update_words(u.name) }); s.note = .Some(Note { text: "Copied “${shorten(package_update_words(u.name), 50)}”. Run it in a terminal" }) }
+        .Maker => { s.effects.push(.Open { target: u.path }); s.hide() }
+        .Store => { s.effects.push(.Open { target: store_updates_page() }); s.hide() }
+    }
+}
+
+fn State.ask_removal(mut s: State, plan: Removal) {
+    s.manager.plan = .Some(plan.clone())
+    s.ask_about(.Manage { op: .Remove }, plan.name)
+}
+
+fn State.is_removing(mut s: State) -> bool {
+    if s.manager.removing { s.note = .Some(Note { text: "Something is still being moved. Try again in a moment", ok: false }) }
+    s.manager.removing
+}
+
+fn State.perform_manager(mut s: State, deed: ManagerDeed, item: Item, mut cmds: ui.Cmds<Msg>) {
+    if deed == .EndProcess {
+        if monitor_process(item.target) is .Some((pid, path)) { s.ask_about(.Manage { op: .EndProcess { pid, path, name: item.title.clone() } }, item.title) }
+        return
+    }
+    let file = if item.target.starts_with("apps:start:") { item.target[11..item.target.len()].clone() } else { "" }
+    let path = if !file.is_empty() { file } else { plain_app_path(managed_path(item.target) ?? monitor_app(item.target) ?? item.target) }
+    let name = item.title.clone()
+    match deed {
+        .Details => s.show_details(path)
+        .OpenApp => if !s.check_focus_app_block(name) { s.effects.push(.Open { target: path }); s.hide() }
+        .Reveal => { s.effects.push(.Reveal { target: path }); s.hide() }
+        .CopyPath => s.put_on_clipboard(path, "Path")
+        .Quit => { s.effects.push(.Manage { work: .End { path, name: name.clone(), how: .Quit } }); s.note = .Some(Note { text: "Asked ${shorten(name, 40)} to quit" }) }
+        .Restart => { s.effects.push(.Manage { work: .End { path, name: name.clone(), how: .Restart } }); s.note = .Some(Note { text: "Restarting ${shorten(name, 40)}…" }) }
+        .Force => s.ask_about(.Manage { op: .Force { path, name: name.clone() } }, name)
+        .Uninstall | .UninstallOnly => {
+            if s.is_removing() { return }
+            s.run += 1
+            s.wait_for_apps("Looking for what belongs to it…")
+            let others: Vec<(str, str)> = [(a.target.clone(), a.title.clone()) for a in s.apps if a.target != path]
+            s.effects.push(.Manage { work: .Belongings { run: s.run, path, name, alone: deed == .UninstallOnly, others } })
+        }
+        .EndProcess => {}
+    }
+    let _ = cmds
+}
+
+/// Return on a question of the app manager.
+fn State.submit_manager(mut s: State, op: ManagerForm, mut cmds: ui.Cmds<Msg>) {
+    s.leave_page()
+    match op {
+        .Remove => {
+            let .Some(plan) = s.manager.plan.clone() else { return }
+            s.manager.plan = .None
+            if s.is_removing() { return }
+            s.manager.removing = true
+            s.wait_for_apps("Moving it to the ${trash_name()}. Escape hides this.")
+            s.effects.push(.Manage { work: .Remove { run: s.run, plan } })
+            return
+        }
+        .Force { path, name } => { s.effects.push(.Manage { work: .End { path: path.clone(), name: name.clone(), how: .Force } }); s.note = .Some(Note { text: "Ending ${shorten(name, 40)}…" }) }
+        .EndProcess { pid, path, name } => { s.effects.push(.Manage { work: .EndProcess { pid, path: path.clone(), name: name.clone() } }); s.note = .Some(Note { text: "Ending ${shorten(name, 40)}…" }) }
+        .LookUp => {
+            s.manager.tasks += 1
+            s.manager.asking = s.manager.tasks
+            s.manager.progress = "Asking…"
+            s.manager.newer = []
+            s.manager.silent = []
+            s.manager.seen_newer = false
+            s.effects.push(.Manage { work: .LookUp { run: s.manager.asking, apps: s.apps_to_look_up() } })
+            s.show_apps(.Updates, mut cmds)
+            return
+        }
+    }
+    s.focus_list(mut cmds)
+}
+
+fn State.apps_to_look_up(s: State) -> Vec<ManagedApp> { [a.clone() for a in s.manager.apps if !a.system && (a.facts.store || is_feed_address(a.facts.feed, s.aloof))] }
+
+/// The question, one line of advice, and all of what it is about.
+fn State.manager_question(s: State, op: ManagerForm) -> (str, str, str) {
+    match op {
+        .Remove => {
+            let .Some(p) = s.manager.plan else { return ("", "", "") }
+            let name = visible(shorten(p.name, 50))
+            let size = parts_size_words(p.parts)
+            if p.app.is_empty() { return ("Move what “$name” left to the ${trash_name()}?", "Check that nothing you use needs it. Put Back returns it until Vein quits.", parts_text(p.parts)) }
+            let quits = if p.running { "It is asked to quit first. " } else { "" }
+            let kept = if p.shared { "\n\nIts files stay where they are, because this is a link or another copy of the app needs them." } else { "" }
+            ("Uninstall “$name”?", "${quits}All of this goes to the ${trash_name()}, $size, and can be put back.", "${parts_text(p.parts)}$kept")
+        }
+        .Force { path, name } => ("Force “${visible(shorten(name, 50))}” to quit?", "What is not saved there is lost.", home_relative(visible(path)))
+        .EndProcess { pid, path, name } => ("End the process “${visible(shorten(name, 50))}”?", "What it was doing is lost. An app that needs it can stop working.", "Number $pid\n${home_relative(visible(path))}")
+        .LookUp => {
+            let store: Vec<str> = []
+            let makers: Vec<str> = []
+            for a in s.apps_to_look_up() { if a.facts.store { store.push(visible(a.name)) } else { makers.push("${visible(a.name)}: ${visible(url_host(a.facts.feed))}") } }
+            let lines: Vec<str> = []
+            if !s.manager.looked && app_powers() & APPS_FACTS != 0 { lines.push("Vein is still looking at your apps. Try again in a moment for all of them."); lines.push("") }
+            if !store.is_empty() { lines.push("The ${app_store_name()} is asked about: ${std.text.join(store, ", ")}"); lines.push("") }
+            if !makers.is_empty() { lines.push("Each maker is asked about its own app:"); for m in makers { lines.push(m.clone()) }; lines.push("") }
+            if packages_command() is .Some(_) { lines.push("${package_program_name()}, if you have it, is asked about its packages.") }
+            ("Go online to look for newer versions?", "Those who are asked learn that you have the app. Vein installs nothing.", std.text.join(lines, "\n").trim())
+        }
+    }
+}
+
+pub fn manager_form_verb(op: ManagerForm) -> str { match op { .Remove => "Move to ${trash_name()}", .Force { .. } => "Force Quit", .EndProcess { .. } => "End", .LookUp => "Look" } }
+
+/// Whether a page is still waiting for the answer with this number.
+fn State.waits_for_app(s: State, run: u64) -> bool { s.shown && s.page == .Busy && s.run == run && s.purpose is .Manage { .. } }
+
+/// New facts in the list. What was chosen stays chosen.
+fn State.renew_manager(mut s: State) { if s.place == .Manager && s.page == .List { s.refresh_monitor() } }
+
+fn State.update_manager(mut s: State, move msg: ManagerMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Looked { apps } => {
+            let known = s.manager.apps.clone()
+            s.manager.apps = apps
+            // An app of the same build is as large as before.
+            for i in 0..s.manager.apps.len() { for old in known { if old.path == s.manager.apps[i].path && old.facts.build == s.manager.apps[i].facts.build { s.manager.apps[i].size = old.size } } }
+            s.manager.looked = true
+            if s.place == .Manager && s.manager.view == .Leftovers { s.look_for_remains() }
+            s.renew_manager()
+            s.measure_next()
+        }
+        .Measured { path, size } => {
+            for i in 0..s.manager.apps.len() { if s.manager.apps[i].path == path { s.manager.apps[i].size = .Some(size) } }
+            if s.manager.measuring == path { s.manager.measuring = "" }
+            s.measure_next()
+            s.renew_manager()
+        }
+        .Starters { list } => { s.manager.starters = list; s.manager.seen_starters = true; s.renew_manager() }
+        .Page { run, app } => {
+            if !s.waits_for_app(run) { return }
+            s.leave_page()
+            let text = managed_page(app, s.now, AppNow { running: s.runs_now(app.path), use: s.use_words(app.path) })
+            s.show_dev_output(visible(shorten(app.name, 60)), DevOut { ok: true, text: text.clone(), copy: text })
+        }
+        .Orphans { run, list } => if run == s.manager.seeking { s.manager.seeking = 0; s.manager.remains = list; s.manager.seen_remains = true; s.renew_manager() }
+        .Progress { run, done, count } => if run == s.manager.asking { s.manager.progress = "Asked $done of $count…" }
+        .Newer { run, list, silent } => if run != 0 && run == s.manager.asking { s.manager.asking = 0; s.manager.newer = list; s.manager.silent = silent; s.manager.seen_newer = true; s.renew_manager() }
+        .Found { run, plan, why } => {
+            if !s.waits_for_app(run) { return }
+            s.leave_page()
+            if plan is .Some(p) { s.ask_removal(p) } else { s.say(why, false); s.focus_list(mut cmds) }
+        }
+        .Removed { run, name, moves, problems } => s.after_removal(run, name, moves, problems, mut cmds)
+        .Returned { id, left } => {
+            s.manager.removing = false
+            let count = left.len()
+            let name = for g in s.manager.gone { if g.id == id { break g.name.clone() } } else { "It" }
+            for i in 0..s.manager.gone.len() { if s.manager.gone[i].id == id { s.manager.gone[i].moves = left.clone() } }
+            s.manager.gone.retain({ g => !g.moves.is_empty() })
+            s.say(if count == 0 { "${visible(shorten(name, 40))} is back" } else { "${how_many(count, "thing", "things")} could not be put back. Look in the ${trash_name()}" }, count == 0)
+            s.renew_apps()
+        }
+        .Ended { name, how, problem } => {
+            let short = visible(shorten(name, 40))
+            if problem.is_empty() { s.say(if how == .Restart { "$short was restarted" } else { "$short has ended" }, true) } else { s.say(problem, false) }
+            s.ask_readings()
+        }
+    }
+}
+
+/// More than anyone removes before Vein quits.
+const GONE_MAX: u64 = 200
+
+/// Apps came or went, so the launcher and the manager look again.
+fn State.renew_apps(mut s: State) {
+    s.effects.push(.ScanApps)
+    s.refresh()
+}
+
+fn State.after_removal(mut s: State, run: u64, name: str, moves: Vec<FileMove>, problems: Vec<str>, mut cmds: ui.Cmds<Msg>) {
+    s.manager.removing = false
+    let short = visible(shorten(name, 40))
+    if !moves.is_empty() {
+        s.manager.gone_count += 1
+        let all: Vec<GoneThing> = [GoneThing { id: s.manager.gone_count, name: name.clone(), moves: moves.clone() }]
+        for g in s.manager.gone { if all.len() < GONE_MAX { all.push(g.clone()) } }
+        s.manager.gone = all
+        for m in moves { s.manager.apps.retain({ a => a.path != m.from }) }
+        let kept: Vec<Remains> = []
+        for r in s.manager.remains {
+            let parts = [p.clone() for p in r.parts if !has_move(moves, p.path)]
+            if !parts.is_empty() { kept.push(Remains { id: r.id.clone(), parts }) }
+        }
+        s.manager.remains = kept
+    }
+    let waiting = run == s.run && s.shown && s.page == .Busy && s.purpose is .Manage { .. }
+    if waiting { s.leave_page(); s.focus_list(mut cmds) }
+    s.renew_apps()
+    s.ask_readings()
+    if problems.is_empty() { s.say("$short is in the ${trash_name()}", true); return }
+    if problems.len() == 1 && problems[0].len() < 70 || !waiting { s.say(first_line(problems[0]), false); return }
+    let head = if moves.is_empty() { "Nothing was removed." } else { "${how_many(moves.len(), "thing is", "things are")} in the ${trash_name()}. This is not:" }
+    let text = "$head\n\n${std.text.join(["• $p" for p in problems], "\n")}"
+    s.show_dev_output(short, DevOut { ok: false, text: text.clone(), copy: text })
+}
+
+fn has_move(moves: Vec<FileMove>, path: str) -> bool { for m in moves { if m.from == path { break true } } else { false } }

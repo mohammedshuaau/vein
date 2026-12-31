@@ -1,0 +1,121 @@
+/// Vein's own commands.
+namespace vein
+
+fn commands() -> Vec<Item> {
+    [Item { kind: .Command, title: "Vein Settings", detail: "", target: "settings", symbol: "gearshape.fill", words: "preferences options shortcut hotkey" }
+        Item { kind: .Command, title: "New Quicklink", detail: "A short way to a website, app, file or folder", target: "new-link", symbol: "plus", words: "create add shortcut url" }
+        Item {
+            kind: .Command, title: "Import Quicklinks", detail: "Load quicklinks from a Raycast-compatible JSON file"
+            target: "import-links", symbol: "square.and.arrow.down.fill", words: "quicklinks import json raycast load"
+        }
+        Item { kind: .Command, title: "Export Quicklinks", detail: "Save your quicklinks as a JSON file", target: "export-links", symbol: "square.and.arrow.up.fill", words: "quicklinks export json raycast backup" }
+        Item { kind: .Command, title: "New Snippet", detail: "Save reusable text with {date}, {clipboard} and {argument}", target: "new-snippet", symbol: "plus", words: "create add snippet template" }
+        Item {
+            kind: .Command, title: "Import Snippets", detail: "Load snippets from a Raycast-compatible JSON file"
+            target: "import-snippets", symbol: "square.and.arrow.down.fill", words: "snippets import json raycast load"
+        }
+        Item { kind: .Command, title: "Export Snippets", detail: "Save your snippets as a JSON file", target: "export-snippets", symbol: "square.and.arrow.up.fill", words: "snippets export json raycast backup" }
+        Item {
+            kind: .Command, title: "Excluded Snippet Apps", detail: "Apps where snippets copy instead of auto-pasting"
+            target: "pol:snip-ignored", symbol: "nosign", words: "snippet exclude ignore app password terminal"
+        }
+        Item { kind: .Command, title: "New Script", detail: "Start from a template, in any language", target: "new-script", symbol: "plus", words: "create add command" }
+        Item { kind: .Command, title: "Open Scripts Folder", detail: "Drop scripts here to add commands", target: "open-scripts", symbol: "folder.fill", words: "add command" }
+        Item {
+            kind: .Command, title: "Manage Script Folders", detail: "Scan additional folders for script commands"
+            target: "pol:script-folders", symbol: "folder.badge.plus", words: "scripts folders multiple directories"
+        }
+        Item { kind: .Command, title: "Open Extensions Folder", detail: "Drop extension folders here to add mini apps", target: "open-extensions", symbol: "folder.fill", words: "add extension plugin" }
+        Item {
+            kind: .Command, title: "Install Extension", detail: "From a folder or a Git repository"
+            target: "pol:ext-install", symbol: "square.and.arrow.down.fill", words: "extension install git folder plugin"
+        }
+        Item {
+            kind: .Command, title: "Update Extensions", detail: "Get new versions from where they were installed from"
+            target: "pol:ext-update", symbol: "arrow.triangle.2.circlepath", words: "extension update upgrade new version git folder plugin"
+        }
+        Item {
+            kind: .Command, title: "Extension Preferences", detail: "Configure settings declared by installed extensions"
+            target: "pol:ext-prefs", symbol: "slider.horizontal.3", words: "extension preferences settings config"
+        }
+        Item {
+            kind: .Command, title: "Extension Performance Stats", detail: "View response time and data transferred per extension"
+            target: "pol:ext-stats", symbol: "gauge.with.dots.needle.67percent", words: "extension stats time memory performance"
+        }
+        Item {
+            kind: .Command, title: "Extension Developer Mode", detail: "Toggle protocol trace, live logs & reload tools"
+            target: "pol:ext-dev", symbol: "hammer.fill", words: "extension developer mode debug logs protocol"
+        }
+        Item {
+            kind: .Command, title: "Reload Scripts & Extensions", detail: "Rescan all script folders and installed extensions"
+            target: "pol:ext-reload", symbol: "arrow.clockwise", words: "reload scripts extensions refresh"
+        }
+        Item {
+            kind: .Command, title: "Connect Extension MCP Servers", detail: "Register extensions declaring mcp: true for AI tools"
+            target: "pol:ext-mcp", symbol: "server.rack", words: "extension mcp server ai tools"
+        }
+        Item {
+            kind: .Command, title: "Open Skins Folder", detail: "Drop JSON or scripted themes here to change Vein's look"
+            target: "open-skins", symbol: "paintbrush.fill", words: "theme skin style appearance custom json"
+        }
+        Item {
+            kind: .Command, title: "Clear Calculator History", detail: "Delete saved calculator and conversion answers"
+            target: "pol:calc-clear", symbol: "trash.fill", words: "calculator history clear delete"
+        }
+        Item {
+            kind: .Command, title: "Separate Light & Dark Skins", detail: "Choose different skins for light mode and dark mode"
+            target: "pol:light-dark-skins", symbol: "circle.lefthalf.filled", words: "skin light dark separate theme"
+        }
+        Item {
+            kind: .Command, title: "Interface Size", detail: "Switch between Compact, Default, and Large launcher sizing"
+            target: "pol:ui-scale", symbol: "textformat.size", words: "interface size scale compact large font"
+        }
+        Item {
+            kind: .Command, title: "Custom Icons", detail: "Your own icon or emoji for the search and for Vein"
+            target: "pol:search-icon", symbol: "sparkle.magnifyingglass", words: "search icon custom logo emoji menu bar"
+        }
+        Item {
+            kind: .Command, title: "Search Sensitivity, Ranking & Keys", detail: "Tune fuzzy strictness, ranking mode, and Emacs/Vim navigation"
+            target: "pol:search-tuning", symbol: "slider.horizontal.3", words: "search sensitivity strict loose ranking emacs vim keys"
+        }
+        Item {
+            kind: .Command, title: "Panel Position, Screen & Reset Delay", detail: "Choose display, position rule, and delay before clearing search"
+            target: "pol:panel-behaviour", symbol: "rectangle.inset.filled", words: "panel position screen monitor display reset delay"
+        }
+        Item {
+            kind: .Command, title: "Open Settings File (settings.json)", detail: "Edit all Vein settings directly in one readable JSON file"
+            target: "pol:open-settings-file", symbol: "doc.text.fill", words: "settings json file edit readable"
+        }
+        Item {
+            kind: .Command, title: "Export All Settings", detail: "Save all preferences to a portable JSON file (no API keys)"
+            target: "pol:export-settings", symbol: "square.and.arrow.up.fill", words: "export settings backup json"
+        }
+        Item {
+            kind: .Command, title: "Import All Settings", detail: "Load preferences from an exported Vein settings JSON file"
+            target: "pol:import-settings", symbol: "square.and.arrow.down.fill", words: "import settings restore json"
+        }
+        Item {
+            kind: .Command, title: "Unhide Hidden Commands", detail: "Restore commands you hid from search"
+            target: "pol:unhide", symbol: "eye.fill", words: "unhide show hidden commands"
+        }
+        Item {
+            kind: .Command, title: "Encrypted Storage", detail: "Encrypts notes, events, contacts, chats and what you copy"
+            target: "pol:encrypt-storage", symbol: "lock.shield.fill", words: "encrypt storage security aes gcm keychain privacy"
+        }
+        Item {
+            kind: .Command, title: "Confirm It Is You", detail: "Ask for ${proof_name()} before deleting everything"
+            target: "pol:require-auth", symbol: "touchid", words: "touch id biometric auth passcode security lock"
+        }
+        Item {
+            kind: .Command, title: "Private Clipboard Mode", detail: "Temporarily pause clipboard history recording"
+            target: "pol:private-clip", symbol: "eye.slash.fill", words: "private clipboard pause incognito privacy"
+        }
+        Item {
+            kind: .Command, title: "Export Everything (Backup)", detail: "Settings, notes, My Day, AI chats and more, as readable text"
+            target: "pol:export-all", symbol: "externaldrive.fill.badge.plus", words: "export everything backup all data privacy"
+        }
+        Item {
+            kind: .Command, title: "Delete Everything", detail: "Wipe all local Vein data and OS keychain secrets (asks first)"
+            target: "pol:delete-all", symbol: "trash.slash.fill", words: "delete everything wipe reset factory privacy"
+        }]
+}

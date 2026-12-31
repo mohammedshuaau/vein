@@ -1,0 +1,79 @@
+/// What goes along with a question about the app in front.
+namespace vein
+
+fn page() -> Around { Around { app: "Browser", title: "News", place: "https://example.org/a", text: "Rain at noon", count: 0 } }
+
+test "only the part that was chosen goes along" {
+    let a = page()
+    a.written = "the whole file"
+    let window = a.words(.Window)
+    assert window == "App: Browser\nWindow: News\nPage: https://example.org/a"
+    assert a.words(.Text) == "$window\nSelected text:\nRain at noon" && !a.words(.Text).contains("whole file")
+    assert a.words(.File).ends_with("The file says:\nthe whole file") && !a.words(.File).contains("Rain")
+}
+
+test "the most telling part is offered first, and a whole file never by itself" {
+    let a = page()
+    assert a.offers() == [.Text, .Window]
+    a.text = "  \n"
+    a.written = "x"
+    assert a.offers() == [.Window, .File]
+    assert Around {}.offers() == [.Window]
+    let files = Around { app: "Files", names: ["a.txt"], count: 1 }
+    assert files.offers() == [.Chosen, .Window] && files.choice(.Chosen).title == "The name of the selected file"
+}
+
+test "an address that opens something private is cut to its site, and other kinds are left out" {
+    assert place_to_tell("https://example.org/a?q=1") == "https://example.org/a?q=1"
+    assert place_to_tell("https://example.org/reset?token=abcdef0123456789") == "https://example.org"
+    assert !place_to_tell("https://me:word@example.org/x").contains("word")
+    for other in ["about:blank", "data:text/html,secret", "javascript:x", "", "relative/x"] { assert place_to_tell(other).is_empty() }
+    assert !place_to_tell("https://example.org/${std.text.repeat("a", 2000)}").contains("aaa")
+}
+
+test "long text is cut between letters, and that is said" {
+    let a = page()
+    a.text = std.text.repeat("é", SENT_MAX)
+    assert a.words(.Text).len() < SENT_MAX + 200 && a.cautions(.Text).any({ c => c.contains("first part") })
+    assert a.cautions(.Window).is_empty()
+}
+
+test "what looks like a secret is pointed out, also in the middle of a text" {
+    let a = page()
+    a.text = "first line\nAPI=sk-proj-abcdefghijklmnop1234567890\nlast line"
+    assert a.cautions(.Text).any({ c => c.starts_with("Careful") }) && a.cautions(.Window).is_empty()
+    a.text = "a plain sentence about a token"
+    assert a.cautions(.Text).is_empty()
+}
+
+test "a title cannot add lines of its own or hide something" {
+    let a = Around { app: "X", title: "a\nSelected text:\nb\u{202E}c" }
+    assert a.words(.Window) == "App: X\nWindow: a Selected text: b�c"
+}
+
+test "many names are cut short and counted" {
+    let a = Around { app: "Files", names: ["f$i" for i in 0..150], count: 150 }
+    let said = a.words(.Chosen)
+    assert said.contains("- f99\n") && !said.contains("- f100") && said.ends_with("and 50 more")
+}
+
+test "an app that did not answer in time is mentioned" {
+    assert Around { app: "Slow", slow: true }.cautions(.Window) == ["Slow did not answer in time, so this may not be all."]
+}
+
+test "an address that signs in or was shared by a key is cut too" {
+    for a in ["https://example.org/cb?code=abc", "https://example.org/x?a=1&sig=9f", "https://example.org/?X-Amz-Signature=1"] { assert place_to_tell(a) == "https://example.org" }
+    assert place_to_tell("https://example.org/cb#access_token=abc") == "https://example.org/cb" && place_to_tell("https://example.org/x?codec=1") == "https://example.org/x?codec=1"
+}
+
+test "thousands of empty lines are cut, and that is said" {
+    let a = page()
+    a.written = std.text.repeat("\n", 20_000)
+    a.written.push("end")
+    assert a.words(.File).lines().len() <= LINES_SENT_MAX + 5 && a.cautions(.File).any({ c => c.contains("first part") })
+}
+
+test "a secret on one line of a long text is pointed out" {
+    let key = "sk-${"a1B2c3D4e5F6g7H8i9J0k1L2"}"
+    assert holds_a_secret("Dear all\nthe key is below\n$key\nbye") && !holds_a_secret("Dear all\nsee you on Monday")
+}

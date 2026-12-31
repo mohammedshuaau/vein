@@ -1,0 +1,342 @@
+/// How Vein reacts. Nothing here touches the computer: `update` asks for outside work by pushing an
+/// `Effect`, which `src/app/effects.blood` carries out.
+namespace vein
+
+/// Work for `main` to do outside the model.
+@derive(Eq) pub enum Effect {
+    LookForRoot { path: str }, Reach { work: ReachEffect }
+    BatterySample { id: u32 }, Day { work: DayEffect }
+    DeviceWatch { source: DeviceSource, id: u32, fingerprint: str }
+    WatchLaunch { id: u32, target: str }
+    WatchFile { id: u32, path: str }
+    Recipes { request: u64, draft: Option<Recipe> }
+    OpenRecipes, ShowIcon, Say { words: str, soon: bool }
+    RunRecipe { run: u64, script: Script, values: Vec<str> }
+    /// `title` names an extension that may not start programs.
+    OpenFor { target: str, title: str }
+    Open { target: str }
+    Reveal { target: str }
+    CopyText { text: str, how: CopyAs = .Judged }
+    PasteText { text: str, cursor_back: u32 = 0 }
+    Edit { target: str }
+    FindFiles { query: str, turn: u64 }
+    ScanApps, ScanScripts
+    /// `run` is 0 for an inline script, which answers beside its name.
+    RunScript { run: u64, script: Script, values: Vec<str> }
+    NewScript, OpenScripts, ReadSkins, OpenSkins
+    RunTheme { entry: SkinEntry }
+    SavePrefs, SaveUses, ReadLinks, SaveLinks
+    ImportLinks { path: str }, CheckExportLinks { path: str }, ExportLinks { path: str }
+    ReadSnippets, SaveSnippets, ImportSnippets { path: str }, CheckExportSnippets { path: str }, ExportSnippets { path: str }
+    /// Reads the clock and then does what a shortcut stands for. Vein can have been closed for days, and dates in a snippet go by the clock.
+    HotNow { at: u64 }, PlaceWindow { action: u32 }, SystemAction { code: u32 }
+    /// The names in the folder being typed.
+    ListFolder { query: str, turn: u64 }
+    BindKey, ReadClips, LoadThumbs, DropThumbs
+    WatchClips { on: bool }
+    SaveClip { clip: Clip, full_text: str = "", replaces: u64 = 0 }
+    DropClip { id: u64 }, ReadClipWords { id: u64 }
+    UseClip { clip: Clip, paste: bool }
+    OpenClip { clip: Clip }
+    LoadClip { id: u64 }, LoadWholeClip { clip: Clip }, ClearClips
+    ShowPicture { id: u64 }
+    /// 0 checks silently, 1 shows OS prompt, 2 prompts and opens OS permission settings.
+    CanPaste { ask: u32 = 0 }
+    ReadRates, FetchRates, ReadClock, ReadScheduleClock
+    /// 1 on, 0 off, 2 only asks.
+    Login { want: u32 }
+    Record { on: bool }
+    Ext { work: ExtEffect }
+    RunDev { run: u64, tool: DevTool, values: Vec<str> }, Find { work: FindEffect }, Ai { work: AiEffect }
+    Monitor { work: MonitorEffect }, Spaces { work: SpaceEffect }, Media { work: MediaEffect }, Shots { work: ShotsEffect }, Manage { work: ManagerEffect }, Remote { work: RemoteEffect }, Moment { work: MomentEffect }
+    Shelf { work: ShelfEffect }, Sync { work: SyncEffect }, CancelAi { run: u64 }, Tools { work: ToolsEffect }, Polish { work: PolishEffect }, Place, MovePanel { dx: f32, dy: f32, stay: bool = false }
+}
+
+pub enum Msg {
+    Customize { change: SettingChange }, Outside
+    ResumeFocus { turn: u64 }
+    Recipes { msg: RecipeMsg }
+    Typed { text: str }
+    Move { by: i64 }
+    /// The first result, or the last.
+    Jump { last: bool }
+    /// The wheel or trackpad, in points.
+    Scroll { by: f32 }
+    /// Along the tiles, or through the choices of an argument.
+    Step { by: i64 }
+    Pick { at: u64 }
+    Go { place: Place }
+    /// Backspace with nothing typed.
+    Back
+    Value { at: u64, text: str }
+    Focus { at: u64 }
+    CopyOutput
+    Run
+    RunAlt
+    /// Opens and closes the action menu.
+    Menu
+    MenuTyped { text: str }
+    /// The action at this line of the menu.
+    Do { at: u64 }
+    Quick { deed: Deed }
+    Escape
+    Summon
+    Shown
+    Hide
+    Focused { on: bool }
+    Pause { turn: u64 }
+    Files { turn: u64, found: Vec<Item> }
+    Apps { found: Vec<Item> }
+    Scripts { found: Vec<Script> }
+    Ran { run: u64, path: str, text: str, ok: bool }
+    Noted { note: Note }
+    Links { found: Vec<Link> }
+    LinksImported { found: Option<Vec<Link>> }
+    ExportExists { path: str, exists: bool }
+    LinksExported { ok: bool, path: str }
+    InlineTick { gen: u64, wait_s: u64 }
+    /// Tab, while a path is being typed.
+    Complete
+    /// The shortcut at this place in the list was pressed.
+    Hot { at: u64 }, HotKey { at: u64 }
+    ShortcutRefused { target: str }
+    /// Starts this thing, once the panel shows.
+    Begin { target: str }
+    HudGone
+    OpenSettings
+    CloseSettings
+    Flip { source: Source }
+    Look { choice: u64 }
+    OpenSkins
+    FlipLogin
+    LoginIs { status: u32 }
+    StartRecording
+    Recorded { key: u32, mods: u32 }
+    SystemDark { on: bool }
+    KeysBound { ok: bool }
+    /// Something was copied that may not be kept.
+    CopyNotKept
+    /// An entry was put back. `turn` tells whether something else was copied while that waited.
+    ClipPut { id: u64, turn: u64 }
+    Copied { clip: Clip, full_text: str = "", prev_app_id: str = "" }
+    Clips { found: Vec<Clip>, whole: bool = true }
+    /// A sensitive entry has reached its time.
+    ClipsDue
+    ClipText { id: u64, text: str }
+    Thumb { id: u64, image: ui.ImageId }
+    Picture { id: u64, image: ui.ImageId, w: f32, h: f32 }
+    /// The picture that is waited for cannot be read or shown.
+    NoPicture
+    ScheduleClock { now: u64, offset: i64 }
+    Clock { now: u64, tz_offset: i64 = 0 }
+    ZoneTurns { zone: LocalZone }
+    Rates { table: RateTable }
+    PasteAllowed { yes: bool, access: u32 }
+    AskPermissions
+    CheckPermissions
+    FlipClipboard
+    KeepClips { days: u64 }, FlipClipWords, ClipsForget, ClipWords { id: u64, words: Option<str> }
+    Ext { msg: ExtMsg }, Skin { msg: SkinMsg }, Snip { msg: SnipMsg }, Tiles { msg: TileMsg }
+    Dev { msg: DevMsg }, Find { msg: FindMsg }, Ai { msg: AiMsg }, Tools { msg: ToolsMsg }, Panel { msg: PanelMsg }, Polish { msg: PolishMsg }, Spaces { msg: SpaceMsg }, Monitor { msg: MonitorMsg }
+    Reach { msg: ReachMsg }, WindowPlaced { status: i32 }, Media { msg: MediaMsg }, Shots { msg: ShotsMsg }, Manage { msg: ManagerMsg }
+    Remote { msg: RemoteMsg }, Day { msg: DayMsg }, Moment { msg: MomentMsg }, Sync { msg: SyncMsg }
+    SystemRan { status: i32, code: u32 }, Shelf { msg: ShelfMsg }
+    Woke, Speak { turn: u64 }, InUse { side: Side, on: bool }
+    Quit
+}
+
+/// How long to wait after a key press before looking through files, in milliseconds.
+const TYPING_PAUSE: i64 = 110
+
+/// What the recorder answers when Escape cancels it.
+pub const NO_KEY: u32 = 65535
+
+/// What it answers when Delete removes the shortcut.
+pub const NO_KEYS_AT_ALL: u32 = 65534
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let before = s.page
+    s.hear(move msg, mut cmds)
+    // The search field was gone meanwhile, and nobody clicks it again after a form, a question or an answer.
+    if s.shown && s.page == .List && before != .List { s.focus_list(mut cmds) }
+    // How far a question was read belongs to that question.
+    if s.page != .Ask { s.review_offset = 0.0 }
+    s.look_for_pictures()
+}
+
+fn State.hear(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Recipes { msg: answer } => s.update_recipes(move answer, mut cmds)
+        .Monitor { msg: answer } => s.update_monitor(move answer), .Reach { msg: answer } => s.update_reach(move answer)
+        .Moment { msg: answer } => s.update_moment(move answer, mut cmds), .Media { msg: answer } => s.update_media(move answer, mut cmds), .Shots { msg: answer } => s.update_shots(move answer, mut cmds)
+        .Manage { msg: answer } => s.update_manager(move answer, mut cmds), .Remote { msg: answer } => s.update_remote(move answer, mut cmds), .Day { msg: answer } => s.update_day(move answer, mut cmds)
+        .Shelf { msg: answer } => s.update_shelf(move answer, mut cmds), .Sync { msg: answer } => s.update_sync(move answer, mut cmds), .Spaces { msg: answer } => s.update_spaces(move answer, mut cmds)
+        .Typed { text } => s.handle_typed(move text, mut cmds)
+        .Pause { turn } => if turn == s.turn { s.run_paused_file_search(turn); s.query_source_extensions(s.query.clone()) }
+        .Files { turn, found } => if turn == s.turn && (s.prefs.files || is_path(s.query)) {
+            s.files = found; s.pictures.answered = turn
+            s.refresh_kept()
+        }
+        .Apps { found } => if found != s.apps { s.apps = found; s.validate_launch(); s.reindex(); s.refresh_kept(); if s.place == .Manager { s.look_at_apps() } }
+        .Scripts { found } => {
+            if found != s.scripts { s.scripts = found; s.reindex(); s.refresh_kept() }
+            s.run_inline(true, mut cmds)
+        }
+        .Move { by } => match s.page {
+            .List => s.move_by(by)
+            .Actions => s.move_menu(by)
+            .Output | .Ai => { s.wheel = false; s.offset = s.bound(s.offset + by.to_f32() * LINE_H * 3.0) }
+            .Ext => { s.ext_move(by); if s.ext_top_view() is .Some(.Form { .. }) { s.focus_panel(mut cmds) } }
+            .Picture => {}
+            .Arguments => {
+                let n = s.values.len()
+                s.value_at = if by > 0 { (s.value_at + 1) % n } else { (s.value_at + n - 1) % n }
+                cmds.focus(value_id(s.value_at))
+            }
+            .Ask => s.scroll_review(by.to_f32() * REVIEW_LINE_H * 3.0)
+            .Busy | .Keys => {}
+        }
+        .Step { by } => if s.page == .Arguments { s.choose(by) } else if s.page == .Output { s.step_month(by) } else if s.page == .Ext { s.ext_step(by) }
+            else if s.widget is .Some(w) {
+                let count = s.prefs.visible_tools().len()
+                s.widget = if count == 0 { .None } else { .Some(if by > 0 { (w + 1) % count } else { (w + count - 1) % count }) }
+            } else if s.tile is .Some(t) {
+                let n = s.tiles().len()
+                s.tile = if n == 0 { .None } else { .Some(if by > 0 { (t + 1) % n } else { (t + n - 1) % n }) }
+            } else if s.page == .List && s.skin.layout == "grid" {
+                s.move_by(by)
+            }
+        .Go { place } => { s.go(place); cmds.focus(field_id()) }
+        .Back => if s.page == .List && s.query.is_empty() && s.place != .Home { s.step_out(mut cmds) }
+        .Value { at, text } => if s.page == .Arguments && at < s.values.len() { s.note = .None; s.value_at = at; s.values[at] = text }
+        .Focus { at } => if s.page == .Arguments && at < s.fields.len() {
+            s.value_at = at
+            if s.fields[at].kind == "dropdown" { s.choose(1) } else { cmds.focus(value_id(at)) }
+        }
+        .CopyOutput => if (s.page == .Output || s.page == .Picture || s.page == .Ai) && !s.output.is_empty() { s.copy_output(); s.note = .Some(.{ text: "Copied" }) }
+        .Jump { last } => s.jump(last)
+        .Scroll { by } => if s.page == .Ext { s.ext_scroll(by) } else if s.page == .Ask { s.scroll_review(by) } else {
+            s.wheel = true
+            if s.place == .Skins { s.hover_locked = true }
+            s.offset = s.bound(s.offset + by)
+        }
+        .Pick { at } => { s.tile = .None; s.widget = .None; s.sel = at; s.act(mut cmds) }
+        .Run => s.act(mut cmds)
+        .RunAlt => s.act_alt(mut cmds)
+        .Menu => if s.page == .Actions {
+            s.close_menu()
+            if s.page == .Ext { cmds.after(std.time.millis(40), .Ext { msg: .FocusField }) } else { cmds.focus(field_id()) }
+        } else {
+            s.open_menu()
+            if s.page == .Actions { cmds.focus(menu_field_id()) }
+        }
+        .MenuTyped { text } => s.filter_menu(text)
+        .Do { at } => { s.menu_at = at; s.act(mut cmds) }
+        .Quick { deed } => s.quick(deed, mut cmds)
+        // One step back each time: the page, the text, the place, the panel.
+        .Escape => if s.page == .Actions {
+            s.close_menu()
+            if s.page == .Ext { cmds.after(std.time.millis(40), .Ext { msg: .FocusField }) } else { cmds.focus(field_id()) }
+        }
+            else if s.page == .Ext { s.ext_back(mut cmds) }
+            else if s.page != .List { s.end_dictating(false); s.leave_page(); s.back_to_skins(); cmds.focus(field_id()) }
+            else if !s.query.is_empty() { s.clear() }
+            else if s.place != .Home { s.step_out(mut cmds) }
+            else { s.hide() }
+        .Ran { run, path, text, ok } => s.finish(run, path, text, ok, mut cmds)
+        .Noted { note } => s.note = .Some(note)
+        .Links { found: read } => {
+            // The file can be edited by hand, and a name is what a link is known by.
+            let found = [Link { name: l.name.trim(), ..l.clone() } for l in read]
+            if found != s.links { s.links = found; s.effects.push(.Polish { work: .LoadSiteIcons }); s.reindex(); s.refresh_kept() }
+        }
+        .LinksImported { found } => s.imported_links(found)
+        .ExportExists { path, exists } => if exists {
+            s.ask_to_overwrite(.ConfirmExportLinks { path: path.clone() }, path)
+        } else { s.effects.push(.ExportLinks { path }) }
+        .LinksExported { ok, path } => s.say_late(if ok { "Exported quicklinks to $path" } else { "Could not write $path" }, ok)
+        .InlineTick { gen, wait_s } => if s.shown && gen == s.inline_gen {
+            s.now += wait_s
+            s.effects.push(.ReadClock)
+            s.run_inline(false, mut cmds)
+        }
+        .Complete => if s.sel < s.results.len() && s.results[s.sel].kind == .File && s.results[s.sel].title != "Open this folder" {
+            let item = s.results[s.sel].clone()
+            let start = if s.query == "~" { "~/" } else { s.query[0..folder_end(s.query)].clone() }
+            update(mut s, .Typed { text: if item.detail == "Folder" { "$start${item.title}/" } else { "$start${item.title}" } }, mut cmds)
+        }
+        .Begin { target } => if s.shown && s.item_at(target) is .Some(item) { s.begin(item, mut cmds) }
+        .HotKey { at } => s.effects.push(.HotNow { at })
+        .Hot { at } => s.hot(at, mut cmds)
+        .ShortcutRefused { target } => {
+            s.prefs.shortcuts.retain({ k => k.target != target })
+            // The others are known by their place in the list, which just changed.
+            s.effects.push(.SavePrefs); s.effects.push(.BindKey)
+            let said = Note { text: keys_refused(), ok: false }
+            if target == ICON_SWITCH && s.icon_keys_new {} else if s.shown { s.note = .Some(said) } else { s.hud = .Some(said) }
+        }
+        .HudGone => s.hud = .None
+        .Summon => if s.shown { s.pause_panel() } else { s.summon() }
+        // The panel is in position: only now may it appear.
+        .Shown => s.panel_shown(mut cmds)
+        .ResumeFocus { turn } => if s.shown && s.turn == turn { s.focus_panel(mut cmds) }
+        .Hide => s.pause_panel()
+        .Focused { on } => if on { s.panel_focused() } else if s.focused { s.focused = false; if (!s.prefs.keep_open || s.page == .Keys) && !s.system_asks() { s.pause_panel() } }
+        .OpenSettings => { s.pause_panel(); s.settings = true; s.effects.push(.ReadSkins); s.effects.push(.Login { want: 2 }); s.effects.push(.CanPaste { ask: 0 }) }
+        .CloseSettings => { s.drag_finish_tile(true); s.ai.editor = .None; s.settings = false; s.find_confirm_delete = false; s.stop_recording() }
+        .Flip { source } => {
+            s.prefs.flip(source)
+            if !s.prefs.files { s.files.clear() }
+            s.effects.push(.SavePrefs)
+            s.reindex()
+            s.refresh()
+        }
+        .Look { choice } => { s.prefs.look = choice; s.effects.push(.SavePrefs); s.look_changed() }
+        .OpenSkins => s.effects.push(.OpenSkins)
+        // While it waits for approval, a click asks again; turning it off comes after that.
+        .FlipLogin => s.effects.push(.Login { want: if s.login == 1 { 0 } else { 1 } })
+        .LoginIs { status } => s.login = status
+        .StartRecording => s.record_for(false)
+        .Recorded { key, mods } => s.handle_recorded(key, mods, mut cmds)
+        .CopyNotKept => s.forget_now()
+        .ClipPut { id, turn } => if turn != s.clip_use { s.copied = .Entry { id }; s.clip_use += 1; s.fetch_now() }
+        .Copied { clip, full_text, prev_app_id } => {
+            s.add_clip(clip, full_text, prev_app_id); s.effects.push(.LoadThumbs)
+        }
+        .Clips { found, whole } => { s.load_clips(found, whole); s.save_forgotten(mut cmds); s.effects.push(.LoadThumbs) }
+        .ClipText { id, text } => if s.previewed == id && s.page == .List { s.show_text(text) }
+        .Thumb { id, image } => s.thumbs.insert(id, image)
+        .NoPicture => if s.page == .Picture || s.page == .Busy { s.leave_page(); s.note = .Some(Note { text: "This picture cannot be read", ok: false }); s.focus_list(mut cmds) }
+        .Picture { id, image, w, h } => if s.previewed == id && s.page == .Picture { s.picture = .Some(image); s.picture_w = w; s.picture_h = h }
+        .ScheduleClock { now, offset } => { s.advance_schedules(now, offset); s.advance_spaces(now, offset); s.advance_day(now, offset); s.advance_background(now) }
+        .ZoneTurns { zone } => s.zone_turns = zone
+        .Clock { now, tz_offset } => { s.handle_clock(now, tz_offset); s.sync_with_clock(); s.clips_with_clock() }
+        .Rates { table } => { s.rates = table; if s.shown { s.refresh_kept() } }
+        // A check that must not disturb anyone never presses keys in other apps.
+        .PasteAllowed { yes, access } => { s.can_paste = yes && !s.aloof; s.windows_here = arranges_windows(yes); s.set_clip_access(access) }
+        .AskPermissions => { s.prefs.asked_permissions = true; s.effects.push(.SavePrefs); s.effects.push(.CanPaste { ask: 2 }) }
+        .CheckPermissions => s.effects.push(.CanPaste { ask: 0 })
+        .FlipClipboard => s.set_clipboard(!s.prefs.clipboard), .FlipClipWords => { s.set_clip_words(!s.prefs.clip_words); s.save_forgotten(mut cmds) }
+        .ClipsForget => s.save_forgotten(mut cmds), .ClipWords { id, words } => s.clip_words_read(id, words), .KeepClips { days } => { s.prefs.clip_days = days; s.effects.push(.SavePrefs); s.tidy_clips() }
+        .Ext { msg: ext_msg } => s.update_ext(move ext_msg, mut cmds)
+        .Skin { msg: skin_msg } => s.update_skin(move skin_msg, mut cmds)
+        .Snip { msg: snip_msg } => s.update_snippets(move snip_msg)
+        .Customize { change } => s.customize(change)
+        .Outside => if !s.prefs.keep_open { s.pause_panel() }
+        .Tiles { msg: tile_msg } => s.update_tiles(move tile_msg)
+        .Dev { msg: dev_msg } => s.update_dev(move dev_msg)
+        .Find { msg: find_msg } => s.update_find(move find_msg, mut cmds)
+        .Ai { msg: ai_msg } => s.update_ai(move ai_msg, mut cmds)
+        .Tools { msg: tools_msg } => s.update_tools(move tools_msg, mut cmds)
+        .Panel { msg: pmsg } => s.update_panel_pos(pmsg)
+        .Polish { msg: pol_msg } => s.update_polish(move pol_msg, mut cmds)
+        .WindowPlaced { status } => if status <= 0 { s.hud = .Some(Note { ok: false, text: match status { -1 => permission_request("move windows")
+            -2 => "Vein has not moved this window, so there is no size to go back to", -3 => "There is only one display", _ => "No active window to move" } }) }
+        .SystemRan { status, code } => s.hud = .Some(Note { text: control_trouble(status, code), ok: false })
+        .KeysBound { ok } => { s.own_keys_refused = !ok; if !ok && !s.recording && s.page != .Keys { s.key_problem = keys_refused() }; s.icon_keys_new = false; s.effects.push(.ShowIcon) }
+        .SystemDark { on } => if on != s.system_dark { s.system_dark = on; s.look_changed() }
+        .Woke | .Speak { .. } => {}, .InUse { side, on } => if on { s.side = side } else if s.side == side { s.side = .None }
+        .ClipsDue => s.effects.push(.ReadClock)
+        .Quit => if !s.keeps_drawing() { if s.prefs.day.app_use { s.effects.push(.Day { work: .CloseUse }) }; if s.tools.focus.active { s.effects.push(.Tools { work: .SetFocusApps { apps: [] } }) }; cmds.quit() }
+    }
+}

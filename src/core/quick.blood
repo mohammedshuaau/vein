@@ -1,0 +1,52 @@
+/// Keys that do something to the chosen line without opening the action menu.
+namespace vein
+
+/// What the action menu was opened for, or the chosen line of the list that is on the screen.
+fn State.item_in_use(s: State) -> Option<Item> {
+    if s.page == .Actions { return s.subject.clone() }
+    if s.page != .List || !s.open() || s.tile is .Some(_) || s.widget is .Some(_) || s.sel >= s.results.len() { return .None }
+    .Some(s.results[s.sel].clone())
+}
+
+/// A shortcut for `deed` on the chosen result, when it has that action.
+fn State.quick(mut s: State, deed: Deed, mut cmds: ui.Cmds<Msg>) {
+    let .Some(it) = s.item_in_use() else { return }
+    // One shortcut copies whatever leads to the thing: a path or a web address.
+    let want: Deed = if deed == .CopyPath && (it.kind == .Web || it.kind == .Link) { .CopyAddress } else { deed }
+    for a in s.actions_for(it) {
+        if a.deed == want {
+            if s.page == .Actions { s.close_menu(); cmds.focus(field_id()) }
+            s.perform(a, it, mut cmds)
+            return
+        }
+    }
+}
+
+/// What the action menu shows beside these keys. Without such an action they do what Return does.
+fn State.act_alt(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let item = s.item_in_use()
+    if item is .Some(it) {
+        for a in s.actions_for(it) {
+            if a.keys.len() != 2 || a.keys[0] != held(.Main) || a.keys[1] != "↩" { continue }
+            if s.page == .Actions { s.close_menu(); cmds.focus(field_id()) }
+            s.perform(a, it, mut cmds)
+            return
+        }
+    }
+    s.act(mut cmds)
+}
+
+/// Says something where the user is looking: in the footer, or as a brief message when Vein is hidden.
+fn State.say(mut s: State, text: str, ok: bool) { let n = Note { text: text.clone(), ok }; if s.shown { s.note = .Some(n) } else { s.hud = .Some(n) } }
+
+/// Opens a question. What it asks is worked out from its purpose (`src/core/question.blood`).
+fn State.ask_about(mut s: State, purpose: Purpose, heading: str) {
+    // A stranger's colours could hide what a question says, so it is asked in the skin that the user chose.
+    s.revert_skin_preview()
+    s.note = .None
+    s.purpose = purpose.clone()
+    s.heading = heading.clone()
+    s.offset = 0.0
+    s.review_offset = 0.0
+    s.page = .Ask
+}

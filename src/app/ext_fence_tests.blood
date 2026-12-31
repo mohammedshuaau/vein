@@ -1,0 +1,47 @@
+/// The limits on a real disk, with a program of the system.
+namespace vein
+
+/// Runs the shell within the limits of an extension with these permissions. True when it ended well.
+fn held_in(home: str, permissions: Vec<str>, script: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let data = "${data_folder(home)}/extension-data/x"
+    let ext = ExtManifest { name: "x", folder: "${extensions_dir(home)}/x", permissions: permissions.clone() }
+    let line = fence_for(home, ext, "/bin/sh", data)
+    for w in ["/bin/sh", "-c", script.clone()] { line.push(w.clone()) }
+    let cmd = std.sys.command(line[0].clone())
+    cmd.args = [line[i].clone() for i in 1..line.len()]
+    cmd.cwd = "/"
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false, detached: false })
+    let .Ok(child) = move started else { return false }
+    let done = try child.wait_within(10_000_000_000)
+    child.abort()
+    done is .Ok(.Some(.Code { code: 0 }))
+}
+
+test "a link does not widen the limits, and Vein's own files stay closed" {
+    provide { std.sys.Host } {
+        if !can_fence() { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-fence")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let data = "${data_folder(home)}/extension-data/x"
+        assert ensure_private_dir("${extensions_dir(home)}/x") && ensure_private_dir("$data/tmp") && ensure_private_dir("$home/Work")
+        assert put(home, "private.txt", "p") && put(data_folder(home), "settings.json", "{}")
+        assert held_in(home, ["files:~/Work"], "echo 1 > '$home/Work/a' && echo 1 > '$data/a' && cat '$home/Work/a'")
+        assert !held_in(home, ["files:~/Work"], "cat '$home/private.txt'") && !held_in(home, ["files:~/Work"], "echo 1 > '$home/b'")
+        // Even all files do not hold what Vein was allowed to run.
+        assert held_in(home, ["files:*"], "cat '$home/private.txt'")
+        assert !held_in(home, ["files:*"], "echo 1 > '${data_folder(home)}/settings.json'") && !held_in(home, ["files:*"], "cat '${data_folder(home)}/settings.json'") && held_in(home, ["files:*"], "echo 1 > '$data/a'")
+        // Nor when a folder above it gets another name.
+        assert !held_in(home, ["files:*"], "mv '$home/Library' '$home/Other'") && !held_in(home, ["files:~/"], "mv '$home/Library/Application Support' '$home/Library/Other'") && is_real_folder(data_folder(home))
+        // A folder that is not there yet can be made as a link, but the link counts for nothing at the next start.
+        let _ = held_in(home, ["files:~/new"], "ln -s '$home' '$home/new'")
+        assert !held_in(home, ["files:~/new"], "cat '$home/private.txt'") && !held_in(home, ["files:~/new"], "cat '$home/new/private.txt'")
+        // Its data folder stays a folder.
+        assert !held_in(home, [], "rmdir '$data/tmp' && rm -f '$data/a' && rmdir '$data'") && is_real_folder(data)
+        assert !held_in(home, ["files:~/Work", "files:~/Work/a/b"], "cat '$home/private.txt'")
+    }
+}
+
+test "places inside others are left out" {
+    assert outer_places(["/a/b", "/a", "/ab", "/a/b/c"]) == ["/a", "/ab"]
+}

@@ -1,0 +1,84 @@
+/// The rules of `.gitignore`, words in documents, and paths, as people expect them.
+namespace vein
+
+test "two stars stand for folders and not for the end of a name" {
+    for (p, t) in [("**/out", "out"), ("**/out", "a/b/out"), ("**/*.log", "a/b.log"), ("**/*.log", "b.log"), ("a/**/z", "a/z"), ("a/**/z", "a/b/c/z"), ("a/**", "a/b/c")
+        ("*.py[cod]", "x.pyc"), ("[Bb]in", "Bin"), ("[!a]x", "bx"), ("?", "é"), ("a*b*c", "aXbYc")] {
+        assert glob_match(p, t)
+    }
+    for (p, t) in [("**/out", "src/layout"), ("**/bin", "cabin"), ("**/log", "a/blog"), ("*.log", "a/b.log"), ("[!a]x", "ax"), ("a/**/z", "a/bz"), ("a*c", "a/c"), ("*.py[cod]", "x.pyx"), ("[ab", "a")] {
+        assert !glob_match(p, t)
+    }
+}
+
+test "a pattern made to be slow is not" {
+    assert !glob_match("${"*a".repeat(40)}b", "a".repeat(5_000)) && !glob_match("${"**/a/".repeat(20)}b", "a/".repeat(2_000))
+}
+
+test "kerned words of a document are whole words" {
+    let page = "%PDF-1.4\nstream\nBT [(He) -20 (llo) -600 (w\\366rld)] TJ (next) Tj ET\nendstream"
+    let text = read_pdf(std.bytes.of_str(page)).text
+    assert text.contains("Hello wörld") && text.contains("next")
+}
+
+test "only the home folder itself is written short" {
+    assert shorten_home("/home/al", "/home/alice/x") == "/home/alice/x" && shorten_home("/home/al", "/home/al/x") == "~/x" && shorten_home("/home/al", "/home/al") == "~"
+}
+
+test "a folder inside another one is not indexed twice" {
+    assert resolve_find_roots("/home/u", ["~/Documents", "~/Documents/", "~/Documents/Work", "~/Doc"]) == ["/home/u/Documents", "/home/u/Doc"]
+    assert resolve_find_roots("/home/u", []) == ["/home/u"]
+}
+
+test "a flight is only the one that was asked for" {
+    let raw = r##"{"states":[["a","UAE653  ","Emirates",0,0,0,0,1000.0,false,200.0]]}"##
+    assert parse_opensky_state(raw, "UAE65") == .Some("") && parse_opensky_state(raw, "UAE653") is .Some(got) && got.contains("UAE653")
+}
+
+test "sizes and days that cannot be are no filter, and never stop Vein" {
+    for bad in ["nanb", "infmb", "-1kb", "1e999gb", "nankb"] { assert parse_size_spec(bad) == .None }
+    for bad in ["9223372036854775807-01-01", "-9223372036854775808-12-31", "999999999999-1-1", "0-0-0", "2026-13-01"] { assert parse_iso_day(bad) == .None }
+    assert parse_size_spec("2kb") == .Some(2048) && parse_iso_day("1970-01-02") == .Some(86_400)
+}
+
+test "a folder is added to the index once" {
+    let s = sample()
+    for p in ["~/Work", "~/Work", "~/Play"] { send(mut s, .Find { msg: .RootLooked { path: p.clone(), there: true } }) }
+    assert s.prefs.find_roots == ["~/Work", "~/Play"]
+}
+
+test "an excluded folder is left out however its name ends" {
+    for typed in ["/home/u/Archive/", "/home/u/Archive", "build/", " build ", "\\home\\u\\Archive\\"] {
+        let list: Vec<str> = [typed.clone()]
+        assert is_path_ignored("/home/u/Archive/x.txt", "x.txt", false, [], list) || is_path_ignored("/home/u/p/build", "build", true, [], list)
+    }
+    assert plain_folder("/") == "/" && plain_folder("C:\\") == "C:/"
+}
+
+fn index_of(names: Vec<str>) -> FindIndex {
+    let idx = FindIndex.new()
+    let d = idx.add_dir("/home/u", 100)
+    for i in 0..names.len() { let _ = idx.add_entry(d, names[i], 5000, 1000 + i.to_i64(), 0) }
+    idx
+}
+
+fn names_for(idx: FindIndex, typed: str) -> Vec<str> { [h.name.clone() for h in idx.search(parse_find_query(typed, 90_000_000), 24)] }
+
+test "accents and capitals are found however a system writes them" {
+    // As the Mac writes them: the letter, and then its mark.
+    let idx = index_of(["Re\u{301}sume\u{301}.txt", "U\u{308}bersicht.pdf", "\u{304B}\u{3099}.txt", "\u{1112}\u{1161}\u{11AB}.txt", "ВЕСНА.txt"])
+    assert names_for(idx, "résumé") == ["Re\u{301}sume\u{301}.txt"] && names_for(idx, "übersicht") == ["U\u{308}bersicht.pdf"]
+    assert names_for(idx, "が").len() == 1 && names_for(idx, "한").len() == 1 && names_for(idx, "весна").len() == 1
+    let .Some(back) = decode_find_index(encode_find_index(idx).view_of()) else { assert false; return }
+    assert names_for(back, "ÜBER") == ["U\u{308}bersicht.pdf"]
+    assert matches("über", "Übersicht") && folded("ệ") == "ệ" && folded("e\u{323}\u{302}") == "ệ" && folded("Plain-7") == "plain-7"
+}
+
+test "words that can be a filter are also looked for in names, and words that say nothing find nothing by themselves" {
+    let idx = index_of(["Week 12 report.docx", "music.txt", "song.mp3", "misc.txt"])
+    assert names_for(idx, "week 12 report") == ["Week 12 report.docx"]
+    assert names_for(idx, "music") == ["music.txt", "song.mp3"]
+    for nothing in ["the", "my file", "in"] { assert names_for(idx, nothing).is_empty() }
+    // Of one kind the newest come first.
+    assert names_for(index_of(["old.pdf", "new.pdf"]), "pdf") == ["new.pdf", "old.pdf"]
+}

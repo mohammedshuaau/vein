@@ -1,0 +1,38 @@
+/// Larger steps through a list of results.
+namespace vein
+
+/// Jumps selection to the first item of the next or previous section heading (`LAUNCH-25`).
+fn State.jump_section(mut s: State, by: i64) {
+    if s.page != .List || !s.open() || s.results.is_empty() { return }
+    let heads: Vec<u64> = []
+    for i in 0..s.rows.len() {
+        if s.rows[i].item is .None && i + 1 < s.rows.len() {
+            if s.rows[i + 1].item is .Some(it) { heads.push(it) }
+        }
+    }
+    if heads.is_empty() { return }
+    s.tile = .None; s.widget = .None
+    if by > 0 {
+        let from = s.sel
+        s.sel = heads[0]
+        for h in heads { if h > from { s.sel = h; break } }
+    } else {
+        let pick = heads[heads.len() - 1]
+        for h in heads { if h < s.sel { pick = h } }
+        s.sel = pick
+    }
+    if s.place == .Skins { s.preview_selected_skin() }
+    s.follow()
+}
+
+/// Moves selection up or down by 6 results for PageUp / PageDown (`LAUNCH-25`).
+fn State.page_by(mut s: State, by: i64) {
+    if s.page == .Ask { s.scroll_review(by.to_f32() * REVIEW_LINE_H * 9.0); return }
+    if s.page != .List || !s.open() || s.results.is_empty() { return }
+    s.tile = .None; s.widget = .None
+    let n = s.results.len()
+    if by > 0 { s.sel = std.num.min<u64>(s.sel + 6, n - 1) }
+    else { s.sel = if s.sel >= 6 { s.sel - 6 } else { 0 } }
+    if s.place == .Skins { s.preview_selected_skin() }
+    s.follow()
+}

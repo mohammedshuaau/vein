@@ -1,0 +1,392 @@
+/// The file tools on real files in a folder of their own. What a system cannot do by itself, and programs that are not there, are left out.
+namespace vein
+
+/// Runs one job as its thread would, and gives back how it ended.
+fn did(room: MediaRoom, tool: MediaTool, names: Vec<str>, work: MediaWork) -> MediaEnd needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, Native } {
+    let answers = std.sync.Channel.new<Answer>(0)
+    defer std.sync.Channel.release(move answers)
+    let _ = Native.media_stop(0)
+    let job = MediaJob { run: 1, tool, work: work.clone(), files: [if is_abs_path(n) { n.clone() } else { "${room.home}/$n" } for n in names] }
+    match do_media(room, job, answers) {
+        .Done { end, .. } => end
+        .Planned { moves, skipped, .. } => MediaEnd { moves, said: "$skipped" }
+        _ => MediaEnd { problems: ["no answer"] }
+    }
+}
+
+fn plainly(room: MediaRoom, program: str, args: Vec<str>, folder: str) -> (bool, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let answers = std.sync.Channel.new<Answer>(0)
+    defer std.sync.Channel.release(move answers)
+    let _ = Native.media_stop(0)
+    run_program(room, MediaRunner { program: program.clone(), args: args.clone(), folder: folder.clone() }, MediaTell { run: 1, count: 1 }, answers)
+}
+
+fn room_in(dir: str) -> MediaRoom needs { std.sys.Fs, Native } {
+    let room = MediaRoom { home: dir.clone(), paths: tool_path(dir, few_paths()), env_vars: [], only_in: dir.clone() }
+    room.can = media_powers(room)
+    room
+}
+
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    [e.name.clone() for e in list ?? []]
+}
+
+fn text_in(path: str) -> str needs { std.sys.Fs } { let t: Option<str> = try std.sys.Fs.read_text(path); t ?? "(none)" }
+
+fn step(from: str, to: str) -> FileMove { FileMove { from: from.clone(), to: to.clone() } }
+
+test "renaming is planned first, then done, then undone" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-rename")?
+        defer { let _ = try dir.close() }
+        let (d, room) = (dir.path(), room_in(dir.path()))
+        for n in ["b.txt", "a.txt", "2.txt"] { std.sys.write_text("$d/$n", n)? }
+        let rule = RenameRule { pattern: "{n}" }
+        let plan = did(room, .Rename, ["a.txt", "b.txt"], .Rename { rule: rule.clone() })
+        // The second would land on a file that is not part of it.
+        assert plan.problems.len() == 1 && plan.problems[0].contains("2.txt") && names_in(d) == ["2.txt", "a.txt", "b.txt"]
+        let all = did(room, .Rename, ["a.txt", "b.txt", "2.txt"], .Rename { rule })
+        assert all.moves.len() == 3 && names_in(d) == ["2.txt", "a.txt", "b.txt"]
+        let end = apply_moves(room, all.moves, [], false)
+        assert end.problems.is_empty() && names_in(d) == ["1.txt", "2.txt", "3.txt"] && text_in("$d/2.txt") == "b.txt" && text_in("$d/3.txt") == "2.txt"
+        assert apply_moves(room, undo_moves(end.moves), [], true).problems.is_empty() && names_in(d) == ["2.txt", "a.txt", "b.txt"] && text_in("$d/2.txt") == "2.txt"
+        // Two names change places, and capitals change on a disk that does not tell them apart.
+        assert apply_moves(room, [step("$d/a.txt", "$d/b.txt"), step("$d/b.txt", "$d/a.txt")], [], false).problems.is_empty() && text_in("$d/a.txt") == "b.txt"
+        assert apply_moves(room, [step("$d/a.txt", "$d/A.txt")], [], false).problems.is_empty() && names_in(d).contains("A.txt")
+    }
+}
+
+test "when one move fails, the others go back and nothing is written over" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-moves")?
+        defer { let _ = try dir.close() }
+        let (d, room) = (dir.path(), room_in(dir.path()))
+        for n in ["a", "b", "taken"] { std.sys.write_text("$d/$n", n)? }
+        let end = apply_moves(room, [step("$d/a", "$d/new/a"), step("$d/b", "$d/taken")], [], false)
+        assert end.problems.len() == 1 && end.problems[0].contains("Nothing was changed") && end.moves.is_empty()
+        assert names_in(d) == ["a", "b", "taken"] && text_in("$d/taken") == "taken"
+        assert apply_moves(room, [step("$d/a", "$d/c"), step("$d/gone", "$d/x")], [], false).problems.len() == 1 && names_in(d) == ["a", "b", "taken"]
+        // A test, and nothing else, stays in its folder.
+        assert !apply_moves(room, [step("$d/a", "/tmp/vein-outside")], [], false).problems.is_empty()
+    }
+}
+
+test "a folder is sorted without its hidden files and folders, and can be put back" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-sort")?
+        defer { let _ = try dir.close() }
+        let (d, room) = ("${dir.path()}/in", room_in(dir.path()))
+        std.sys.Fs.make_dir_all("$d/Keep")?
+        std.sys.Fs.make_dir_all("$d/Pictures")?
+        for n in ["a.png", "b.pdf", ".hidden", "c.zip", "Keep/x.png", "same.png", "Pictures/same.png"] { std.sys.write_text("$d/$n", n)? }
+        // A line break in a name is allowed on some systems, and must not stop the others.
+        let odd = (try std.sys.write_text("$d/two\nlines.png", "x")) is .Ok
+        let plan = did(room, .Organize, [d.clone()], .Organize { by: "kind" })
+        assert plan.moves.len() == 3 && plan.said == (if odd { "2" } else { "1" })
+        if odd { std.sys.Fs.remove("$d/two\nlines.png")? }
+        let end = apply_moves(room, plan.moves, [], false)
+        assert names_in(d) == [".hidden", "Archives", "Documents", "Keep", "Pictures", "same.png"] && text_in("$d/Pictures/same.png") == "Pictures/same.png"
+        assert apply_moves(room, undo_moves(end.moves), end.folders, true).problems.is_empty()
+        assert names_in(d) == [".hidden", "Keep", "Pictures", "a.png", "b.pdf", "c.zip", "same.png"]
+        assert did(room, .Organize, [room.home.clone()], .Organize { by: "kind" }).problems.len() == 1
+    }
+}
+
+test "copies keep their name, and get a number when it is taken" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-copy")?
+        defer { let _ = try dir.close() }
+        let (d, room) = (dir.path(), room_in(dir.path()))
+        std.sys.Fs.make_dir_all("$d/tree/deep")?
+        std.sys.write_text("$d/tree/deep/-x.txt", "deep")?
+        std.sys.write_text("$d/ފ.txt", "one")?
+        for _ in 0..2u64 { assert did(room, .CopyTo, ["tree", "ފ.txt"], .Copy { to: "$d/out" }).problems.is_empty() }
+        assert names_in("$d/out") == ["tree", "tree-2", "ފ-2.txt", "ފ.txt"]
+        assert text_in("$d/out/tree-2/deep/-x.txt") == "deep" && text_in("$d/ފ.txt") == "one"
+        assert did(room, .CopyTo, ["tree"], .Copy { to: "$d/tree/deep" }).problems.len() == 1
+        assert did(room, .MoveTo, ["tree"], .Move { to: "$d/tree/deep" }).problems.len() == 1
+        assert did(room, .MoveTo, ["ފ.txt"], .Move { to: "$d/out" }).problems.len() == 1
+        assert did(room, .CopyTo, ["/etc/hosts"], .Copy { to: "$d/out" }).problems.len() == 1
+    }
+}
+
+test "archives bring back what went in, also with odd names" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-pack")?
+        defer { let _ = try dir.close() }
+        let (d, room) = (dir.path(), room_in(dir.path()))
+        if !MediaTool.Pack.works(room.can) { return }
+        // The program of Windows takes only letters of the system's own language.
+        let odd = if archive_silence().is_empty() { "ދިވެހި.txt" } else { "é.txt" }
+        std.sys.Fs.make_dir_all("$d/in/folder")?
+        for n in ["-x.txt", "@y.txt", "folder/$odd"] { std.sys.write_text("$d/in/$n", n)? }
+        for kind in ["zip", "tar.gz"] {
+            let packed = did(room, .Pack, ["in/-x.txt", "in/@y.txt", "in/folder"], .Pack { name: "All", end: kind.clone() })
+            assert packed.problems.is_empty() && packed.made.len() == 1
+            let out = did(room, .Unpack, [packed.made[0].path.clone()], .Unpack)
+            assert out.problems.is_empty() && out.made.len() == 1 && text_in("${out.made[0].path}/folder/$odd") == "folder/$odd" && text_in("${out.made[0].path}/@y.txt") == "@y.txt"
+        }
+        // One thing inside is not put in a folder of its own.
+        let one = did(room, .Pack, ["in/folder"], .Pack { name: "One", end: "zip" })
+        assert did(room, .Unpack, [one.made[0].path.clone()], .Unpack).made[0].path == "$d/in/folder-2"
+        std.sys.write_text("$d/bad.zip", "this is no archive")?
+        assert did(room, .Unpack, ["bad.zip"], .Unpack).problems.len() == 1
+        assert !names_in(d).contains("bad") && (for n in names_in(d) { if n.starts_with(".vein") { break false } } else { true })
+    }
+}
+
+test "a name that the archive program cannot take is told, and leaves nothing half made" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-name")?
+        defer { let _ = try dir.close() }
+        let (d, room) = (dir.path(), room_in(dir.path()))
+        if archive_silence().is_empty() || !MediaTool.Pack.works(room.can) { return }
+        std.sys.write_text("$d/ދިވެހި.txt", "kept")?
+        let packed = did(room, .Pack, ["ދިވެހި.txt"], .Pack { name: "All", end: "zip" })
+        assert packed.made.is_empty() && packed.problems.len() == 1 && packed.problems[0].contains("some languages")
+        assert names_in(d) == ["ދިވެހި.txt"] && text_in("$d/ދިވެހި.txt") == "kept"
+    }
+}
+
+test "an archive cannot write outside its folder" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-slip")?
+        defer { let _ = try dir.close() }
+        let (d, room) = (dir.path(), room_in(dir.path()))
+        if !MediaTool.Unpack.works(room.can) { return }
+        std.sys.Fs.make_dir_all("$d/a/b")?
+        std.sys.write_text("$d/evil.txt", "evil")?
+        // With -P the program stores a path that leads up and out.
+        let made = plainly(room, archive_program(), ["-P", "-cf", "$d/a/b/slip.tar", "../../evil.txt"], "$d/a/b")
+        assert made.0
+        std.sys.Fs.remove("$d/evil.txt")?
+        let _ = did(room, .Unpack, ["a/b/slip.tar"], .Unpack)
+        assert !(std.sys.Fs.exists("$d/evil.txt")?) && !(std.sys.Fs.exists("$d/a/evil.txt")?)
+    }
+}
+
+/// A password takes a while on purpose, so each test takes only two sizes: on both sides of an edge, where a last part could be missed or
+/// an empty one added.
+fn lock_and_unlock(sizes: [u64; 2]) needs { std.sys.Env, std.sys.Fs, std.sys.Random, Native } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("vein-lock")?
+    defer { let _ = try dir.close() }
+    let (d, answers) = (dir.path(), std.sync.Channel.new<Answer>(0))
+    defer std.sync.Channel.release(move answers)
+    let _ = Native.media_stop(0)
+    let t = MediaTell { run: 1, count: 1 }
+    for size in sizes {
+        let data: Vec<u8> = [(i * 7 % 251).to_u8() for i in 0..size]
+        std.sys.Fs.write("$d/$size.bin", data)?
+        let end = MediaEnd {}
+        assert lock_file(MediaFile { path: "$d/$size.bin", size }, "correct horse", t, answers, mut end) is .None && end.made[0].path == "$d/$size.bin.age"
+        let sealed = std.sys.Fs.read("$d/$size.bin.age")?
+        std.sys.Fs.remove("$d/$size.bin")?
+        let back = MediaEnd {}
+        assert unlock_file(end.made[0], "wrong horse!", t, answers, mut back) == .Some(AgeProblem.WrongPassword.words()) && back.made.is_empty()
+        assert unlock_file(end.made[0], "correct horse", t, answers, mut back) is .None && std.sys.Fs.read("$d/$size.bin")? == data
+        assert !has_modes() || std.sys.Fs.lstat("$d/$size.bin")?.mode & 511 == ONLY_OWNER_FILE.to_u16()
+        // Cut short, or longer than it was: nothing is saved.
+        std.sys.Fs.remove("$d/$size.bin")?
+        for less in [1u64, 16] {
+            std.sys.Fs.write("$d/$size.bin.age", [sealed[i] for i in 0..sealed.len() - less])?
+            assert unlock_file(end.made[0], "correct horse", t, answers, mut back) is .Some(_) && !(std.sys.Fs.exists("$d/$size.bin")?)
+        }
+    }
+}
+
+test "an empty or tiny file is encrypted and comes back the same" { provide { std.sys.Host, Native } { lock_and_unlock([0, 1])? } }
+
+test "a file as large as one part is encrypted and comes back the same" { provide { std.sys.Host, Native } { lock_and_unlock([65_535, 65_536])? } }
+
+test "a file of several parts is encrypted and comes back the same" { provide { std.sys.Host, Native } { lock_and_unlock([65_537, 131_072])? } }
+
+test "a made password uses every letter equally" {
+    assert make_password([0u8, 255, 254, 1]) == "ab" && make_password([7u8 for _ in 0..200u64]).len() == PASSWORD_LENGTH
+}
+
+test "checksums match those everyone knows" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-sum")?
+        defer { let _ = try dir.close() }
+        let room = room_in(dir.path())
+        std.sys.write_text("${room.home}/abc", "abc")?
+        let md5 = did(room, .Checksum, ["abc"], .Checksum { kind: "md5", expect: "900150983cd24fb0d6963f7d28e17f72" })
+        assert md5.page.contains("It matches")
+        assert did(room, .Checksum, ["abc"], .Checksum { kind: "sha1", expect: "" }).page.contains("a9993e364706816aba3e25717850c26c9cd0d89d")
+        assert did(room, .Checksum, ["abc"], .Checksum { kind: "sha256", expect: "00" }).page.contains("does NOT match")
+        assert did(room, .Checksum, ["abc"], .Checksum { kind: "sha256", expect: "" }).page.contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    }
+}
+
+test "documents become others, with letters of every script" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-docs")?
+        defer { let _ = try dir.close() }
+        let room = room_in(dir.path())
+        if !MediaTool.DocConvert.works(room.can) { return }
+        std.sys.write_text("${room.home}/-note.txt", "Café ދިވެހި 東京\nSecond line\n")?
+        for to in ["docx", "odt", "rtf", "html", "pdf"] {
+            let made = did(room, .DocConvert, ["-note.txt"], .Document { to: to.clone() })
+            assert made.problems.is_empty() && made.made.len() == 1
+            let words = did(room, .DocText, [made.made[0].path.clone()], .DocText { save: false }).page
+            assert words.contains("Café") && words.contains("東京") && words.contains("Second line")
+        }
+        let saved = did(room, .DocText, ["-note.pdf"], .DocText { save: true })
+        assert saved.made.len() == 1 && path_name(saved.made[0].path) == "-note-2.txt" && text_in("${room.home}/-note.txt").starts_with("Café ދިވެހި")
+        assert did(room, .DocConvert, ["-note.txt"], .Document { to: "txt" }).problems.len() == 1
+    }
+}
+
+test "a web page is converted without asking anyone for its pictures" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-page")?
+        defer { let _ = try dir.close() }
+        let room = room_in(dir.path())
+        if system_document_command("", "") is .None { return }
+        // A real server on this computer that writes down whoever calls.
+        let server = "import http.server\nclass H(http.server.BaseHTTPRequestHandler):\n"
+        server.push(" def do_GET(s): open('called','w').write('x'); s.send_response(404); s.end_headers()\n")
+        server.push("h=http.server.HTTPServer(('127.0.0.1',0),H); open('port','w').write(str(h.server_port)); h.timeout=6\nh.handle_request()\n")
+        std.sys.write_text("${room.home}/server.py", server)?
+        assert start_briefly("/bin/sh", ["-c", "python3 server.py >/dev/null 2>&1 &"], room.home, "/opt/homebrew/bin:/usr/bin:/bin", [], [])
+        let port = "(none)"
+        for _ in 0..40u64 { port = text_in("${room.home}/port"); if whole(port) is .Some(_) { break }; assert start_briefly("/bin/sleep", ["0.1"], room.home, "/bin", [], []) }
+        if whole(port) is .None { return }
+        std.sys.write_text("${room.home}/p.html", "<p>Hello</p><img src='http://127.0.0.1:$port/x.png'><link rel=stylesheet href='http://127.0.0.1:$port/x.css'>")?
+        for to in ["pdf", "docx", "rtf"] { assert did(room, .DocConvert, ["p.html"], .Document { to: to.clone() }).problems.is_empty() }
+        assert text_in("${room.home}/called") == "(none)"
+    }
+}
+
+test "a video is trimmed, made smaller, converted and evened out" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-film")?
+        defer { let _ = try dir.close() }
+        let room = room_in(dir.path())
+        if !has_program(room, "ffmpeg") { return }
+        let source = "-hide_banner -loglevel error -f lavfi -i testsrc2=size=321x241:rate=25:duration=4 -f lavfi -i sine=frequency=440:duration=4"
+        let make = flags("$source -af volume=-25dB -c:v libx264 -crf 5 -pix_fmt yuv444p -c:a aac -shortest")
+        make.push("${room.home}/-in 'a'.mov")
+        assert plainly(room, "ffmpeg", make, room.home).0
+        for (work, tool, name) in [
+            (FilmWork.Trim { from: 1000, end: .Some(3000), exact: true }, MediaTool.Trim, "-in 'a'-trimmed.mov"), (.Shrink { level: "small" }, .CompressFilm, "-in 'a'-small.mp4")
+            (.Convert { to: "webm" }, .ConvertFilm, "-in 'a'.webm"), (.Sound { to: "mp3" }, .TakeSound, "-in 'a'.mp3"), (.Even { level: 16 }, .Loudness, "-in 'a'-even.mov")
+        ] {
+            let end = did(room, tool, ["-in 'a'.mov"], .Film { work: work.clone() })
+            assert end.problems.is_empty() && end.made.len() == 1 && path_name(end.made[0].path) == name
+            let (_, said) = plainly(room, "ffmpeg", film_question(end.made[0].path), room.home)
+            let f = read_film(said)
+            assert f.sound && f.video == (tool != .TakeSound)
+            let want: u64 = if tool == .Trim { 2000 } else { 4000 }
+            assert f.length + 150 > want && f.length < want + 150
+        }
+        let (_, heard) = plainly(room, "ffmpeg", listen_command(16, "${room.home}/-in 'a'-even.mov"), room.home)
+        assert heard.contains("\"input_i\" : \"-16.") || heard.contains("\"input_i\" : \"-15.")
+        // A list of other files, dressed as a video, is not opened.
+        std.sys.write_text("${room.home}/list.mp4", "#EXTM3U\n#EXTINF:1,\nfile:///etc/hosts\n")?
+        assert did(room, .ConvertFilm, ["list.mp4"], .Film { work: .Convert { to: "mp3" } }).problems.len() == 1
+        assert did(room, .Trim, ["-in 'a'.mov"], .Film { work: .Trim { from: 9000, end: .None, exact: true } }).problems[0].contains("only 0:04")
+        assert (for n in names_in(room.home) { if n.starts_with(".vein") { break false } } else { true })
+    }
+}
+
+test "without ffmpeg the system's own converter does the common things" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-own-film")?
+        defer { let _ = try dir.close() }
+        let room = room_in(dir.path())
+        if !has_program(room, "ffmpeg") || system_film_command(.Shrink { level: "" }, "", "") is .None { return }
+        let make = flags("-hide_banner -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=25:duration=4 -f lavfi -i sine=frequency=440:duration=4 -c:v libx264 -crf 5 -pix_fmt yuv420p -c:a aac -shortest")
+        make.push("${room.home}/in.mov")
+        assert plainly(room, "ffmpeg", make, room.home).0
+        room.paths = few_paths()
+        room.can = media_powers(room)
+        assert MediaTool.Trim.works(room.can) && !MediaTool.Loudness.works(room.can)
+        for (work, tool, name) in [
+            (FilmWork.Trim { from: 1000, end: .Some(3000), exact: true }, MediaTool.Trim, "in-trimmed.mov"), (.Shrink { level: "small" }, .CompressFilm, "in-small.mp4")
+            (.Convert { to: "mp4" }, .ConvertFilm, "in.mp4"), (.Sound { to: "m4a" }, .TakeSound, "in.m4a"), (.Trim { from: 0, end: .Some(2000), exact: false }, .Trim, "in-trimmed-2.mov")
+        ] {
+            let end = did(room, tool, ["in.mov"], .Film { work: work.clone() })
+            assert end.problems.is_empty() && path_name(end.made[0].path) == name
+        }
+    }
+}
+
+test "a file with an odd name is itself and not its neighbour" {
+    provide { std.sys.Host, Native } {
+        // Windows takes a space from the end of every name.
+        if !has_modes() { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-names")?
+        defer { let _ = try dir.close() }
+        let (d, room) = (dir.path(), room_in(dir.path()))
+        for n in ["a.txt", "a.txt "] { std.sys.write_text("$d/$n", n)? }
+        let plan = did(room, .MoveTo, ["$d/a.txt "], .Move { to: "$d/out" })
+        assert plan.moves == [step("$d/a.txt ", "$d/out/a.txt ")]
+        if folder_mark('\\') { return }
+        std.sys.write_text("$d/x\\y.txt", "odd")?
+        assert did(room, .MoveTo, ["$d/x\\y.txt"], .Move { to: "$d/out" }).moves == [step("$d/x\\y.txt", "$d/out/x\\y.txt")]
+    }
+}
+
+test "read-only folders come through, and no hidden folder stays" {
+    provide { std.sys.Host, Native } {
+        if !has_modes() { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-readonly")?
+        defer { let _ = Native.loosen(std.bytes.of_str(dir.path())); let _ = try dir.close() }
+        let (d, room) = (dir.path(), room_in(dir.path()))
+        std.sys.Fs.make_dir_all("$d/ro/in")?
+        std.sys.write_text("$d/ro/in/x", "x")?
+        assert plainly(room, "/bin/chmod", ["555", "$d/ro/in", "$d/ro"], d).0
+        let copied = did(room, .CopyTo, ["ro"], .Copy { to: "$d/out" })
+        assert copied.problems.is_empty() && text_in("$d/out/ro/in/x") == "x" && std.sys.Fs.lstat("$d/out/ro")?.mode & 511 == 365
+        if MediaTool.Pack.works(room.can) {
+            let packed = did(room, .Pack, ["ro"], .Pack { name: "ro", end: "zip" })
+            let out = did(room, .Unpack, [packed.made[0].path.clone()], .Unpack)
+            assert out.problems.is_empty() && out.made[0].path == "$d/ro-2"
+        }
+        for n in names_in(d) { assert !n.starts_with(".vein") }
+        for n in names_in("$d/out") { assert !n.starts_with(".vein") }
+    }
+}
+
+test "folders made for nothing are taken away again, all of them" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-parents")?
+        defer { let _ = try dir.close() }
+        let (d, room) = (dir.path(), room_in(dir.path()))
+        for n in ["a", "b"] { std.sys.write_text("$d/$n", n)? }
+        assert apply_moves(room, [step("$d/a", "$d/p/q/r/a"), step("$d/gone", "$d/x")], [], false).problems.len() == 1 && names_in(d) == ["a", "b"]
+        let end = apply_moves(room, [step("$d/a", "$d/p/q/r/a")], [], false)
+        assert apply_moves(room, undo_moves(end.moves), end.folders, true).problems.is_empty() && names_in(d) == ["a", "b"]
+        std.sys.Fs.make_dir_all("$d/tree")?
+        assert did(room, .CopyTo, ["tree"], .Copy { to: "$d/tree/new/deep" }).problems.len() == 1 && names_in("$d/tree").is_empty()
+    }
+}
+
+test "links are copied as what they lead to, and an archive cannot bring one that leads outside" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-links")?
+        defer { let _ = try dir.close() }
+        let (d, room) = (dir.path(), room_in(dir.path()))
+        std.sys.Fs.make_dir_all("$d/in")?
+        std.sys.write_text("$d/in/real.txt", "real")?
+        if !may_link(d) { return }
+        std.sys.Fs.symlink("real.txt", "$d/in/link.txt")?
+        std.sys.Fs.symlink("/etc/hosts", "$d/in/outside.txt")?
+        assert did(room, .CopyTo, ["in/link.txt"], .Copy { to: "$d/out" }).problems.is_empty() && std.sys.Fs.lstat("$d/out/link.txt")?.kind == .File
+        if !MediaTool.Pack.works(room.can) { return }
+        let packed = did(room, .Pack, ["in"], .Pack { name: "p", end: "tar.gz" })
+        let out = did(room, .Unpack, [packed.made[0].path.clone()], .Unpack)
+        assert out.problems.len() == 1 && names_in(out.made[0].path) == ["link.txt", "real.txt"]
+    }
+}
+
+test "archives can be made with what the system brings" {
+    provide { std.sys.Host, Native } {
+        let room = room_in("/nowhere")
+        // Linux has the program only when someone installed it.
+        assert std.os.target() is .Linux || media_powers(room) & CAN_ARCHIVES != 0
+        assert media_powers(room) & CAN_COPIED != 0 || std.os.target() is .Linux
+    }
+}

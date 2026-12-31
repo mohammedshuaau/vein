@@ -1,0 +1,315 @@
+/// Draws interactive extension screens: header, virtualized list, Markdown detail and footer hints.
+namespace vein
+
+pub fn draw_ext_head(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let .Some(sess) = s.ext else { return }
+    let back_st = v.style(ui.Style { bg: .Some(p.chip), hover_bg: .Some(p.pick), corners: .Circle })
+    v.row("back", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: back_st }) { mut v =>
+        v.on_click(.Escape)
+        named_symbol(mut v, "i", "Back", "chevron.left", 18.0, 13.0, 2, p.soft)
+    }
+    if sess.stack.is_empty() {
+        v.text_box("title", sess.ext.title, .Fill, .Fixed(s.skin.query * 1.2), v.style(type_of(s.skin.query * 0.85, ui.FACE_SEMIBOLD, p.text)))
+        return
+    }
+    let frame = sess.stack[sess.stack.len() - 1]
+    match frame.view {
+        .List { title, placeholder, .. } | .Grid { title, placeholder, .. } => {
+            let chip_title = if title.is_empty() { sess.ext.title } else { title }
+            let chip_st = v.style(ui.Style { bg: .Some(p.chip), corners: .Capsule })
+            v.row("ext_chip", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: chip_st }) { mut v =>
+                v.text("t", shorten(chip_title, 20), v.style(type_of(13.0, ui.FACE_SEMIBOLD, p.text)))
+            }
+            let hint = if placeholder.is_empty() { "Search $chip_title" } else { placeholder }
+            let field_st = v.style(ui.Style {
+                font: ui.Font.sized(s.skin.query * 0.85, ui.FACE_REGULAR), color: .Some(if frame.query.is_empty() { p.faint } else { p.text })
+                caret_ink: .Some(p.accent), bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 2.0, top: 0.0, right: 0.0, bottom: 0.0 }, border: .Some(ui.Color.clear())
+            })
+            v.field("ext_query", hint, frame.query, ui.FieldSpec { h: .Fixed(s.skin.query * 1.15), style: field_st }) { move text => .Ext { msg: .Typed { text } } }
+        }
+        .Detail { title, .. } | .Form { title, .. } => {
+            let shown = if title.is_empty() { sess.ext.title } else { title }
+            v.text_box("title", shown, .Fill, .Fixed(s.skin.query * 1.2), v.style(type_of(s.skin.query * 0.85, ui.FACE_SEMIBOLD, p.text)))
+        }
+    }
+    if s.shown && sess.busy != .Idle {
+        let badge_st = v.style(ui.Style { bg: .Some(p.chip), corners: .Capsule })
+        let label = match sess.busy.clone() { .Running { label } => label, _ => "Searching…" }
+        v.row("ext_busy_badge", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: badge_st }) { mut v =>
+            wait_mark(s.shown, "sp", 13.0, p, mut v)
+            v.text("t", shorten(label, 20), v.style(type_of(12.0, ui.FACE_MEDIUM, p.soft)))
+        }
+    }
+}
+
+pub fn draw_ext_body(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let .Some(sess) = s.ext else { return }
+    let view_h = s.list_h()
+    if sess.stack.is_empty() {
+        if !sess.error.is_empty() {
+            draw_ext_error(sess.error, view_h, p, mut v)
+        } else {
+            v.col("ext_busy", ui.Box { h: .Fixed(view_h), align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                wait_mark(s.shown, "i", 22.0, p, mut v)
+                v.text("b", "Starting ${sess.ext.title}", v.style(type_of(13.0, ui.FACE_REGULAR, p.soft)))
+            }
+        }
+        return
+    }
+    let frame = sess.stack[sess.stack.len() - 1]
+    match frame.view {
+        .List { empty, .. } => draw_ext_list(s, frame, empty, view_h, p, mut v)
+        .Grid { empty, columns, .. } => draw_ext_grid(s, frame, empty, columns, view_h, p, mut v)
+        .Detail { .. } => draw_ext_detail(s, frame, view_h, p, mut v)
+        .Form { fields, .. } => draw_ext_form(s, frame, fields, view_h, p, mut v)
+    }
+}
+
+fn draw_ext_error(reason: str, view_h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let title = v.style(ui.Style { font: ui.Font.aligned(14.5, ui.FACE_SEMIBOLD, .Center), color: .Some(p.text) })
+    let body = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center), color: .Some(p.soft) })
+    v.col("ext_err", ui.Box { h: .Fixed(view_h), align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.xy(28.0, 0.0) }) { mut v =>
+        draw_symbol(mut v, "i", "exclamationmark.triangle.fill", 30.0, 23.0, 1, p.accent)
+        v.text("t", reason, title)
+        v.text("b", "Press Escape to go back.", body)
+    }
+}
+
+fn draw_ext_list(s: State, frame: ExtFrame, empty: str, view_h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let items = s.ext_items()
+    if items.is_empty() {
+        let msg = if empty.is_empty() { "Nothing found." } else { empty }
+        v.col("ext_none", ui.Box { h: .Fixed(view_h), align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+            draw_symbol(mut v, "i", "magnifyingglass", 32.0, 24.0, 0, p.faint)
+            v.text("b", msg, v.style(type_of(13.0, ui.FACE_REGULAR, p.soft)))
+        }
+        return
+    }
+    let row_h = s.skin.row
+    let gliding = glide(s, "ext_off", frame.offset, ui.motion.SWIFT, mut v)
+    let offset = if s.wheel { frame.offset } else { gliding }
+    let pick_y = glide(s, "ext_pick", frame.sel.to_f32() * row_h, ui.motion.SWIFT, mut v) + LIST_PAD - offset
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("ext_list", ui.Box { w: .Fill, h: .Fixed(view_h), style: clip }) { mut v =>
+        let pick = v.style(ui.Style { bg: .Some(p.pick), radius: s.skin.pick_radius, corners: .Squircle })
+        let hidden = if pick_y < 0.0 { -pick_y } else { 0.0 }
+        v.col("under", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(LIST_PAD, 0.0) }) { mut v =>
+            v.spacer("gap", .Fill, .Fixed(pick_y + hidden))
+            if hidden < row_h { v.rect("pick", ui.Box { w: .Fill, h: .Fixed(row_h - hidden), style: pick }) }
+        }
+        let first = if offset > LIST_PAD { std.num.min<u64>(((offset - LIST_PAD) / row_h).to_u64(), items.len() - 1) } else { 0 }
+        let end = std.num.min<u64>(first + (view_h / row_h).to_u64() + 3, items.len())
+        let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * row_h + LIST_PAD - offset, sticky: .None, count: items.len() }
+        v.list("rows", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(LIST_PAD, 0.0) }, at) { mut v =>
+            for i in first..end { draw_ext_row(s, items[i], i, i == frame.sel, p, mut v) }
+        }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll { by: dy }), _ => .Pass } }
+}
+
+/// The symbol, or the emoji, to draw for an icon that an extension asked for.
+fn drawn_icon(s: State, icon: str) -> (str, str) {
+    let usual = "puzzlepiece.extension.fill"
+    let (symbol, emoji) = ext_icon_parts(icon, usual)
+    if emoji.is_empty() || draws_emoji() || s.picture_of("emoji:$emoji") is .Some(_) { (symbol, emoji) } else { (usual, "") }
+}
+
+fn draw_ext_row(s: State, it: ExtItem, i: u64, picked: bool, p: Pal, mut v: ui.View<Msg>) {
+    let k = s.skin.clone()
+    let st = v.style(ui.Style { radius: k.pick_radius, corners: .Squircle, hover_bg: .Some(if picked { ui.Color.clear() } else { p.hover }), bg: .Some(ui.Color.clear()) })
+    let title = v.style(ui.Style { font: ui.Font.sized(k.title, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let soft = v.style(type_of(12.5, ui.FACE_REGULAR, p.soft))
+    let (symbol, emoji) = drawn_icon(s, it.icon)
+    v.row_ix(i, ui.Box { h: .Fixed(k.row), align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+        v.on_click(.Ext { msg: .Pick { at: i } })
+        if !emoji.is_empty() {
+            draw_emoji(s, emoji, k.icon, mut v)
+        } else {
+            v.row("i", ui.Box { w: .Fixed(k.icon), h: .Fixed(k.icon), align: .Center, justify: .Center }) { mut v =>
+                tile(mut v, "tile", symbol, k.icon * 0.86, 0x3ecfb2, 0x199482)
+            }
+        }
+        v.text("t", it.title, title)
+        if !it.subtitle.is_empty() { v.text_box("d", it.subtitle, .Fill, .Fixed(18.0), soft) } else { v.space() }
+        if !it.accessory.is_empty() { v.text("a", it.accessory, soft) }
+    }
+    name_line(mut v, it.title, picked)
+}
+
+/// Renders Markdown lines in a virtualized list so only visible lines are drawn.
+fn draw_ext_detail(s: State, frame: ExtFrame, view_h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let lines = frame.md.clone()
+    if lines.is_empty() {
+        v.col("md_empty", ui.Box { h: .Fixed(view_h), align: .Center, justify: .Center }) { mut v =>
+            v.text("b", "Nothing to show.", v.style(type_of(13.0, ui.FACE_REGULAR, p.soft)))
+        }
+        return
+    }
+    let gliding = glide(s, "ext_md", frame.offset, ui.motion.SWIFT, mut v)
+    let offset = if s.wheel { frame.offset } else { gliding }
+    let ys: Vec<f32> = []
+    let y: f32 = 14.0
+    for i in 0..lines.len() { ys.push(y); y += md_row_height(lines, i) }
+    let first: u64 = 0
+    while first + 1 < lines.len() && ys[first] + md_row_height(lines, first) < offset { first += 1 }
+    let end = first
+    while end < lines.len() && ys[end] < offset + view_h { end += 1 }
+    let at = ui.ListAt { first, end, anchor: first, top: ys[first] - offset, sticky: .None, count: lines.len() }
+    v.stack("ext_detail", ui.Box { w: .Fill, h: .Fixed(view_h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.list("md", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(24.0, 0.0) }, at) { mut v =>
+            for i in first..end { draw_md_line(lines, i, p, mut v) }
+        }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll { by: dy }), _ => .Pass } }
+}
+
+fn draw_md_line(lines: Vec<MdLine>, i: u64, p: Pal, mut v: ui.View<Msg>) {
+    let l = lines[i].clone()
+    let h = md_row_height(lines, i)
+    match l.kind {
+        .H1 => v.row_ix(i, ui.Box { h: .Fixed(h), align: .Center }) { mut v => v.text("t", l.text, v.style(type_of(18.5, ui.FACE_SEMIBOLD, p.text))) }
+        .H2 => v.row_ix(i, ui.Box { h: .Fixed(h), align: .Center }) { mut v => v.text("t", l.text, v.style(type_of(15.0, ui.FACE_SEMIBOLD, p.text))) }
+        .H3 => v.row_ix(i, ui.Box { h: .Fixed(h), align: .Center }) { mut v => v.text("t", l.text, v.style(type_of(13.5, ui.FACE_SEMIBOLD, p.text))) }
+        .Body => v.row_ix(i, ui.Box { h: .Fixed(h), align: .Center }) { mut v => v.text("t", l.text, v.style(type_of(13.0, ui.FACE_REGULAR, p.text))) }
+        .Bullet => v.row_ix(i, ui.Box { h: .Fixed(h), align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.text("t", l.text, v.style(type_of(13.0, ui.FACE_REGULAR, p.text)))
+        }
+        .Quote => v.row_ix(i, ui.Box { h: .Fixed(h), align: .Center, gap: 10.0, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(14.0), style: v.style(ui.Style { bg: .Some(p.accent), radius: 1.5, corners: .Rounded }) })
+            v.text("t", l.text, v.style(type_of(13.0, ui.FACE_REGULAR, p.soft)))
+        }
+        .Code => {
+            let is_first = i == 0 || lines[i - 1].kind != .Code
+            let is_last = i + 1 >= lines.len() || lines[i + 1].kind != .Code
+            let top_r: f32 = if is_first { 8.0 } else { 0.0 }
+            let bot_r: f32 = if is_last { 8.0 } else { 0.0 }
+            let code_bg = if p.dark { ink(0x000000, 0.24) } else { ink(0x000000, 0.05) }
+            let pad = ui.Insets { left: 12.0, top: if is_first { 6.0 } else { 0.0 }, right: 12.0, bottom: if is_last { 6.0 } else { 0.0 } }
+            let st = v.style(ui.Style { bg: .Some(code_bg), radii: .Some(ui.CornerRadii { tl: top_r, tr: top_r, br: bot_r, bl: bot_r }), corners: .Rounded })
+            v.row_ix(i, ui.Box { h: .Fixed(h), align: .Center, gap: 0.0, pad, style: st }) { mut v =>
+                draw_code_line(l.text, l.lang, 12.0, p, mut v)
+            }
+        }
+        .Rule => v.row_ix(i, ui.Box { h: .Fixed(h), align: .Center }) { mut v =>
+            v.rect("r", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.line) }) })
+        }
+        .Blank => v.spacer("b${i}", .Fill, .Fixed(h))
+    }
+}
+
+/// Renders an interactive extension Grid view (`EXT-14`) with 2–4 cards per row.
+fn draw_ext_grid(s: State, frame: ExtFrame, empty: str, columns: u64, view_h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let items = s.ext_items()
+    if items.is_empty() {
+        let msg = if empty.is_empty() { "Nothing found." } else { empty }
+        v.col("ext_gnone", ui.Box { h: .Fixed(view_h), align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+            draw_symbol(mut v, "i", "square.grid.2x2", 30.0, 22.0, 0, p.faint)
+            v.text("b", msg, v.style(type_of(13.0, ui.FACE_REGULAR, p.soft)))
+        }
+        return
+    }
+    let cols = std.num.clamp<u64>(columns, 2, 4)
+    let n_rows = (items.len() + cols - 1) / cols
+    let card_h: f32 = 108.0
+    let row_h = GRID_ROW_H
+    let gliding = glide(s, "ext_goff", frame.offset, ui.motion.SWIFT, mut v)
+    let offset = if s.wheel { frame.offset } else { gliding }
+    let first = if offset > LIST_PAD { std.num.min<u64>(((offset - LIST_PAD) / row_h).to_u64(), n_rows - 1) } else { 0 }
+    let end = std.num.min<u64>(first + (view_h / row_h).to_u64() + 2, n_rows)
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * row_h + LIST_PAD - offset, sticky: .None, count: n_rows }
+    v.stack("ext_grid", ui.Box { w: .Fill, h: .Fixed(view_h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.list("grows", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(LIST_PAD, 0.0) }, at) { mut v =>
+            for r in first..end {
+                v.row_ix(r, ui.Box { w: .Fill, h: .Fixed(row_h), align: .Center, gap: 8.0 }) { mut v =>
+                    for c in 0..cols {
+                        let idx = r * cols + c
+                        if idx < items.len() { draw_ext_grid_card(s, items[idx], idx, idx == frame.sel, card_h, p, mut v) }
+                        else { v.spacer("sp$c", .Fill, .Fixed(1.0)) }
+                    }
+                }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll { by: dy }), _ => .Pass } }
+}
+
+fn draw_ext_grid_card(s: State, it: ExtItem, idx: u64, picked: bool, card_h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(if picked { p.pick } else { p.chip }), hover_bg: .Some(p.hover), radius: 12.0, corners: .Squircle
+        border_w: 1.0, border: .Some(p.rim)
+    })
+    let (symbol, emoji) = drawn_icon(s, it.icon)
+    v.col_ix(idx, ui.Box { w: .Fill, h: .Fixed(card_h), align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 8.0), style: st }) { mut v =>
+        v.on_click(.Ext { msg: .Pick { at: idx } })
+        if picked { v.describe(ui.SELECTED, "") }
+        if !emoji.is_empty() { draw_emoji(s, emoji, 28.0, mut v) }
+        else { tile(mut v, "i", symbol, 28.0, 0x3ecfb2, 0x199482) }
+        v.text("t", shorten(it.title, 22), v.style(type_of(13.0, ui.FACE_MEDIUM, p.text)))
+        if !it.subtitle.is_empty() { v.text("d", shorten(it.subtitle, 24), v.style(type_of(11.5, ui.FACE_REGULAR, p.soft))) }
+    }
+}
+
+/// Renders an interactive extension Form view (`EXT-16`).
+fn draw_ext_form(s: State, frame: ExtFrame, fields: Vec<ExtField>, view_h: f32, p: Pal, mut v: ui.View<Msg>) {
+    let label_st = v.style(type_of(12.0, ui.FACE_SEMIBOLD, p.soft))
+    let field_st = v.style(ui.Style {
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(p.text), caret_ink: .Some(p.accent)
+        bg: .Some(p.chip), radius: 8.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 6.0), border_w: 1.0, border: .Some(p.rim)
+    })
+    // A long form scrolls to the field in use. All fields stay drawn, so that the next one can take the keyboard at once.
+    let gliding = glide(s, "ext_form", frame.offset, ui.motion.SWIFT, mut v)
+    let offset = if s.wheel { frame.offset } else { gliding }
+    let at = ui.ListAt { first: 0, end: fields.len(), anchor: 0, top: EXT_FORM_PAD - offset, sticky: .None, count: fields.len() }
+    v.list("ext_form", ui.Box { w: .Fill, h: .Fixed(view_h), pad: ui.Insets.xy(20.0, 0.0), style: v.style(ui.Style { clip_children: true }) }, at) { mut v =>
+        for i in 0..fields.len() {
+            let f = fields[i].clone()
+            let cur = if i < frame.form_vals.len() { frame.form_vals[i].clone() } else { f.value.clone() }
+            let picked = i == frame.form_at
+            v.col_ix(i, ui.Box { w: .Fill, h: .Fixed(EXT_FIELD_H), gap: 4.0 }) { mut v =>
+                v.text("lbl", if f.required { "${f.title} *" } else { f.title }, label_st)
+                if f.kind == "dropdown" && !f.options.is_empty() {
+                    let shown = cur.clone()
+                    for opt in f.options { if opt.value == cur { shown = opt.title.clone() } }
+                    let box_st = v.style(ui.Style {
+                        bg: .Some(if picked { p.pick } else { p.chip }), radius: 8.0, corners: .Squircle
+                        pad: ui.Insets.xy(10.0, 7.0), border_w: 1.0, border: .Some(p.rim)
+                    })
+                    v.row("dd", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center, style: box_st }) { mut v =>
+                        v.on_click(.Ext { msg: .FormFocus { at: i } })
+                        // A long option can be wider than its box, and would then not count as part of it.
+                        say(mut v, "n", "${f.title}, $shown")
+                        v.text("v", shown, v.style(type_of(13.0, ui.FACE_REGULAR, p.text)))
+                        v.decorative()
+                        v.space()
+                        v.text("h", drawable("← / →"), v.style(type_of(11.5, ui.FACE_REGULAR, p.faint)))
+                        v.decorative()
+                    }
+                } else {
+                    let hint = if f.placeholder.is_empty() { f.title } else { f.placeholder }
+                    v.field("ef$i", hint, cur, ui.FieldSpec { h: .Fixed(34.0), style: field_st }) { move text => .Ext { msg: .FormValue { at: i, text } } }
+                    name_field(mut v, f.title)
+                }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll { by: dy }), _ => .Pass } }
+}
+
+pub fn draw_ext_foot(s: State, p: Pal, mut v: ui.View<Msg>) {
+    if s.ext is .Some(sess) && sess.busy is .Running { label } {
+        v.row("ext_foot_busy", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, gap: 7.0 }) { mut v =>
+            wait_mark(s.shown, "sp", 13.0, p, mut v)
+            v.text("t", shorten(label, 28), v.style(type_of(12.5, ui.FACE_MEDIUM, p.text)))
+        }
+        hint(s, "cancel", "Cancel", ["Esc"], false, .Escape, p, mut v)
+        return
+    }
+    if s.ext_top_view() is .Some(.Detail { .. }) {
+        hint(s, "copy", "Copy", [held(.Main), "C"], false, .Ext { msg: .CopyDetail }, p, mut v)
+    }
+    let (_, actions, _) = s.ext_current_actions()
+    if !actions.is_empty() {
+        hint(s, "menu", "Actions", [held(.Main), "K"], false, .Menu, p, mut v)
+        hint(s, "go", shorten(actions[0].title, 22), ["↩"], true, .Run, p, mut v)
+    }
+}

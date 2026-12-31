@@ -1,0 +1,185 @@
+/// The personal dashboard: what it knows while Vein runs, and what follows from the time.
+namespace vein
+
+/// What the place is showing. Escape goes back to the overview.
+@derive(Copy, Eq) pub enum DayView { Overview, Tasks, Reminders, Habits, Time, Dates, Expenses, Apps, Stickies }
+
+/// What counts from the present moment. The app side reads the clock and gives it back with the time, because the launcher's own can be minutes old.
+@derive(Copy, Eq) pub enum DayMoment { Watch, Lap, Work, StopWork, Track { project: u64 }, StopTrack, Snooze { id: u64 }, Finish { id: u64 }, Tick { id: u64 }
+    /// What was typed, as the chosen offer says, and the answers of a form: both can speak of “in 20 minutes” or “today”.
+    Add { kind: DayAdd }, Submit }
+
+@derive(Copy, Eq) pub enum DayAdd { Task, Reminder, Expense, Habit, Project, Sticky, Date }
+
+@derive(Eq) pub enum DayEffect {
+    Load, Save, SaveUse, DeleteUse
+    At { moment: DayMoment }
+    /// Counts the app in front until now, and saves. Before Vein quits.
+    CloseUse
+    WatchFront { on: bool }
+    /// Counts the app in front until now, because someone can stay in one for hours.
+    CountUse
+    /// Beside the icon in the menu bar. Empty takes it away.
+    MenuText { text: str }
+    PlaceSticky { id: u64, x: i64, y: i64 }, EditSticky { id: u64 }
+    Export { path: str, text: str }
+}
+
+pub enum DayMsg {
+    Loaded { book: DayBook, use: Vec<AppDay> }
+    Now { moment: DayMoment, now: u64, offset: i64 }
+    /// `label` is what its maker calls the app, where that is something else than its name.
+    Front { name: str, label: str = "", now: u64, offset: i64 }
+    /// The system does not say which app is in front.
+    NoFront
+    Exported { path: str, why: str }
+    Drag { id: u64, dx: f32, dy: f32 }, Dropped, Placed { id: u64 }
+    /// Where the note really stands, which the edge of the screen can limit.
+    Stands { id: u64, x: i64, y: i64 }
+    EditSticky { id: u64 }, CloseSticky { id: u64 }
+    /// A second has passed while the dashboard is on the screen.
+    Second
+    CountUse
+}
+
+/// What a form or a question is for. `id` is 0 for something new.
+@derive(Eq) pub enum DayForm {
+    Task { id: u64 }, Reminder { id: u64 }, Habit { id: u64 }, Date { id: u64 }, Project { id: u64 }, Expense { id: u64 }, Sticky { id: u64 }, AddTime { project: u64 }
+    Times, Menu, Export { money: bool }, Delete { id: u64, name: str }, ClearDone, DeleteUse
+}
+
+@derive(Copy, Eq) pub enum DayDeed { Edit, Delete, Snooze, Lap, Reset, AddTime, Today, Yesterday }
+
+pub struct Day {
+    book: DayBook = DayBook {}
+    use: Vec<AppDay> = []
+    view: DayView = .Overview
+    /// Seconds until something is due or changes in the menu bar.
+    delay: Option<u64> = .None
+    /// The first day of the month on the page.
+    month: Option<u64> = .None
+    /// The app in front, and since when.
+    front: str = ""
+    front_from: u64 = 0
+    use_saved: u64 = 0
+    menu: str = ""
+    /// Sticky notes whose window is in its place. Before that it stays invisible.
+    placed: Vec<u64> = []
+}
+
+/// How often the use of apps is written to the disk. A crash loses no more than this.
+pub const USE_SAVE_EVERY: u64 = 300
+
+pub fn State.today(s: State) -> u64 { local_seconds(s.now, s.tz_offset) / 86_400 }
+
+pub fn State.watches_day(s: State) -> bool {
+    s.shown && s.place == .Day && s.page == .List && (s.day.book.watch.from > 0 || !s.day.book.pomodoro.phase.is_empty() || s.day.book.running() is .Some(_))
+}
+
+fn State.save_day(mut s: State) { s.effects.push(.Day { work: .Save }) }
+
+/// The list after a change. The chosen line stays chosen, wherever it went.
+fn State.renew_day(mut s: State) { s.reindex(); s.redraw_day() }
+
+fn State.redraw_day(mut s: State) {
+    if s.place != .Day && !s.at_home() { return }
+    let chosen = if s.sel < s.results.len() { s.results[s.sel].target.clone() } else { "" }
+    s.refresh()
+    for i in 0..s.results.len() { if s.results[i].target == chosen { s.sel = i; break } }
+    if s.wheel { s.offset = s.bound(s.offset) } else { s.follow() }
+}
+
+/// What has become due, what the menu bar shows, and when to look again. Runs with every reading of the clock that schedules ask for.
+fn State.advance_day(mut s: State, now: u64, offset: i64) {
+    s.now = now
+    s.tz_offset = offset
+    let (local, today) = (local_seconds(now, offset), local_seconds(now, offset) / 86_400)
+    let before = s.day.book.pomodoro.clone()
+    let (news, wait) = look_at_reminders(mut s.day.book.reminders, local)
+    let said: Vec<str> = if news.is_empty() { [] } else { ["Reminder: ${std.text.join(news, " · ")}"] }
+    let round = s.day.book.pomodoro.advance(s.prefs.day.tidy(), now, today)
+    if !round.is_empty() { said.push(round) }
+    if !said.is_empty() { s.hud = .Some(Note { text: std.text.join(said, " · "), long: true }) }
+    if !news.is_empty() || before != s.day.book.pomodoro { s.save_day(); s.renew_day() }
+    // Whoever opens Vein now finds it chosen.
+    if !news.is_empty() && !s.shown && s.at_home() { s.tile = .None; s.widget = .None; s.top() }
+    let next: u64 = 86_400 - local % 86_400
+    if wait is .Some(w) { next = std.num.min<u64>(next, w) }
+    if !s.day.book.pomodoro.phase.is_empty() { next = std.num.min<u64>(next, s.day.book.pomodoro.ends - std.num.min<u64>(now, s.day.book.pomodoro.ends)) }
+    let (text, changes) = s.menu_text(local)
+    next = std.num.min<u64>(next, changes)
+    if !s.shelf.menu_text.is_empty() && s.icon_stands() { text = if text.is_empty() { s.shelf.menu_text.clone() } else { "$text · ${s.shelf.menu_text}" } }
+    // Windows shows nothing at all when a hint is too long.
+    text = shorten(text, 70)
+    if text != s.day.menu { s.day.menu = text.clone(); s.effects.push(.Day { work: .MenuText { text: text.clone() } }) }
+    // Without anything to wait for, no timer runs.
+    let needed = wait is .Some(_) || !s.day.book.pomodoro.phase.is_empty() || (s.icon_stands() && ((s.prefs.day.menu_timer && !text.is_empty()) || s.prefs.day.menu_next || s.prefs.day.menu_tasks))
+    s.day.delay = if needed { .Some(s.real_wait(std.num.max<u64>(next, 1))) } else { .None }
+}
+
+fn State.needs_day_clock(s: State) -> bool {
+    !s.day.book.reminders.is_empty() || !s.day.book.pomodoro.phase.is_empty() || (s.icon_stands() && (s.prefs.day.menu_timer || s.prefs.day.menu_next || s.prefs.day.menu_tasks)) || !s.day.menu.is_empty()
+}
+
+/// What stands beside the icon, and in how many seconds it can be different.
+fn State.menu_text(s: State, local: u64) -> (str, u64) {
+    if !s.icon_stands() { return ("", 86_400) }
+    let parts: Vec<str> = []
+    let (changes, today, b) = (86_400u64, local / 86_400, s.day.book.clone())
+    if s.prefs.day.menu_timer {
+        let from = parts.len()
+        if !b.pomodoro.phase.is_empty() {
+            let left = (b.pomodoro.ends - std.num.min<u64>(s.now, b.pomodoro.ends) + 59) / 60
+            parts.push(if b.pomodoro.phase == "work" { "$left min" } else { "Break $left min" })
+        }
+        if b.running() is .Some(r) { parts.push("${shorten(s.project_name(r.project), 12)} ${hours_minutes(s.now - std.num.min<u64>(r.from, s.now))}") }
+        if b.watch.from > 0 { parts.push(hours_minutes(b.watch.total(s.now))) }
+        if parts.len() > from { changes = 60 }
+    }
+    if s.prefs.day.menu_next {
+        let due = [r.clone() for r in b.reminders if r.due]
+        let next: Option<(u64, str)> = .None
+        let coming = s.moments_of(today)
+        for moment in coming {
+            let (minute, text) = (moment.0, moment.1.clone())
+            if today * 86_400 + minute * 60 <= local { continue }
+            if next is .Some((m, _)) && m <= minute { continue }
+            next = .Some((minute, text))
+        }
+        if !due.is_empty() { parts.push("! ${shorten(due[0].text, 18)}") }
+        else if next is .Some((minute, text)) { parts.push("${minute_words(minute)} ${shorten(text, 18)}") }
+        if next is .Some((minute, _)) { changes = std.num.min<u64>(changes, today * 86_400 + minute * 60 - local) }
+    }
+    if s.prefs.day.menu_tasks {
+        let count: u64 = 0
+        for t in b.tasks { if t.done == 0 && t.day > 0 && t.day <= today { count += 1 } }
+        if count > 0 { parts.push("$count to do") }
+    }
+    (std.text.join(parts, " · "), changes)
+}
+
+fn hours_minutes(seconds: u64) -> str { "${seconds / 3600}:${pad2((seconds / 60 % 60).to_i64())}" }
+
+/// Everything with a time on a day: reminders that wait, and events.
+fn State.moments_of(s: State, day: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = [(r.minute, r.text.clone()) for r in s.day.book.reminders if r.day == day && !r.due]
+    let iso = iso_day(day)
+    for e in s.tools.events { if e.date == iso && parse_hm_minutes(e.start_hm) is .Some(m) { out.push((m, e.title.clone())) } }
+    out
+}
+
+pub fn State.project_name(s: State, id: u64) -> str {
+    for p in s.day.book.projects { if p.id == id { return p.name.clone() } }
+    ""
+}
+
+/// The app that was in front until now gets its time.
+fn State.count_front(mut s: State, name: str, now: u64, offset: i64) {
+    if !s.day.front.is_empty() {
+        let front = s.day.front.clone()
+        add_app_time(mut s.day.use, front, local_seconds(s.day.front_from, offset), local_seconds(now, offset))
+    }
+    s.day.front = day_text(name)
+    s.day.front_from = now
+    if now >= s.day.use_saved + USE_SAVE_EVERY || now < s.day.use_saved { s.day.use_saved = now; s.effects.push(.Day { work: .SaveUse }) }
+}

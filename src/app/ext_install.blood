@@ -1,0 +1,338 @@
+/// Installing an extension (`EXT-37`) and updating it (`EXT-40`). New files are gathered and checked beside the extensions folder first,
+/// so whatever goes wrong, the version that works stays. Neither allows the new code to run.
+namespace vein
+
+const GIT_TIMEOUT_NS: u64 = 30_000_000_000
+const EXT_COPY_FILE_MAX: u64 = 2_097_152
+const EXT_COPY_FILES_MAX: u64 = 256
+const EXT_COPY_DEPTH_MAX: u64 = 6
+const EXT_SOURCES: str = "extension-sources.json"
+/// Holds the working version during an update, where the system cannot exchange two folders in one step.
+const PREVIOUS: str = ".previous-"
+
+/// An extension whose files are complete, in a folder of their own.
+struct Staged { folder: str, manifest: ExtManifest, digest: str, signer: str = "" }
+
+fn install_extension(home: str, path_list: str, env_vars: Vec<(str, str)>, source: str, only_in: str = "") -> Result<str, str>
+    needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let base = extensions_dir(home)
+    if !ensure_private_dir(base) { return .Err("Could not create the extensions folder.") }
+    let (address, promise) = without_promise(source)
+    let from = full_source(home, address)
+    let new = match stage_extension(home, path_list, env_vars, from, only_in, promise) { .Ok(done) => done, .Err(why) => return .Err(why) }
+    let m = new.manifest.clone()
+    let dest = "$base/${m.name}"
+    if std.sys.Fs.exists(dest) ?? true {
+        remove_dir_safe(new.folder)
+        return .Err("“${m.title}” is already installed. To get a new version, open its actions and choose Update from…")
+    }
+    // One of the two would never be seen.
+    for e in std.sys.Fs.list(base) ?? [] {
+        if e.kind != .Dir || e.name.starts_with(".") || !(read_manifest("$base/${e.name}") is .Ok((other, _)) && other.name == m.name) { continue }
+        remove_dir_safe(new.folder)
+        return .Err("The folder ${e.name} in the extensions folder already holds an extension of this name. Take it out first.")
+    }
+    if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(new.folder), std.path.OsPath.from_str(dest))) is .Err {
+        remove_dir_safe(new.folder)
+        return .Err("Could not move it into the extensions folder.")
+    }
+    // Whoever had this name before may have left an open account, and words that belong to it.
+    let _ = end_sign_ins(home, m.name)
+    set_data_aside(home, ExtSource { name: m.name.clone(), source: from.clone(), key: new.signer.clone(), index: index_behind(home, from) })
+    remember_source(home, ExtSource { name: m.name.clone(), source: from, version: m.version.clone(), digest: new.digest.clone(), key: new.signer.clone(), index: index_behind(home, from) })
+    .Ok(m.title.clone())
+}
+
+/// Keeps the data of an earlier extension with this name from a new one by somebody else. The same source or signer gets it back.
+fn set_data_aside(home: str, one: ExtSource) needs { std.sys.Fs, std.sys.Stdio } {
+    let data = "${data_folder(home)}/extension-data/${one.name}"
+    if !(std.sys.Fs.exists(data) ?? false) { return }
+    for s in known_sources(home) { if s.name == one.name && ((s.source == one.source && (s.index.is_empty() || s.index == one.index)) || (!one.key.is_empty() && s.key == one.key)) { return } }
+    for n in 1..100u64 {
+        let aside = "${data_folder(home)}/extension-data/.${one.name}-before-$n"
+        if std.sys.Fs.exists(aside) ?? true { continue }
+        if (try std.sys.Fs.rename(data, aside)) is .Err { std.sys.Stdio.eprintln("vein: could not set the data of the earlier ${one.name} aside") }
+        return
+    }
+}
+
+/// Installs one after the other and stops at the first that fails. What was installed before it stays.
+fn install_all(home: str, path_list: str, env_vars: Vec<(str, str)>, sources: Vec<str>, only_in: str = "") -> (bool, str) needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let done: Vec<str> = []
+    for source in sources {
+        match install_extension(home, path_list, env_vars, source, only_in) {
+            .Ok(title) => done.push("“$title”")
+            .Err(why) => return (false, if done.is_empty() { why } else { "$why\n\nInstalled before that: ${std.text.join(done, ", ")}" })
+        }
+    }
+    (true, "Installed ${std.text.join(done, " and ")}")
+}
+
+fn update_extensions_job(home: str, path_list: str, env_vars: Vec<(str, str)>, run: u64, updates: Vec<ExtUpdate>, only_in: str = "") -> Answer
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let bad = refresh_for(MediaRoom { home: home.clone(), paths: tool_path(home, path_list), env_vars: env_vars.clone(), only_in: only_in.clone() }, updates)
+    let results: Vec<ExtUpdated> = []
+    for u in updates {
+        let lost = read_index_address(u.source) is .Some((slug, _)) && bad.contains(slug)
+        results.push(ExtUpdated { update: u.clone(),
+            end: if lost { .Failed { why: "Its index could not be read. Check your connection, or refresh the index to see why." } } else { update_extension(home, path_list, env_vars, u, only_in) } })
+    }
+    .ExtsUpdated { run, results }
+}
+
+fn update_extension(home: str, path_list: str, env_vars: Vec<(str, str)>, u: ExtUpdate, only_in: str = "") -> ExtUpdateEnd
+    needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let base = extensions_dir(home)
+    let gone = "It is no longer in the extensions folder."
+    if u.folder != "$base/${path_name(u.folder)}" || !is_real_folder(u.folder) { return .Failed { why: gone } }
+    let from = full_source(home, u.source)
+    if is_path(from) && is_inside(from, base) { return .Failed { why: "Choose the folder it came from, not the one Vein keeps it in." } }
+    let elsewhere = for x in known_sources(home) { if x.name == u.name && x.source == from { break is_other_index(home, x) } } else { false }
+    if elsewhere { return .Failed { why: OTHER_INDEX } }
+    let new = match stage_extension(home, path_list, env_vars, from, only_in) { .Ok(done) => done, .Err(why) => return .Failed { why } }
+    let end = replace_with(home, u, from, new)
+    // After a swap this holds the old files, otherwise the new ones that were not wanted.
+    remove_dir_safe(new.folder)
+    end
+}
+
+fn replace_with(home: str, u: ExtUpdate, from: str, new: Staged) -> ExtUpdateEnd needs { std.sys.Fs, std.sys.Stdio, Native } {
+    if new.manifest.name != u.name { return .Failed { why: "That is another extension, “${new.manifest.title}”." } }
+    let .Ok((old, src)) = read_manifest(u.folder) else { return .Failed { why: "Its vein.json cannot be read any more." } }
+    if old.name != u.name { return .Failed { why: "Its folder holds another extension now." } }
+    let version = new.manifest.version.clone()
+    let next = ExtSource { name: u.name.clone(), source: from.clone(), version: version.clone(), digest: new.digest.clone(), key: new.signer.clone(), index: index_behind(home, from) }
+    let before = for known in known_sources(home) { if known.name == u.name { break known.key.clone() } } else { "" }
+    // Without a record the files themselves say who signed them.
+    if before.is_empty() && signer_of(u.folder, src, old) is .Ok(key) { before = key }
+    let other = same_signer(before, new.signer)
+    if !other.is_empty() { return .Failed { why: "$other If you trust the change, remove the extension's folder and install it again." } }
+    let now = installed_digest(u.folder, src)
+    if now == new.digest { remember_source(home, next); return .Current }
+    let own = for known in known_sources(home) { if known.name == u.name { break known.digest == now } } else { false }
+    if !own && !u.replace { return .Edited }
+    let moved = for known in known_sources(home) { if known.name == u.name { break known.source != from } } else { true }
+    if !swap_folders(home, new.folder, u.folder) { return .Failed { why: "Its folder could not be replaced. Close what is using it and try again." } }
+    // Without this record the next update asks before it replaces anything, which is safe.
+    // Files from another place that nobody vouches for are someone else's.
+    if moved && (new.signer.is_empty() || new.signer != before) { let _ = end_sign_ins(home, u.name) }
+    remember_source(home, next)
+    .Updated { version }
+}
+
+const OTHER_INDEX: str = "Another index has this name now. If you trust it, remove what you have and install it again."
+
+/// The address of the index that `source` names, or nothing.
+fn index_behind(home: str, source: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let address = if source.starts_with(SKIN_SOURCE) { read_skin_address(source) } else { read_index_address(source) }
+    let .Some((slug, _)) = address else { return "" }
+    for x in known_indexes(home) { if x.slug == slug { break x.source.clone() } } else { "" }
+}
+
+/// Whether the index it came from was replaced by another one of the same name.
+fn is_other_index(home: str, x: ExtSource) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let now = index_behind(home, x.source)
+    // One that was only taken out has no successor.
+    !x.index.is_empty() && !now.is_empty() && now != x.index
+}
+
+/// Gathers the files and checks that they are a whole extension. On failure nothing is left behind.
+fn stage_extension(home: str, path_list: str, env_vars: Vec<(str, str)>, source: str, only_in: str = "", promise: str = "") -> Result<Staged, str>
+    needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let room = MediaRoom { home: home.clone(), paths: tool_path(home, path_list), env_vars: env_vars.clone(), only_in: only_in.clone() }
+    let from = match place_of_files(home, source) { .Ok(p) => p, .Err(why) => return .Err(why) }
+    // Of the same reading that the files are checked with.
+    let shown = match from.entry { .Some(e) => mark_of(std.json.encode(e)) == promise, .None => false }
+    if !promise.is_empty() && !shown { return .Err("The index was read again in the meantime. Look at the extension once more.") }
+    let (pid, nonce) = std.sys.Fs.temp_seed("vein-ext-install")
+    let stage = "${data_folder(home)}/tmp/ext-stage-$pid-$nonce"
+    if !ensure_private_dir(stage) { return .Err("Could not create a folder for the new files.") }
+    let checked: Result<Staged, str> = match gather_files(room, from, stage) { .Ok(_) => check_stage(stage), .Err(why) => .Err(why) }
+    let fits: Result<Staged, str> = match checked { .Ok(new) => match from.entry { .Some(e) => as_described(new, e), .None => .Ok(new) }, .Err(why) => .Err(why) }
+    if fits is .Err(_) { remove_dir_safe(stage) }
+    fits
+}
+
+/// Copies what an address leads to into `stage`.
+fn gather_files(room: MediaRoom, from: FilePlace, stage: str) -> Result<(), str> needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    if from.source is .Folder { path } { return copy_inner(path, from, stage) }
+    let clone = "$stage-git"
+    // Only the files are kept, within the same limits as a folder. Git's own settings stay behind.
+    let got: Result<(), str> = match fetch_repository(room, from.source, from.commit, clone) { .Ok(_) => copy_inner(clone, from, stage), .Err(why) => .Err(why) }
+    remove_dir_safe(clone)
+    got
+}
+
+fn copy_inner(whole: str, from: FilePlace, stage: str) -> Result<(), str> needs { std.sys.Fs } {
+    let copied: u64 = 0
+    let inner = from.inner.clone()
+    if inner.is_empty() { return copy_dir_safe(whole, stage, 0, mut copied) }
+    if !from.one_file { return if is_real_folder("$whole/$inner") { copy_dir_safe("$whole/$inner", stage, 0, mut copied) } else { .Err("There is no folder $inner.") } }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("$whole/$inner", EXT_COPY_FILE_MAX)
+    let .Some(b) = raw else { return .Err("There is no file $inner.") }
+    if write_private_mode("$stage/${path_name(inner)}", b.view_of(), ONLY_OWNER_FILE) is .Err { return .Err("$inner could not be copied.") }
+    .Ok(())
+}
+
+/// Where the files of an extension or a skin are. With `one_file` `inner` is a file, and a folder of that name is refused. `entry` says what an index promised about them.
+struct FilePlace { source: InstallSource, one_file: bool = false, inner: str = "", commit: str = "", entry: Option<IndexEntry> = .None }
+
+fn place_of_files(home: str, source: str) -> Result<FilePlace, str> needs { std.sys.Fs, std.sys.Stdio } {
+    if !source.starts_with(INDEX_SOURCE) { return match validate_install_source(source) { .Ok(k) => .Ok(FilePlace { source: k }), .Err(why) => .Err(why) } }
+    let gone = "The index does not have it any more. Update it from another place, or refresh the index."
+    let indexes = known_indexes(home)
+    let (Option.Some(e), Option.Some((slug, _))) = (entry_in(indexes, source), read_index_address(source)) else { return .Err(gone) }
+    let whole = if e.source.is_empty() { for x in indexes { if x.slug == slug { break x.source.clone() } } else { "" } } else { e.source.clone() }
+    match validate_install_source(whole) { .Ok(k) => .Ok(FilePlace { source: k, inner: e.path.clone(), commit: e.commit.clone(), entry: .Some(e) }), .Err(why) => .Err(why) }
+}
+
+/// Whether the files are what an index says about them.
+fn as_described(new: Staged, e: IndexEntry) -> Result<Staged, str> {
+    if new.manifest.name != e.name || new.digest != e.digest { return .Err("The files are not the ones that the index describes. Refresh the index, and tell its owner if that does not help.") }
+    let m = tidy_entry(IndexEntry { name: new.manifest.name.clone(), title: new.manifest.title.clone(), version: new.manifest.version.clone() })
+    if m.title != e.title || m.version != e.version { return .Err("It has another title or version than the index says, so its entry is wrong.") }
+    if new.signer != e.key { return .Err("It is not signed with the key that the index names.") }
+    if in_order(new.manifest.permissions) != in_order(e.permissions) || new.manifest.needs != e.needs { return .Err("It asks for other things than the index says, so its entry is wrong.") }
+    .Ok(new.clone())
+}
+
+fn in_order(list: Vec<str>) -> Vec<str> { let out = list.clone(); out.sort(); out }
+
+fn check_stage(stage: str) -> Result<Staged, str> needs { std.sys.Fs } {
+    let (manifest, src) = match read_manifest(stage) { .Ok(found) => found, .Err(why) => return .Err(why) }
+    for name in needed_files(manifest.run) {
+        if !(std.sys.Fs.exists("$stage/$name") ?? false) { return .Err("Its command needs $name, which is missing.") }
+    }
+    let signer = match signer_of(stage, src, manifest) { .Ok(key) => key, .Err(why) => return .Err(why) }
+    .Ok(Staged { folder: stage.clone(), digest: installed_digest(stage, src), manifest, signer })
+}
+
+/// The key that vouches for the files in `folder`, or nothing when they are not signed.
+fn signer_of(folder: str, manifest_src: str, m: ExtManifest) -> Result<str, str> needs { std.sys.Fs } {
+    let path = "$folder/$SIGNATURE_FILE"
+    if !(std.sys.Fs.exists(path) ?? true) { return .Ok("") }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, 4096)
+    let text = match raw { .Some(b) => b.to_str() ?? "", .None => "" }
+    check_signature(.Some(text), m.name, m.version, signed_digest(folder, manifest_src))
+}
+
+/// The manifest in `folder`, and its text.
+fn read_manifest(folder: str) -> Result<(ExtManifest, str), str> needs { std.sys.Fs } {
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("$folder/vein.json", MANIFEST_MAX)
+    let .Some(b) = raw else { return .Err("There is no vein.json there, so it is not an extension.") }
+    let text: Option<str> = try b.to_str()
+    let .Some(src) = text else { return .Err("Its vein.json is not valid text.") }
+    let .Some(m) = parse_manifest(folder, src) else { return .Err("Its vein.json needs a name, protocol 1, run and commands.") }
+    .Ok((m, src))
+}
+
+/// Folders are kept with their full path, so that they mean the same later.
+fn full_source(home: str, source: str) -> str { let t = source.trim(); if t.starts_with(INDEX_SOURCE) { t } else { expand(home, from_team(home, t)) } }
+
+fn is_real_folder(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == .Dir }
+
+/// Whether `path` is `folder` or in it, after following links. Letter case is ignored, because most disks do.
+fn is_inside(path: str, folder: str) -> bool needs { std.sys.Fs } {
+    let (p, f) = (lower(place_to_be(path).replace("\\", "/")), lower(place_to_be(folder).replace("\\", "/")))
+    p == f || p.starts_with("$f/")
+}
+
+fn known_sources(home: str) -> Vec<ExtSource> needs { std.sys.Fs, std.sys.Stdio } { load<Vec<ExtSource>>("${data_folder(home)}/$EXT_SOURCES") ?? [] }
+
+fn remember_source(home: str, one: ExtSource) needs { std.sys.Fs, std.sys.Stdio } {
+    let list = known_sources(home)
+    if list.contains(one) { return }
+    list.retain({ s => s.name != one.name })
+    list.push(one.clone())
+    if !save(home, EXT_SOURCES, list) { std.sys.Stdio.eprintln("vein: could not remember where ${one.name} came from") }
+}
+
+/// Held while allowed code is checked and started, and while code is replaced. Without it an update could slip in between.
+/// Closing the file lets go.
+fn hold_code(home: str) -> Option<std.os.Fd> needs { std.sys.Fs } { hold_file(home, "code.lock") }
+
+fn hold_file(home: str, name: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    // Nothing may have been saved yet.
+    if !ensure_private_dir(data_folder(home)) { return .None }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${data_folder(home)}/$name"), .ReadWriteCreateNoFollow, ONLY_OWNER_FILE)
+    let .Ok(fd) = move opened else { return .None }
+    if (try std.sys.Fs.lock(fd, .Exclusive)) is .Err { std.sys.Fs.close_quiet(move fd); return .None }
+    .Some(move fd)
+}
+
+/// Puts `fresh` in the place of `folder`. False leaves everything as it was.
+fn swap_folders(home: str, fresh: str, folder: str) -> bool needs { std.sys.Fs } {
+    let .Some(held) = hold_code(home) else { return false }
+    let swapped = (try std.sys.Fs.exchange(fresh, folder)) is .Ok || swap_in_two_steps(fresh, folder)
+    std.sys.Fs.close_quiet(move held)
+    swapped
+}
+
+/// For systems without a single step. `restore_previous` finishes the work if Vein ends in between.
+fn swap_in_two_steps(fresh: str, folder: str) -> bool needs { std.sys.Fs } {
+    let keep = "${folder[0..folder.len() - path_name(folder).len()]}$PREVIOUS${path_name(folder)}"
+    if std.sys.Fs.exists(keep) ?? true { return false }
+    if !move_folder(folder, keep) { return false }
+    // The caller clears what is at `fresh`. If the old files cannot go there, the next scan clears them.
+    if move_folder(fresh, folder) { let _ = move_folder(keep, fresh); return true }
+    let _ = move_folder(keep, folder)
+    false
+}
+
+fn move_folder(from: str, to: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.rename_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))) is .Ok
+}
+
+/// Brings back a version that was set aside by an update that never finished, or clears it when the update did.
+fn restore_previous(home: str, dir: str, kept: str) needs { std.sys.Fs } {
+    let .Some(held) = hold_code(home) else { return }
+    let folder = "$dir/${kept[PREVIOUS.len()..kept.len()]}"
+    if is_real_folder("$dir/$kept") { if std.sys.Fs.exists(folder) ?? true { remove_dir_safe("$dir/$kept") } else { let _ = move_folder("$dir/$kept", folder) } }
+    std.sys.Fs.close_quiet(move held)
+}
+
+/// Copies a folder without following links. Something it may not copy ends it, because an extension with a missing file would fail later.
+fn copy_dir_safe(src: str, dst: str, depth: u64, mut count: u64) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > EXT_COPY_DEPTH_MAX { return .Err("Its folders are nested too deeply.") }
+    let .Ok(entries) = try std.sys.Fs.list(src) else { return .Err(if depth == 0 { "That folder was not found." } else { "The folder ${path_name(src)} could not be read." }) }
+    for e in entries {
+        // Python makes its cache again, and it differs on each computer.
+        if e.name.starts_with(".") || e.name == "__pycache__" || any_litter().contains(e.name) { continue }
+        let (sp, dp) = ("$src/${e.name}", "$dst/${e.name}")
+        let .Ok(st) = try std.sys.Fs.lstat(sp) else { return .Err("${e.name} could not be read.") }
+        if st.kind == .Dir {
+            if !ensure_private_dir(dp) { return .Err("The folder ${e.name} could not be created.") }
+            if copy_dir_safe(sp, dp, depth + 1, mut count) is .Err(err) { return .Err(err) }
+        } else if st.kind == .File {
+            if count >= EXT_COPY_FILES_MAX { return .Err("It has more than $EXT_COPY_FILES_MAX files.") }
+            if st.len > EXT_COPY_FILE_MAX { return .Err("${e.name} is larger than ${format_bytes(EXT_COPY_FILE_MAX)}.") }
+            let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(sp, EXT_COPY_FILE_MAX) else { return .Err("${e.name} could not be read.") }
+            // A program stays one, for its owner only.
+            let mode = if st.mode & 73 != 0 { ONLY_OWNER } else { ONLY_OWNER_FILE }
+            if write_private_mode(dp, bytes.view_of(), mode) is .Err { return .Err("${e.name} could not be copied.") }
+            count += 1
+        }
+    }
+    if depth == 0 && count == 0 { .Err("That folder has no files.") } else { .Ok(()) }
+}
+
+/// Removes a folder with everything in it. Links are removed and never followed. What stays is still there, and those who promise that it
+/// is gone look.
+fn remove_dir_safe(dir: str) needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(dir) else { return }
+    // A list and not a function that calls itself, because folders can lie in each other without end.
+    let folders: Vec<str> = if st.kind == .Dir { [dir.clone()] } else { [] }
+    let at: u64 = 0
+    while at < folders.len() {
+        let here = folders[at].clone()
+        at += 1
+        for e in std.sys.Fs.list(here) ?? [] {
+            let p = "$here/${e.name}"
+            if (try std.sys.Fs.lstat(p)) is .Ok(x) && x.kind == .Dir { folders.push(p) } else { drop_one(p) }
+        }
+    }
+    for i in 0..folders.len() { drop_one(folders[folders.len() - 1 - i]) }
+    if st.kind != .Dir { drop_one(dir) }
+}
+
+fn drop_one(path: str) needs { std.sys.Fs } { if (try std.sys.Fs.remove(path)) is .Err {} }

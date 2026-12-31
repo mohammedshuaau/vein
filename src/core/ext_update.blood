@@ -1,0 +1,134 @@
+/// Updating extensions from where they came from (`EXT-40`): what is asked, what is sent, and what is said afterwards.
+namespace vein
+
+/// Starts one update. Without a known source it asks for one first.
+fn State.update_ext_named(mut s: State, name: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some(ext) = s.ext_manifest(name) else { return }
+    if ext.source.is_empty() { s.ask_ext_source(name, mut cmds) } else { s.send_updates([ext_update_of(ext)]) }
+}
+
+fn State.ask_ext_source(mut s: State, name: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some(ext) = s.ext_manifest(name) else { return }
+    s.show_form(.Polish { op: .ExtUpdateFrom { name: ext.name.clone() } }, "Update ${ext.title}", [
+        Argument { placeholder: "Folder, or address of a Git repository with the new version" }
+    ], [ext.source.clone()], mut cmds)
+}
+
+fn State.submit_ext_source(mut s: State, name: str) {
+    let source = s.values[0].trim()
+    if validate_install_source(source) is .Err(why) { s.note = .Some(Note { text: why, ok: false }); return }
+    let .Some(ext) = s.ext_manifest(name) else { s.leave_page(); s.note = .Some(Note { text: "That extension is no longer installed", ok: false }); return }
+    s.send_updates([ExtUpdate { source, ..ext_update_of(ext) }])
+}
+
+/// Updates everything with a known source.
+fn State.update_all_exts(mut s: State) {
+    let updates: Vec<ExtUpdate> = [ext_update_of(e) for e in s.extensions if !e.source.is_empty()]
+    if !updates.is_empty() { s.send_updates(updates); return }
+    let said = if s.extensions.is_empty() { "No extensions are installed" } else { "Vein does not know where they came from. Update one from its actions first" }
+    s.note = .Some(Note { text: said, ok: false })
+}
+
+fn State.send_updates(mut s: State, updates: Vec<ExtUpdate>) {
+    if s.refuses_ext_work() { return }
+    s.leave_page()
+    s.ext_working = true
+    s.run += 1
+    s.heading = if updates.len() == 1 { "Updating ${updates[0].title}" } else { "Updating ${updates.len()} extensions" }
+    s.page = .Busy
+    // A running extension keeps its folder open, and some systems then refuse to replace it.
+    for u in updates { s.effects.push(.Ext { work: .Stop { name: u.name.clone() } }) }
+    s.effects.push(.Ext { work: .Update { run: s.run, updates: updates.clone() } })
+}
+
+/// One installation or update at a time, so that two can never write the same folder.
+fn State.refuses_ext_work(mut s: State) -> bool {
+    if s.ext_working { s.note = .Some(Note { text: "Another extension is still being installed or updated", ok: false }) }
+    s.ext_working
+}
+
+fn State.exts_updated(mut s: State, run: u64, results: Vec<ExtUpdated>, mut cmds: ui.Cmds<Msg>) {
+    s.ext_working = false
+    let changed = false
+    for r in results {
+        if !(r.end is .Updated { .. }) { continue }
+        changed = true
+        let name = r.update.name.clone()
+        // The old code may still be running, and the new code has not been allowed.
+        s.effects.push(.Ext { work: .Stop { name: name.clone() } })
+        s.prefs.trusted_extensions.retain({ k => !k.starts_with("$name|") })
+    }
+    if changed { s.effects.push(.SavePrefs) }
+    // Also when nothing changed, because a source or a newer index may have been learned.
+    s.load_shelf()
+    s.effects.push(.Ext { work: .Scan })
+    let waiting = run == s.run && s.shown && s.page == .Busy
+    if results.len() == 1 {
+        let r = results[0].clone()
+        if waiting && r.end == .Edited {
+            let title = r.update.title.clone()
+            s.ask_about(.Polish { op: .ExtReplace { update: ExtUpdate { replace: true, ..r.update } } }, title)
+            return
+        }
+        let (text, ok) = update_note(r)
+        let said = if r.end is .Failed { why } { "$why\n\nThe version you have still works." } else { text }
+        s.tell_ext_result(run, "${r.update.title} was not updated", said, ok, mut cmds)
+        return
+    }
+    let done = count_updated(results)
+    if !waiting {
+        let troubled = for r in results { if r.end == .Edited || r.end is .Failed { .. } { break true } } else { false }
+        let text = if troubled { "Updated $done of ${results.len()} extensions. Update again to see why" } else if done == 0 { "All extensions are up to date" } else { "Updated $done extensions" }
+        s.hud = .Some(Note { text, ok: !troubled })
+        return
+    }
+    let unknown: Vec<str> = [e.title.clone() for e in s.extensions if e.source.is_empty()]
+    let report = update_report(results, unknown)
+    s.show_dev_output("Extension Updates", DevOut { ok: true, text: report.clone(), copy: report })
+}
+
+/// Good news is a line in the footer. A problem gets a page of its own, because the footer would cut off what to do next.
+/// Someone who has moved on gets a brief message instead.
+fn State.tell_ext_result(mut s: State, run: u64, heading: str, text: str, ok: bool, mut cmds: ui.Cmds<Msg>) {
+    if run != s.run || !s.shown || s.page != .Busy {
+        s.hud = .Some(Note { text: if ok { text.clone() } else { "$heading. Try again to see why" }, ok })
+        return
+    }
+    if !ok { s.show_dev_output(heading, DevOut { ok, text: text.clone(), copy: text.clone() }); return }
+    s.leave_page()
+    s.note = .Some(Note { text: text.clone(), ok })
+    s.focus_panel(mut cmds)
+    cmds.after(std.time.millis(40), .ResumeFocus { turn: s.turn })
+}
+
+fn State.send_install(mut s: State, source: str) { s.send_installs([source.clone()]) }
+
+/// Several at once are one that was chosen and what it needs.
+fn State.send_installs(mut s: State, sources: Vec<str>) {
+    if s.refuses_ext_work() { return }
+    s.leave_page()
+    s.ext_working = true
+    s.run += 1
+    s.heading = "Installing Extension"
+    s.page = .Busy
+    s.effects.push(.Ext { work: .Install { run: s.run, sources: sources.clone() } })
+}
+
+/// The user's yes to replacing files that were changed here.
+fn State.confirm_ext_replace(mut s: State, op: PolishForm) -> bool {
+    let .ExtReplace { update } = op else { return false }
+    s.send_updates([update.clone()])
+    true
+}
+
+/// An extension that also serves AI keeps its place there when its command changes. The new program still has to be allowed.
+fn State.follow_ext_servers(mut s: State) {
+    let changed = false
+    for ext in s.extensions {
+        if !ext.mcp || ext.folder.is_empty() { continue }
+        for srv in mut s.ai.mcp_servers {
+            if srv.name == "ext-${ext.name}" && srv.folder == ext.folder && srv.run != ext.run { srv.run = ext.run.clone(); srv.digest = ""; changed = true }
+        }
+    }
+    if changed { s.effects.push(.Ai { work: .SaveMcp }) }
+}

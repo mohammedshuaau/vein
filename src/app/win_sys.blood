@@ -1,0 +1,212 @@
+/// Main-thread & worker helpers for Window Management (`WIN-10..16`), Snippet Exclusions (`SNIP-09`), and System Controls (`SYS-*`).
+namespace vein
+
+/// Work about the windows of other programs. Any of them can hang, so it has a thread of its own. `asked` is when the user wanted it.
+/// What was copied as a secret is read here at once and handed on. Behind other work it would be what is copied later.
+enum DeskJob {
+    Reach { work: ReachEffect, asked: u64 }
+    SaveKey { provider_id: str }, StoreKey { provider_id: str, key: str }, DropKey { provider_id: str }
+    KeepToken { home: str, host: GitHost }, StoreToken { home: str, host: GitHost, token: str }, ForgetToken { home: str, host: str }
+    KeepMachine { machine: Machine, kind: str }, KeepServer { setup: SyncSetup }, BeginSync { setup: SyncSetup }, ToSync { work: SyncEffect }, ToRemote { work: RemoteEffect }, CopyCode, MediaSecret { job: MediaJob }
+    PutClip { clip: Clip, paste: bool, home: str, asked: u64, turn: u64 }, System { code: u32, asked: u64 }, Place { action: u32, asked: u64 }, Polish { work: PolishEffect, asked: u64, turn: u64 } }
+
+/// What is meant for the app in front is not done after this, because by then the user may be in another one.
+const DESK_PATIENCE_NS: u64 = 5_000_000_000
+
+fn is_desk_work(work: PolishEffect) -> bool {
+    match work {
+        .PlaceWindowRect { .. } | .LoadWindows | .LoadMenus | .FocusWindow { .. } | .ClickMenu { .. } | .PasteSnippetSafe { .. } | .CheckIdleApps | .QuitNamedApp { .. } | .ApplyLayout { .. } => true
+        _ => false
+    }
+}
+
+/// Hands on to `controls` what can wait for a question of the system, except in the thread that carries out controls.
+/// The other channels lead to the threads that take over what the desk has read.
+fn run_desk(desk: std.sync.Channel<DeskJob>, controls: std.sync.Channel<DeskJob>, syncs: std.sync.Channel<SyncEffect>, media: std.sync.Channel<MediaEffect>,
+    remote: std.sync.Channel<RemoteEffect>, runs_controls: bool, answers: std.sync.Channel<Answer>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, Native } {
+    loop {
+        let next: Option<DeskJob> = try desk.recv()
+        let .Some(job) = move next else { return }
+        // Nothing new begins while Vein quits, but a secret that is to go still goes.
+        let forgets = job is .DropKey { .. } || job is .ForgetToken { .. }
+        if stopped() && !forgets && !(job is .ToSync { work: .Stop { .. } }) && !(job is .ToRemote { .. }) { continue }
+        if !runs_controls && (job is .System { .. } || job is .Reach { work: .Dictate { .. }, .. } || job is .CopyCode || forgets) { if controls.send(move job) is .Err { return }; continue }
+        let answer: Option<Answer> = match move job {
+            .System { code, asked } => .Some(control(code, asked)), .Reach { work, asked } => reach_job(work, asked)
+            // Read here and now, but the keychain can ask somebody and wait.
+            .SaveKey { provider_id } => match key_on_clipboard() {
+                .Ok(key) => { let _ = controls.send(.StoreKey { provider_id, key }); .None }
+                .Err(why) => .Some(Answer.AiKeySaved { provider_id, ok: false, detail: why })
+            }
+            .StoreKey { provider_id, key } => {
+                let ok = ai_keychain_save(provider_id, key)
+                .Some(Answer.AiKeySaved { provider_id, ok, detail: if ok { "The key is in the keychain" } else { "The keychain did not take the key" } })
+            }
+            .KeepToken { home, host } => match token_on_clipboard() {
+                .Ok(token) => { let _ = controls.send(.StoreToken { home, host, token }); .None }
+                .Err(why) => .Some(Answer.Shelf { msg: .TokenKept { host, why } })
+            }
+            .StoreToken { home, host, token } => { let why = keep_git_token(home, host, token); .Some(Answer.Shelf { msg: .TokenKept { host, why } }) }
+            .ForgetToken { home, host } => { let why = forget_git_token(home, host); .Some(Answer.Shelf { msg: .TokenForgotten { host, why } }) }
+            .KeepMachine { machine, kind } => match copied_password() {
+                .Ok(secret) => { let _ = remote.send(.KeepSecret { machine, kind, secret }); .None }
+                .Err(why) => .Some(Answer.Remote { msg: .SecretKept { name: machine.name.clone(), kind, place: "", why } })
+            }
+            .KeepServer { setup } => { let _ = syncs.send(.KeepPassword { setup, secret: ai_read_clipboard_secret().trim() }); .None }
+            .BeginSync { setup } => { let _ = syncs.send(.Begin { setup, key: .Copied, code: ai_read_clipboard_secret() }); .None }
+            // In the same row as the secrets, or one of them would be saved after it was to go.
+            .ToSync { work } => { let _ = syncs.send(move work); .None }
+            .ToRemote { work } => { let _ = remote.send(move work); .None }
+            // Not behind a round of syncing: whatever is copied meanwhile would be replaced by it.
+            .CopyCode => .Some(Answer.Sync { msg: .CodeCopied { ok: copy_sync_code() } })
+            .MediaSecret { job: work } => match copied_password() {
+                .Ok(secret) => { let _ = media.send(.Start { job: MediaJob { secret, ..work } }); .None }
+                .Err(why) => .Some(Answer.Media { msg: failed(work.run, why) })
+            }
+            .DropKey { provider_id } => .Some(Answer.AiKeyDeleted { provider_id: provider_id.clone(), ok: ai_keychain_delete(provider_id) })
+            .PutClip { clip, paste, home, asked, turn } => { put_clip(home, clip, paste, asked, turn, answers); .None }
+            .Place { action, asked } => if front_app_in_time(asked).is_empty() && tells_front_app() { .Some(nobody_in_front()) } else { placed(Native.window_place(action)) }
+            .Polish { work, asked, turn } => at_desk(move work, asked, turn)
+        }
+        if answer is .Some(said) {
+            if answers.send(move said) is .Err { return }
+            Native.post(EV_WORK)
+        }
+    }
+}
+
+fn nobody_in_front() -> Answer { .Said { note: Note { text: "Nothing was done, because it was not clear for which app", ok: false } } }
+
+/// The app in front once Vein is gone, or nothing when that took so long that the user may be somewhere else.
+fn front_app_in_time(asked: u64) -> str needs { std.sys.Clock, Native } {
+    let app = front_app_once_free()
+    if std.sys.Clock.now() > asked + DESK_PATIENCE_NS { "" } else { app }
+}
+
+/// The name and the file. What follows them can change by itself, such as the title of a window.
+fn same_app(a: str, b: str) -> bool {
+    let (x, y) = (a.split("\t"), b.split("\t"))
+    x.len() > 1 && y.len() > 1 && x[0] == y[0] && x[1] == y[1]
+}
+
+fn control(code: u32, asked: u64) -> Answer needs { std.sys.Clock, Native } {
+    if acts_on_front(code) && front_app_in_time(asked).is_empty() && tells_front_app() { nobody_in_front() } else { .SystemDone { code, status: Native.system_action(code) } }
+}
+
+fn placed(status: i32) -> Option<Answer> { if status > 0 { .None } else { .Some(.Placed { status }) } }
+
+fn at_desk(move work: PolishEffect, asked: u64, turn: u64) -> Option<Answer> needs { std.sys.Clock, std.sys.Stdio, Native } {
+    match move work {
+        .PlaceWindowRect { x_bp, y_bp, w_bp, h_bp, gap_px } => {
+            if front_app_in_time(asked).is_empty() && tells_front_app() { .Some(nobody_in_front()) } else { placed(Native.window_place_rect(x_bp, y_bp, w_bp, h_bp, gap_px)) }
+        }
+        .LoadWindows => .Some(.Desk { msg: .WindowsLoaded { list: read_open_windows() } })
+        .LoadMenus => .Some(.Desk { msg: .MenusLoaded { list: read_front_menus(), app: read_front_app() } })
+        .FocusWindow { id } => if Native.focus_window(std.bytes.of_str(id)) == 1 { .None } else { .Some(.Said { note: Note { text: "That window is gone", ok: false } }) }
+        .ClickMenu { path, app } => {
+            if !same_app(front_app_in_time(asked), app) { return .Some(.Desk { msg: .MenuGone }) }
+            if Native.click_menu(std.bytes.of_str(path)) == 1 { .None } else { .Some(.Said { note: Note { text: "“${shorten(path, 60)}” is not in the menus any more, or cannot be chosen now", ok: false } }) }
+        }
+        .PasteSnippetSafe { text, cursor_back, ignored } => match paste_snippet_checked(text, cursor_back, ignored, asked) {
+            .Pasted => .None
+            .OnlyCopied => .Some(.SnippetCopied { text, turn })
+            .Failed => .Some(.Said { note: Note { text: "The snippet could not be copied", ok: false } })
+        }
+        .CheckIdleApps => .Some(.Desk { msg: .FrontAppSampled { front: read_front_app() } })
+        .QuitNamedApp { name } => { if Native.quit_app(std.bytes.of_str(name)) != 1 { std.sys.Stdio.eprintln("vein: no open app is called $name, so none was quit") }; .None }
+        .ApplyLayout { layout, gap_px } => {
+            let missed = apply_window_layout(layout, gap_px)
+            if missed.is_empty() { .None } else { .Some(.Said { note: Note { text: "No open window of ${std.text.join(missed, ", ")}", ok: false } }) }
+        }
+        _ => .None
+    }
+}
+
+/// Reads the current frontmost non-Vein app (`Name\tBundleOrProcessId`) from the OS (`SNIP-09`, `SYS-23..25`). Empty when it is Vein, or not known.
+fn read_front_app() -> str needs { Native } {
+    // Room for the longest title, so that a long one never looks like no app at all.
+    let buf: Vec<u8> = [0u8 for _ in 0..8_192]
+    let got = Native.front_app(mut buf.view_of_mut())
+    if got == 0 { "" } else if got > buf.len() { "?" } else { std.text.from_utf8_lossy(buf.view_of()[0..got]) }
+}
+
+/// The app in front once Vein's own window is gone. Where the launcher has the keyboard, that takes a moment.
+fn front_app_once_free() -> str needs { std.sys.Clock, Native } {
+    let none: [u8; 0] = []
+    for _ in 0..60u64 {
+        // Vein itself never counts as the app of the moment, so this answers only once it is gone.
+        let gone = !tells_front_app() || Native.moment(0, 1, mut none) > 0
+        let app = if gone { read_front_app() } else { "" }
+        if !app.is_empty() { return app }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    ""
+}
+
+/// Room for what an app tells about its windows and menus. Asked only once, because the second answer can be another one.
+const TOLD_MAX: u64 = 131_072
+
+/// What was told, without a last line that did not fit. One title that is no proper text costs only its own letters.
+fn told_lines(buf: Vec<u8>, got: u64) -> str {
+    if got > buf.len() { whole_lines(std.text.from_utf8_lossy(buf.view_of())) } else { std.text.from_utf8_lossy(buf.view_of()[0..got]) }
+}
+
+/// Reads open windows (`WIN-15`) from the OS.
+fn read_open_windows() -> Vec<OpenWin> needs { Native } {
+    let buf = Vec.filled<u8>(TOLD_MAX, 0)
+    let got = Native.list_windows(mut buf.view_of_mut())
+    parse_window_list(told_lines(buf, got))
+}
+
+/// Reads menu bar items (`WIN-16`) of the frontmost app from the OS.
+fn read_front_menus() -> Vec<MenuBarItem> needs { Native } {
+    let buf = Vec.filled<u8>(TOLD_MAX, 0)
+    let got = Native.list_menus(mut buf.view_of_mut())
+    parse_menu_list(told_lines(buf, got))
+}
+
+/// Applies a multi-window layout (`WIN-11`): brings a window of each slot's app to the front and tiles it with `gap_px`. Answers the apps without one.
+fn apply_window_layout(layout: CustomWinLayout, gap_px: u32) -> Vec<str> needs { std.sys.Clock, Native } {
+    let missed: Vec<str> = []
+    let wins = read_open_windows()
+    for slot in layout.slots {
+        if !is_safe_open_app(slot.app) { missed.push(slot.app.clone()); continue }
+        let done = false
+        if window_of(wins, slot.app) is .Some(id) && Native.focus_window(std.bytes.of_str(id)) == 1 && came_up(wins, id) {
+            done = Native.window_place_rect(slot.x_pct * 100, slot.y_pct * 100, slot.w_pct * 100, slot.h_pct * 100, gap_px) > 0
+        }
+        if !done { missed.push(slot.app.clone()) }
+    }
+    missed
+}
+
+/// Waits until the app of this window is in front. The window in front is the one that is placed, and that must not be the one before.
+fn came_up(wins: Vec<OpenWin>, id: str) -> bool needs { std.sys.Clock, Native } {
+    if !tells_front_app() { std.sys.Clock.sleep(std.time.millis(120)); return true }
+    let app = for w in wins { if w.id == id { break lower(w.app) } } else { return false }
+    for _ in 0..50u64 {
+        std.sys.Clock.sleep(std.time.millis(20))
+        let front = lower(read_front_app())
+        if front.contains(app) || (!front.is_empty() && app.contains(front.split("\t")[0])) { return true }
+    }
+    false
+}
+
+/// Presses paste in the app in front. False when that one takes no keys from Vein, because it has more rights.
+fn paste_now(back: u32) -> bool needs { Native } {
+    if Native.can_paste(3) != 1 { return false }
+    Native.paste(back)
+    true
+}
+
+@derive(Copy) enum SnippetEnd { Pasted, OnlyCopied, Failed }
+
+/// Pastes a snippet unless the app that is in front once Vein is gone is excluded (`SNIP-09`), or cannot be told.
+fn paste_snippet_checked(text: str, cursor_back: u32, ignored: Vec<str>, asked: u64) -> SnippetEnd needs { std.sys.Clock, Native } {
+    if !copy_out(text, .Judged) { return .Failed }
+    let front = front_app_in_time(asked)
+    // Where the system tells no app at all, nobody could have excluded one.
+    if front.is_empty() && (tells_front_app() || Native.can_paste(0) == 1) { return .OnlyCopied }
+    if is_snip_app_excluded(front, ignored) || !paste_now(cursor_back) { return .OnlyCopied }
+    .Pasted
+}

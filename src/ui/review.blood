@@ -1,0 +1,21 @@
+/// The page that asks before code runs or something is sent. Everything it depends on can be read here, however long it is.
+namespace vein
+
+fn draw_review(s: State, r: Review, p: Pal, mut v: ui.View<Msg>) {
+    let title = v.style(type_of(16.0, s.skin.face(ui.FACE_SEMIBOLD), p.text))
+    let label = v.style(type_of(12.5, s.skin.face(ui.FACE_REGULAR), p.soft))
+    let mono = v.style(type_of(12.0, ui.FACE_MONO, p.text))
+    v.col("review", ui.Box { h: .Fixed(s.list_h()), pad: ui.Insets.xy(22.0, 12.0), gap: 8.0 }) { mut v =>
+        v.text_box("title", r.question, .Fill, .Fixed(21.0), title)
+        v.text_box("advice", r.advice, .Fill, .Fixed(17.0), label)
+        let lines = review_lines(r.details, s.skin.width)
+        let gliding = glide(s, "review", s.review_offset, ui.motion.SWIFT, mut v)
+        let first = std.num.min<u64>((gliding / REVIEW_LINE_H).to_u64(), lines.len())
+        let end = std.num.min<u64>(first + (s.review_h() / REVIEW_LINE_H).to_u64() + 2, lines.len())
+        let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * REVIEW_LINE_H - gliding, sticky: .None, count: lines.len() }
+        v.list("details", ui.Box { w: .Fill, h: .Fixed(s.review_h()), style: v.style(ui.Style { clip_children: true }) }, at) { mut v =>
+            for i in first..end { v.row_ix(i, ui.Box { h: .Fixed(REVIEW_LINE_H) }) { mut v => v.text("l", if lines[i].is_empty() { " " } else { lines[i] }, mono) } }
+        }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll { by: dy }), _ => .Pass } }
+}

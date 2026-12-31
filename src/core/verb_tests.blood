@@ -1,0 +1,23 @@
+/// The word beside Return.
+namespace vein
+
+test "the footer word says what Return really does" {
+    let s = sample()
+    s.can_paste = true
+    let cases: Vec<(Kind, str, str)> = [
+        (.Command, "sys:3", "Run"), (.Command, "open-skins", "Open"), (.Command, "settings", "Open"), (.Command, "auto:run:Count", "Review")
+        (.Window, "win:14", "Move"), (.Window, "winopen:4", "Switch"), (.Window, "winmenu:File", "Run"), (.Window, "winlay:Work", "Arrange")
+        (.Tool, "tool:emoji:x", "Paste"), (.Tool, "tool:join:e1", "Join"), (.Ai, "ai:open-chat:c1", "Open"), (.Ai, "ai:ask", "Run"), (.App, "/a", "Open")
+    ]
+    for c in cases { assert s.verb(Item { kind: c.0, title: "x", detail: "", target: c.1.clone() }) == c.2 }
+    s.can_paste = false
+    assert s.verb(Item { kind: .Tool, title: "x", detail: "", target: "tool:emoji:x" }) == "Copy"
+}
+
+test "the action menu and the footer use the same word" {
+    let s = sample()
+    for target in ["sys:3", "open-skins", "auto:run:Count"] {
+        let item = Item { kind: .Command, title: "x", detail: "", target: target.clone() }
+        assert s.actions_for(item)[0].title == s.verb(item)
+    }
+}

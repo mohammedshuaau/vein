@@ -1,0 +1,286 @@
+/// Other machines at work: starting what a line says, and what follows from the answers.
+namespace vein
+
+fn State.begin_remote(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) {
+    if after(target, "ssh:of:") is .Some(name) { s.remember(target); s.open_machine(name, mut cmds); return }
+    if after(target, "ssh:do:") is .Some(key) { if s.machine_named(s.remote.at) is .Some(m) { s.do_with_machine(m, key, mut cmds) }; return }
+    if after(target, "ssh:cmd:") is .Some(name) { if s.command_named(name) is .Some(c) { if c.ask { s.ask_about(.Remote { op: .AskRun { name: c.name.clone() } }, c.name) } else { s.run_saved(c) } }; return }
+    if after(target, "ssh:tun:") is .Some(name) { s.flip_tunnel(name); return }
+    if after(target, "ssh:to:") is .Some(folder) { s.go_into(folder, mut cmds); return }
+    if after(target, "ssh:file:") is .Some(name) {
+        let files = s.remote.files.clone()
+        for f in files { if f.name == name { if f.folder || f.link { s.go_into(remote_inside(s.remote.folder, name), mut cmds) } else { s.fetch_file(f) } } }
+        return
+    }
+    if after(target, "ssh:box:") is .Some(name) { s.change_remote(false, name, "logs"); return }
+    if after(target, "ssh:svc:") is .Some(name) { s.change_remote(true, name, "status"); return }
+    match target {
+        "ssh:home" => s.show_remote(.Overview, mut cmds)
+        "ssh:up" => s.go_into(remote_parent(s.remote.folder), mut cmds)
+        "ssh:again" => { let view = s.remote.view; s.look_at_remote(view, mut cmds) }
+        "ssh:send" => s.ask_send(mut cmds)
+        "ssh:add" => s.edit_machine(OwnMachine {}, "", mut cmds)
+        "ssh:new-command" => s.edit_command(RemoteCommand { machine: s.remote.at.clone() }, "", mut cmds)
+        "ssh:new-tunnel" => s.edit_tunnel(Tunnel { machine: s.remote.at.clone() }, "", mut cmds)
+        "ssh:check" => { if s.place != .Remote { s.show_remote(.Overview, mut cmds) }; s.check_machines(s.machines()) }
+        "ssh:last" => if s.remote.last.clone() is .Some((title, out)) { s.show_dev_output(title, out) }
+        "ssh:stop-run" => if s.remote.doing is .Some(j) { s.effects.push(.Remote { work: .StopRun { run: j.run } }) }
+        "ssh:stop-copy" => if s.remote.copying is .Some(j) { s.effects.push(.Remote { work: .StopCopy { run: j.run } }) }
+        _ => {}
+    }
+}
+
+fn State.go_into(mut s: State, folder: str, mut cmds: ui.Cmds<Msg>) {
+    s.remote.trail.push(s.remote.folder.clone())
+    s.look_into(folder, mut cmds)
+}
+
+fn State.do_with_machine(mut s: State, m: Machine, key: str, mut cmds: ui.Cmds<Msg>) {
+    s.remote.at = m.name.clone()
+    match key {
+        "terminal" => { s.effects.push(.Remote { work: .Terminal { machine: m.clone(), app: s.prefs.space_terminal.clone() } }); s.hide() }
+        "run" => s.show_form(.Remote { op: .Run { machine: m.name.clone() } }, "Run on ${m.name}", [Argument { placeholder: "Command, such as uptime" },
+            Argument { placeholder: "Name, to keep it for later", optional: true }], ["", ""], mut cmds)
+        "files" => { s.forget_look(); s.look_at_remote(.Files, mut cmds) }
+        "boxes" => s.look_at_remote(.Boxes, mut cmds)
+        "services" => s.look_at_remote(.Services, mut cmds)
+        "load" => {
+            s.wait_for_machine("Asking ${m.name}…")
+            s.effects.push(.Remote { work: .Facts { run: s.run, machine: m.clone() } })
+        }
+        "check" => s.check_machines([m.clone()])
+        "wake" => if m.wake.is_empty() { s.edit_details(m, mut cmds) } else { s.effects.push(.Remote { work: .Wake { name: m.name.clone(), card: m.wake.clone() } }) }
+        "tunnel" => s.edit_tunnel(Tunnel { machine: m.name.clone() }, "", mut cmds)
+        "models" => s.ask_models(m, mut cmds)
+        _ => {}
+    }
+}
+
+fn State.wait_for_machine(mut s: State, says: str) {
+    s.run += 1
+    s.note = .None
+    s.purpose = .Remote { op: .Wait { run: s.run } }
+    s.remote.waiting = says.clone()
+    s.page = .Busy
+}
+
+fn State.waits_for_machine(s: State, run: u64) -> bool { s.shown && s.page == .Busy && s.purpose == .Remote { op: .Wait { run } } }
+
+fn State.check_machines(mut s: State, list: Vec<Machine>) {
+    let asked: Vec<Machine> = []
+    for m in list { if !s.remote.checking.contains(m.name) { s.remote.checking.push(m.name.clone()); asked.push(m.clone()) } }
+    if asked.is_empty() { return }
+    s.effects.push(.Remote { work: .Check { machines: asked } })
+    s.renew_remote()
+}
+
+/// One command at a time, so that "Stop" always means the one the user sees.
+fn State.start_doing(mut s: State, title: str) -> Option<u64> {
+    if s.remote.doing is .Some(j) { s.say("${j.title} is still running. Stop it first, or wait", false); return .None }
+    s.remote.runs += 1
+    s.remote.doing = .Some(RemoteJob { run: s.remote.runs, title: title.clone() })
+    // The list behind the page has the line that stops it, for whoever goes back.
+    s.renew_remote()
+    s.wait_for_machine("$title. Escape hides this, and the answer is kept.")
+    s.remote.doing = .Some(RemoteJob { run: s.remote.runs, title: title.clone(), page: s.run })
+    .Some(s.remote.runs)
+}
+
+fn State.run_there(mut s: State, machine: str, title: str, command: str) {
+    let .Some(m) = s.machine_named(machine) else { s.say("$machine is not in the list any more", false); return }
+    if s.start_doing("$title on ${m.name}") is .Some(run) { s.effects.push(.Remote { work: .Run { run, machine: m, title: title.clone(), command: command.clone() } }) }
+}
+
+fn State.run_saved(mut s: State, c: RemoteCommand) {
+    s.remember("ssh:cmd:${c.name}")
+    s.run_there(c.machine, c.name, c.run)
+}
+
+/// Logs and states only look. The others change something for everybody who uses the machine, so stopping asks first.
+fn State.change_remote(mut s: State, service: bool, name: str, verb: str) {
+    let .Some(m) = s.machine_named(s.remote.at) else { return }
+    if s.start_doing("${change_word(verb)} $name") is .Some(run) { s.effects.push(.Remote { work: .Change { run, machine: m, service, name: name.clone(), verb: verb.clone() } }) }
+}
+
+fn change_word(verb: str) -> str { match verb { "logs" => "Reading the log of", "status" => "Looking at", "start" => "Starting", "stop" => "Stopping", _ => "Restarting" } }
+
+fn State.is_copying(mut s: State) -> bool {
+    if s.remote.copying is .Some(j) { s.say("${j.title} is not done yet. Stop it first, or wait", false); true } else { false }
+}
+
+fn State.start_copy(mut s: State, title: str, sends: bool) -> u64 {
+    s.remote.runs += 1
+    s.remote.copying = .Some(RemoteJob { run: s.remote.runs, title: title.clone(), sends })
+    s.renew_remote()
+    s.note = .Some(Note { text: "$title…" })
+    s.remote.runs
+}
+
+fn State.fetch_file(mut s: State, f: RemoteFile) {
+    let .Some(m) = s.machine_named(s.remote.at) else { return }
+    if s.is_copying() { return }
+    let run = s.start_copy("Copying ${visible(shorten(f.name, 40))}", false)
+    s.effects.push(.Remote { work: .Fetch { run, machine: m, from: remote_inside(s.remote.folder, f.name), folder: f.folder || f.link, size: f.size } })
+}
+
+fn State.perform_remote(mut s: State, deed: RemoteDeed, item: Item, mut cmds: ui.Cmds<Msg>) {
+    if deed == .SendFile { s.ask_send_file(item, mut cmds); return }
+    if after(item.target, "ssh:of:") is .Some(name) {
+        let .Some(m) = s.machine_named(name) else { return }
+        let key = match deed {
+            .Terminal => "terminal", .Run => "run", .Files => "files", .Load => "load", .Boxes => "boxes", .Services => "services"
+            .Check => "check", .Wake => "wake", .Tunnel => "tunnel", .Models => "models", _ => ""
+        }
+        if !key.is_empty() { s.do_with_machine(m, key, mut cmds); return }
+        match deed {
+            .Edit => if m.configured { s.edit_details(m, mut cmds) } else { for o in s.remote.book.machines.clone() { if o.name == name { s.edit_machine(o, name, mut cmds) } } }
+            .KeepSecret => s.show_form(.Remote { op: .KeepSecret { name: name.clone() } }, "Copy the password first", [
+                choices("What you copied", [Choice { title: "Password for ${m.name}", value: "password" }, Choice { title: "Passphrase of the key", value: "passphrase" }])
+            ], [if m.secret.is_empty() { "password" } else { m.secret.clone() }], mut cmds)
+            .DropSecret => s.ask_about(.Remote { op: .DropSecret { name: name.clone() } }, name)
+            .Delete => s.ask_about(.Remote { op: .DeleteMachine { name: name.clone() } }, name)
+            _ => {}
+        }
+        return
+    }
+    if after(item.target, "ssh:cmd:") is .Some(name) {
+        if deed == .Delete { s.ask_about(.Remote { op: .DeleteCommand { name: name.clone() } }, name) } else if s.command_named(name) is .Some(c) { s.edit_command(c, name, mut cmds) }
+        return
+    }
+    if after(item.target, "ssh:tun:") is .Some(name) {
+        let .Some(t) = s.tunnel_named(name) else { return }
+        match deed {
+            .CopyAddress => s.put_on_clipboard(t.address(), "Address")
+            .OpenAddress => { s.effects.push(.Open { target: "http://${t.address()}" }); s.hide() }
+            .Edit => s.edit_tunnel(t, name, mut cmds)
+            .Delete => s.ask_about(.Remote { op: .DeleteTunnel { name: name.clone() } }, name)
+            _ => {}
+        }
+        return
+    }
+    if after(item.target, "ssh:file:") is .Some(name) {
+        match deed {
+            .Fetch => { let files = s.remote.files.clone(); for f in files { if f.name == name { s.fetch_file(f) } } }
+            .CopyPath => s.put_on_clipboard(remote_inside(s.remote.folder, name), "Path")
+            .SendHere => s.ask_send(mut cmds)
+            _ => {}
+        }
+        return
+    }
+    let service = item.target.starts_with("ssh:svc:")
+    let .Some(name) = after(item.target, if service { "ssh:svc:" } else { "ssh:box:" }) else { return }
+    match deed {
+        .CopyName => s.put_on_clipboard(name, "Name")
+        .Start => s.change_remote(service, name, "start")
+        .Stop => s.ask_about(.Remote { op: .Change { service, name: name.clone(), verb: "stop" } }, name)
+        .Restart => s.ask_about(.Remote { op: .Change { service, name: name.clone(), verb: "restart" } }, name)
+        _ => {}
+    }
+}
+
+/// New facts in the list. What was chosen stays chosen.
+fn State.renew_remote(mut s: State) { if s.place == .Remote && s.page == .List { s.refresh_monitor() } }
+
+/// Names and states are also found from Home.
+fn State.reindex_remote(mut s: State) { s.reindex(); if s.page == .List && s.place != .Remote { s.refresh() }; s.renew_remote() }
+
+/// A look that failed says why on a page of its own, because reasons are longer than a line.
+fn State.look_failed(mut s: State, why: str) {
+    s.remote.failed = true
+    s.renew_remote()
+    if s.shown && s.place == .Remote && s.page == .List { s.show_dev_output(s.remote.at, DevOut { ok: false, text: why.clone(), copy: why.clone() }) }
+}
+
+fn State.update_remote(mut s: State, move msg: RemoteMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Loaded { book, found } => { s.remote.book = book; s.remote.found = found; s.remote.loaded = true; s.reindex_remote() }
+        .Found { found } => if found != s.remote.found { s.remote.found = found; s.reindex_remote() }
+        .Checked { name, state } => {
+            s.remote.checking.retain({ n => n != name })
+            s.remote.up.insert(name, state)
+            s.reindex_remote()
+        }
+        .Facts { run, facts, why } => {
+            if !s.waits_for_machine(run) { return }
+            let name = s.remote.at.clone()
+            s.leave_page()
+            match facts { .Some(f) => { let text = machine_page(f); s.show_dev_output(name, DevOut { ok: true, text: text.clone(), copy: text }) }, .None => s.show_dev_output(name, DevOut { ok: false,
+                text: why.clone(), copy: why }) }
+        }
+        .Listed { run, place, files, why, more } => {
+            if run == 0 || run != s.remote.asking { return }
+            s.remote.asking = 0
+            if !why.is_empty() { s.look_failed(why); return }
+            if !place.is_empty() { s.remote.folder = place }
+            s.remote.files = files
+            s.remote.more = more
+            s.renew_remote()
+        }
+        .Boxes { run, list, why } => if run != 0 && run == s.remote.asking { s.remote.asking = 0; s.remote.boxes = list; if why.is_empty() { s.renew_remote() } else { s.look_failed(why) } }
+        .Services { run, list, why } => if run != 0 && run == s.remote.asking { s.remote.asking = 0; s.remote.services = list; if why.is_empty() { s.renew_remote() } else { s.look_failed(why) } }
+        .Did { run, title, out } => {
+            let .Some(page) = s.end_doing(run) else { return }
+            s.remote.last = .Some((title.clone(), out.clone()))
+            if s.waits_for_machine(page) { s.leave_page(); s.show_dev_output(title, out) }
+            else { s.renew_remote(); s.say(if out.ok { "$title: done. The answer is under Other Machines" } else { "$title failed. See Other Machines" }, out.ok) }
+        }
+        .Changed { run, said, ok } => {
+            let .Some(page) = s.end_doing(run) else { return }
+            let waited = s.waits_for_machine(page)
+            if waited { s.leave_page() }
+            if s.remote.view == .Boxes || s.remote.view == .Services { s.look_quietly() }
+            if ok || !waited { s.say(shorten(said, 100), ok) } else { s.show_dev_output(s.remote.at, DevOut { ok: false, text: said.clone(), copy: said }) }
+        }
+        .Progress { run, part } => if s.remote.copying is .Some(j) && j.run == run { s.remote.copying = .Some(RemoteJob { part, ..j.clone() }); s.renew_remote() }
+        .Copied { run, said, ok } => {
+            let .Some(job) = s.remote.copying.clone() else { return }
+            if job.run != run { return }
+            s.remote.copying = .None
+            s.renew_remote()
+            if ok && job.sends && s.remote.view == .Files { s.look_quietly() }
+            let there = s.shown && s.place == .Remote && s.page == .List
+            if ok || said.len() < 80 || !there { s.say(shorten(said, 110), ok) } else { s.show_dev_output("Could Not Copy", DevOut { ok: false, text: said.clone(), copy: said }) }
+        }
+        .Woken { name, ok } => s.say(if ok { "Asked $name to wake up. That can take a minute" } else { "This computer has no network to send it on" }, ok)
+        .TunnelNow { name, run, on, why } => s.tunnel_now(name, run, on, why, mut cmds)
+        .Trouble { why } => s.say(why, false)
+        .SecretKept { name, kind, place, why } => {
+            if !why.is_empty() { s.say(why, false); return }
+            // It was deleted meanwhile, so nothing could take the secret away later.
+            if s.machine_named(name) is .None { s.effects.push(.Remote { work: .DropSecret { name: name.clone() } }); return }
+            s.change_own(name, { mut o => o.secret = kind.clone(); o.secret_for = place.clone() })
+            s.say("Saved in the keychain for $name. You can copy something else now", true)
+        }
+        .SecretDropped { name, ok } => {
+            if s.remote.leaving.contains(name) {
+                s.remote.leaving.retain({ n => n != name })
+                if ok { s.forget_machine(name); s.renew_remote(); s.say("$name deleted", true) }
+                    else { s.say("The keychain did not let go of the secret, so $name is still here. Try again", false) }
+                return
+            }
+            if !ok { s.say("The keychain did not let go of it", false); return }
+            s.change_own(name, { mut o => o.secret = ""; o.secret_for = "" })
+            s.say("Forgotten", true)
+        }
+    }
+}
+
+/// The page that waited for this run, which may be gone.
+fn State.end_doing(mut s: State, run: u64) -> Option<u64> {
+    let .Some(j) = s.remote.doing.clone() else { return .None }
+    if j.run != run { return .None }
+    s.remote.doing = .None
+    .Some(j.page)
+}
+
+/// Changes what Vein keeps about a machine, also one that until now was only in the settings of `ssh`.
+fn State.change_own(mut s: State, name: str, change: |mut OwnMachine| -> ()) {
+    let there = for o in s.remote.book.machines { if o.name == name { break true } } else { false }
+    if !there { s.remote.book.machines.push(OwnMachine { name: name.clone() }) }
+    for i in 0..s.remote.book.machines.len() { if s.remote.book.machines[i].name == name { change(mut s.remote.book.machines[i]) } }
+    // Nothing is left to keep.
+    s.remote.book.machines.retain({ o => !o.host.is_empty() || !o.wake.is_empty() || !o.secret.is_empty() })
+    s.save_book()
+}
+
+fn State.save_book(mut s: State) { s.effects.push(.Remote { work: .Save }); s.reindex_remote() }

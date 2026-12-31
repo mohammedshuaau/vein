@@ -1,0 +1,188 @@
+/// Commands that fit the app in front: which there are, and what the place "This App" lists.
+namespace vein
+
+/// What a command does. Each reads only what it needs, and only when it was chosen.
+@derive(Copy, Eq) pub enum MomentDo {
+    Compress, Rename, CopyPath, Terminal, Tabs, PageSummary, Address, Work { work: ProjectWork }, Machines, History, Rewrite, TextSummary, Convert, Resize, Projects, Ask
+}
+
+@derive(Copy, Eq) pub enum MomentView { Overview, Tabs, Machines, History, Projects }
+
+/// Work for the app side. `Front` is answered at once, everything else by threads of its own.
+@derive(Eq) pub enum MomentEffect {
+    /// `again` keeps the app that was there when none is told, because Vein itself can be in front by now.
+    Front { again: bool = false }, Read { run: u64, app: FrontApp, what: MomentDo }, SwitchTab { app: FrontApp, tab: Tab }, OpenTerminal { folder: str, app: str }
+    /// What can be built from a project of Godot.
+    Presets { run: u64, project: GodotProject }
+    /// Starts a program that has a window of its own.
+    Launch { program: str, args: Vec<str>, folder: str }
+    Start { run: u64, plan: ProjectPlan }, Stop { run: u64 }
+}
+
+/// `run` is the number of the question that is answered. Every other answer is dropped.
+pub enum MomentMsg {
+    Front { app: FrontApp }
+    Files { run: u64, what: MomentDo, files: Vec<MediaFile>, folder: str }, Page { run: u64, what: MomentDo, address: str }, Tabs { run: u64, tabs: Vec<Tab> }, Text { run: u64, what: MomentDo, text: str }
+    Around { run: u64, around: Around }
+    History { run: u64, lines: Vec<str> }, Planned { run: u64, plan: ProjectPlan }, Projects { run: u64, work: Option<ProjectWork>, list: Vec<GodotProject> }
+    Presets { run: u64, project: GodotProject, list: Vec<GodotPreset> }
+    Trouble { run: u64, why: str }, Denied { run: u64 }, Failed { why: str }
+    /// The end of something that was started, which can come long after its page was left.
+    Did { run: u64, out: DevOut }
+}
+
+/// What a form or question is for.
+@derive(Copy, Eq) pub enum MomentForm { Wait, Tone, SendText, SendPage, Preset, Work, Question, SendAround }
+
+@derive(Copy, Eq) pub enum MomentDeed { Copy }
+
+@derive(Eq) pub struct MomentJob { run: u64, title: str }
+
+pub struct Moment {
+    app: FrontApp = FrontApp {}
+    view: MomentView = .Overview
+    runs: u64 = 0
+    /// The question that is on its way, or 0.
+    asking: u64 = 0
+    waiting: str = ""
+    tabs: Vec<Tab> = []
+    lines: Vec<str> = []
+    projects: Vec<GodotProject> = []
+    /// What a chosen project is for. None opens it.
+    work: Option<ProjectWork> = .None
+    /// What was read and waits for a yes before it is sent, and how it should sound.
+    text: str = ""
+    tone: str = ""
+    /// What an app showed, for a question about it, and how much of it goes along.
+    around: Around = Around {}
+    along: Along = .Window
+    plan: Option<ProjectPlan> = .None
+    project: GodotProject = GodotProject { name: "", folder: "" }
+    presets: Vec<GodotPreset> = []
+    doing: Option<MomentJob> = .None
+    last: Option<(str, DevOut)> = .None
+}
+
+fn moment_item(title: str, detail: str, k: LineLook) -> Item { place_line("now", title, detail, k) }
+
+fn MomentCommand.item(c: MomentCommand) -> Item { moment_item(c.title, c.detail, LineLook { key: "do:${c.key}", symbol: c.symbol.clone(), words: c.words.clone() }) }
+
+pub fn moment_command(target: str) -> Option<MomentCommand> {
+    let .Some(key) = after(target, "now:do:") else { return .None }
+    for c in moment_commands() { if c.key == key { return .Some(c.clone()) } }
+    .None
+}
+
+/// Lines of the moment cannot be a favourite or have a shortcut. The commands can.
+pub fn is_passing_moment(target: str) -> bool { target.starts_with("now:") && target != "now:home" && !target.starts_with("now:do:") }
+
+/// Whether it can work on this computer, with what is set up now.
+fn State.can_moment(s: State, c: MomentCommand) -> bool {
+    if c.reads & moment_powers() != c.reads || (c.document && !tells_document()) { return false }
+    match c.does { .PageSummary | .Rewrite | .TextSummary | .Ask => s.active_ai_provider() is .Some(_) && !s.is_ignored_app(s.moment.app), .Machines => !s.machines().is_empty(), _ => true }
+}
+
+/// Vein has to be allowed to look into other apps first.
+pub fn State.moment_locked(s: State, target: str) -> bool {
+    if s.can_paste || s.aloof || !permission_can_prompt() { return false }
+    match moment_command(target) { .Some(c) => c.reads != 0, .None => false }
+}
+
+fn State.moment_name(s: State) -> str { if s.moment.app.name.is_empty() { "This App" } else { shorten(s.moment.app.name, 40) } }
+
+/// Vein's own commands for the app in front.
+fn State.moment_own(s: State) -> Vec<Item> {
+    [c.item() for c in moment_commands() if c.fits(s.moment.app) && s.can_moment(c)]
+}
+
+/// Commands of extensions that name the app in front (`CTX-08`).
+fn State.moment_extensions(s: State) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for ext in s.extensions { for c in ext.commands { if suits(c.apps, s.moment.app) { out.push(ext_item(ext, c)) } } }
+    out
+}
+
+/// What can be found from Home. The commands of extensions are there already.
+fn State.moment_items(s: State) -> Vec<Item> {
+    if !s.offers(.Moment) { return [] }
+    let out: Vec<Item> = [moment_item("This App", "What fits the app in front", LineLook { key: "home", symbol: "lightbulb.fill", words: "context current app moment" })]
+    for i in s.moment_own() { out.push(i.clone()) }
+    out
+}
+
+const ON_HOME: u64 = 4
+
+/// A few for the home screen, those of extensions among them.
+fn State.moment_on_home(s: State) -> Vec<Item> {
+    if !s.prefs.show_moment { return [] }
+    let own = [i.clone() for i in s.moment_own() if !s.prefs.hidden_targets.contains(i.target)]
+    let more = [i.clone() for i in s.moment_extensions() if !s.prefs.hidden_targets.contains(i.target)]
+    let room = ON_HOME - std.num.min<u64>(more.len(), 2)
+    let out: Vec<Item> = []
+    for i in own { if out.len() < room { out.push(i.clone()) } }
+    for i in more { if out.len() < ON_HOME { out.push(i.clone()) } }
+    // The question to AI fits every app, so by itself it is no reason to show fewer recent things.
+    if out.len() == 1 && out[0].target == "now:do:ask" { [] } else { out }
+}
+
+/// What goes on, or ended while nobody looked.
+fn State.moment_now(s: State) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if s.moment.doing is .Some(j) { out.push(moment_item("Stop “${j.title}”", "Still running", LineLook { key: "stop", symbol: "stop.circle.fill", words: "cancel end" })) }
+    if s.moment.last is .Some((title, out_text)) { out.push(moment_item("Last Answer", "$title${if out_text.ok { "" } else { " · failed" }}",
+        LineLook { key: "last", symbol: "text.alignleft", words: "output result" })) }
+    out
+}
+
+fn State.browse_moment(mut s: State, query: str) {
+    let q = lower(query)
+    let packed = q.replace(" ", "")
+    let name = s.moment_name()
+    match s.moment.view {
+        .Overview => {
+            s.section("Now", fitting(q, packed, s.moment_now()))
+            s.section("For $name", fitting(q, packed, s.moment_own()))
+            s.section("From extensions", fitting(q, packed, s.moment_extensions()))
+        }
+        .Tabs => s.section("Tabs in $name", fitting(q, packed, [moment_item(visible(shorten(t.title, 66)), if t.on { "Shows now" } else { "" },
+            LineLook { key: "tab:${t.at}", symbol: "globe", words: t.title.clone() }) for t in s.moment.tabs]))
+        .Machines => s.section("Connect to", fitting(q, packed, [moment_item(m.name, m.place(), LineLook { key: "ssh:${m.name}", symbol: "server.rack" }) for m in s.machines()]))
+        .History => {
+            let found: Vec<Item> = []
+            // More lines than this are not listed.
+            for i in 0..s.moment.lines.len() {
+                if found.len() >= LIST_MAX { break }
+                let line = s.moment.lines[i].clone()
+                if !q.is_empty() && !lower(line).contains(q) { continue }
+                found.push(moment_item(shorten(visible(line.replace("\n", " ⏎ ")), 66), "", LineLook { key: "line:$i", symbol: "terminal.fill" }))
+            }
+            s.section("Typed before", found)
+        }
+        .Projects => {
+            let list: Vec<Item> = []
+            for i in 0..s.moment.projects.len() {
+                let p = s.moment.projects[i].clone()
+                let title = if p.name.is_empty() { visible(path_name(p.folder)) } else { shorten(p.name, 60) }
+                list.push(moment_item(title, visible(home_relative(p.folder)), LineLook { key: "project:$i", symbol: "folder.fill" }))
+            }
+            s.section(match s.moment.work { .Some(w) => "${w.title()}: which one?", .None => "Godot projects" }, fitting(q, packed, list))
+        }
+    }
+}
+
+/// Said where a list has nothing in it.
+pub fn State.moment_empty(s: State) -> str {
+    if !s.query.is_empty() || s.moment.view != .Overview { return "Nothing here has that name." }
+    if s.moment.app.at == 0 { "Open Vein while another app is in front." } else { "There is nothing special for ${s.moment_name()} yet. An extension can add it." }
+}
+
+pub fn State.moment_verb(s: State, target: str) -> str {
+    if moment_command(target) is .Some(c) { return if s.moment_locked(target) { "Allow…" } else { c.verb } }
+    if target.starts_with("now:tab:") { return "Switch" }
+    if target.starts_with("now:line:") { return if s.can_paste { "Paste" } else { "Copy" } }
+    if target.starts_with("now:ssh:") { return "Connect" }
+    if target.starts_with("now:project:") { return if s.moment.work is .Some(_) { "Continue" } else { "Open" } }
+    if target == "now:stop" { "Stop" } else { "Open" }
+}
+
+pub fn moment_form_verb(op: MomentForm) -> str { match op { .SendText | .SendPage | .SendAround => "Send", .Work => "Run", _ => "Continue" } }

@@ -1,0 +1,117 @@
+/// Time zones of cities, with summer time by the rules of today. For converting a time, not for history.
+namespace vein
+
+/// When clocks go forward: never, or by the rule of a region.
+@derive(Copy, Eq) enum Summer { Never, Europe, America, Australia, Zealand, Egypt }
+
+/// A place, how far ahead of UTC it is in minutes without summer time, and its rule.
+pub struct Zone { label: str, minutes: i64, rule: Summer = .Never }
+
+/// A city, a country, a short name, or a name from the zone database such as `Europe/Paris`.
+pub fn zone_of(name: str) -> Option<Zone> {
+    let t = lower(name.trim()).replace("_", " ")
+    // Only the city counts in a name from the database.
+    if t.contains("/") { let parts = t.split("/"); t = parts[parts.len() - 1].clone() }
+    let place: Option<Zone> = match t {
+        "utc" | "gmt" | "z" | "zulu" => .Some(Zone { label: "UTC", minutes: 0 })
+        "london" | "uk" | "dublin" | "lisbon" => .Some(Zone { label: "London", minutes: 0, rule: .Europe })
+        "bst" => .Some(Zone { label: "BST", minutes: 60 })
+        "paris" | "berlin" | "amsterdam" | "rome" | "madrid" | "vienna" | "zurich" | "brussels" | "stockholm" | "oslo" | "copenhagen" | "prague" | "warsaw" | "budapest" =>
+            .Some(Zone { label: "Central Europe", minutes: 60, rule: .Europe })
+        "cet" => .Some(Zone { label: "CET", minutes: 60 }), "cest" => .Some(Zone { label: "CEST", minutes: 120 })
+        "athens" | "helsinki" | "bucharest" | "kyiv" | "kiev" => .Some(Zone { label: "Eastern Europe", minutes: 120, rule: .Europe })
+        "eet" => .Some(Zone { label: "EET", minutes: 120 })
+        "cairo" | "egypt" => .Some(Zone { label: "Cairo", minutes: 120, rule: .Egypt })
+        "johannesburg" => .Some(Zone { label: "Johannesburg", minutes: 120 })
+        "istanbul" | "moscow" | "riyadh" | "nairobi" | "doha" | "kuwait" => .Some(Zone { label: "Riyadh", minutes: 180 })
+        "dubai" | "gst" | "abu dhabi" => .Some(Zone { label: "Dubai", minutes: 240 })
+        "male" | "maldives" | "mvt" | "karachi" | "pkt" => .Some(Zone { label: "Maldives", minutes: 300 })
+        "mumbai" | "delhi" | "india" | "ist" | "bangalore" | "kolkata" | "calcutta" | "colombo" => .Some(Zone { label: "India", minutes: 330 })
+        "dhaka" => .Some(Zone { label: "Dhaka", minutes: 360 })
+        "bangkok" | "jakarta" | "ict" | "ho chi minh" | "hanoi" => .Some(Zone { label: "Bangkok", minutes: 420 })
+        "singapore" | "sgt" | "hong kong" | "hkt" | "beijing" | "shanghai" | "cst-cn" | "perth" | "kuala lumpur" | "manila" | "taipei" => .Some(Zone { label: "Singapore", minutes: 480 })
+        "tokyo" | "jst" | "seoul" | "kst" | "japan" => .Some(Zone { label: "Tokyo", minutes: 540 })
+        "brisbane" | "aest" => .Some(Zone { label: "Brisbane", minutes: 600 }), "aedt" => .Some(Zone { label: "AEDT", minutes: 660 })
+        "sydney" | "melbourne" | "canberra" | "hobart" => .Some(Zone { label: "Sydney", minutes: 600, rule: .Australia })
+        "auckland" | "wellington" => .Some(Zone { label: "Auckland", minutes: 720, rule: .Zealand })
+        "nzst" => .Some(Zone { label: "NZST", minutes: 720 }), "nzdt" => .Some(Zone { label: "NZDT", minutes: 780 })
+        "new york" | "nyc" | "toronto" | "boston" | "miami" | "washington" | "atlanta" | "detroit" => .Some(Zone { label: "New York", minutes: -300, rule: .America })
+        "est" => .Some(Zone { label: "EST", minutes: -300 }), "edt" => .Some(Zone { label: "EDT", minutes: -240 })
+        "chicago" | "dallas" | "houston" | "austin" => .Some(Zone { label: "Chicago", minutes: -360, rule: .America })
+        "cst" => .Some(Zone { label: "CST", minutes: -360 }), "cdt" => .Some(Zone { label: "CDT", minutes: -300 })
+        "mexico city" => .Some(Zone { label: "Mexico City", minutes: -360 })
+        "denver" | "salt lake city" => .Some(Zone { label: "Denver", minutes: -420, rule: .America })
+        "phoenix" | "mst" => .Some(Zone { label: "Phoenix", minutes: -420 }), "mdt" => .Some(Zone { label: "MDT", minutes: -360 })
+        "los angeles" | "la" | "sf" | "san francisco" | "seattle" | "portland" | "las vegas" => .Some(Zone { label: "Los Angeles", minutes: -480, rule: .America })
+        // It stays on summer time since March 2026.
+        "vancouver" | "victoria" => .Some(Zone { label: "Vancouver", minutes: -420 })
+        "pst" => .Some(Zone { label: "PST", minutes: -480 }), "pdt" => .Some(Zone { label: "PDT", minutes: -420 })
+        "sao paulo" | "brt" | "buenos aires" => .Some(Zone { label: "São Paulo", minutes: -180 })
+        "honolulu" | "hst" => .Some(Zone { label: "Honolulu", minutes: -600 })
+        _ => .None
+    }
+    let .Some(z) = place else { return .None }
+    // The place that was asked for, and not another one that shares its clock.
+    let code = t.len() <= 3 || t == "cest" || t == "aest" || t == "aedt" || t == "nzst" || t == "nzdt"
+    let words = [w.clone() for w in t.split(" ") if !w.is_empty()]
+    .Some(Zone { label: if t == "z" || t == "zulu" { "UTC" } else if code { upper_ascii(t) } else { std.text.join([capital(w) for w in words], " ") }, ..z })
+}
+
+fn capital(word: str) -> str { "${upper_ascii(word[0..1].clone())}${word[1..word.len()].clone()}" }
+
+/// The last such day of a month, counted from 1970. 0 is Sunday.
+fn last_day_of_week(year: i64, month: i64, weekday: i64) -> i64 {
+    let last = (if month == 12 { days_from_civil(year + 1, 1, 1) } else { days_from_civil(year, month + 1, 1) }) - 1
+    last - (last + 4 - weekday + 7) % 7
+}
+
+/// The day of the nth Sunday of a month, counted from 1970. 0 means the last one.
+fn sunday(year: i64, month: i64, nth: i64) -> i64 {
+    if nth == 0 { return last_day_of_week(year, month, 0) }
+    let first = days_from_civil(year, month, 1)
+    first + (7 - (first + 4) % 7) % 7 + (nth - 1) * 7
+}
+
+/// How far ahead of UTC the place is at this moment, in minutes.
+pub fn Zone.ahead(z: Zone, utc_s: i64) -> i64 {
+    if z.rule == .Never { return z.minutes }
+    let at = clamp_seconds(utc_s)
+    let own = at + z.minutes * 60
+    let year = civil_from_days(if own >= 0 { own / 86400 } else { (own - 86399) / 86400 }).year
+    // Europe changes everywhere at 1:00 AM UTC. The others go by their own standard time.
+    let summer = match z.rule {
+        .Never => false
+        .Europe => at >= (sunday(year, 3, 0) * 24 + 1) * 3600 && at < (sunday(year, 10, 0) * 24 + 1) * 3600
+        .America => own >= (sunday(year, 3, 2) * 24 + 2) * 3600 && own < (sunday(year, 11, 1) * 24 + 1) * 3600
+        // From the last Friday in April to the end of the last Thursday in October.
+        .Egypt => own >= last_day_of_week(year, 4, 5) * 86400 && own < (last_day_of_week(year, 10, 4) * 24 + 23) * 3600
+        .Australia => own >= (sunday(year, 10, 1) * 24 + 2) * 3600 || own < (sunday(year, 4, 1) * 24 + 2) * 3600
+        .Zealand => own >= (sunday(year, 9, 0) * 24 + 2) * 3600 || own < (sunday(year, 4, 1) * 24 + 2) * 3600
+    }
+    if summer { z.minutes + 60 } else { z.minutes }
+}
+
+/// The moment at which clocks there show this local time, in seconds since 1970.
+pub fn Zone.moment(z: Zone, local_s: i64) -> i64 {
+    let first = local_s - z.minutes * 60
+    local_s - z.ahead(first - 3600) * 60
+}
+
+/// How far the clock of this computer is ahead of UTC, and since when, because a moment in summer has another offset than one in winter.
+@derive(Eq) pub struct LocalZone { turns: Vec<(i64, i64)> = [] }
+
+pub fn fixed_zone(ahead_s: i64) -> LocalZone { LocalZone { turns: [(0, ahead_s)] } }
+
+/// The moment at which clocks here show `local_s`. Asked twice, because the hour can change in between. A time that the clocks skip, which in some
+/// countries is midnight, is the moment of the jump.
+pub fn LocalZone.moment(z: LocalZone, local_s: i64) -> i64 {
+    let at = local_s - z.ahead(local_s - z.ahead(local_s))
+    if at + z.ahead(at) < local_s { local_s - z.ahead(at) } else { at }
+}
+
+/// In seconds. Before the first turn that is known, the first one counts.
+pub fn LocalZone.ahead(z: LocalZone, utc_s: i64) -> i64 {
+    let found = if z.turns.is_empty() { 0 } else { z.turns[0].1 }
+    for (from, ahead) in z.turns { if from <= utc_s { found = ahead } }
+    found
+}

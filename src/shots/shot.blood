@@ -1,0 +1,155 @@
+/// Screenshots and recordings: what can be captured, what the computer has to have for it, and what a new file is called.
+namespace vein
+
+@derive(Copy, Eq) pub enum ShotKind { Screen, Region, Window, Film, Gif, Words, Codes, Colour }
+
+pub const SHOT_KINDS: [ShotKind; 8] = [.Region, .Window, .Screen, .Film, .Gif, .Words, .Codes, .Colour]
+
+/// What a computer can do, as bits. Some of it needs a program that not everyone has.
+pub const SHOT_SCREEN: u32 = 1
+pub const SHOT_REGION: u32 = 2
+pub const SHOT_WINDOW: u32 = 4
+pub const SHOT_FILM: u32 = 8
+pub const SHOT_GIF: u32 = 16
+pub const SHOT_WORDS: u32 = 32
+pub const SHOT_CODES: u32 = 64
+pub const SHOT_COLOUR: u32 = 128
+/// Pictures can be opened, drawn on and copied.
+pub const SHOT_DRAW: u32 = 256
+/// The window in front can be found, so a recording can be limited to it.
+pub const SHOT_FRONT: u32 = 512
+
+pub struct ShotSign { key: str, title: str, detail: str, symbol: str, words: str }
+
+pub fn ShotKind.sign(k: ShotKind) -> ShotSign {
+    match k {
+        .Region => ShotSign { key: "region", title: "Capture a Region", detail: "Drag over a part of the screen", symbol: "rectangle.dashed", words: "screenshot area selection crop snip" }
+        .Window => ShotSign { key: "window", title: "Capture a Window", detail: "Click the window you want", symbol: "macwindow", words: "screenshot app" }
+        .Screen => ShotSign { key: "screen", title: "Capture the Whole Screen", detail: "One picture for each display", symbol: "display", words: "screenshot full display desktop" }
+        .Film => ShotSign { key: "film", title: "Record the Screen", detail: "A video of the screen or one window, without sound", symbol: "record.circle", words: "screen recording video movie capture" }
+        .Gif => ShotSign { key: "gif", title: "Record a GIF", detail: "A short moving picture for chats and pages", symbol: "photo.stack.fill", words: "screen recording animation capture" }
+        .Words => ShotSign { key: "words", title: "Copy Text from the Screen", detail: "Drag over words that cannot be selected", symbol: "text.viewfinder", words: "ocr read recognize screenshot" }
+        .Codes => ShotSign { key: "codes", title: "Read a QR Code on the Screen", detail: "Drag over the code. Nothing is opened", symbol: "qrcode", words: "barcode scan screenshot" }
+        .Colour => ShotSign { key: "colour", title: "Pick a Colour from the Screen", detail: "Copies it, such as #38BDF8", symbol: "eyedropper", words: "color picker hex eyedropper" }
+    }
+}
+
+pub fn ShotKind.needs_power(k: ShotKind) -> u32 {
+    match k {
+        .Screen => SHOT_SCREEN, .Region => SHOT_REGION, .Window => SHOT_WINDOW, .Film => SHOT_FILM, .Gif => SHOT_FILM | SHOT_GIF
+        .Words => SHOT_REGION | SHOT_WORDS, .Codes => SHOT_REGION | SHOT_CODES, .Colour => SHOT_COLOUR
+    }
+}
+
+pub fn ShotKind.works(k: ShotKind, can: u32) -> bool { k.needs_power() & can == k.needs_power() }
+
+/// A recording goes on until someone ends it.
+pub fn ShotKind.moves(k: ShotKind) -> bool { k == .Film || k == .Gif }
+
+pub fn shot_target(k: ShotKind) -> str { "shot:do:${k.sign().key}" }
+
+pub fn shot_kind_of(target: str) -> Option<ShotKind> {
+    for k in SHOT_KINDS { if shot_target(k) == target { return .Some(k) } }
+    .None
+}
+
+/// Stands for the folder of screenshots inside the one for pictures, whatever that is called.
+pub const USUAL_SHOTS: str = "~/Pictures/Screenshots"
+
+/// What people choose about captures. Reading the words in them starts off, because it keeps what was on the screen.
+@derive(Eq, std.Json) pub struct ShotPrefs {
+    folder: str = USUAL_SHOTS
+    name: str = "Screenshot {date} at {time}"
+    end: str = "png"
+    /// `show` opens Vein with it, `draw` opens it for drawing, `quiet` only says so.
+    after: str = "show"
+    copy: bool = false
+    words: bool = false
+    /// Seconds before a picture is taken.
+    wait: u64 = 0
+}
+
+/// Settings can be edited by hand, so what cannot be used takes its default.
+pub fn ShotPrefs.tidy(p: ShotPrefs) -> ShotPrefs {
+    let d = ShotPrefs {}
+    ShotPrefs {
+        folder: if is_path(p.folder) && !has_control_chars(p.folder) && !climbs(p.folder) { p.folder.clone() } else { d.folder }
+        name: if p.name.trim().is_empty() || p.name.len() > 200 { d.name } else { p.name.clone() }
+        end: if is_one_of(p.end, ["png", "jpg", "heic", "webp"]) { p.end.clone() } else { d.end }
+        after: if is_one_of(p.after, ["show", "draw", "quiet"]) { p.after.clone() } else { d.after }
+        wait: std.num.min<u64>(p.wait, 30), copy: p.copy, words: p.words
+    }
+}
+
+/// Whether a path goes back up through `..`.
+pub fn climbs(path: str) -> bool { for part in path.replace("\\", "/").split("/") { if part == ".." { break true } } else { false } }
+
+/// Goes into the name of a new file. `words` are the first words in the picture.
+@derive(Eq) pub struct ShotFacts { at: u64 = 0, offset: i64 = 0, app: str = "", words: str = "", film: bool = false }
+
+/// The day and the time of day where the user is: `2026-12-29` and `1.14.05 AM`.
+pub fn shot_moment(at: u64, offset: i64) -> (str, str) {
+    let local = at.to_i64() + offset
+    if local < 0 { return ("1970-01-01", "12.00.00 AM") }
+    let secs = (local % 86400).to_u64()
+    let hour = secs / 3600
+    let twelve = if hour % 12 == 0 { 12 } else { hour % 12 }
+    (format_iso_date(civil_from_days(local / 86400)), "$twelve.${pad2((secs / 60 % 60).to_i64())}.${pad2((secs % 60).to_i64())} ${if hour < 12 { "AM" } else { "PM" }}")
+}
+
+/// The name of a new file without its ending, which every system accepts whatever was on the screen.
+pub fn shot_name(pattern: str, f: ShotFacts) -> str {
+    let (day, time) = shot_moment(f.at, f.offset)
+    // Taken apart first, so that words with {time} in them are not read as a pattern.
+    let made = ""
+    let rest = pattern.clone()
+    while !rest.is_empty() {
+        if rest.starts_with("{date}") { made.push(day); rest = rest[6..rest.len()].clone() }
+        else if rest.starts_with("{time}") { made.push(time); rest = rest[6..rest.len()].clone() }
+        else if rest.starts_with("{app}") { made.push(cap_str(f.app, 60)); rest = rest[5..rest.len()].clone() }
+        else if rest.starts_with("{words}") { made.push(first_words(f.words)); rest = rest[7..rest.len()].clone() }
+        else {
+            let next: Option<u64> = try rest.find("{")
+            let cut = match next { .Some(0) => 1, .Some(i) => i, .None => rest.len() }
+            made.push(rest[0..cut])
+            rest = rest[cut..rest.len()].clone()
+        }
+    }
+    if f.film { made = made.replace("Screenshot", "Recording") }
+    let name = plain_name(made)
+    if valid_file_name(name) { name } else { "${if f.film { "Recording" } else { "Screenshot" }} $day at $time" }
+}
+
+/// Without letters that some system refuses in names, and without more than one space in a row.
+fn plain_name(text: str) -> str {
+    let out = ""
+    for c in cap_str(text, 160).chars() {
+        let n: u32 = c
+        let one = ""
+        if n < 32 || n == 127 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { one = " " }
+        else { std.text.push_char(mut one, c) }
+        if one == " " && (out.is_empty() || out.ends_with(" ")) { continue }
+        out.push(one)
+    }
+    let name = visible(out.trim()).trim()
+    while name.starts_with(".") || name.starts_with(" ") { name = name[1..name.len()].clone() }
+    while name.ends_with(".") || name.ends_with(" ") { name = name[0..name.len() - 1].clone() }
+    name
+}
+
+fn first_words(text: str) -> str {
+    let out: Vec<str> = []
+    for w in text.replace("\n", " ").split(" ") { if !w.is_empty() && out.len() < 6 { out.push(w.clone()) } }
+    cap_str(std.text.join(out, " "), 60)
+}
+
+/// The longest a recording may be, in seconds. A forgotten one would fill the disk.
+pub const FILM_LIMIT: u64 = 7200
+/// A GIF grows quickly.
+pub const GIF_LIMIT: u64 = 60
+
+/// Turns a recording into a GIF: twelve pictures a second, at most 800 pixels wide, with colours chosen for it.
+pub fn gif_command(from: str, to: str) -> Vec<str> {
+    let how = "fps=12,scale='min(800,iw)':-2:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse"
+    all_of([flags("-hide_banner -nostdin -nostats -loglevel error -n"), film_input(from), ["-an", "-filter_complex", how, "-loop", "0", "file:$to"]])
+}

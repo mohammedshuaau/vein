@@ -1,0 +1,46 @@
+/// The little pictures of the system monitor: how a number went, how full something is, and the icons of running apps.
+namespace vein
+
+const DIAL_W: f32 = 96.0
+const DIAL_H: f32 = 22.0
+const BAR_W: f32 = 3.0
+const LEVEL_H: f32 = 6.0
+
+/// Beside a dial: its last values as bars, or one bar for what hardly changes.
+fn draw_dial(s: State, target: str, p: Pal, mut v: ui.View<Msg>) {
+    let .Some(dial) = dial_of(target) else { return }
+    if dial == .Battery || dial == .Storage {
+        let level: Option<u64> = match s.monitor.now { .Some(r) => dial_level(dial, r), .None => .None }
+        if level is .Some(n) { draw_level(n, p, mut v) }
+        return
+    }
+    let values = s.trail(dial)
+    if values.is_empty() { return }
+    // The network has no full, so its busiest moment is the top.
+    let top: u64 = 1000
+    if dial == .Network { top = 1; for x in values { if x > top { top = x } } }
+    let bar = v.style(ui.Style { bg: .Some(p.accent), radius: 1.0 })
+    v.row("dial", ui.Box { w: .Fixed(DIAL_W), h: .Fixed(DIAL_H), align: .End, justify: .End, gap: 1.0 }) { mut v =>
+        for i in 0..values.len() {
+            let h = values[i].to_f32() / top.to_f32() * DIAL_H
+            v.rect("b$i", ui.Box { w: .Fixed(BAR_W), h: .Fixed(if h < 1.0 { 1.0 } else if h > DIAL_H { DIAL_H } else { h }), style: bar })
+        }
+    }
+}
+
+fn draw_level(level: u64, p: Pal, mut v: ui.View<Msg>) {
+    let track = v.style(ui.Style { bg: .Some(p.chip), corners: .Capsule, clip_children: true })
+    let full = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule })
+    v.row("level", ui.Box { w: .Fixed(DIAL_W), h: .Fixed(LEVEL_H), style: track }) { mut v =>
+        v.rect("full", ui.Box { w: .Fixed(DIAL_W * std.num.min<u64>(level, 1000).to_f32() / 1000.0), h: .Fill, style: full })
+    }
+}
+
+/// A running app has its own icon, and so does a process that belongs to one.
+fn draw_running_icon(s: State, item: Item, size: f32, mut v: ui.View<Msg>) -> bool {
+    let .Some(path) = running_app(item) else { return false }
+    if s.picture_of(path) is .Some(image) { v.image("i", ui.Size { w: size, h: size }, image); return true }
+    if !is_app(path) || !draws_app_icons() { return false }
+    v.icon("i", path, ui.Size { w: size, h: size }, ui.IconSpec { kind: .File, tint: .Native {} })
+    true
+}

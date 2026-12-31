@@ -1,0 +1,19 @@
+{
+  "name": "quick-notes",
+  "title": "Quick Notes",
+  "version": "1.0.0",
+  "protocol": 1,
+  "icon": "📝",
+  "description": "Fast local scratchpad built with the Vein Python kit",
+  "run": ["python3", "main.py"],
+  "commands": [
+    {
+      "name": "notes",
+      "title": "Quick Notes",
+      "description": "Search, add, pin and copy short local notes",
+      "icon": "📝",
+      "keywords": ["note", "scratch", "memo", "python"]
+    }
+  ],
+  "permissions": ["clipboard:write"]
+}

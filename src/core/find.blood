@@ -1,0 +1,346 @@
+/// Pure state transitions, the one-time prompt, and launcher commands for Vein's own search index (`FIND`).
+namespace vein
+
+/// Background work for the worker-owned `FindIndex` arena (zero mutexes, zero arena clones across threads).
+@derive(Eq) pub enum FindEffect {
+    Load
+    Rebuild { roots: Vec<str>, excludes: Vec<str>, gitignore: bool, now_s: u64 }
+    RefreshIfStale { roots: Vec<str>, excludes: Vec<str>, gitignore: bool, now_s: u64 }
+    Search { query: str, turn: u64, now_s: u64 }
+    Unload
+    Delete
+    FindDuplicates { run: u64 }
+    Pictures { work: PictureWork }
+}
+
+/// Messages controlling Vein's opt-in fast file index.
+pub enum FindMsg {
+    Flip
+    DismissPrompt
+    RootLooked { path: str, there: bool }
+    FlipGitignore
+    Reindex
+    AskDeleteSettings
+    CancelDeleteSettings
+    ConfirmDelete
+    RemoveRoot { path: str }
+    RemoveExclude { path: str }
+    Stats { stats: FindStats }
+    Deleted { ok: bool }
+    DuplicatesDone { run: u64, out: DevOut }
+    Pictures { msg: PictureMsg }
+}
+
+/// Command-list mode for Vein's Fast File Index (Rule S8: explicit enum instead of two booleans).
+@derive(Copy, Eq) pub enum FindCmdMode { Off, Prompt, On }
+
+/// Whether to show the calm one-time prompt to enable the fast file index on OSes without a built-in fast indexer.
+pub fn State.find_cmd_mode(s: State) -> FindCmdMode {
+    if s.prefs.find_index { .On }
+    else if !s.prefs.find_asked && !has_system_file_index() { .Prompt }
+    else { .Off }
+}
+
+/// Commands exposed in `Place.Files` and global search for managing and querying Vein's fast file index.
+pub fn find_commands(mode: FindCmdMode) -> Vec<Item> {
+    let out: Vec<Item> = []
+    match mode {
+        .Prompt => {
+            out.push(Item {
+                kind: .Command, title: "Turn On Fast File Index"
+                detail: "Index your files locally in Vein for instant search (private, stays on this computer)"
+                target: "find-enable", symbol: "bolt.fill", words: "index fast file search enable turn on"
+            })
+            out.push(Item {
+                kind: .Command, title: "Not Now (Keep System File Search)"
+                detail: "Dismiss this prompt — you can turn on Fast File Index anytime in Settings"
+                target: "find-dismiss", symbol: "xmark.circle", words: "dismiss skip index"
+            })
+        }
+        .Off => out.push(Item {
+            kind: .Command, title: "Turn On Fast File Index"
+            detail: "Search file names instantly, even with system search off"
+            target: "find-enable", symbol: "bolt.fill", words: "index fast file search enable turn on"
+        })
+        .On => {
+            out.push(Item {
+                kind: .Command, title: "Reindex Files Now", detail: "Rebuild Vein's fast file index from disk"
+                target: "find-reindex", symbol: "arrow.clockwise", words: "reindex rebuild refresh files index"
+            })
+            out.push(Item {
+                kind: .Command, title: "Search Inside Files", detail: "Search source code, PDFs, ZIPs, or regex across indexed files"
+                target: "find-content", symbol: "doc.text.magnifyingglass", words: "grep content search inside code pdf zip regex"
+            })
+            out.push(Item {
+                kind: .Command, title: "Git Repositories", detail: "List all indexed Git repositories"
+                target: "find-git", symbol: "arrow.triangle.branch", words: "git repos projects repositories find"
+            })
+            out.push(Item {
+                kind: .Command, title: "Projects Changed This Week", detail: "Git repositories modified in the last 7 days"
+                target: "find-git-week", symbol: "clock.arrow.circlepath", words: "git projects changed week recent find"
+            })
+            out.push(Item {
+                kind: .Command, title: "Find Duplicate Files", detail: "Files with exactly the same contents"
+                target: "find-duplicates", symbol: "doc.on.doc.fill", words: "duplicates dedup same files space reclaim"
+            })
+            out.push(Item {
+                kind: .Command, title: "Add Folder or Drive to File Index", detail: "Include an external drive, network mount, or extra folder"
+                target: "find-add-root", symbol: "folder.badge.plus", words: "add folder external drive network mount index"
+            })
+            out.push(Item {
+                kind: .Command, title: "Exclude Folder from File Index", detail: "Skip a folder or directory name when indexing"
+                target: "find-add-exclude", symbol: "folder.badge.minus", words: "exclude ignore skip folder index gitignore"
+            })
+            out.push(Item {
+                kind: .Command, title: "Turn Off Fast File Index", detail: "Pause Vein's index and fall back to system file search"
+                target: "find-disable", symbol: "pause.circle", words: "turn off disable pause file index"
+            })
+            out.push(Item {
+                kind: .Command, title: "Delete File Index", detail: "Remove the index file from disk and free memory"
+                target: "find-delete", symbol: "trash.fill", words: "delete remove clear file index disk"
+            })
+        }
+    }
+    out
+}
+
+/// Whether `target` is one of Vein's File Index management or smart-search commands.
+pub fn is_find_command(target: str) -> bool { target.starts_with("find-") }
+
+/// Dispatches file search on `.Typed`: instant zero-debounce on in-memory index, or 110 ms debounce for streaming/OS search.
+fn State.schedule_file_search(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let q = s.query.trim()
+    if is_path(s.query) && s.browses() {
+        s.effects.push(.ListFolder { query: s.query.clone(), turn: s.turn })
+        return
+    }
+    let want_files = s.prefs.files && (s.place == .Home || s.place == .Files)
+    if !want_files || (s.place == .Home && parse_emoji_query(q) is .Some(_)) { s.files.clear(); return }
+    if picture_query(q) is .Some(typed) {
+        // What an earlier search found must not stand there as pictures.
+        s.files.clear()
+        if typed.is_empty() || !s.reads_pictures() { return }
+    }
+    if is_suffix_search(q) {
+        s.files.clear()
+        if !s.prefs.find_index { return }
+    }
+    if parse_semantic_query(q) is .Some(_) {
+        cmds.after(std.time.millis(TYPING_PAUSE), .Pause { turn: s.turn })
+        return
+    }
+    if s.prefs.find_index && (q.len() >= 2 || is_smart_find_query(q)) {
+        let parsed = parse_find_query(q, s.now)
+        if parsed.mode == .Names {
+            // In-memory flat arena responds in microseconds: zero typing pause needed!
+            s.effects.push(.Find { work: .Search { query: q.clone(), turn: s.turn, now_s: s.now } })
+        } else {
+            cmds.after(std.time.millis(TYPING_PAUSE), .Pause { turn: s.turn })
+        }
+    } else if q.len() >= 2 {
+        cmds.after(std.time.millis(TYPING_PAUSE), .Pause { turn: s.turn })
+    } else {
+        s.files.clear()
+    }
+}
+
+/// Handles a debounced `.Pause` tick: routes `meaning:` to `FIND-14`, Vein's index when enabled, or OS `FindFiles` when off.
+fn State.run_paused_file_search(mut s: State, turn: u64) {
+    let q = s.query.trim().clone()
+    if !s.prefs.find_index && is_suffix_search(q) || !s.reads_pictures() && picture_query(q) is .Some(_) { return }
+    if parse_semantic_query(q) is .Some(sem_q) {
+        if s.active_ai_provider() is .Some(prov) && prov.can_embed() {
+            s.push_ai(prov, .SemanticSearch { turn, provider: prov.clone(), query: sem_q })
+        }
+        return
+    }
+    if s.prefs.find_index {
+        s.effects.push(.Find { work: .Search { query: q, turn, now_s: s.now } })
+    } else {
+        s.effects.push(.FindFiles { query: q, turn })
+    }
+}
+
+/// Handles Find commands when chosen from the list or a global shortcut; returns `true` if handled.
+fn State.begin_find(mut s: State, item: Item, mut cmds: ui.Cmds<Msg>) -> bool {
+    if !is_find_command(item.target) { return false }
+    match item.target {
+        "find-pictures" => {
+            let on = !s.prefs.find_pictures
+            s.set_find_pictures(on)
+            s.settle(if on { "Reading pictures. Type image: and a word to search them" } else { "The words of pictures are forgotten" })
+        }
+        "find-settings" => { s.settings_tab = .Search; update(mut s, .OpenSettings, mut cmds) }
+        "find-enable" => { s.set_find_enabled(true); s.settle("Indexing files in the background…") }
+        "find-disable" => { s.set_find_enabled(false); s.settle("Fast File Index turned off") }
+        "find-dismiss" => { s.prefs.find_asked = true; s.effects.push(.SavePrefs); s.settle("Using system file search") }
+        "find-reindex" => { s.trigger_reindex(); s.settle("Reindexing files in the background…") }
+        "find-delete" => { s.ask_about(.DeleteFindIndex, "Delete File Index") }
+        "find-git" => { s.go(.Files); s.query = "git repos"; s.turn += 1; s.schedule_file_search(mut cmds); s.refresh() }
+        "find-git-week" => { s.go(.Files); s.query = "projects changed this week"; s.turn += 1; s.schedule_file_search(mut cmds); s.refresh() }
+        "find-duplicates" => {
+            s.run += 1
+            s.heading = "Duplicate Files"
+            s.note = .None
+            s.page = .Busy
+            s.effects.push(.Find { work: .FindDuplicates { run: s.run } })
+        }
+        "find-content" => {
+            let kinds: Vec<Choice> = [
+                Choice { title: "Source code & text (in:)", value: "in:" }
+                Choice { title: "PDF documents (pdf:)", value: "pdf:" }
+                Choice { title: "Inside ZIP archives (zip:)", value: "zip:" }
+                Choice { title: "Regular expression (regex:)", value: "regex:" }
+            ]
+            if s.can_read_pictures() { kinds.push(Choice { title: "Words in pictures (image:)", value: "image:" }) }
+            s.show_form(.FindContent, "Search Inside Files", [
+                Argument { placeholder: "Mode", kind: "dropdown", data: kinds }
+                Argument { placeholder: "Text or regex pattern to find" }
+            ], ["in:", ""], mut cmds)
+        }
+        "find-add-root" => s.show_form(.FindAddRoot, "Add Folder or Drive to Index", [
+            Argument { placeholder: "Folder, external drive, or network mount path" }
+        ], [""], mut cmds)
+        "find-add-exclude" => s.show_form(.FindAddExclude, "Exclude Folder from Index", [
+            Argument { placeholder: "Folder name or path to skip (e.g. build or ~/Archive)" }
+        ], [""], mut cmds)
+        _ => return false
+    }
+    true
+}
+
+fn State.submit_find_form(mut s: State, purpose: Purpose, mut cmds: ui.Cmds<Msg>) -> bool {
+    match purpose {
+        .FindAddRoot => {
+            let p = s.values[0].trim()
+            if is_unc_path(p) { s.note = .Some(Note { text: "Mount network drives first and enter the local mount path", ok: false }); return true }
+            if !is_path(p) { s.note = .Some(Note { text: "Enter the whole path, or one that begins with ~/", ok: false }); return true }
+            s.leave_page()
+            // A disk on the network can take a while to say that it is there.
+            s.effects.push(.LookForRoot { path: p })
+            true
+        }
+        .FindAddExclude => {
+            let p = s.values[0].trim()
+            if !s.prefs.find_excludes.contains(p) { s.prefs.find_excludes.push(p.clone()) }
+            s.effects.push(.SavePrefs)
+            if s.prefs.find_index { s.trigger_reindex() }
+            s.settle("Excluded $p from file index")
+            true
+        }
+        .FindContent => {
+            let prefix = s.values[0].trim()
+            let needle = s.values[1].trim()
+            s.leave_page()
+            s.go(.Files)
+            s.query = "$prefix$needle"
+            s.turn += 1
+            s.effects.push(.Find { work: .Search { query: s.query.clone(), turn: s.turn, now_s: s.now } })
+            s.refresh()
+            cmds.focus(field_id())
+            true
+        }
+        _ => false
+    }
+}
+
+fn State.set_find_enabled(mut s: State, on: bool) {
+    s.prefs.find_index = on
+    s.prefs.find_asked = true
+    s.find_confirm_delete = false
+    s.effects.push(.SavePrefs)
+    if on {
+        s.trigger_reindex()
+    } else {
+        s.find_stats.indexing = false
+        s.effects.push(.Find { work: .Unload })
+    }
+    s.reindex()
+    s.refresh()
+}
+
+fn State.trigger_reindex(mut s: State) {
+    s.find_stats.indexing = true
+    s.effects.push(.Find { work: .Rebuild {
+        roots: s.prefs.find_roots.clone(), excludes: s.prefs.find_excludes.clone()
+        gitignore: s.prefs.find_gitignore, now_s: s.now
+    } })
+}
+
+fn State.confirm_delete_find_index(mut s: State) {
+    s.prefs.find_index = false
+    s.find_stats = FindStats {}
+    s.pictures = PictureReading { busy: s.pictures.busy }
+    s.find_confirm_delete = false
+    s.effects.push(.SavePrefs)
+    s.effects.push(.Find { work: .Delete })
+    // Asked for in Settings, this leaves a form in the launcher as it is.
+    s.reindex()
+    s.refresh_kept()
+    s.say_late("The file index is off, and its file is being deleted", true)
+}
+
+fn State.update_find(mut s: State, move msg: FindMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Flip => s.set_find_enabled(!s.prefs.find_index)
+        .RootLooked { path, there } => {
+            if !there { s.say_late("There is no folder at ${shorten(path, 60)}, so it was not added", false); return }
+            if !s.prefs.find_roots.contains(path) { s.prefs.find_roots.push(path.clone()) }
+            s.effects.push(.SavePrefs)
+            if s.prefs.find_index { s.trigger_reindex() }
+            s.say_late("Added $path to file index", true)
+        }
+        .DismissPrompt => { s.prefs.find_asked = true; s.effects.push(.SavePrefs); s.reindex(); s.refresh() }
+        .FlipGitignore => {
+            s.prefs.find_gitignore = !s.prefs.find_gitignore
+            s.effects.push(.SavePrefs)
+            if s.prefs.find_index { s.trigger_reindex() }
+        }
+        .Reindex => if s.prefs.find_index { s.trigger_reindex() }
+        .AskDeleteSettings => s.find_confirm_delete = true
+        .CancelDeleteSettings => s.find_confirm_delete = false
+        .ConfirmDelete => s.confirm_delete_find_index()
+        .RemoveRoot { path } => {
+            s.prefs.find_roots.retain({ r => r != path })
+            s.effects.push(.SavePrefs)
+            if s.prefs.find_index { s.trigger_reindex() }
+        }
+        .RemoveExclude { path } => {
+            s.prefs.find_excludes.retain({ e => e != path })
+            s.effects.push(.SavePrefs)
+            if s.prefs.find_index { s.trigger_reindex() }
+        }
+        .Stats { stats } => {
+            s.find_stats = stats
+            s.plan_pictures()
+            if s.shown && s.prefs.find_index && (s.place == .Home || s.place == .Files) && !s.query.trim().is_empty() {
+                s.schedule_file_search(mut cmds)
+            }
+        }
+        .Deleted { ok } => {
+            s.find_stats = FindStats {}
+            if !ok { s.say("The file index could not be deleted: find-index.zst in Vein's folder", false) }
+        }
+        .DuplicatesDone { run, out } => {
+            if run != s.run || !s.shown || s.page != .Busy { return }
+            s.show_dev_output("Duplicate Files", out)
+        }
+        .Pictures { msg: m } => s.update_pictures(move m)
+    }
+}
+
+/// Human-readable status summary for Settings -> Fast File Index.
+pub fn find_status_line(s: State) -> str {
+    if s.find_stats.indexing { return "Indexing files in the background…" }
+    if !s.prefs.find_index {
+        return if has_system_file_index() { "Off — using system file search (opt-in)" }
+            else { "Off — turn on for instant microsecond file search" }
+    }
+    let st = s.find_stats
+    if st.entries >= FIND_MAX_ENTRIES { return "Full: ${st.entries} files and folders. Exclude some folders, because the rest is not found" }
+    if st.entries == 0 { return "Enabled — ready to index your folders" }
+    let disk = if st.disk_bytes > 0 { " · ${format_bytes(st.disk_bytes)} on disk" } else { "" }
+    let speed = if st.build_ms > 0 { " · ${st.build_ms} ms" } else { "" }
+    let repos = if st.git_repos > 0 { " · ${st.git_repos} Git repos" } else { "" }
+    "${st.entries} files$disk$repos$speed"
+}

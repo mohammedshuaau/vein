@@ -1,0 +1,65 @@
+/// Starting an extension within the limits it declared (`EXT-35`).
+namespace vein
+
+/// Where a program and what belongs to it lie, so that one from a version manager in the user's folder can read itself.
+fn program_home(program: str, home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let real: Option<str> = try std.sys.Fs.resolve(program)
+    for path in [program.clone(), real ?? program] {
+        if !path.starts_with("$home/") { continue }
+        let bin = folder_of(path)
+        let above = folder_of(bin)
+        // `~/tools/x` must not open the whole of the user's folder.
+        let own = if path_name(bin) == "bin" && above != home && folder_of(above) != home { above } else { bin }
+        if own != home && !out.contains(own) { out.push(own) }
+    }
+    out
+}
+
+fn real_place(path: str) -> str needs { std.sys.Fs } { let found: Option<str> = try std.sys.Fs.resolve(path); found ?? path.clone() }
+
+/// The same for a path that is not there yet: the part that is there counts.
+fn place_to_be(path: str) -> str needs { std.sys.Fs } {
+    let found: Option<str> = try std.sys.Fs.resolve(path)
+    if found is .Some(real) { return real }
+    let above = folder_of(path)
+    if above.is_empty() || above.len() >= path.len() { path.clone() } else { inside(place_to_be(above), path_name(path)) }
+}
+
+/// Where a folder is that the extension may write to. One that is a link itself is nothing: the extension could have made it, to get further next time.
+fn own_place(path: str) -> Option<str> needs { std.sys.Fs } {
+    let plain = path.clone()
+    while plain.len() > 1 && plain.ends_with("/") { plain = plain[0..plain.len() - 1].clone() }
+    if (try std.sys.Fs.lstat(plain)) is .Ok(st) && st.kind != .Dir && st.kind != .File { return .None }
+    let above = real_place(folder_of(plain))
+    .Some(if above == "/" { "/${path_name(plain)}" } else { "$above/${path_name(plain)}" })
+}
+
+/// Without those that lie in another one. They add nothing, and whoever writes in the outer one could swap their middle parts for links.
+fn outer_places(list: Vec<str>) -> Vec<str> {
+    [p.clone() for p in list if !(for q in list { if p != q && p.starts_with("$q/") { break true } } else { false })]
+}
+
+/// The words before the command, or nothing when it asked to run other programs, because those have to work as everywhere.
+fn fence_for(home: str, ext: ExtManifest, program: str, data: str) -> Vec<str> needs { std.sys.Fs } {
+    if !is_fenced(ext) { return [] }
+    let f = Fence { home: real_place(home), private: real_place(data_folder(home)), data: own_place(data) ?? "", network: has_network_perm(ext.permissions), clipboard: ext.permissions.contains("clipboard:read") }
+    f.own.push(real_place(ext.folder))
+    for x in ext.beside { f.own.push(real_place(x.folder)) }
+    for p in program_home(program, home) { f.read.push(p.clone()) }
+    let named: Vec<str> = []
+    for rule in files_rules(ext.permissions) {
+        let place = expand(home, rule)
+        if rule.is_empty() || rule == "*" { f.all_files = true } else if is_abs_path(place) && own_place(place) is .Some(p) { named.push(p) }
+    }
+    f.write = outer_places(named)
+    fence_words(f)
+}
+
+/// The extension behind an AI server, or nothing when it is another server.
+fn extension_of(home: str, srv: McpServer) -> Option<ExtManifest> needs { std.sys.Fs, std.sys.Stdio } {
+    if !srv.name.starts_with("ext-") || !srv.folder.starts_with("${extensions_dir(home)}/") { return .None }
+    let known = KnownCode {}
+    for m in find_extensions(home, mut known) { if m.folder == srv.folder { return .Some(m.clone()) } }
+    .None
+}

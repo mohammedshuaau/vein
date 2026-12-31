@@ -1,0 +1,142 @@
+/// What stays and what goes between one time Vein is open and the next, and what arrives in between.
+namespace vein
+
+test "a shortcut reads the clock before it does its work" {
+    let s = sample()
+    send(mut s, .HotKey { at: 0 })
+    assert s.effects.contains(.HotNow { at: 0 }) && s.hud is .None
+}
+
+test "a question is not open any more at the next visit" {
+    let s = sample()
+    s.prefs.reset_delay_s = 600
+    send(mut s, .Shown)
+    s.page = .Ask; s.purpose = .Polish { op: .ClearCalcHistory }
+    s.calc_history = [CalcEntry { expr: "1+1", answer: "2", at: 1 }]
+    s.hide()
+    send(mut s, .Clock { now: 1000 })
+    send(mut s, .Summon)
+    send(mut s, .Clock { now: 1010 })
+    send(mut s, .Run)
+    assert s.page != .Ask && s.calc_history.len() == 1
+}
+
+test "what was chosen stays chosen when files arrive above it" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "ma" })
+    s.refresh()
+    while s.results.len() < 2 { s.apps.push(app("Maps")); s.apps.push(app("Magnet")); s.reindex(); s.refresh() }
+    send(mut s, .Move { by: 1 })
+    let chosen = s.results[s.sel].target.clone()
+    s.apps.push(app("Ma")); s.reindex()
+    s.refresh_kept()
+    assert s.results[s.sel].target == chosen
+}
+
+test "a late answer about an extension does not take away what was opened meanwhile" {
+    let s = with_ext(demo_ext())
+    send(mut s, .Shown)
+    s.page = .Output; s.heading = "Report"; s.output = "text"
+    send(mut s, .Polish { msg: .ExtDevLogsLoaded { dev_on: true, tail: "x" } })
+    send(mut s, .Polish { msg: .ExtPrefsLoaded { name: demo_ext().name, values: [] } })
+    assert s.page == .Output && s.heading == "Report"
+}
+
+test "the output after a made password is not a secret" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.show_dev_output("Password", DevOut { ok: true, text: "x", copy: "x", secret: true })
+    assert s.output_secret
+    s.leave_page()
+    assert !s.output_secret
+}
+
+test "a line of the calculator history copies the sum and not its age" {
+    let old = Item { kind: .Calc, title: "4", detail: "2 + 2 · 5 min ago", target: "4", symbol: CALC_HISTORY_SIGN, words: CALC_HISTORY_WORDS }
+    assert calc_sum(old) == "2 + 2"
+    assert calc_sum(Item { kind: .Calc, title: "4", detail: "2 + 2", target: "4" }) == "2 + 2"
+}
+
+test "dragging goes on from where the panel could be put" {
+    let s = sample()
+    send(mut s, .Panel { msg: .Stands { dx: 300.0, dy: -20.0 } })
+    assert s.panel_dx == 300.0 && s.panel_dy == -20.0
+}
+
+test "a picture nobody waits for is not taken" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.page = .Busy
+    assert s.awaits(s.run) && !s.awaits(s.run + 1)
+    send(mut s, .Escape)
+    assert !s.awaits(s.run)
+}
+
+test "rates are asked for again on the next day, and soon after a failure" {
+    let s = sample()
+    s.now = 86_400 * 20_000
+    assert s.rates_are_old()
+    s.rates_asked = .Some(s.now)
+    assert !s.rates_are_old()
+    s.now += 400
+    assert s.rates_are_old()
+    let today = format_iso_date(civil_from_days(20_000))
+    s.rates.live = true; s.rates.coins_live = true; s.rates.date = today.clone(); s.rates.coins_date = today
+    s.rates_asked = .None
+    assert !s.rates_are_old()
+    s.now += 86_400
+    assert s.rates_are_old()
+}
+
+test "fresh rates of coins do not make old rates of money look new" {
+    let t = parse_crypto_rates_json(r##"{"bitcoin":{"usd":50000}}"##, "2027-01-05", default_rates()) ?? default_rates()
+    assert t.coins_live && !t.live
+    assert t.age_words("USD", "EUR").starts_with("offline")
+    assert t.age_words("BTC", "EUR").starts_with("offline")
+    assert t.age_words("BTC", "BTC") == "rates 2027-01-05"
+}
+
+test "auto-quit leaves an app alone that was in front a minute ago, and all of them when nobody can tell" {
+    let s = sample()
+    s.prefs.auto_quit_apps = ["mail"]
+    s.prefs.auto_quit_mins = 10
+    s.now = 1000
+    s.handle_front_app_sample("")
+    assert s.app_seen_at.is_empty()
+    s.handle_front_app_sample("Safari")
+    s.note_app_use("Mail", 5000)
+    s.note_app_use("Safari", 5400)
+    s.now = 5460
+    s.handle_front_app_sample("Safari")
+    for e in s.effects { assert !(e is .Polish { work: .QuitNamedApp { .. } }) }
+}
+
+test "an answer about the front app is the only thing that decides where auto-quit is offered" {
+    let s = sample()
+    assert s.can_do("pol:auto-quit") == tells_front_app()
+    assert s.can_do("tile:apps") && s.can_do(sys_target(SYS_LOCK))
+    assert !can_on(.Windows, SYS_WIFI_TOGGLE) && !can_on(.Linux, SYS_QUIT_ALL) && can_on(.MacOs, SYS_EJECT_DISKS)
+    for allowed in [true, false] {
+        s.can_paste = allowed
+        assert s.can_do(sys_target(SYS_SHOW_DESKTOP)) == (places_windows() || allowed) && s.can_do("pol:win-switch") == (places_windows() || allowed)
+    }
+    for one in ["pol:win-gap", "winpos:Mine", "winlay:Work", "winmenu:File > New"] { assert s.can_do(one) == places_windows() }
+}
+
+test "Focus goes on until its time is over" {
+    let s = sample()
+    let cmds = ui.Cmds.new<Msg>()
+    s.now = 1_000
+    s.start_focus_session("Write", 10, mut cmds)
+    s.now = 1_500
+    send(mut s, .Tools { msg: .FocusTick { gen: s.tools.focus_gen, read: true } })
+    assert s.tools.focus.active
+    s.now = 1_600
+    // The clock is read before anything is said.
+    s.effects = []
+    send(mut s, .Tools { msg: .FocusTick { gen: s.tools.focus_gen } })
+    assert s.tools.focus.active && s.effects.contains(.ReadClock)
+    send(mut s, .Tools { msg: .FocusTick { gen: s.tools.focus_gen, read: true } })
+    assert !s.tools.focus.active
+}

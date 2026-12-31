@@ -1,0 +1,225 @@
+/// Extension platform extras: deep links (`EXT-23`), local storage caps (`EXT-19`), MCP bridge (`EXT-25`),
+/// time, data and memory of each (`EXT-36`), safe folder/Git install validation (`EXT-37`), and developer protocol logs (`EXT-43`).
+namespace vein
+
+pub const EXT_KV_MAX_KEYS: u64 = 64
+pub const EXT_KV_MAX_BYTES: u64 = 262_144
+pub const EXT_LOG_MAX: u64 = 80
+
+/// Validated `vein://` deep link target (`EXT-23`).
+@derive(Eq) pub enum DeepLink {
+    OpenPlace { key: str }
+    Search { query: str }
+    RunExt { ext: str, cmd: str }
+    RunScript { name: str }
+    RunLink { name: str }
+    Settings
+}
+
+/// Percent-decodes UTF-8 URL segments safely, rejecting control characters.
+pub fn decode_url_segment(raw: str) -> Option<str> {
+    if raw.len() > 1024 || has_control_chars(raw) { return .None }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '%' && i + 2 < raw.len() {
+            let hi = hex_digit(raw.byte(i + 1))
+            let lo = hex_digit(raw.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                let v = (h * 16 + l).to_u8()
+                if v < 32 || v == 127 { return .None }
+                bytes.push(v)
+                i += 3
+                continue
+            }
+        }
+        if b < 32 || b == 127 { return .None }
+        bytes.push(b)
+        i += 1
+    }
+    try std.text.from_utf8(bytes)
+}
+
+/// Parses a `vein://` deep link with a strict route allowlist (`EXT-23`). Never bypasses trust checks.
+pub fn parse_deep_link(raw: str) -> Option<DeepLink> {
+    let t = raw.trim()
+    if t.len() > 1024 || has_control_chars(t) { return .None }
+    if !lower(t).starts_with("vein://") { return .None }
+    let rest = t[7..t.len()].clone()
+    while rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    if rest.contains("..") || rest.contains("\\") { return .None }
+    let parts = rest.split("/")
+    if parts.is_empty() { return .None }
+    let host = lower(parts[0].trim())
+    match host {
+        "settings" => .Some(.Settings)
+        "open" => if parts.len() == 2 {
+            let .Some(k) = decode_url_segment(parts[1]) else { return .None }
+            if k.is_empty() { .None } else { .Some(.OpenPlace { key: lower(k) }) }
+        } else { .None }
+        "search" => if parts.len() >= 2 {
+            let joined = std.text.join([parts[i].clone() for i in 1..parts.len()], "/")
+            let .Some(q) = decode_url_segment(joined) else { return .None }
+            .Some(.Search { query: q })
+        } else { .None }
+        "ext" => if parts.len() == 3 {
+            let .Some(e) = decode_url_segment(parts[1]) else { return .None }
+            let .Some(c) = decode_url_segment(parts[2]) else { return .None }
+            if valid_safe_name(e) && valid_safe_name(c) { .Some(.RunExt { ext: e, cmd: c }) } else { .None }
+        } else { .None }
+        "run" => if parts.len() == 3 {
+            let .Some(e) = decode_url_segment(parts[1]) else { return .None }
+            let .Some(c) = decode_url_segment(parts[2]) else { return .None }
+            if valid_safe_name(e) && valid_safe_name(c) { .Some(.RunExt { ext: e, cmd: c }) } else { .None }
+        } else if parts.len() == 2 {
+            let .Some(n) = decode_url_segment(parts[1]) else { return .None }
+            if n.is_empty() { .None } else { .Some(.RunScript { name: n }) }
+        } else { .None }
+        "script" => if parts.len() == 2 {
+            let .Some(n) = decode_url_segment(parts[1]) else { return .None }
+            if n.is_empty() { .None } else { .Some(.RunScript { name: n }) }
+        } else { .None }
+        "link" => if parts.len() == 2 {
+            let .Some(n) = decode_url_segment(parts[1]) else { return .None }
+            if n.is_empty() { .None } else { .Some(.RunLink { name: n }) }
+        } else { .None }
+        _ => .None
+    }
+}
+
+/// Applies bounded local storage mutations (`EXT-19`): max 64 keys and 256 KB total serialized size.
+pub fn merge_ext_storage(cur: Vec<ExtKv>, ops: ExtStorageOps) -> Vec<ExtKv> {
+    let next = cur.clone()
+    for dk in ops.del { next.retain({ kv => kv.key != dk }) }
+    for kv in ops.set {
+        let key = kv.key.trim()
+        if key.is_empty() || key.len() > 128 || has_control_chars(key) { continue }
+        if kv.value.len() > 32_768 { continue }
+        let updated = for cur_kv in mut next {
+            if cur_kv.key == key { cur_kv.value = kv.value.clone(); break true }
+        } else { false }
+        if !updated && next.len() < EXT_KV_MAX_KEYS { next.push(ExtKv { key, value: kv.value.clone() }) }
+    }
+    if std.json.encode(next).len() > EXT_KV_MAX_BYTES { return cur.clone() }
+    next
+}
+
+/// Validated install source (`EXT-37`, `EXT-38`): a folder, or a Git repository over `https` or the user's own SSH.
+@derive(Eq) pub enum InstallSource { Folder { path: str }, GitHttps { url: str }, GitSsh { url: str } }
+
+pub fn validate_install_source(raw: str) -> Result<InstallSource, str> {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 512 || has_control_chars(t) { return .Err("Enter the path of a folder or the address of a Git repository.") }
+    if t.starts_with("-") { return .Err("Install source cannot start with '-'.") }
+    let low = lower(t)
+    if low.starts_with("https://") {
+        if t.contains(" ") { return .Err("A Git address cannot contain spaces.") }
+        let parsed: Option<std.url.Url> = try std.url.parse(t)
+        let .Some(u) = parsed else { return .Err("That address cannot be read. It should look like https://example.org/name/repository") }
+        if u.host.is_empty() || is_private_or_special_host(u.host) { return .Err("Only public addresses can be used here. For a repository of your own, use its folder.") }
+        // The address is remembered in a plain file, so it cannot carry a password.
+        if !u.username().is_empty() || !u.password().is_empty() || t.contains("?") || t.contains("#") { return .Err("Use the plain Git address, without a name, password or token.") }
+        return .Ok(.GitHttps { url: t })
+    }
+    if low.starts_with("ssh://") || (t.contains("@") && !is_path(t)) {
+        return if good_ssh_address(t) { .Ok(.GitSsh { url: t }) } else { .Err("Write an SSH address like git@example.org:team/extension.git") }
+    }
+    if low.contains("://") || low.starts_with("ext::") {
+        return .Err("Use a folder, an https:// address, or git@ for a repository over SSH.")
+    }
+    if is_unc_path(t) || t.contains("..") { return .Err("Refused unsafe folder path.") }
+    if !is_path(t) { return .Err("Enter the full path of the folder, or start it with ~/") }
+    .Ok(.Folder { path: t })
+}
+
+/// Runtime timing & data stats per extension (`EXT-36`).
+@derive(Eq) pub struct ExtStat {
+    name: str = ""
+    calls: u64 = 0
+    last_ms: u64 = 0
+    max_ms: u64 = 0
+    total_ms: u64 = 0
+    last_bytes: u64 = 0
+    total_bytes: u64 = 0
+    /// What it held with everything it started, at last and at most. 0 when nobody could tell.
+    memory: u64 = 0
+    most_memory: u64 = 0
+}
+
+pub fn record_ext_stat(mut stats: Vec<ExtStat>, name: str, ms: u64, bytes: u64, memory: u64) {
+    for st in mut stats {
+        if st.name == name {
+            st.calls += 1; st.last_ms = ms
+            if ms > st.max_ms { st.max_ms = ms }
+            st.total_ms += ms; st.last_bytes = bytes; st.total_bytes += bytes
+            if memory > 0 { st.memory = memory; st.most_memory = std.num.max<u64>(st.most_memory, memory) }
+            return
+        }
+    }
+    stats.push(ExtStat { name: name.clone(), calls: 1, last_ms: ms, max_ms: ms, total_ms: ms, last_bytes: bytes, total_bytes: bytes, memory, most_memory: memory })
+}
+
+pub fn format_ext_stats(stats: Vec<ExtStat>) -> str {
+    if stats.is_empty() { return "No extensions have run in this session yet." }
+    let lines: Vec<str> = ["Extension Performance & Data Usage", ""]
+    for st in stats {
+        let avg = if st.calls > 0 { st.total_ms / st.calls } else { 0 }
+        let held = if st.memory == 0 { "" } else { " · memory ${format_bytes(st.memory)}, at most ${format_bytes(st.most_memory)}" }
+        lines.push("${st.name}: ${st.calls} calls · last ${st.last_ms} ms · avg ${avg} ms · max ${st.max_ms} ms · ${format_bytes(st.total_bytes)} transferred$held")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Developer mode protocol trace entry (`EXT-43`).
+@derive(Eq) pub struct ExtLogEntry { ext: str = "", dir: str = "", ms: u64 = 0, bytes: u64 = 0, summary: str = "" }
+
+/// Only the beginning of a line is kept, because one can hold megabytes.
+pub fn push_ext_log(mut logs: Vec<ExtLogEntry>, entry: ExtLogEntry) {
+    logs.push(ExtLogEntry { summary: shorten(entry.summary, 400), ..entry.clone() })
+    if logs.len() > EXT_LOG_MAX {
+        let keep = [logs[i].clone() for i in (logs.len() - EXT_LOG_MAX)..logs.len()]
+        logs = keep
+    }
+}
+
+pub fn format_ext_dev_report(dev_on: bool, stats: Vec<ExtStat>, logs: Vec<ExtLogEntry>, stderr_tail: str) -> str {
+    let lines: Vec<str> = [
+        "Extension Developer Mode: ${if dev_on { "ON" } else { "OFF" }}", ""
+        format_ext_stats(stats), ""
+        "Recent JSON-RPC Protocol Traffic (${logs.len()}):"
+    ]
+    if logs.is_empty() { lines.push("  (no protocol messages yet)") }
+    else {
+        for e in logs { lines.push("  [${e.ext}] ${e.dir} (${e.ms} ms, ${e.bytes} B): ${shorten(e.summary, 110)}") }
+    }
+    if !stderr_tail.trim().is_empty() {
+        lines.push("")
+        lines.push("Recent Extension Logs:")
+        lines.push(shorten(stderr_tail.trim(), 4000))
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Converts extensions declaring `"mcp": true` into MCP server descriptors (`EXT-25`).
+/// Still requires explicit user SHA-256 trust before AI calls any tool.
+pub fn ext_mcp_servers(exts: Vec<ExtManifest>) -> Vec<McpServer> {
+    let out: Vec<McpServer> = []
+    for ext in exts {
+        if !ext.mcp || ext.run.is_empty() { continue }
+        out.push(McpServer { name: "ext-${ext.name}", run: ext.run.clone(), folder: ext.folder.clone(), enabled: true, digest: ext.digest.clone() })
+    }
+    out
+}
+
+/// A result that an extension put on the home screen and that opens something. Its name goes with it, because what it may open depends on what it declared.
+const EXT_RESULT: str = "extopen:"
+
+pub fn ext_result_target(name: str, opens: str) -> str { "$EXT_RESULT$name\t$opens" }
+
+/// The extension, and what it wants to open.
+pub fn read_ext_result(target: str) -> Option<(str, str)> {
+    if !target.starts_with(EXT_RESULT) { return .None }
+    let .Ok(tab) = try target.find("\t") else { return .None }
+    .Some((target[EXT_RESULT.len()..tab].clone(), target[tab + 1..target.len()].clone()))
+}

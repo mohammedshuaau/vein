@@ -1,0 +1,37 @@
+/// What the page says, as plain text, so that a check of the running app can ask for words instead of a person looking at a picture.
+namespace vein
+
+/// Everything the launcher shows now, a line each: where it is, headings, lines, fields, output and messages. What was typed is left out,
+/// because a check that finds its own words again has seen nothing.
+pub fn State.page_text(s: State) -> str {
+    let out: Vec<str> = []
+    if s.hud is .Some(n) { out.push(n.text.clone()) }
+    if !s.shown { return std.text.join(out, "\n") }
+    let sign = s.place.sign()
+    out.push(sign.title.clone())
+    if !s.heading.is_empty() { out.push(s.heading.clone()) }
+    if s.note is .Some(n) { out.push(n.text.clone()) }
+    match s.page {
+        .List => {
+            if s.at_home() { for p in s.tiles() { let own = p.sign(); out.push(own.title.clone()) } }
+            for r in s.rows {
+                match r.item {
+                    .Some(i) => out.push("${s.results[i].title}\t${s.results[i].detail}")
+                    .None => out.push(r.heading.clone())
+                }
+            }
+            if s.tile is .None && s.widget is .None && s.sel < s.results.len() { out.push("chosen: ${s.results[s.sel].title}") }
+            if s.results.is_empty() && !s.at_home() { let (head, below) = s.empty_words(); out.push(head); out.push(below) }
+        }
+        .Actions => for a in s.menu { out.push(a.title.clone()) }
+        .Arguments => for i in 0..s.fields.len() { out.push(s.fields[i].placeholder.clone()) }
+        .Keys => out.push(s.key_problem.clone())
+        .Ai => out.push(s.output.clone())
+        .Output => for l in s.lines { out.push(l.clone()) }
+        .Picture => out.push(s.output.clone())
+        .Ask => if s.review() is .Some(r) { out.push(r.question); out.push(r.advice); out.push(r.details) }
+            else { let q = s.question(); out.push(q.asks); out.push(q.why); out.push(q.detail) }
+        .Busy | .Ext => {}
+    }
+    std.text.join(out, "\n")
+}

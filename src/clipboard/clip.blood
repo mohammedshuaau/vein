@@ -1,0 +1,230 @@
+/// One thing that was copied, and how it reads in the list.
+namespace vein
+
+@derive(Eq, std.Json) pub struct Clip {
+    id: u64 = 0
+    /// `text`, `link`, `colour`, `files` (one path per line) or `image`.
+    kind: str = "text"
+    /// Only the start of a long text; the rest is in its own file.
+    text: str = ""
+    long: bool = false
+    size: u64 = 0
+    app: str = ""
+    app_id: str = ""
+    /// Seconds since 1970.
+    at: u64 = 0
+    pinned: bool = false
+    times: u64 = 1
+    width: u64 = 0
+    height: u64 = 0
+    /// Optional collection name & searchable tags (`CLIP-15`).
+    collection: str = ""
+    tags: Vec<str> = []
+    /// Soft-sensitive PII label (`Credit Card`, `IBAN`, `SSN`, `Email`, `Phone`) & optional auto-clear timestamp (`CLIP-17`, `CLIP-26`).
+    sensitive: str = ""
+    expires_at: u64 = 0
+    /// The words in a picture, and whether it was read (`CLIP-16`). Both only while searching them is on.
+    words: str = ""
+    read: bool = false
+    /// The computer it came from, and when it was copied there, in milliseconds (`CLIP-27`). Empty and 0 for what was copied here.
+    from: str = ""
+    born: u64 = 0
+    /// A fingerprint of all of a long text, because `text` is only its start. Empty in entries of older versions.
+    whole: str = ""
+}
+
+/// A clip with its text in lower case, for searching.
+pub struct Held { clip: Clip, low: str }
+
+pub const CLIP_TEXT: u64 = 4096
+/// What `clip_access` says on a desktop that shows its clipboard to no program.
+pub const CLIPS_NOT_HERE: u32 = 4
+pub const CLIPS_PAUSED_FOREVER: u64 = 9_999_999_999
+pub const MINUTE: u64 = 60
+pub const HOUR: u64 = 3600
+pub const DAY: u64 = 86400
+
+pub fn clip_target(id: u64) -> str { "clip:$id" }
+
+/// What a copied text is.
+pub fn clip_kind(text: str) -> str {
+    let t = text.trim()
+    if (t.len() == 7 || t.len() == 4 || t.len() == 9) && t.byte(0) == '#' {
+        let hex = true
+        for i in 1..t.len() { let c = t.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { hex = false } }
+        if hex { return "colour" }
+    }
+    if (t.starts_with("https://") || t.starts_with("http://")) && !t.contains(" ") && !t.contains("\n") { "link" } else { "text" }
+}
+
+/// `#abc` as `#aabbcc`, so that it can be drawn.
+pub fn full_hex(text: str) -> str {
+    let t = text.trim()
+    // Four bytes can also be the mark and one letter of three.
+    if t.len() != 4 || !t.is_char_boundary(2) || !t.is_char_boundary(3) { return t }
+    let out = "#"
+    for i in 1..4u64 { out.push(t[i..i + 1]); out.push(t[i..i + 1]) }
+    out
+}
+
+pub fn ago(now: u64, at: u64) -> str {
+    let s = if now > at { now - at } else { 0 }
+    if s < MINUTE { "just now" }
+    else if s < HOUR { "${s / MINUTE} min ago" }
+    else if s < DAY { let h = s / HOUR; if h == 1 { "1 hour ago" } else { "$h hours ago" } }
+    else { let d = s / DAY; if d == 1 { "yesterday" } else { "$d days ago" } }
+}
+
+/// `text` in at most `width` characters, ending in … when some is left out.
+fn shorten(text: str, width: u64) -> str {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) & 192 == 128 { continue }
+        if count == width - 1 { return if i + 1 >= text.len() { text.clone() } else { "${text[0..i].clone().trim()}…" } }
+        count += 1
+    }
+    text.clone()
+}
+
+fn clip_title(c: Clip) -> str {
+    if c.kind == "image" { return "Image, ${c.width} × ${c.height}" }
+    if c.kind == "files" {
+        let paths = c.text.lines()
+        let name = path_name(paths[0])
+        return if paths.len() == 1 { name } else { "$name and ${paths.len() - 1} more" }
+    }
+    let line = first_line(c.text)
+    if line.is_empty() { "Blank" } else { shorten(line, 56) }
+}
+
+pub fn clip_item(c: Clip, now: u64) -> Item {
+    let symbol = match c.kind { "link" => "link", "files" => "doc.fill", "image" => "photo.fill", "colour" => "paintpalette.fill", _ => "text.alignleft" }
+    let when = ago(now, c.at)
+    let parts: Vec<str> = []
+    if !c.sensitive.is_empty() { parts.push("Sensitive (${c.sensitive})") }
+    if !c.collection.is_empty() { parts.push(c.collection.clone()) }
+    for tg in c.tags { parts.push("#$tg") }
+    let source = if c.from.is_empty() { c.app.clone() } else if c.app.is_empty() { c.from.clone() } else { "${c.app} on ${c.from}" }
+    parts.push(if source.is_empty() { when } else { "$source, $when" })
+    Item { kind: .Clip, title: clip_title(c), detail: std.text.join(parts, " · "), target: clip_target(c.id), symbol }
+}
+
+/// Whether a copied text looks like a one-time code, API token, private key, credential URL, or generated password.
+pub fn looks_sensitive(text: str) -> bool {
+    let t = text.trim()
+    if t.is_empty() { return false }
+    if t.contains("-----BEGIN ") && t.contains("PRIVATE KEY-----") { return true }
+    if is_sensitive_url(t) { return true }
+    if is_otp_code(t) { return true }
+    // Whoever has it can read everything that is synced.
+    if holds_sync_code(t) { return true }
+    if is_secret_token(t) { return true }
+    if holds_secret_token(t) { return true }
+    is_generated_password(t)
+}
+
+fn holds_sync_code(text: str) -> bool {
+    let parts = text.split(SYNC_CODE)
+    for i in 1..parts.len() { if parts[i].lines().len() > 0 && parts[i].lines()[0].split(" ")[0].len() >= 64 { return true } }
+    false
+}
+
+/// Whether a key stands somewhere in a longer text, such as a line of an `.env` file or a header in a command.
+/// It has to look more like a key than a word that only starts the same way.
+fn holds_secret_token(text: str) -> bool {
+    let word = ""
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        if i < text.len() {
+            let b = text.byte(i)
+            if b > ' ' && b != '"' && b != '\'' && b != '`' && b != '=' && b != ',' && b != ';' && b != ':' && b != '(' && b != ')' { continue }
+        }
+        if i - start >= 20 {
+            word = text[start..i].clone()
+            let digits = false
+            for k in 0..word.len() { if word.byte(k) >= '0' && word.byte(k) <= '9' { digits = true } }
+            if digits && !word.starts_with("npm_config") && is_secret_token(word) { return true }
+        }
+        start = i + 1
+    }
+    false
+}
+
+/// Detects embedded credentials (`https://user:pass@host`) or secret query parameters in URLs.
+fn is_sensitive_url(t: str) -> bool {
+    let low = lower(t)
+    if !(low.starts_with("https://") || low.starts_with("http://")) { return false }
+    let scheme_end: u64 = if low.starts_with("https://") { 8 } else { 7 }
+    let rest = low[scheme_end..low.len()].clone()
+    let slash: u64 = match try rest.find("/") { .Ok(i) => i, .Err(_) => rest.len() }
+    let qmark: u64 = match try rest.find("?") { .Ok(i) => i, .Err(_) => rest.len() }
+    let auth_end = if slash < qmark { slash } else { qmark }
+    let authority = rest[0..auth_end].clone()
+    if authority.contains("@") && authority.contains(":") { return true }
+    if qmark < rest.len() {
+        let query = rest[qmark + 1..rest.len()].clone()
+        for key in ["api_key=", "apikey=", "access_token=", "auth_token=", "id_token=", "refresh_token=", "client_secret=", "secret=", "password=", "passwd=", "token=", "bearer="] {
+            if query.starts_with(key) || query.contains("&$key") || query.contains("#$key") { return true }
+        }
+    }
+    false
+}
+
+fn is_otp_code(t: str) -> bool {
+    if t.len() == 6 || t.len() == 8 { return all_digits(t) }
+    if t.len() == 7 && (t.byte(3) == '-' || t.byte(3) == ' ') {
+        return all_digits(t[0..3].clone()) && all_digits(t[4..7].clone())
+    }
+    if t.len() == 9 && (t.byte(4) == '-' || t.byte(4) == ' ') {
+        return all_digits(t[0..4].clone()) && all_digits(t[5..9].clone())
+    }
+    false
+}
+
+fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { let b = s.byte(i); if b < '0' || b > '9' { return false } }
+    true
+}
+
+fn is_secret_token(t: str) -> bool {
+    let low = lower(t)
+    let stripped = if low.starts_with("authorization:") { t[14..t.len()].trim() } else { t.clone() }
+    let s_low = lower(stripped)
+    if (s_low.starts_with("bearer ") || s_low.starts_with("basic ")) && stripped.len() >= 18 {
+        let val = stripped[stripped.find(" ") ?? 0 + 1..stripped.len()].trim()
+        if !val.is_empty() && !val.contains(" ") && !val.contains("\n") { return true }
+    }
+    if stripped.contains(" ") || stripped.contains("\n") || stripped.contains("\t") { return false }
+    if stripped.len() >= 30 && stripped.starts_with("eyJ") {
+        let dots: u64 = 0
+        for i in 0..stripped.len() { if stripped.byte(i) == '.' { dots += 1 } }
+        if dots == 2 { return true }
+    }
+    if stripped.len() < 16 { return false }
+    for pre in [
+        "sk-", "sk_live_", "sk_test_", "rk_live_", "pk_live_", "whsec_",
+        "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-",
+        "npm_", "pypi-", "hf_", "dop_v1_", "SG.",
+        "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxe-",
+        "AIza", "AGE-SECRET-KEY-1", "nsec1",
+    ] {
+        if stripped.starts_with(pre) { return true }
+    }
+    (stripped.starts_with("AKIA") || stripped.starts_with("ASIA")) && stripped.len() == 20
+}
+
+fn is_generated_password(t: str) -> bool {
+    if t.len() < 12 || t.len() > 128 { return false }
+    if t.contains("://") || t.starts_with("/") || t.starts_with("~/") || t.contains("\\") { return false }
+    let (low, up, dig, sym) = (false, false, false, false)
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b <= 32 || b >= 127 { return false }
+        if b >= 'a' && b <= 'z' { low = true }
+        else if b >= 'A' && b <= 'Z' { up = true }
+        else if b >= '0' && b <= '9' { dig = true }
+        else { sym = true }
+    }
+    low && up && dig && sym
+}

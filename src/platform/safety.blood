@@ -1,0 +1,83 @@
+/// What counts as dangerous on each system: network paths, files that start programs, places with secrets, and names that mean more than a name.
+namespace vein
+
+/// Whether `path` leads to another computer (`\\\\host\\share`). Windows takes the two separators in any mix.
+pub fn is_unc_path(path: str) -> bool {
+    path.len() >= 2 && (path.byte(0) == '\\' || path.byte(0) == '/') && (path.byte(1) == '\\' || path.byte(1) == '/')
+}
+
+/// Whether a path names a hidden second content of a file on Windows, as in `file.txt:other`. The checks by name do not see through that.
+pub fn names_a_stream(path: str) -> bool {
+    if !(std.os.target() is .Windows) { return false }
+    for i in 0..path.len() { if path.byte(i) == ':' && i != 1 { return true } }
+    false
+}
+
+/// Whether opening this file starts a program, on any system: a file can have come from another one.
+pub fn runs_when_opened(path: str) -> bool {
+    // Windows leaves out dots and spaces at the end of a name.
+    let low = lower(path)
+    let end = low.len()
+    while end > 0 && (low.byte(end - 1) == '.' || low.byte(end - 1) == ' ') { end -= 1 }
+    low = low[0..end].clone()
+    if is_app(low) || names_a_stream(path) { return true }
+    let ends: Vec<str> = [
+        ".command", ".tool", ".terminal", ".workflow", ".pkg", ".mpkg", ".bat", ".cmd", ".com", ".ps1", ".vbs", ".js", ".exe", ".lnk", ".msi", ".scr", ".jar", ".sh", ".run", ".appimage"
+        ".hta", ".wsf", ".wsh", ".vbe", ".jse", ".pif", ".cpl", ".reg", ".msc", ".url", ".scf", ".appref-ms", ".application", ".chm", ".msix", ".msixbundle", ".appx", ".appinstaller"
+        ".inf", ".psm1", ".psd1", ".gadget", ".settingcontent-ms", ".library-ms", ".search-ms", ".desktop", ".fileloc", ".inetloc", ".webloc", ".action", ".scpt", ".applescript"
+        ".msp", ".mst", ".py", ".pyw", ".pyz", ".pyzw", ".jnlp", ".diagcab", ".website", ".xll", ".wsc", ".sct", ".rb", ".pl", ".rdp"
+    ]
+    for e in ends { if low.ends_with(e) { return true } }
+    false
+}
+
+/// Places an AI tool may never read: keys, passwords, sessions, messages and command histories. Lower case, for `comparable_path`.
+pub fn private_places() -> Vec<str> {
+    [
+        "/.ssh/", "/.aws/", "/.gnupg/", "/.kube/", "/.azure/", "/.docker/", "/.password-store/", "/.config/gh/", "/.config/gcloud/", "/.config/op/"
+        "/.netrc/", "/_netrc/", "/.npmrc/", "/.pypirc/", "/.git-credentials/", "/.config/git/", "/.pgpass/", "/pgpass.conf/", "/.my.cnf/", "/.cargo/credentials", "/.env", "_history/", "_history.txt/", "/.zsh_sessions/"
+        "/id_rsa", "/id_ed25519", "/id_ecdsa", "/keychains/", "/library/cookies/", "/library/messages/", "/library/mail/", "/vein/clips/"
+        // Browsers and mail keep sessions and passwords in these.
+        "/library/safari/", "/library/containers/", "/library/group containers/", "/google/chrome/", "/google-chrome", "/.config/chromium/", "/chromium/user data/", "/microsoft/edge/", "/.config/microsoft-edge"
+        "/bravesoftware/", "/firefox/profiles", "/.mozilla/", "/.config/mozilla/", "/.librewolf/", "/.thunderbird/", "/thunderbird/", "/snap/firefox/", "/snap/chromium/", "/.var/app/"
+        "/microsoft/outlook/", "/microsoft/olk/", "/appdata/local/packages/", "/opera software/", "/com.operasoftware.", "/vivaldi/", "/.config/vivaldi", "/.config/opera"
+        "/arc/user data/", "/orion/", "/zen/profiles", "/.zen/"
+        // Password managers.
+        "/bitwarden/", "/1password/", "/keepassxc/", "/lastpass/", "/dashlane/", "/proton pass/"
+        "/.local/share/keyrings/", "/.local/share/kwalletd/", "/microsoft/credentials/", "/microsoft/protect/", "/microsoft/vault/", "/appdata/roaming/vein/", "/appdata/local/vein/", "/.local/share/vein/"
+    ]
+}
+
+/// Places of the system itself that stand at the very beginning of a path. Folders of the user can have the same names.
+pub fn private_roots() -> [str; 3] { ["/.vol/", "/dev/", "/proc/"] }
+
+/// A word for Windows Terminal, which begins another command at each `;`.
+pub fn terminal_word(word: str) -> str { if std.os.target() is .Windows { word.replace(";", "\\;") } else { word.clone() } }
+
+/// The program of an app that somebody calls by its name, such as "GNOME Terminal". On Linux programs are written small, and with a line for a space.
+pub fn program_called(app: str) -> str {
+    if std.os.target() is .Windows || std.os.target() is .MacOs || app.contains("/") { app.clone() } else { lower(app).replace(" ", "-") }
+}
+
+/// How to start `program`, which is named in full. A shell or `ssh` of Windows has no window of its own and would run unseen, so it gets one in whatever the
+/// user has chosen for that. The empty word is the title. Nothing for a place whose name would mean something else there.
+fn in_a_window(program: str, args: Vec<str>) -> (str, Vec<str>) {
+    if !(std.os.target() is .Windows) || !(needs_console(program) || app_file_name(program) == "ssh") { return (program.clone(), args.clone()) }
+    for sign in ["&", "|", "<", ">", "^", "%", "\""] { if program.contains(sign) { return ("", []) } }
+    ("cmd", all_of([["/c", "start", "", program.clone()], args.clone()]))
+}
+
+/// Whether somebody named a shell as their terminal.
+fn needs_console(app: str) -> bool { match app_file_name(app) { "powershell" | "pwsh" | "cmd" => true, _ => false } }
+
+/// The name of a program of Windows, small and without its ending.
+fn app_file_name(app: str) -> str { let name = lower(path_name(app.replace("\\", "/"))); if name.ends_with(".exe") { name[0..name.len() - 4].clone() } else { name } }
+
+/// Program and arguments that open a terminal in `folder`. The folder is also where the program starts.
+pub fn terminal_command(folder: str, app: str) -> (str, Vec<str>) {
+    match std.os.target() {
+        .MacOs => ("/usr/bin/open", ["-a", if app.is_empty() { "Terminal" } else { app.clone() }, "--", folder.clone()])
+        .Windows => if app.is_empty() { ("wt.exe", ["-d", terminal_word(folder)]) } else { (app.clone(), []) }
+        _ => (if app.is_empty() { "x-terminal-emulator" } else { program_called(app) }, [])
+    }
+}

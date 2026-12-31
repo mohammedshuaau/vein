@@ -1,0 +1,148 @@
+/// The app side of the dashboard: its files, the clock, the app in front, the menu bar, and where sticky notes stand.
+namespace vein
+
+pub const STICKY_W: f32 = 230.0
+pub const STICKY_H: f32 = 190.0
+/// New notes stand beside each other, so that none hides another.
+const STICKY_STEP: f32 = 26.0
+
+/// When the clock of this computer changed or will change, from 1990 to 2050. The system tells only the offset of one moment, so the turns are looked for.
+/// About 5,000 questions, which take a few milliseconds.
+fn read_zone() -> LocalZone needs { std.sys.Clock } {
+    let (first, last, step): (i64, i64, i64) = (631_152_000, 2_524_608_000, 10 * 86_400)
+    let out: Vec<(i64, i64)> = [(first, ahead_at(first))]
+    let at = first
+    while at < last {
+        let next = at + step
+        let ahead = ahead_at(next)
+        if ahead != out[out.len() - 1].1 {
+            let (low, high) = (at, next)
+            while high - low > 1 { let mid = (low + high) / 2; if ahead_at(mid) == ahead { high = mid } else { low = mid } }
+            out.push((high, ahead))
+        }
+        at = next
+    }
+    LocalZone { turns: out }
+}
+
+fn ahead_at(utc_s: i64) -> i64 needs { std.sys.Clock } { std.sys.Clock.zone_offset(std.time.Timestamp { ns: utc_s * 1_000_000_000 }) ?? 0 }
+
+fn clock_now() -> (u64, i64) needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    ((wall.ns / SECOND).to_u64(), match try std.sys.Clock.zone_offset(wall) { .Ok(v) => v, .Err(_) => 0 })
+}
+
+fn carry_day(home: str, work: DayEffect, jobs: std.sync.Channel<Job>, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, Native } {
+    match work {
+        .Load => { let _ = jobs.send(.Day) }
+        .Save => s.keep_file("day.json", std.json.encode(s.day.book))
+        .SaveUse => s.keep_file("app-use.json", std.json.encode(s.day.use))
+        .DeleteUse => {
+            let path = "${data_folder(home)}/app-use.json"
+            let failed = (std.sys.Fs.exists(path) ?? false) && (try std.sys.Fs.remove(path)) is .Err
+            // Copies of files that could not be read hold the same.
+            if (try std.sys.Fs.list(data_folder(home))) is .Ok(entries) {
+                for e in entries { if e.kind != .Dir && e.name.starts_with("app-use.json.broken") && (try std.sys.Fs.remove("${data_folder(home)}/${e.name}")) is .Err { failed = true } }
+            }
+            if failed { tell(mut r, mut s, .Noted { note: Note { text: "Could not delete the file. Check its permissions", ok: false } }) }
+        }
+        .At { moment } => { let (now, offset) = clock_now(); tell(mut r, mut s, .Day { msg: .Now { moment, now, offset } }) }
+        .CountUse => {
+            hear_front(mut r, mut s)
+            let (now, offset) = clock_now()
+            if !s.day.front.is_empty() { let name = s.day.front.clone(); tell(mut r, mut s, .Day { msg: .Front { name, now, offset } }) }
+        }
+        .EditSticky { id } => tell(mut r, mut s, .Begin { target: "day:edit:$id" })
+        .CloseUse => {
+            hear_front(mut r, mut s)
+            let (now, offset) = clock_now()
+            tell(mut r, mut s, .Day { msg: .Front { name: "", now, offset } })
+            s.keep_file("app-use.json", std.json.encode(s.day.use))
+        }
+        .WatchFront { on } => {
+            let works = Native.watch_front(if on { 1 } else { 0 }) == 1
+            if on && !works { tell(mut r, mut s, .Day { msg: .NoFront }) } else if on { hear_front(mut r, mut s) }
+        }
+        .MenuText { text } => { let _ = Native.set_menu_text(std.bytes.of_str(text)) }
+        .PlaceSticky { id, x, y } => {
+            let (left, down) = (x, y)
+            let _ = r.with_window(.Sticky { id }) { mut w => let (a, b) = place_sticky(mut w, id, x, y); left = a; down = b }
+            if (left, down) != (x, y) { tell(mut r, mut s, .Day { msg: .Stands { id, x: left, y: down } }) }
+        }
+        .Export { path, text } => { let _ = jobs.send(.Trip { trip: .New { path: path.clone(), text: text.clone() } }) }
+    }
+}
+
+fn load_day(home: str) -> Answer needs { std.sys.Fs, std.sys.Stdio, Native } {
+    let unopened = Unopened {}
+    let raw = load_vault<DayBook>(home, "day.json", mut unopened) ?? DayBook {}
+    // Something in it was written by hand and cannot be used. The next save would lose it.
+    if !unopened.locked.contains("day.json") && tidy_day_book(raw) != raw && !keep_copy("${data_folder(home)}/day.json") { unopened.locked.push("day.json") }
+    let use = load_vault<Vec<AppDay>>(home, "app-use.json", mut unopened) ?? []
+    if !unopened.locked.contains("app-use.json") && tidy_app_days(use) != use && !keep_copy("${data_folder(home)}/app-use.json") { unopened.locked.push("app-use.json") }
+    .DayLoaded { book: raw, use, unopened }
+}
+
+/// The changes since the last look, each with its own time. The computer may have slept between the change and now.
+fn hear_front(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { std.sys.Clock, ui.WindowHost, Native } {
+    let buf: Vec<u8> = [0u8 for _ in 0..32_768]
+    let got = Native.front_take(mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { return }
+    let read: Option<str> = try std.text.from_utf8_slice(buf.view_of()[0..got])
+    let (now, offset) = clock_now()
+    for line in (read ?? "").split("\n") {
+        let parts = line.split("\t")
+        let label = if parts.len() > 2 { parts[2].clone() } else { "" }
+        if parts.len() >= 2 && amount(parts[0]) is .Some(at) { tell(mut r, mut s, .Day { msg: .Front { name: parts[1].clone(), label, now: std.num.min<u64>(at, now), offset } }) }
+    }
+}
+
+/// Writes a new file and never over one that is there. Answers why it could not.
+fn export_text(home: str, raw_path: str, text: str) -> str needs { std.sys.Fs } {
+    let path = expand(home, raw_path.trim())
+    if !is_safe_export_path(path) || !is_abs_path(path) { return "Write a full path, such as ~/Documents/time.csv" }
+    if std.sys.Fs.exists(path) ?? true { return "There is already a file at $raw_path. Choose another name" }
+    if (try std.path.parent(path)) is .Ok(folder) && !(std.sys.Fs.exists(folder) ?? false) { return "There is no folder ${shorten(folder, 60)}" }
+    if write_private_atomic(path, std.bytes.of_str(text)) is .Ok { "" } else { "Could not write $raw_path" }
+}
+
+/// From the top right corner of its display, moved by what the user dragged, and never off the screen. Answers how far it really stands from there.
+fn place_sticky(mut w: ui.Window, id: u64, x: i64, y: i64) -> (i64, i64) needs { ui.WindowHost } {
+    let .Some(d) = w.window_display() else { return (x, y) }
+    let a = std.simd.f32x4.to_array(d.visible)
+    let slot = (id % STICKIES_MAX).to_f32() * STICKY_STEP
+    let top_left = d.flags & ui.DISPLAY_TOP_LEFT_ORIGIN != 0
+    let left = a[0] + a[2] - STICKY_W - 24.0 - slot + x.to_f32()
+    let down = 24.0 + slot + y.to_f32()
+    let top = if top_left { a[1] + down } else { a[1] + a[3] - STICKY_H - down }
+    let (cx, cy) = clamp_panel_origin(left, top, STICKY_W, STICKY_H, a[0], a[1], a[2], a[3])
+    let _ = w.set_panel_origin(cx, cy)
+    let (over, below) = ((cx - left).round().to_i64(), if top_left { (cy - top).round().to_i64() } else { (top - cy).round().to_i64() })
+    (x + over, y + below)
+}
+
+/// A sticky note opens invisible, is put in its place, and only then shows.
+fn show_stickies(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    for n in s.day.book.stickies.clone() {
+        if !n.open || s.day.placed.contains(n.id) || !r.is_open(.Sticky { id: n.id }) { continue }
+        r.with_window(.Sticky { id: n.id }) { mut w => let _ = place_sticky(mut w, n.id, n.x, n.y) }
+        tell(mut r, mut s, .Day { msg: .Placed { id: n.id } })
+    }
+}
+
+fn declare_stickies(s: State, theme: ui.tokens.Theme, mut sh: ui.app.Shell<Win, Msg>) {
+    for n in s.day.book.stickies {
+        if !n.open { continue }
+        sh.window_with(.Sticky { id: n.id }, "Sticky note", ui.app.WindowSpec {
+            kind: .FloatingPanel { size: ui.app.Size.new(STICKY_W, STICKY_H), focus: .NoKey, visible: s.day.placed.contains(n.id) }, theme
+        })
+        sh.on_close(.Day { msg: .CloseSticky { id: n.id } })
+    }
+}
+
+/// Everything in this program that can have a window now.
+fn all_windows(s: State) -> Vec<Win> {
+    let out: Vec<Win> = [.Panel, .Settings, .Hud, .AiChat, .Notes, .Draw]
+    for n in s.day.book.stickies { out.push(.Sticky { id: n.id }) }
+    out
+}

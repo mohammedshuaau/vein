@@ -1,0 +1,215 @@
+/// Customizing Home screen tiles ("What to show"): drag-to-reorder, adding, hiding, and the `More` overflow drawer.
+namespace vein
+
+/// Fixed logical height of one row in Settings -> "What to show" so drag math and FLIP layout stay exact.
+pub const WHAT_ROW_H: f32 = 48.0
+
+/// Active drag-to-reorder gesture in Settings -> "What to show" (100% cross-platform).
+@derive(Eq) pub struct TileDrag {
+    key: str = ""
+    start_index: u64 = 0
+    dy: f32 = 0.0
+    lifted: bool = false
+    quick: bool = false
+    before: Vec<str> = []
+}
+
+/// Messages for customizing which places appear on Home and in what order.
+pub enum TileMsg {
+    Toggle { key: str }
+    Move { key: str, by: i64 }
+    DragStart { key: str, index: u64 }
+    DragMove { dy: f32 }
+    DragEnd
+    DragCancel
+    Reset
+}
+
+pub fn place_target(p: Place) -> str { "place:${p.key()}" }
+
+pub fn parse_place_target(target: str) -> Option<Place> {
+    if !target.starts_with("place:") { return .None }
+    place_of_key(target[6..target.len()].clone())
+}
+
+/// Whether `place` is currently chosen to appear on the Home screen.
+pub fn State.home_shows(s: State, place: Place) -> bool {
+    let key = place.key()
+    for k in s.prefs.home_tiles { if lower(k) == key { return true } }
+    false
+}
+
+/// Position of `place` among the shown enabled Home tiles, if present.
+pub fn State.home_index(s: State, place: Place) -> Option<u64> {
+    let shown = s.shown_places()
+    for i in 0..shown.len() { if shown[i] == place { return .Some(i) } }
+    .None
+}
+
+/// Enabled places currently shown on Home, in the user's exact order (excluding `More`).
+pub fn State.shown_places(s: State) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for k in s.prefs.home_tiles {
+        if place_of_key(k) is .Some(p) && s.offers(p) && !out.contains(p) { out.push(p) }
+    }
+    out
+}
+
+/// All enabled places: shown places first in Home order, then hidden places in canonical order.
+pub fn State.ordered_places(s: State) -> Vec<Place> {
+    let out = s.shown_places()
+    for t in TILES { if s.offers(t) && !out.contains(t) { out.push(t) } }
+    out
+}
+
+pub fn place_item(p: Place) -> Item {
+    let sign = p.sign()
+    let pre = p.prefix()
+    let detail = if pre.is_empty() { sign.hint.clone() } else { "${sign.hint} · type $pre" }
+    Item {
+        kind: .Place, title: sign.title.clone(), detail
+        target: place_target(p), symbol: sign.symbol.clone()
+        words: "place open show home more ${p.key()} $pre"
+    }
+}
+
+fn State.update_tiles(mut s: State, move msg: TileMsg) {
+    match move msg {
+        .Toggle { key } => s.toggle_home_tile(key)
+        .Move { key, by } => s.move_home_tile(key, by)
+        .DragStart { key, index } => {
+            if s.settings_tab == .Quick {
+                let order = s.prefs.tool_order()
+                if index >= order.len() || key != QUICK_KEYS[order[index]] { return }
+                s.tile_drag = .Some(TileDrag { key, start_index: index, quick: true })
+            } else {
+                s.tile_drag = .Some(TileDrag { key, start_index: index, before: s.prefs.home_tiles.clone() })
+            }
+        }
+        .DragMove { dy } => s.drag_move_tile(dy)
+        .DragEnd => s.drag_finish_tile(false)
+        .DragCancel => s.drag_finish_tile(true)
+        .Reset => {
+            s.tile_drag = .None
+            s.prefs.home_tiles = default_home_tiles()
+            s.tile = .None
+            s.effects.push(.SavePrefs)
+            s.reindex()
+            s.refresh()
+            // Settings shows it by itself, and there a word would only stand here at the next opening.
+            if s.shown { s.note = .Some(Note { text: "Home tiles reset to default" }) }
+        }
+    }
+}
+
+fn State.drag_move_tile(mut s: State, dy: f32) {
+    let .Some(d) = s.tile_drag.clone() else { return }
+    let lifted = d.lifted || dy >= 3.0 || dy <= -3.0
+    s.tile_drag = .Some(TileDrag { dy, lifted, ..d.clone() })
+    if !lifted || d.quick { return }
+    let places = s.ordered_places()
+    if places.is_empty() { return }
+    let raw = d.start_index.to_f32() + dy / WHAT_ROW_H
+    let max_i = (places.len() - 1).to_f32()
+    let clamped = if raw < 0.0 { 0.0 } else if raw > max_i { max_i } else { raw }
+    let want = (clamped + 0.5).to_u64()
+    s.place_tile_at(d.key, want)
+}
+
+/// Places `key` at visual slot `want` across the unified `[Shown on Home ..., In More ...]` list.
+fn State.place_tile_at(mut s: State, key_in: str, want: u64) {
+    let .Some(p) = place_of_key(key_in) else { return }
+    let key = p.key()
+    let shown: Vec<str> = [pl.key() for pl in s.shown_places()]
+    let cur: Option<u64> = .None
+    for i in 0..shown.len() { if shown[i] == key { cur = .Some(i) } }
+    let next = shown.clone()
+    match cur {
+        .Some(idx) => {
+            if idx == want { return }
+            next.retain({ k => k != key })
+            // Dragging a shown item past the end of the shown zone moves it into "In More".
+            if want < shown.len() {
+                let at = if want > next.len() { next.len() } else { want }
+                next.insert(at, key) ?? ()
+            }
+        }
+        .None => {
+            // Dragging an "In More" item up into (or to the boundary of) the shown zone promotes it onto Home.
+            if want > shown.len() { return }
+            let at = if want > next.len() { next.len() } else { want }
+            next.insert(at, key) ?? ()
+        }
+    }
+    for k in s.prefs.home_tiles {
+        let lk = lower(k)
+        if !next.contains(lk) && place_of_key(lk) is .Some(pl) && !s.offers(pl) { next.push(lk) }
+    }
+    if next == s.prefs.home_tiles { return }
+    s.prefs.home_tiles = next
+    let tc = s.tiles().len()
+    if s.tile is .Some(t) && t >= tc { s.tile = if tc > 0 { .Some(tc - 1) } else { .None } }
+}
+
+fn State.drag_finish_tile(mut s: State, cancel: bool) {
+    let .Some(d) = s.tile_drag.clone() else { return }
+    s.tile_drag = .None
+    if d.quick {
+        if !cancel && d.lifted && s.settings_tab == .Quick {
+            s.customize(.Move { row: d.start_index, to: tool_drop(d) })
+        }
+        return
+    }
+    if cancel {
+        if s.prefs.home_tiles != d.before { s.prefs.home_tiles = d.before; s.reindex(); s.refresh() }
+        return
+    }
+    if s.prefs.home_tiles != d.before {
+        s.effects.push(.SavePrefs)
+        s.reindex()
+        s.refresh()
+    }
+}
+
+fn State.toggle_home_tile(mut s: State, key_in: str) {
+    let .Some(p) = place_of_key(key_in) else { return }
+    let key = p.key()
+    let kept: Vec<str> = []
+    let removed = false
+    for k in s.prefs.home_tiles {
+        if lower(k) == key { removed = true }
+        else if place_of_key(k) is .Some(_) && !kept.contains(lower(k)) { kept.push(lower(k)) }
+    }
+    if !removed { kept.push(key) }
+    s.prefs.home_tiles = kept
+    let tc = s.tiles().len()
+    if s.tile is .Some(t) && t >= tc { s.tile = if tc > 0 { .Some(tc - 1) } else { .None } }
+    s.effects.push(.SavePrefs)
+    s.reindex()
+    s.refresh_followed()
+    let title = p.sign().title
+    if s.shown { s.note = .Some(Note { text: if removed { "$title moved to More" } else { "$title added to Home" } }) }
+}
+
+fn State.move_home_tile(mut s: State, key_in: str, by: i64) {
+    let .Some(p) = place_of_key(key_in) else { return }
+    let key = p.key()
+    let list: Vec<str> = [pl.key() for pl in s.shown_places()]
+    let at: Option<u64> = .None
+    for i in 0..list.len() { if list[i] == key { at = .Some(i) } }
+    let .Some(idx) = at else { return }
+    if by < 0 && idx == 0 { return }
+    if by > 0 && idx + 1 >= list.len() { return }
+    let other: u64 = if by < 0 { idx - 1 } else { idx + 1 }
+    let tmp = list[idx].clone()
+    list[idx] = list[other].clone()
+    list[other] = tmp
+    for k in s.prefs.home_tiles {
+        let lk = lower(k)
+        if !list.contains(lk) && place_of_key(lk) is .Some(_) { list.push(lk) }
+    }
+    s.prefs.home_tiles = list
+    s.effects.push(.SavePrefs)
+    s.reindex()
+    s.refresh_followed()
+}

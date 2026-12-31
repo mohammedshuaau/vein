@@ -1,0 +1,179 @@
+/// The file tools at work: checking a form, starting, asking before files move, and what follows from the answers.
+namespace vein
+
+/// The full paths in a field. What cannot be a path is named.
+pub fn read_paths(typed: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    for part in split_things(typed) {
+        // The system's file manager and terminals put quotes around names with spaces.
+        let p = if part.len() > 2 && ((part.starts_with("\"") && part.ends_with("\"")) || (part.starts_with("'") && part.ends_with("'"))) { part[1..part.len() - 1].clone() } else { part.clone() }
+        if !is_path(p) || has_control_chars(p) { return .Err("“${shorten(visible(p), 40)}” is not a full path, such as ~/Pictures/photo.jpg") }
+        if !out.contains(p) { out.push(p) }
+    }
+    if out.is_empty() { .Err("Write the path of a file") } else if out.len() > MEDIA_FILES_MAX { .Err("At most $MEDIA_FILES_MAX files at once") } else { .Ok(out) }
+}
+
+fn State.media_problem(mut s: State, at: u64, why: str, mut cmds: ui.Cmds<Msg>) {
+    s.note = .Some(Note { text: why.clone(), ok: false })
+    if at >= s.fields.len() { return }
+    s.value_at = at
+    if s.fields[at].kind != "dropdown" { cmds.focus(value_id(at)) }
+}
+
+fn State.submit_media(mut s: State, op: MediaForm, mut cmds: ui.Cmds<Msg>) {
+    match op {
+        .Choose => match read_paths(s.values[0]) {
+            .Ok(paths) => { s.leave_page(); s.choose_files(paths, false); s.open_media(mut cmds) }
+            .Err(why) => s.media_problem(0, why, mut cmds)
+        }
+        .Tool { tool, typed } => {
+            let first: u64 = if typed { 1 } else { 0 }
+            let paths = s.media.asked.clone()
+            if typed { match read_paths(s.values[0]) { .Ok(list) => paths = list, .Err(why) => { s.media_problem(0, why, mut cmds); return } } }
+            let answers: Vec<str> = [s.values[i].clone() for i in first..s.values.len()]
+            if read_media(tool, answers) is .Err(p) { s.media_problem(p.at + first, p.why, mut cmds); return }
+            s.run_media(tool, paths, answers)
+        }
+        .Moves => {
+            if s.media_busy() { return }
+            let moves = std.mem.take(mut s.media.plan)
+            s.leave_page()
+            s.start_media(s.media.plan_tool, moves.len(), "Moving")
+            s.effects.push(.Media { work: .Apply { run: s.media.runs, moves, folders: [], back: false } })
+        }
+    }
+}
+
+fn State.run_media(mut s: State, tool: MediaTool, files: Vec<str>, answers: Vec<str>) {
+    if s.media_busy() { return }
+    let .Ok(work) = read_media(tool, answers) else { return }
+    s.leave_page()
+    s.remember(media_target(tool))
+    s.start_media(tool, files.len(), tool.sign().title)
+    s.effects.push(.Media { work: .Start { job: MediaJob { run: s.media.runs, tool, files: files.clone(), work } } })
+}
+
+fn State.start_media(mut s: State, tool: MediaTool, count: u64, heading: str) {
+    s.media.runs += 1
+    s.media.working = .Some(MediaRun { run: s.media.runs, tool, count })
+    // The list behind the page says so too, for whoever goes back to it.
+    s.query = ""
+    s.reindex()
+    s.refresh()
+    s.select_first_tool()
+    s.heading = heading.clone()
+    s.note = .None
+    s.page = .Busy
+    s.purpose = .Media { op: .Tool { tool, typed: false } }
+}
+
+/// Whether the page that waits is waiting for the file tools.
+pub fn State.waits_for_media(s: State) -> bool { s.shown && s.page == .Busy && s.media.working is .Some(_) && s.purpose is .Media { .. } }
+
+fn State.update_media(mut s: State, move msg: MediaMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Ready { can } => if s.media.can != .Some(can) { s.media.can = .Some(can); s.reindex(); s.refresh_followed() }
+        // Whoever went on meanwhile wants no files chosen.
+        .Copied { paths } => if !s.shown || s.place != .Media || s.page != .List {} else if paths.is_empty() { s.note = .Some(Note { text: "Copy some files first", ok: false }) } else { s.choose_files(paths, true) }
+        .Chosen { choice, files, missing, copied } => {
+            if choice != s.media.choices { return }
+            let lost = if missing.is_empty() { "" } else { shorten(visible(file_name(missing[0])), 40) }
+            if files.is_empty() {
+                let why = if copied { "The copied files are gone" } else if lost.is_empty() { "No files were found" } else { "“$lost” was not found" }
+                s.note = .Some(Note { text: why, ok: false })
+                return
+            }
+            s.media.files = files
+            s.media.made = []
+            if s.place == .Media && s.page == .List { s.query = ""; s.top(); s.refresh(); s.select_first_tool() }
+            let text = if lost.is_empty() { "Chosen: ${count_files(s.media.files)}" } else { "${how_many(missing.len(), "file was", "files were")} not found, such as $lost" }
+            s.note = .Some(Note { text, ok: lost.is_empty() })
+        }
+        .Progress { run, part } => if s.media.working is .Some(r) && r.run == run {
+            s.media.working = .Some(MediaRun { part: .Some(part), ..r })
+            if s.shown && s.place == .Media && s.page == .List { s.refresh_followed() }
+        }
+        .Planned { run, moves, base, skipped } => {
+            let .Some(r) = s.media.working else { return }
+            if r.run != run { return }
+            let waiting = s.waits_for_media()
+            s.media.working = .None
+            // Nobody waits for the question any more, and nothing was changed.
+            if !waiting { return }
+            s.leave_page()
+            if moves.is_empty() { s.open_media(mut cmds); s.note = .Some(Note { text: "Nothing has to change" }); return }
+            s.media.plan_text = moves_text(moves, base)
+            if skipped > 0 { s.media.plan_text = "${how_many(skipped, "file stays, because its name is", "files stay, because their names are")} taken there or cannot be used\n\n${s.media.plan_text}" }
+            s.media.plan = moves
+            s.media.plan_tool = r.tool
+            s.ask_about(.Media { op: .Moves }, r.tool.sign().title)
+        }
+        .Done { run, end } => s.media_done(run, end, mut cmds)
+    }
+}
+
+/// After choosing files, and while something is going on, Return opens a tool. It must not stop a long job by accident.
+fn State.select_first_tool(mut s: State) {
+    for i in 0..s.results.len() { if media_tool_of(s.results[i].target) is .Some(_) { s.sel = i; s.follow(); return } }
+}
+
+/// The first problem, and how many more there are.
+fn problems_line(all: Vec<str>) -> str {
+    let first = first_line(all[0])
+    if all.len() == 1 { first } else { "$first. ${how_many(all.len() - 1, "more problem", "more problems")}" }
+}
+
+fn State.media_done(mut s: State, run: u64, end: MediaEnd, mut cmds: ui.Cmds<Msg>) {
+    let .Some(r) = s.media.working else { return }
+    if r.run != run { return }
+    let waiting = s.waits_for_media()
+    s.media.working = .None
+    if !end.made.is_empty() { s.media.made = end.made.clone() }
+    let moves = r.tool == .Rename || r.tool == .Organize || r.tool == .MoveTo
+    if moves && end.problems.is_empty() {
+        s.media.moved = end.moves.clone()
+        s.media.folders = end.folders.clone()
+        // The files that were chosen have other names now.
+        s.media.files = [f.clone() for f in end.made]
+        s.media.made = []
+    }
+    // Stopping is what was asked for, so it is no bad news.
+    let ok = end.problems.is_empty() || end.problems == ["Stopped"]
+    let said = Note { text: if !end.said.is_empty() && (ok || waiting) { end.said.clone() } else if end.problems.is_empty() { "Done" } else { problems_line(end.problems) }, ok }
+    if !waiting {
+        s.reindex()
+        if s.shown && s.page == .List { s.refresh_followed() }
+        if s.shown { s.note = .Some(said) } else { s.hud = .Some(said) }
+        return
+    }
+    s.leave_page()
+    // Problems get a page, unless one short line says it all.
+    let list = std.text.join(["• $p" for p in end.problems], "\n")
+    if !end.page.is_empty() {
+        let text = if ok { end.page.clone() } else { "$list\n\n${end.page}" }
+        s.show_dev_output(r.tool.sign().title, DevOut { ok: true, text, copy: end.page.clone() })
+        if !ok { s.note = .Some(said) }
+        return
+    }
+    // When some worked and some did not, one line would tell only half of it.
+    if !ok && (end.problems.len() > 1 || end.problems[0].len() > 70 || !end.made.is_empty()) {
+        let text = if end.said.is_empty() { list } else { "${end.said}\n\n$list" }
+        s.show_dev_output(r.tool.sign().title, DevOut { ok: false, text: text.clone(), copy: text })
+        return
+    }
+    s.open_media(mut cmds)
+    s.note = .Some(said)
+}
+
+/// The question before files get other names or places.
+fn State.moves_question(s: State) -> (str, str) {
+    let files = how_many(s.media.plan.len(), "file", "files")
+    match s.media.plan_tool { .Rename => ("Rename $files?", "You can undo this until Vein quits."), .Organize => ("Sort $files into folders?", "Folders inside stay as they are. You can undo this until Vein quits.")
+        _ => ("Move $files?", "You can undo this until Vein quits.") }
+}
+
+/// Under the spinner.
+pub fn State.media_waiting(s: State) -> str {
+    let part = match s.media.working { .Some(r) => match r.part { .Some(n) => "$n%. ", .None => "" }, .None => "" }
+    "${part}Escape lets it work on its own. Files & Media can stop it."
+}

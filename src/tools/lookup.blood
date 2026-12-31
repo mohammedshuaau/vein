@@ -1,0 +1,249 @@
+/// Screenshots matcher (`TOOLS-08`), Translate helpers (`TOOLS-09`), Flight Tracking (`TOOLS-11`), and `Place.Tools` items.
+namespace vein
+
+/// Whether a filename looks like an OS screenshot image (`TOOLS-08`, macOS/Windows/Linux conventions).
+pub fn is_screenshot_filename(name: str) -> bool {
+    let low = lower(name.trim())
+    if low.starts_with(".") { return false }
+    let img = low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".webp")
+    if !img { return false }
+    low.contains("screenshot") || low.contains("screen shot") || low.contains("capture") || low.contains("snip")
+        || low.contains("spectacle") || low.contains("grim") || low.starts_with("scr_") || low.starts_with("shot")
+}
+
+/// Supported target languages for Translate (`TOOLS-09`).
+pub fn translate_language_choices() -> Vec<Choice> {
+    [
+        Choice { title: "English (en)", value: "en" }
+        Choice { title: "Dhivehi (dv)", value: "dv" }
+        Choice { title: "Spanish (es)", value: "es" }
+        Choice { title: "French (fr)", value: "fr" }
+        Choice { title: "German (de)", value: "de" }
+        Choice { title: "Arabic (ar)", value: "ar" }
+        Choice { title: "Japanese (ja)", value: "ja" }
+        Choice { title: "Chinese Simplified (zh-CN)", value: "zh-CN" }
+        Choice { title: "Hindi (hi)", value: "hi" }
+        Choice { title: "Portuguese (pt)", value: "pt" }
+        Choice { title: "Italian (it)", value: "it" }
+        Choice { title: "Korean (ko)", value: "ko" }
+    ]
+}
+
+pub fn language_name(code: str) -> str {
+    match lower(code.trim()) {
+        "en" => "English", "dv" => "Dhivehi", "es" => "Spanish", "fr" => "French", "de" => "German"
+        "ar" => "Arabic", "ja" => "Japanese", "zh-cn" => "Chinese (Simplified)", "hi" => "Hindi"
+        "pt" => "Portuguese", "it" => "Italian", "ko" => "Korean", _ => code.trim()
+    }
+}
+
+/// Parses a MyMemory public translation API JSON response (`TOOLS-09`), rejecting non-200 error payloads.
+pub fn parse_mymemory_json(raw: str) -> Option<str> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    let .Ok(root) = parsed else { return .None }
+    if root.get_view("responseStatus") is .Some(st) {
+        // It comes as a number or as a text.
+        let said: Option<u64> = try std.num.parse_u64(st.as_str() ?? "")
+        if (st.as_u64() ?? said ?? 0) != 200 { return .None }
+    }
+    if root.get_view("responseData") is .Some(rd) && rd.get_view("translatedText") is .Some(tt) {
+        let s = (tt.as_str() ?? "").trim()
+        if !s.is_empty() { return .Some(s) }
+    }
+    .None
+}
+
+/// Validates and normalizes an IATA/ICAO flight number (e.g. `EK653`, `BA117`, `SQ452`) rejecting any injection (`TOOLS-11`).
+pub fn normalize_flight_number(raw: str) -> Option<(str, str, str)> {
+    let s = upper_ascii(raw.trim().replace(" ", "").replace("-", ""))
+    if s.len() < 3 || s.len() > 8 { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !ok { return .None }
+    }
+    // Split leading 2-3 char airline code from trailing 1-4 digit flight number.
+    let split: u64 = 0
+    while split < s.len() && s.byte(split) >= 'A' && s.byte(split) <= 'Z' { split += 1 }
+    if split < 2 || split > 3 {
+        // Support alphanumeric 2-char IATA codes like `6E123` or `B6102`.
+        if s.len() >= 3 && s.len() <= 6 {
+            let num_ok = for i in 2..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { break false } } else { true }
+            if num_ok { return .Some((s.clone(), s[0..2].clone(), s[2..s.len()].clone())) }
+        }
+        return .None
+    }
+    let digits = s[split..s.len()].clone()
+    if digits.is_empty() || digits.len() > 4 { return .None }
+    for i in 0..digits.len() { if digits.byte(i) < '0' || digits.byte(i) > '9' { return .None } }
+    let code = s[0..split].clone()
+    .Some((s, code, digits))
+}
+
+/// Looks up `(airline_name, icao_prefix)` for common IATA airline codes (`TOOLS-11`).
+pub fn lookup_airline(code: str) -> (str, str) {
+    match upper_ascii(code) {
+        "EK" => ("Emirates", "UAE"), "QR" => ("Qatar Airways", "QTR"), "EY" => ("Etihad Airways", "ETD")
+        "SQ" => ("Singapore Airlines", "SIA"), "UL" => ("SriLankan Airlines", "ALK"), "Q2" => ("Maldivian", "DQA")
+        "BA" => ("British Airways", "BAW"), "LH" => ("Lufthansa", "DLH"), "AF" => ("Air France", "AFR")
+        "KL" => ("KLM", "KLM"), "TK" => ("Turkish Airlines", "THY"), "LX" => ("SWISS", "SWR")
+        "AA" => ("American Airlines", "AAL"), "DL" => ("Delta Air Lines", "DAL"), "UA" => ("United Airlines", "UAL")
+        "JL" => ("Japan Airlines", "JAL"), "NH" => ("ANA", "ANA"), "CX" => ("Cathay Pacific", "CPA")
+        "QF" => ("Qantas", "QFA"), "AI" => ("Air India", "AIC"), "6E" => ("IndiGo", "IGO")
+        "SV" => ("Saudia", "SVA"), "FZ" => ("flydubai", "FDB"), "WY" => ("Oman Air", "OMA")
+        _ => ("Airline ($code)", "")
+    }
+}
+
+/// Parses an OpenSky Network `/api/states/all` response matching `callsign` (`TOOLS-11`). Empty when that plane is not in it, nothing when it cannot be read.
+pub fn parse_opensky_state(raw: str, icao_callsign: str) -> Option<str> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    let .Ok(root) = parsed else { return .None }
+    let want = upper_ascii(icao_callsign.trim())
+    let .Some(arr) = root.get_view("states") else { return .None }
+    for i in 0..arr.len() {
+        if arr.at_view(i) is .Some(st) {
+            let cs = match st.at_view(1) { .Some(v) => upper_ascii((v.as_str() ?? "").trim()), .None => "" }
+            if cs == want {
+                let country = match st.at_view(2) { .Some(v) => v.as_str() ?? "", .None => "" }
+                let on_ground = match st.at_view(8) { .Some(v) => v.as_bool() ?? false, .None => false }
+                let alt_m = match st.at_view(7) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                let vel_ms = match st.at_view(9) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                let status = if on_ground { "On ground" } else { "Airborne · ${alt_m.to_i64()} m · ${(vel_ms * 3.6).to_i64()} km/h" }
+                return .Some("Live transponder ($cs, $country): $status")
+            }
+        }
+    }
+    .Some("")
+}
+
+/// Validated flight identifier components (`TOOLS-11`).
+@derive(Eq) pub struct FlightId { full: str, iata: str, num: str }
+
+/// Formats a flight tracking summary (`TOOLS-11`).
+pub fn format_flight_report(f: FlightId, live_line: str) -> str {
+    let (airline, icao) = lookup_airline(f.iata)
+    // Another name in the air than on the ticket. Without it nobody can look for the plane.
+    let callsign = if icao.is_empty() { f.full.clone() } else { "$icao${f.num}" }
+    let lines: Vec<str> = [
+        "Flight ${f.full} — $airline", ""
+        "IATA:      ${f.full}"
+        if icao.is_empty() { "Callsign:  Vein does not know this airline" } else { "Callsign:  $callsign" }
+        "Live ADS-B: ${if live_line.is_empty() { "Not currently airborne in OpenSky feed (scheduled, landed, or out of coverage)" } else { live_line }}"
+        ""
+        "Track online:"
+        "  https://www.flightaware.com/live/flight/$callsign"
+        "  https://www.flightradar24.com/${f.full}"
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// Builds all searchable `Item`s for `Place.Tools` (`TOOLS-01`..`TOOLS-09`, `TOOLS-11`, `TOOLS-12`).
+pub fn tools_place_items(
+    notes: Vec<NoteDoc>,
+    focus: FocusSession,
+    events: Vec<CalEvent>,
+    contacts: Vec<Contact>,
+    now_s: u64,
+    today_iso: str,
+    widgets_on: bool,
+    now_hm: str = "",
+) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if next_joinable_meeting(events, today_iso, now_hm) is .Some(ev) {
+        out.push(Item {
+            kind: .Tool, title: "Join Meeting: ${ev.title}", detail: "${ev.date} ${format_hm_12h(ev.start_hm)} · ${ev.meeting_url}"
+            target: "tool:join:${ev.id}", symbol: "video.fill", words: "join meeting zoom meet teams video call calendar"
+        })
+    }
+    out.push(Item {
+        kind: .Tool, title: "Floating Notes", detail: "Open scratchpad window (${notes.len()} notes)"
+        target: "tool:notes-window", symbol: "note.text", words: "floating notes scratchpad memo markdown"
+    })
+    out.push(Item {
+        kind: .Tool, title: "New Floating Note", detail: "Quickly jot down a note"
+        target: "tool:new-note", symbol: "square.and.pencil", words: "new note add memo"
+    })
+    if focus.active {
+        out.push(Item {
+            kind: .Tool, title: "Stop Focus Session (${focus_remaining_label(focus, now_s)})"
+            detail: if focus.goal.is_empty() { "End active focus session and stop hiding blocked apps" } else { "Goal: ${focus.goal}" }
+            target: "tool:focus-stop", symbol: "stop.circle.fill", words: "focus stop end session timer block apps"
+        })
+    } else {
+        out.push(Item {
+            kind: .Tool, title: "Start Focus Session", detail: "Start timed focus mode that hides distracting apps system-wide"
+            target: "tool:focus-start", symbol: "moon.fill", words: "focus start session pomodoro timer block hide apps"
+        })
+    }
+    out.push(Item {
+        kind: .Tool, title: "Focus Status & App Blocklist", detail: "Inspect focus stats and see blocked apps"
+        target: "tool:focus-status", symbol: "nosign", words: "focus blocklist apps status"
+    })
+    out.push(Item {
+        kind: .Tool, title: "Manage Focus App Blocklist", detail: "Add or remove distracting apps hidden during Focus mode"
+        target: "tool:focus-add-block", symbol: "hand.raised.fill", words: "focus block app add remove hide"
+    })
+    out.push(Item {
+        kind: .Tool, title: "Calendar View", detail: "Today's agenda and upcoming events (${upcoming_events(events, today_iso, 50, now_hm).len()} upcoming)"
+        target: "tool:cal-view", symbol: "calendar", words: "calendar agenda schedule today events"
+    })
+    out.push(Item {
+        kind: .Tool, title: "Create Calendar Event", detail: "Schedule a local event with optional meeting link"
+        target: "tool:cal-new", symbol: "calendar.badge.plus", words: "create event calendar schedule meeting"
+    })
+    out.push(Item {
+        kind: .Tool, title: "Import / Export Calendar (.ics)", detail: "Import an .ics file or export Vein's calendar to .ics"
+        target: "tool:cal-ics", symbol: "square.and.arrow.down", words: "calendar ics import export"
+    })
+    out.push(Item {
+        kind: .Tool, title: "Add Contact", detail: "Save a contact locally (${contacts.len()} saved)"
+        target: "tool:contact-new", symbol: "person.badge.plus", words: "add contact person email phone vcard"
+    })
+    out.push(Item {
+        kind: .Tool, title: "Import Contacts (.vcf)", detail: "Import standard vCard (.vcf) contacts"
+        target: "tool:contact-import", symbol: "person.2.fill", words: "import contacts vcf vcard"
+    })
+    out.push(Item {
+        kind: .Tool, title: "Find Screenshots", detail: "Browse, preview, and copy recent screenshots"
+        target: "tool:screenshots", symbol: "camera.viewfinder", words: "find screenshots images captures"
+    })
+    out.push(Item {
+        kind: .Tool, title: "Translate Text", detail: "With your AI provider, or else with a public service on the internet"
+        target: "tool:translate", symbol: "globe", words: "translate language text dhivehi english spanish"
+    })
+    out.push(Item {
+        kind: .Tool, title: "Track Flight", detail: "Look up live flight status and tracking links (online on demand)"
+        target: "tool:flight", symbol: "airplane", words: "flight track status airline airport"
+    })
+    out.push(Item {
+        kind: .Tool, title: "Emoji & Symbols", detail: "Search 115+ emoji & symbols (or type :laugh / emoji: laugh anywhere)"
+        target: "tool:open-emoji", symbol: "face.smiling.fill", words: "emoji symbols emoticons icons picker"
+    })
+    out.push(Item {
+        kind: .Tool, title: if widgets_on { "Hide Quick Tools" } else { "Show Quick Tools" }
+        detail: "Toggle the quick access row below Home tiles"
+        target: "tool:toggle-widgets", symbol: "rectangle.3.group.fill", words: "widgets home panel toggle"
+    })
+    for ev in upcoming_events(events, today_iso, 12, now_hm) {
+        let when = if ev.start_hm.is_empty() { ev.date.clone() } else { "${ev.date} · ${format_hm_12h(ev.start_hm)}" }
+        let sub = if !ev.meeting_url.is_empty() { "$when · Join Meeting" } else if !ev.location.is_empty() { "$when · ${ev.location}" } else { when }
+        out.push(Item {
+            kind: .Tool, title: ev.title.clone(), detail: sub
+            target: "tool:event:${ev.id}", symbol: if !ev.meeting_url.is_empty() { "video.fill" } else { "calendar" }
+            words: "event calendar meeting ${ev.date} ${ev.location}"
+        })
+    }
+    for c in contacts {
+        let sub = if !c.email.is_empty() && !c.phone.is_empty() { "${c.email} · ${c.phone}" }
+            else if !c.email.is_empty() { c.email.clone() }
+            else if !c.phone.is_empty() { c.phone.clone() }
+            else { c.company.clone() }
+        out.push(Item {
+            kind: .Tool, title: c.name.clone(), detail: sub
+            target: "tool:contact:${c.id}", symbol: "person.crop.circle.fill"
+            words: "contact ${c.email} ${c.phone} ${c.company}"
+        })
+    }
+    out
+}

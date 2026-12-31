@@ -1,0 +1,155 @@
+/// Installed and running apps as data: reading what the system tells about them, and saying it in a line or on a page.
+namespace vein
+
+/// What Vein can do for apps on this system. `src/platform/apps.blood` says which.
+pub const APPS_FACTS: u32 = 1
+pub const APPS_REMOVE: u32 = 2
+pub const APPS_STARTERS: u32 = 4
+pub const APPS_LEFT: u32 = 8
+pub const APPS_UPDATES: u32 = 16
+pub const APPS_END: u32 = 32
+
+const APPS_MAX: u64 = 2000
+/// An app that was not opened for this long counts as unused.
+pub const UNUSED_DAYS: u64 = 90
+
+/// What an app says about itself. `asks` and `rights` are only read for one app at a time.
+@derive(Eq) pub struct AppFacts {
+    id: str = "", version: str = "", build: str = "", feed: str = "", store: bool = false
+    /// Seconds since 1970. Not every system tells.
+    used: Option<u64> = .None
+    asks: Vec<str> = [], rights: Vec<str> = []
+}
+
+@derive(Eq) pub struct ManagedApp { path: str, name: str, facts: AppFacts = AppFacts {}, size: Option<u64> = .None, system: bool = false }
+
+/// How an app shows itself while it runs.
+@derive(Copy, Eq) pub enum AppShows { Open, Menu, Hidden }
+
+@derive(Eq) pub struct RunningApp { pid: u64, shows: AppShows, path: str, name: str }
+
+@derive(Copy, Eq) pub enum StartsFor { User, Everyone, System }
+@derive(Copy, Eq) pub enum StartsWhen { Login, Needed, Off }
+
+/// Something that starts by itself, and the file that says so.
+@derive(Eq) pub struct Starter { who: StartsFor, when: StartsWhen, name: str, program: str, file: str }
+
+pub fn read_app_facts(text: str) -> AppFacts {
+    let f = AppFacts {}
+    for line in text.split("\n") {
+        let p = line.split("\t")
+        if p.len() != 2 || p[1].is_empty() { continue }
+        match p[0] {
+            "id" => f.id = p[1].trim(), "version" => f.version = p[1].trim(), "build" => f.build = p[1].trim(), "feed" => f.feed = p[1].trim()
+            "store" => f.store = true, "used" => f.used = amount(p[1])
+            "ask" => f.asks.push(p[1].clone()), "right" => f.rights.push(p[1].clone())
+            _ => {}
+        }
+    }
+    f
+}
+
+pub fn read_running(text: str) -> Vec<RunningApp> {
+    let out: Vec<RunningApp> = []
+    for line in text.split("\n") {
+        let p = line.split("\t")
+        if p.len() != 4 || p[2].is_empty() || out.len() >= APPS_MAX { continue }
+        let .Some(pid) = amount(p[0]) else { continue }
+        let path = plain_app_path(p[2])
+        // A helper inside an app is counted with that app.
+        if plain_app_path(owner_app(p[2])) != path { continue }
+        let shows: AppShows = match p[1] { "0" => .Open, "1" => .Menu, _ => .Hidden }
+        out.push(RunningApp { pid, shows, path, name: if p[3].is_empty() { program_name(p[2]) } else { p[3].clone() } })
+    }
+    out
+}
+
+pub fn read_starters(text: str) -> Vec<Starter> {
+    let out: Vec<Starter> = []
+    for line in text.split("\n") {
+        let p = line.split("\t")
+        if p.len() != 5 || p[4].is_empty() || out.len() >= APPS_MAX { continue }
+        let who: StartsFor = match p[0] { "0" => .User, "1" => .Everyone, _ => .System }
+        let when: StartsWhen = match p[1] { "1" => .Login, "2" => .Off, _ => .Needed }
+        out.push(Starter { who, when, name: if p[2].is_empty() { path_name(p[4]) } else { p[2].clone() }, program: p[3].clone(), file: p[4].clone() })
+    }
+    out
+}
+
+/// "today", "3 days ago", "5 months ago".
+pub fn opened_ago(then: u64, now: u64) -> str {
+    let days = if now > then { (now - then) / DAY } else { 0 }
+    if days == 0 { "today" } else if days < 60 { "${how_many(days, "day", "days")} ago" } else if days < 730 { "${how_many(days / 30, "month", "months")} ago" } else { "${days / 365} years ago" }
+}
+
+pub fn ManagedApp.is_unused(a: ManagedApp, now: u64) -> bool { !a.system && now > 0 && a.facts.used is .Some(t) && t + UNUSED_DAYS * DAY < now }
+
+/// The largest first. Those that are not measured yet come after, by name, and what belongs to the system comes last.
+pub fn by_size(mut all: Vec<ManagedApp>) {
+    all.sort_by { a, b =>
+        if a.system != b.system { return if a.system { .Greater } else { .Less } }
+        let by = (b.size ?? 0).cmp(a.size ?? 0)
+        if by == .Equal { lower(a.name).cmp(lower(b.name)) } else { by }
+    }
+}
+
+pub fn installed_line(a: ManagedApp, now: u64) -> str {
+    let parts: Vec<str> = []
+    if a.size is .Some(n) { parts.push(disk_size(n)) }
+    if !a.facts.version.is_empty() { parts.push("Version ${shorten(visible(a.facts.version), 24)}") }
+    if a.facts.used is .Some(t) && now > 0 { parts.push("Opened ${opened_ago(t, now)}") }
+    if a.system { parts.push("Part of the system") }
+    std.text.join(parts, " · ")
+}
+
+/// Counted the way the file manager does.
+pub fn disk_size(bytes: u64) -> str {
+    let kilo: u64 = if disk_giga() == 1_000_000_000 { 1000 } else { 1024 }
+    if bytes >= disk_giga() { return disk_bytes(bytes) }
+    let mega = kilo * kilo
+    if bytes >= mega { let t = bytes * 10 / mega; return if t < 100 { "${t / 10}.${t % 10} MB" } else { "${(t + 5) / 10} MB" } }
+    if bytes >= kilo { "${bytes / kilo} KB" } else { "$bytes bytes" }
+}
+
+pub fn starter_line(s: Starter) -> str {
+    let when = match s.when { .Login => if s.who == .System { "When the computer starts" } else { "At login" }, .Needed => "When needed", .Off => "Switched off" }
+    if s.program.is_empty() { when } else { "$when · ${shorten(visible(path_name(s.program)), 40)}" }
+}
+
+pub fn starter_page(s: Starter) -> str {
+    let out: Vec<str> = [fact("Starts", match s.when { .Login => if s.who == .System { "When the computer starts" } else { "When you log in" }, .Needed => "When something needs it", .Off => "Not, it is switched off" })]
+    out.push(fact("For", match s.who { .User => "You", .Everyone => "Everyone on this computer", .System => "The computer, with all rights" }))
+    if !s.program.is_empty() { out.push(fact("Program", visible(s.program))) }
+    out.push(fact("Set up in", visible(s.file)))
+    std.text.join(out, "\n")
+}
+
+/// What an app is doing now, for its page.
+pub struct AppNow { running: bool, use: str }
+
+/// Everything Vein knows about one app.
+pub fn managed_page(a: ManagedApp, now: u64, doing: AppNow) -> str {
+    let f = a.facts.clone()
+    let out: Vec<str> = []
+    if !f.version.is_empty() { out.push(fact("Version", if f.build.is_empty() || f.build == f.version { visible(f.version) } else { "${visible(f.version)} (${visible(f.build)})" })) }
+    if a.size is .Some(n) { out.push(fact("Size", disk_size(n))) }
+    if now > 0 { if f.used is .Some(t) { out.push(fact("Last opened", if opened_ago(t, now) == "today" { "Today" } else { opened_ago(t, now) })) } else if !a.system { out.push(fact("Last opened",
+        "The system does not tell")) } }
+    out.push(fact("Now", if doing.running { if doing.use.is_empty() { "Running" } else { "Running, ${doing.use}" } } else { "Not running" }))
+    out.push(fact("From", if a.system { "The system" } else if f.store { app_store_name() } else { "Its maker" }))
+    if !f.id.is_empty() { out.push(fact("Identifier", visible(f.id))) }
+    out.push(fact("Found at", visible(a.path)))
+    let asks = known_words(f.asks, { k => ask_words(k) })
+    if !asks.is_empty() { out.push(""); out.push("It may ask you for"); for w in asks { out.push("• $w") } }
+    let rights = known_words(f.rights, { k => right_words(k) })
+    if !rights.is_empty() { out.push(""); out.push("It is made to use"); for w in rights { out.push("• $w") } }
+    if !asks.is_empty() || !rights.is_empty() { out.push(""); out.push(permission_advice()) }
+    std.text.join(out, "\n")
+}
+
+/// The keys that have words, each once.
+fn known_words(keys: Vec<str>, words: |str| -> str) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in keys { let w = words(k); if !w.is_empty() && !out.contains(w) { out.push(w) } }
+    out
+}

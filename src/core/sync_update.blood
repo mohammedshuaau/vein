@@ -1,0 +1,256 @@
+/// Setting up sync, its questions, and what follows from the answers.
+namespace vein
+
+fn State.begin_sync(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) {
+    if after(target, "sync:team:") is .Some(slug) { if s.team_at(slug) is .Some(t) { s.read_team(t.source) }; return }
+    if after(target, "sync:ext:") is .Some(rest) { s.install_from_team(rest); return }
+    if after(target, "sync:other:") is .Some(device) { s.ask_about(.Sync { op: .ForgetComputer { device } }, "Sync"); return }
+    match target {
+        "sync:home" => { s.go(.Sync); cmds.focus(field_id()) }
+        "sync:folder" => s.show_form(.Sync { op: .Folder }, "Sync Through a Folder", [
+            Argument { placeholder: "Folder, such as ~/Dropbox" }, Argument { placeholder: "A name for this computer, such as Desk" }, choices("Protection", protections())
+        ], ["", s.sync.setup.name.clone(), "new"], mut cmds)
+        "sync:server" => s.show_form(.Sync { op: .Server }, "Sync Through Your Own Server", [
+            Argument { placeholder: "WebDAV address, such as https://cloud.example.org/dav" }, Argument { placeholder: "User name there. Copy its password now", optional: true }
+            Argument { placeholder: "A name for this computer, such as Desk" }
+        ], ["", "", s.sync.setup.name.clone()], mut cmds)
+        "sync:now" => { s.sync.asked = true; s.note = .Some(Note { text: "Syncing…" }); s.start_sync(.Ask); s.start_clips(true) }
+        "sync:kinds" => s.show_kinds(mut cmds)
+        "sync:code" => s.effects.push(.Sync { work: .CopyCode })
+        "sync:password" => s.effects.push(.Sync { work: .KeepPassword { setup: s.sync.setup.clone() } })
+        "sync:offer" => if s.sync.offer is .Some(_) { s.ask_about(.Sync { op: .TakeTeam }, "Team") }
+        "sync:off" => s.ask_about(.Sync { op: .Off }, "Sync")
+        "sync:restore" => s.answer_losses(.BringBack)
+        "sync:wipe" => s.ask_about(.Sync { op: .Losses }, "Sync")
+        "sync:report" => s.show_dev_output("What Sync Changed", DevOut { ok: true, text: s.sync.report.clone(), copy: s.sync.report.clone() })
+        "sync:join" => s.show_form(.Sync { op: .JoinTeam }, "Join a Team", [Argument { placeholder: "Shared folder, or https:// Git address" }], [""], mut cmds)
+        "sync:make" => s.show_make_team(mut cmds)
+        _ => {}
+    }
+}
+
+fn protections() -> Vec<Choice> {
+    [Choice { title: "Encrypted, for the first computer", value: "new" }, Choice { title: "Encrypted, with the code I copied", value: "copied" },
+        Choice { title: "Not encrypted, without notes and calendar", value: "none" }]
+}
+
+fn State.show_kinds(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let (fields, values): (Vec<Argument>, Vec<str>) = ([], [])
+    for g in GOODS {
+        if g.sealed && !s.sync.setup.sealed { continue }
+        fields.push(choices(g.title, [Choice { title: "Yes", value: "yes" }, Choice { title: "No", value: "no" }]))
+        values.push(if s.sync.setup.kinds.contains(g.key) { "yes" } else { "no" })
+    }
+    s.show_form(.Sync { op: .Kinds }, "What Is Synced on This Computer", move fields, move values, mut cmds)
+}
+
+fn State.sync_problem(mut s: State, at: u64, why: str, mut cmds: ui.Cmds<Msg>) { s.media_problem(at, why, mut cmds) }
+
+/// Return on a form or a question about sync and teams.
+fn State.submit_sync(mut s: State, op: SyncForm, mut cmds: ui.Cmds<Msg>) {
+    let v = s.values.clone()
+    match op {
+        .Folder => {
+            let folder = v[0].trim()
+            if !is_path(folder) || is_unc_path(folder) || has_control_chars(folder) { s.sync_problem(0, "Write the full path of the folder, or start it with ~/", mut cmds); return }
+            s.begin_setup(SyncSetup { kind: "folder", place: folder, sealed: v[2] != "none", name: v[1].trim() }, v[2], 1, mut cmds)
+        }
+        .Server => {
+            let place = match good_server(v[0]) { .Ok(url) => url, .Err(why) => { s.sync_problem(0, why, mut cmds); return } }
+            if !good_server_user(v[1].trim()) { s.sync_problem(1, "That user name cannot be used", mut cmds); return }
+            if !s.good_computer_name(v[2].trim(), 2, mut cmds) || s.sync.beginning { return }
+            s.sync.beginning = true
+            let draft = SyncSetup { kind: "server", place, user: v[1].trim(), name: v[2].trim() }
+            s.sync.draft = .Some(draft.clone())
+            s.note = .Some(Note { text: "Looking there…" })
+            s.effects.push(.Sync { work: .KeepPassword { setup: draft } })
+        }
+        .Losses => { s.leave_page(); s.answer_losses(.Delete); s.focus_list(mut cmds) }
+        .Protect => match s.sync.draft.clone() { .Some(d) => s.begin_setup(d, v[0], 0, mut cmds), .None => s.leave_page() }
+        .Kinds => {
+            let kinds: Vec<str> = []
+            let at: u64 = 0
+            for g in GOODS { if g.sealed && !s.sync.setup.sealed { continue }; if v[at] == "yes" { kinds.push(g.key.clone()) }; at += 1 }
+            let shared = s.sync.setup.kinds.contains(CLIPS_KIND)
+            let clips = kinds.contains(CLIPS_KIND)
+            if shared && !clips { s.withdraw_clips() }
+            s.sync.setup.kinds = kinds
+            s.effects.push(.Sync { work: .Save })
+            s.reindex()
+            s.settle(if clips && !s.prefs.clipboard { "Saved. Turn on Clipboard History too, or nothing copied is shared" } else { "Saved" })
+            s.start_clips(true)
+            s.start_sync(.Ask)
+            s.focus_list(mut cmds)
+        }
+        .Off => { s.leave_page(); s.effects.push(.Sync { work: .Stop { setup: s.sync.setup.clone() } }); s.forget_rounds(); s.focus_list(mut cmds) }
+        .ForgetComputer { device } => { s.leave_page(); s.effects.push(.Sync { work: .Forget { setup: s.sync.setup.clone(), device: device.clone() } }); s.focus_list(mut cmds) }
+        .JoinTeam => s.submit_join(v[0], mut cmds)
+        .TakeTeam => s.take_team(mut cmds)
+        .LeaveTeam { slug } => s.leave_team(slug, mut cmds)
+        .MakeTeam => s.submit_make_team(v, mut cmds)
+        .WriteTeam { folder, text, .. } => { s.leave_page(); s.effects.push(.Sync { work: .WriteTeam { folder: folder.clone(), text: text.clone() } }); s.focus_list(mut cmds) }
+    }
+}
+
+fn State.answer_losses(mut s: State, answer: LossAnswer) {
+    s.sync.losses = []
+    s.sync.asked = true
+    s.start_sync(answer)
+}
+
+/// A round that is under way answers for a setup that is gone.
+fn State.forget_rounds(mut s: State) {
+    for x in std.mem.take(mut s.sync.clips.left) { s.refuse_clip(x.clip) }
+    s.sync.setup = SyncSetup { name: s.sync.setup.name.clone() }
+    s.sync.run = 0
+    s.sync.sent = .None
+    s.sync.asked = false
+    s.sync.again = false
+    s.sync.waiting = false
+    s.sync.gen += 1
+    s.sync.others = []
+    s.sync.losses = []
+    s.sync.clips = ClipShare { ready: s.sync.clips.ready, runs: s.sync.clips.runs + 1, gen: s.sync.clips.gen + 1 }
+    s.sync.trouble = ""
+    s.sync.report = ""
+    s.sync.came = 0
+    s.effects.push(.Sync { work: .Save })
+    s.reindex()
+    s.refresh()
+}
+
+fn State.good_computer_name(mut s: State, name: str, at: u64, mut cmds: ui.Cmds<Msg>) -> bool {
+    let good = !name.is_empty() && name.len() <= 60 && !has_control_chars(name)
+    if !good { s.sync_problem(at, "Give this computer a short name", mut cmds) }
+    good
+}
+
+/// The server let Vein in, or did not.
+fn State.password_kept(mut s: State, why: str, mut cmds: ui.Cmds<Msg>) {
+    if s.sync.setup.on { if why.is_empty() { s.say("Saved in the keychain. You can copy something else now", true); s.start_sync(.Ask) } else { s.say(why, false) }; return }
+    s.sync.beginning = false
+    let waiting = s.shown && s.page == .Arguments && s.purpose == .Sync { op: .Server }
+    if !why.is_empty() || !waiting {
+        if waiting { s.sync.draft = .None; s.sync_problem(0, why, mut cmds) } else { s.drop_draft() }
+        return
+    }
+    s.show_form(.Sync { op: .Protect }, "The Server Let Vein In", [choices("Protection. Copy the code now if you have one", [p.clone() for p in protections() if p.value != "none"])], ["new"], mut cmds)
+}
+
+/// Forgets a server that was not set up to the end, with its password.
+fn State.drop_draft(mut s: State) {
+    if s.sync.setup.on || s.sync.beginning { return }
+    if s.sync.draft.clone() is .Some(d) { s.sync.draft = .None; s.effects.push(.Sync { work: .Stop { setup: d.clone() } }) }
+}
+
+/// Everything personal stays off until it is chosen, also when syncing is encrypted.
+fn State.begin_setup(mut s: State, setup: SyncSetup, protection: str, name_at: u64, mut cmds: ui.Cmds<Msg>) {
+    if s.sync.beginning { s.note = .Some(Note { text: "Still looking there…" }); return }
+    if !s.good_computer_name(setup.name, name_at, mut cmds) { return }
+    s.sync.beginning = true
+    s.note = .Some(Note { text: "Looking there…" })
+    let key: KeyFrom = match protection { "new" => .New, "copied" => .Copied, _ => .None }
+    s.effects.push(.Sync { work: .Begin { setup: SyncSetup { on: true, kinds: [g.key.clone() for g in GOODS if !g.sealed], ..setup.clone() }, key } })
+}
+
+fn State.sync_began(mut s: State, setup: SyncSetup, why: str, mut cmds: ui.Cmds<Msg>) {
+    let asked = s.sync.beginning
+    s.sync.beginning = false
+    let waiting = asked && s.shown && s.page == .Arguments && (s.purpose == .Sync { op: .Folder } || s.purpose == .Sync { op: .Protect })
+    if !why.is_empty() {
+        // The password was put in the keychain for this. Whoever went away does not need it there.
+        if waiting { s.sync_problem(0, why, mut cmds) } else { s.drop_draft() }
+        return
+    }
+    s.sync.draft = .None
+    // Whoever pressed Escape does not want it any more.
+    if !waiting { s.effects.push(.Sync { work: .Stop { setup: setup.clone() } }); return }
+    s.sync.setup = setup.clone()
+    s.sync.tried = 0
+    s.effects.push(.Sync { work: .Save })
+    s.settle("Sync is on")
+    s.focus_list(mut cmds)
+    s.sync.asked = true
+    s.start_sync(.Ask)
+}
+
+fn State.perform_sync(mut s: State, deed: SyncDeed, item: Item, mut cmds: ui.Cmds<Msg>) {
+    let slug = after(item.target, "sync:team:") ?? ""
+    match deed {
+        .Forget => if after(item.target, "sync:other:") is .Some(device) { s.ask_about(.Sync { op: .ForgetComputer { device } }, "Sync") }
+        .Refresh => s.begin_sync(item.target, mut cmds)
+        .Leave => if s.team_at(slug) is .Some(t) { s.offer_leaving(t) }
+        .CopySource => if s.team_at(slug) is .Some(t) { s.put_on_clipboard(t.source, "Address") }
+    }
+}
+
+/// The question, one line of advice, and everything it is about.
+fn State.sync_question(s: State, op: SyncForm) -> (str, str, str) {
+    match op {
+        .Losses => ("Delete this on your other computers too?", "It cannot be brought back from there afterwards.",
+            "${loss_words(s.sync.losses)}.\n\nIf that is not what you wanted, go back and choose Bring Back What Is Gone.")
+        .Off => ("Turn off sync on this computer?", "Everything you have here stays.",
+            "This computer's file is taken out of the shared folder, and its copy of the key is forgotten. Your other computers go on without it.")
+        .ForgetComputer { device } => {
+            let known = for o in s.sync.others { if o.device == device { break o.name.clone() } } else { "" }
+            let name = if known.trim().is_empty() { "this computer" } else { known }
+            ("Forget $name?", "Only its file goes. What it shared stays on the others.", "If it is still in use, its file comes back with its next change.")
+        }
+        .TakeTeam => match s.sync.offer { .Some(o) => ("Take this over from ${o.team.name}?", "Extensions come one by one, and each asks before it runs.",
+            "${if o.team.note.is_empty() { "" } else { "The team writes: ${o.team.note}\n\n" }}${team_plan_text(o.plan)}"), .None => ("", "", "") }
+        .LeaveTeam { .. } => match s.sync.offer { .Some(o) => ("Leave ${o.team.name}?",
+            if s.sync.setup.on { "What goes here goes on your other computers too. Extensions stay." } else { "Its extensions stay until you remove them." },
+            if o.plan.gone.is_empty() { "Nothing here changes." } else { team_plan_text(o.plan) }), .None => ("", "", "") }
+        .WriteTeam { folder, text, there } => {
+            let lines = team_file_lines(text)
+            (if there { "Replace the team file there?" } else { "Share this with your team?" }, "Everyone who can open the folder can read it.",
+                "Folder: ${visible(folder)}\n\n${if lines.is_empty() { "Nothing but the name. You can add to the file by hand." } else { std.text.join(["• $l" for l in lines], "\n") }}")
+        }
+        _ => ("", "", "")
+    }
+}
+
+pub fn sync_form_verb(op: SyncForm) -> str {
+    match op {
+        .Folder | .Protect => "Turn On", .Server => "Continue", .Kinds => "Save", .Losses => "Delete", .Off => "Turn Off", .ForgetComputer { .. } => "Forget"
+        .JoinTeam => "Read", .TakeTeam => "Take Over", .LeaveTeam { .. } => "Leave", .MakeTeam => "Continue", .WriteTeam { there, .. } => if there { "Replace" } else { "Share" }
+    }
+}
+
+fn State.update_sync(mut s: State, move msg: SyncMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Loaded { setup, teams } => {
+            for k in setup.unread { if !s.sync.unread.contains(k) { s.sync.unread.push(k.clone()) } }
+            s.sync.setup = setup; s.sync.teams = teams; s.sync.loaded = true; s.keep_unread(); s.reindex()
+            if s.sync.setup.on { s.effects.push(.ReadClock) } else { s.give_icon_keys() }
+        }
+        .Began { setup, why } => s.sync_began(setup, why, mut cmds)
+        .PasswordKept { why } => s.password_kept(why, mut cmds)
+        .Met { run, next, news, copies, others } => s.sync_met(run, next, news, copies, others)
+        .Asks { run, losses } => s.sync_asks(run, losses)
+        .Failed { run, why } => if run == s.sync.run && run != 0 { s.sync_ended(why) }
+        .Kept { run, device, at, why } => if why.is_empty() { s.sync_kept(run, device, at) } else if run == s.sync.run && run != 0 { s.sync_ended(why) }
+        .Changed => s.sync_changed(mut cmds)
+        .Due { gen } => if gen == s.sync.gen { s.sync.waiting = false; if s.sync.losses.is_empty() { s.start_sync(.Ask) } }
+        .ClipsMet { run, came, gone } => s.clips_met(run, came, gone, mut cmds)
+        .ClipsKept { run, why } => s.clips_kept(run, why)
+        .ClipsLost { run } => s.clips_lost(run)
+        .ClipsTrouble { why } => s.say(why, false)
+        .ClipsMore { run } => s.take_more_clips(run, mut cmds)
+        .ClipsChanged => s.clips_changed(mut cmds)
+        .ClipsDue { gen } => if gen == s.sync.clips.gen { s.sync.clips.waiting = false; s.start_clips(s.clips_are_due()) }
+        .CodeCopied { ok } => { if ok { s.forget_now() }; s.say(if ok { "Copied. On the other computer, choose “with the code I copied”" } else { "The keychain did not give the code" }, ok) }
+        .Stopped { why } => s.say(if why.is_empty() { "Sync is off" } else { why }, why.is_empty())
+        .Forgotten { device, why } => if why.is_empty() { s.sync.others.retain({ o => o.device != device }); s.renew_sync(); s.say("Forgotten", true) } else { s.say(why, false) }
+        .TeamRead { run, source, file, extensions, why } => s.team_read(run, source, file, extensions, why)
+        .TeamKept { run, why } => s.team_kept(run, why)
+        .TeamLooked { folder, text, there, why } => {
+            if s.sync.writing.is_empty() || s.sync.writing != text { return }
+            s.sync.writing = ""
+            if !why.is_empty() { s.say(why, false) }
+            else if s.shown && s.place == .Sync && s.page == .List { s.ask_about(.Sync { op: .WriteTeam { folder, text, there } }, "Team") }
+            else { s.say("Nothing was shared, because you went on. Share with a Team once more", false) }
+        }
+        .TeamWritten { folder, why } => s.say(if why.is_empty() { "Written to ${one_line(shorten(path_name(folder), 40))}. Put extensions in its extensions folder" } else { why }, why.is_empty())
+    }
+}

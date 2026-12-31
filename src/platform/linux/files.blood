@@ -1,0 +1,30 @@
+/// Bounded pure-Blood file search inside a Linux home folder (no shell spawned).
+namespace vein
+
+/// Files looked at in one folder of the user.
+const LINUX_WALK_MAX: u64 = 3_000
+
+pub fn linux_find_files(home: str, query: str) -> Vec<Item> needs { std.sys.Fs } {
+    if home.is_empty() || query.trim().len() < 2 { return [] }
+    let want = lower(query.trim())
+    let listing = ""
+    let folders: Vec<str> = ["$home/Projects"]
+    let kinds: [OwnFolder; 5] = [.Desktop, .Documents, .Downloads, .Pictures, .Videos]
+    for f in kinds { let at = own_folder(home, f); if !folders.contains(at) { folders.push(at) } }
+    // Each has room of its own, so that a full one does not hide the others.
+    for at in folders { let visited: u64 = 0; linux_walk_files(at, want, 0, mut visited, mut listing) }
+    pick_files(home, query, listing)
+}
+
+fn linux_walk_files(dir: str, want: str, depth: u64, mut visited: u64, mut listing: str) needs { std.sys.Fs } {
+    if depth > 4 || visited >= LINUX_WALK_MAX { return }
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for e in entries ?? [] {
+        if visited >= LINUX_WALK_MAX { return }
+        visited += 1
+        if e.name.starts_with(".") || e.name == "node_modules" || e.name == "vendor" { continue }
+        let full = "$dir/${e.name}"
+        if lower(e.name).contains(want) { listing.push("$full\n") }
+        if e.kind == .Dir { linux_walk_files(full, want, depth + 1, mut visited, mut listing) }
+    }
+}

@@ -1,0 +1,234 @@
+/// Settings and notes from outside, and what must not be lost on the way.
+namespace vein
+
+test "numbers beyond all sense in settings are put in order, and nothing stops" {
+    let raw = r##"{"clip_days":MOST,"clip_sensitive_mins":MOST,"reset_delay_s":MOST,"auto_quit_mins":MOST,"window_gap":4294967295,
+        "win_positions":[{"name":"x","x_pct":0,"y_pct":0,"w_pct":4294967295,"h_pct":50}]}"##.replace("MOST", "18446744073709551615")
+    let p = parse_settings_json(raw) ?? Prefs {}
+    assert p.window_gap == 48 && p.win_positions.is_empty() && p.reset_delay_s == 86_400
+    let s = State.new(p, [Use { target: "x", count: 18446744073709551615, last: 18446744073709551615 }])
+    s.now = 1000
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "x" })
+    s.hide()
+    send(mut s, .Clock { now: 2000 })
+    send(mut s, .Summon)
+    send(mut s, .Clock { now: 2001 })
+}
+
+test "a file that is no settings file changes nothing" {
+    assert parse_settings_json("{}") is .None && parse_settings_json(r##"{"name":"x"}"##) is .None && parse_settings_json("[1]") is .None
+}
+
+test "imported settings ask first, and cannot allow projects or keep copies longer" {
+    let s = sample()
+    s.prefs.clip_days = 7
+    send(mut s, .Shown)
+    send(mut s, .Polish { msg: .SettingsImported { prefs: .Some(Prefs { clip_days: 0, trusted_projects: ["/p"], look: 2 }) } })
+    assert s.page == .Ask && s.prefs.look != 2
+    send(mut s, .Run)
+    assert s.prefs.look == 2 && s.prefs.clip_days == 7 && s.prefs.trusted_projects.is_empty()
+}
+
+test "a new note never takes the place of another one" {
+    let s = sample()
+    s.now = 500
+    for _ in 0..3u64 { send(mut s, .Tools { msg: .NewBlankNote }) }
+    let first = s.tools.notes[0].id.clone()
+    s.tools.notes.retain({ n => n.id != first })
+    send(mut s, .Tools { msg: .NewBlankNote })
+    let ids = [n.id.clone() for n in s.tools.notes]
+    ids.sort()
+    for i in 1..ids.len() { assert ids[i] != ids[i - 1] }
+    assert ids.len() == 3
+}
+
+test "deleting a line above the one being edited does not lose it" {
+    let s = sample()
+    send(mut s, .Tools { msg: .NewBlankNote })
+    send(mut s, .Tools { msg: .NoteBodyTyped { text: "one\ntwo\nthree" } })
+    send(mut s, .Tools { msg: .NoteEditLine { line: 2 } })
+    send(mut s, .Tools { msg: .NoteDeleteLine { line: 0 } })
+    send(mut s, .Tools { msg: .NoteDraftTyped { text: "drei" } })
+    send(mut s, .Tools { msg: .NoteSubmitLine })
+    assert(match s.current_note() { .Some(n) => n.body == "two\ndrei", .None => false })
+}
+
+test "an emptied line of a note can be taken away" {
+    let s = sample()
+    send(mut s, .Tools { msg: .NewBlankNote })
+    send(mut s, .Tools { msg: .NoteBodyTyped { text: "one\n\ntwo" } })
+    send(mut s, .Tools { msg: .NoteDeleteLine { line: 1 } })
+    assert(match s.current_note() { .Some(n) => n.body == "one\ntwo", .None => false })
+}
+
+test "a note says when it is full or cannot be saved" {
+    let s = sample()
+    send(mut s, .Tools { msg: .NewBlankNote })
+    send(mut s, .Tools { msg: .NoteBodyTyped { text: "a".repeat(NOTE_BODY_MAX - 1) } })
+    send(mut s, .Tools { msg: .NoteDraftTyped { text: "more" } })
+    send(mut s, .Tools { msg: .NoteSubmitLine })
+    assert s.tools.note_draft == "more" && s.note_state(1).contains("full")
+    s.locked.push("notes.json")
+    assert s.note_state(1).starts_with("Not saved")
+}
+
+test "words of a link are written safely, and dates are filled in" {
+    let ctx = ExpandCtx { clipboard: "a b&c", values: ["x/../y"] }
+    assert !fill_link("https://e.org/?q={clipboard}", ctx).contains("a b&c")
+    assert !fill_link("https://e.org/{date}", ctx).contains("{date}")
+    assert fill_link("{clipboard}", ExpandCtx { clipboard: " https://e.org " }) == "https://e.org"
+}
+
+test "deleting everything stops Focus and no longer watches the clipboard" {
+    let s = sample()
+    s.prefs.clipboard = true; s.tools.focus.active = true
+    send(mut s, .Shown)
+    send(mut s, .Polish { msg: .EverythingDeleted { ok: true, reason: "" } })
+    let freed = false
+    for e in s.effects { if e is .Tools { work: .SetFocusApps { apps } } && apps.is_empty() { freed = true } }
+    assert freed && !s.prefs.clipboard
+}
+
+test "clearing the history also clears what was not in the list yet" {
+    let s = sample()
+    s.prefs.clipboard = true
+    send(mut s, .Shown)
+    s.clear_clips()
+    assert s.effects.contains(.ClearClips) && s.effects.contains(.ReadClips)
+}
+
+test "the clipboard in a snippet is the whole text, not the start that the list holds" {
+    let s = sample()
+    s.prefs.clipboard = true
+    let long = "a line of words\n".repeat(600)
+    let c = Clip { id: 5, at: 5, ..text_clip(long) }
+    assert c.long
+    s.add_clip(c.clone(), long, "")
+    assert s.copied_now() == long
+    // After a start nobody knows what was copied meanwhile, so the newest entry does not stand for it.
+    let t = sample()
+    t.prefs.clipboard = true
+    send(mut t, .Clips { found: [c.clone()], whole: true })
+    assert t.copied_now().is_empty() && !(for e in t.effects { if e is .LoadWholeClip { .. } { break true } } else { false })
+    // Of one that was used the rest is fetched from the disk.
+    t.copied = .Entry { id: 5 }
+    t.fetch_now()
+    assert t.copied_now().is_empty() && (for e in t.effects { if e is .LoadWholeClip { clip } && clip.id == 5 { break true } } else { false })
+}
+
+test "nothing is written while everything is being deleted, and only the newest text of a file is" {
+    let s = sample()
+    s.keep_file("uses.json", "old"); s.keep_file("notes.json", "n"); s.keep_file("uses.json", "new")
+    assert s.outbox == [.File { name: "notes.json", text: "n", encrypt: false }, .File { name: "uses.json", text: "new", encrypt: false }]
+    s.outbox = []; s.deleting = true
+    s.keep_file("uses.json", "late"); s.keep(.DropClip { id: 1 }); s.keep(.DeleteEverything { require_auth: false, provider_ids: [] })
+    assert s.outbox.len() == 1 && s.outbox[0] is .DeleteEverything { .. }
+}
+
+test "a file that could not be read is remembered until a round has worked" {
+    let s = sharing()
+    s.could_not_read("set")
+    assert s.sync.setup.unread == ["set"] && sync_asked(s).contains(.Save)
+    let next = sample()
+    send(mut next, .Sync { msg: .Loaded { setup: s.sync.setup.clone(), teams: [] } })
+    assert next.goods().unread == ["set"]
+}
+
+test "a server that did not work and nobody waits for lets go of its password" {
+    let s = sample()
+    s.sync.loaded = true; s.sync.beginning = true
+    s.sync.draft = .Some(SyncSetup { kind: "server", place: "https://x.example" })
+    send(mut s, .Sync { msg: .Began { setup: SyncSetup {}, why: "No answer" } })
+    assert s.sync.draft is .None && (for w in sync_asked(s) { if w is .Stop { .. } { break true } } else { false })
+}
+
+test "while nothing is kept, the clipboard in a link or snippet is no old copy" {
+    let s = sample()
+    s.prefs.clipboard = true
+    s.add_clip(Clip { id: 5, at: 5, ..text_clip("old words") }, "", "")
+    assert s.copied_now() == "old words"
+    s.prefs.clipboard = false
+    assert s.copied_now().is_empty()
+    s.prefs.clipboard = true
+    s.clip_paused_until = s.now + 60
+    assert s.copied_now().is_empty()
+}
+
+test "the copy that is kept before an import holds one's own settings" {
+    let s = sample()
+    s.prefs.skin = "Classic"
+    s.shown = true
+    send(mut s, .Polish { msg: .SettingsImported { prefs: .Some(Prefs { skin: "Terminal" }) } })
+    send(mut s, .Run)
+    assert s.prefs.skin == "Terminal"
+    let kept = for job in s.outbox { if job is .File { name, text, .. } && name == "settings-before-import.json" { break text.clone() } } else { "" }
+    assert kept.contains("\"Classic\"") && !kept.contains("\"skin\":\"Terminal\"")
+}
+
+test "what was to be saved during the question about deleting everything is saved after a no, and never after a yes" {
+    let s = sharing()
+    s.deleting = true
+    s.keep_file("notes.json", "typed meanwhile"); s.keep(.DropClip { id: 1 })
+    assert s.outbox.is_empty() && s.held_jobs.len() == 2
+    let runs = rounds(s)
+    s.start_sync(.Ask)
+    assert rounds(s) == runs
+    let yes = s.clone()
+    send(mut s, .Polish { msg: .EverythingDeleted { ok: false, reason: "No" } })
+    assert !s.deleting && s.held_jobs.is_empty() && s.outbox.contains(.DropClip { id: 1 })
+    send(mut yes, .Polish { msg: .EverythingDeleted { ok: true, reason: "" } })
+    assert yes.held_jobs.is_empty() && !yes.outbox.contains(.DropClip { id: 1 })
+}
+
+test "the start of a long copy is never taken for all of it, whatever made it the last one" {
+    let s = sample()
+    s.prefs.clipboard = true
+    let long = "a line of words\n".repeat(600)
+    s.add_clip(Clip { id: 5, at: 5, ..text_clip(long) }, long, "")
+    s.add_clip(Clip { id: 6, at: 6, ..text_clip("short") }, "", "")
+    s.effects.clear()
+    // What was copied last is still on the clipboard when its entry goes, and the older one is not.
+    s.delete_clip(s.clips[0].clip.clone())
+    assert s.copied_now().is_empty()
+    s.use_clip(s.clips[0].clip.clone(), false)
+    assert s.copied_now().is_empty() && (for e in s.effects { if e is .UseClip { clip, .. } && clip.id == 5 { break true } } else { false })
+}
+
+test "an entry that is copied again goes only once the new one is saved" {
+    let s = sample()
+    s.prefs.clipboard = true
+    s.add_clip(Clip { id: 5, at: 5, ..text_clip("same") }, "", "")
+    s.pin_clip(5)
+    s.effects.clear()
+    s.add_clip(Clip { id: 9, at: 9, ..text_clip("same") }, "", "")
+    assert !s.effects.contains(.DropClip { id: 5 }) && s.clips.len() == 1 && s.clips[0].clip.pinned
+    assert(for e in s.effects { if e is .SaveClip { clip, replaces, .. } && clip.id == 9 && replaces == 5 { break true } } else { false })
+}
+
+test "an import leaves alone which files are read" {
+    let own = Prefs { find_index: false, find_excludes: ["~/Private"] }
+    let p = keep_own_safeguards(Prefs { find_index: true, find_roots: ["/"], ext_dev_mode: true }, own)
+    assert !p.find_index && p.find_roots == own.find_roots && p.find_excludes == ["~/Private"] && !p.ext_dev_mode
+}
+
+test "names in files that were edited by hand lose the spaces around them" {
+    let s = sample()
+    send(mut s, .Links { found: [Link { name: "Docs ", link: "https://x.example" }] })
+    send(mut s, .Snip { msg: .Loaded { found: [Snippet { name: " Greet", text: "Hi" }] } })
+    assert s.links[0].name == "Docs" && s.snippets[0].name == "Greet"
+}
+
+test "the icon of a quicklink can be taken away, and one from its site stays until then" {
+    let s = sample()
+    s.links = [Link { name: "A", link: "https://a.example", icon: "site:a.example" }]
+    let cmds = ui.Cmds.new<Msg>()
+    s.edit_link(s.links[0].clone(), "A", mut cmds)
+    assert s.values[6] == OWN_ICON
+    s.save_link("A")
+    assert s.links[0].icon == "site:a.example"
+    s.edit_link(s.links[0].clone(), "A", mut cmds)
+    s.values[6] = ""
+    s.save_link("A")
+    assert s.links[0].icon.is_empty()
+}

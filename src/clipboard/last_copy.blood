@@ -1,0 +1,68 @@
+/// What was copied last, which is what `{clipboard}` stands for.
+namespace vein
+
+/// What was copied last. Nothing older may ever stand for it. What Vein pastes for the user does not count: it is their own copy that they mean afterwards.
+@derive(Eq) pub enum LastCopy {
+    /// Nobody knows: at the start, while the history is off, and after a copy that is not kept.
+    Unknown
+    /// A text that the user copied in Vein, which the history leaves out.
+    Own { text: str }
+    Entry { id: u64 }
+}
+
+/// Said where the copied text is needed and there is none. The line for it is short.
+fn State.copy_unknown(s: State) -> str {
+    if s.clip_access == CLIPS_NOT_HERE { "This desktop does not tell Vein what you copy" }
+    else if !s.prefs.clipboard { "Turn on the clipboard history, then copy the text" }
+    else if s.clips_paused() { "The clipboard history is paused. Resume it, then copy the text" }
+    else { "Copy the text again first. Vein does not know it yet" }
+}
+
+/// What `{clipboard}` stands for: the text that was copied or used last on this computer. An entry from another computer is not on this clipboard. While nothing
+/// is kept, nobody knows what was copied last, and an older text would be the wrong one. So after a start it stands for nothing until something is copied.
+pub fn State.copied_now(s: State) -> str {
+    if s.copied.clone() is .Own { text } && s.hears_copies() { return text }
+    let .Some(c) = s.clip_of_now() else { return "" }
+    if c.kind == "image" { return "" }
+    if s.clip_whole.clone() is .Some((id, text)) && id == c.id { return text }
+    // The start of a long text looks like all of it.
+    if c.long { "" } else { c.text.clone() }
+}
+
+/// Whether the system tells Vein what is copied, and Vein listens.
+fn State.hears_copies(s: State) -> bool { s.prefs.clipboard && !s.clips_paused() && s.clip_access != CLIPS_NOT_HERE }
+
+/// How a text of Vein's own goes on the clipboard: by its looks, as a secret, or as something that Vein worked out itself.
+@derive(Copy, Eq) pub enum CopyAs { Judged, Secret, Plain }
+
+/// Whether it carries the marks that keep it out of clipboard histories.
+fn CopyAs.hides(how: CopyAs, text: str) -> bool { how == .Secret || (how == .Judged && looks_sensitive(text)) }
+
+/// Vein put a text on the clipboard itself, which its history leaves out.
+fn State.note_own_copy(mut s: State, text: str, how: CopyAs) {
+    s.clip_use += 1
+    s.copied = if how.hides(text) { .Unknown } else { .Own { text: text.clone() } }
+}
+
+/// A snippet was only copied, on another thread. `turn` is what `clip_use` was when it was asked for: something else may have been copied since.
+fn State.snippet_copied(mut s: State, text: str, turn: u64) { if turn == s.clip_use { s.note_own_copy(text, .Judged) } else { s.forget_now() } }
+
+/// Something was copied that is not kept.
+fn State.forget_now(mut s: State) { s.copied = .Unknown; s.clip_use += 1 }
+
+fn State.clip_of_now(s: State) -> Option<Clip> {
+    let .Entry { id } = s.copied.clone() else { return .None }
+    if !s.hears_copies() { return .None }
+    // One that is gone meanwhile is still on the clipboard, and no older one is.
+    for h in s.clips { if h.clip.id == id { return .Some(h.clip.clone()) } }
+    .None
+}
+
+/// The list holds only the start of a long text, so the rest of the newest one is fetched before it is needed.
+fn State.fetch_now(mut s: State) {
+    let .Some(c) = s.clip_of_now() else { s.clip_whole = .None; return }
+    let there = match s.clip_whole.clone() { .Some((id, _)) => id == c.id, .None => false }
+    if there { return }
+    s.clip_whole = .None
+    if c.long && s.prefs.clipboard { s.effects.push(.LoadWholeClip { clip: c }) }
+}

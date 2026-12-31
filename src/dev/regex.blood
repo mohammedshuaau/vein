@@ -1,0 +1,298 @@
+/// Linear-time Thompson NFA regular expression tester (`DEV-09`), immune to ReDoS backtracking.
+namespace vein
+
+const REGEX_MAX_PAT: u64 = 512
+const REGEX_MAX_TEXT: u64 = 65536
+const REGEX_MAX_STATES: u64 = 2048
+const REGEX_MAX_REPEAT: u64 = 64
+/// How often one place of a pattern may be compared with one letter. The tester runs while the panel waits, so this is about a tenth of a second.
+const REGEX_MAX_STEPS: u64 = 2_000_000
+
+@derive(Eq) enum ReOp {
+    Lit { ch: u32 }
+    Dot
+    /// From and to, both counted in.
+    Class { neg: bool, ranges: Vec<(u32, u32)> }
+    Start
+    End
+    /// Between a letter of a word and something else, or not there.
+    Edge { yes: bool }
+    /// Tries `a` first, so what is written first and what is greedy wins, as in other tools.
+    Split { a: u64, b: u64 }
+    Match
+}
+
+struct ReState { op: ReOp, out: Option<u64> = .None }
+struct Frag { start: u64, outs: Vec<u64> }
+
+struct ReParser {
+    pat: Vec<u32>
+    pos: u64 = 0
+    ci: bool = false
+    states: Vec<ReState> = []
+    err: str = ""
+}
+
+/// More hits than this are only counted.
+const REGEX_SHOWN: u64 = 200
+
+/// Whether anything fits from `from` on.
+fn has_more(states: Vec<ReState>, start: u64, hay: Vec<u8>, from: u64, fl: ReFlags, mut steps: u64) -> bool {
+    let at = from
+    while at <= hay.len() && steps > 0 {
+        if nfa_match_at(states, start, hay, at, fl, mut steps) is .Some(_) { return true }
+        at += letter_at(hay, at).1
+    }
+    false
+}
+
+/// Tests a regular expression against `text` with optional flags (`i` ignore case, `m` multiline).
+pub fn dev_regex_test(pattern: str, text: str, flags: str) -> DevOut {
+    if pattern.is_empty() { return DevOut { ok: false, text: "Enter a regular expression pattern.", copy: "" } }
+    if pattern.len() > REGEX_MAX_PAT { return DevOut { ok: false, text: "Pattern exceeds $REGEX_MAX_PAT bytes.", copy: "" } }
+    if text.len() > REGEX_MAX_TEXT { return DevOut { ok: false, text: "Input text exceeds $REGEX_MAX_TEXT bytes.", copy: "" } }
+    let ci = lower(flags).contains("i")
+    let ml = lower(flags).contains("m")
+    let p = ReParser { pat: letters_of(pattern), ci }
+    let .Some(frag) = p.parse_alt() else {
+        let msg = if p.err.is_empty() { "Invalid regular expression." } else { p.err }
+        return DevOut { ok: false, text: "Regex error: $msg", copy: "" }
+    }
+    if p.pos < p.pat.len() {
+        return DevOut { ok: false, text: "Regex error: unexpected character at position ${p.pos + 1}", copy: "" }
+    }
+    let done_id = p.add(.Match)
+    p.patch(frag.outs, done_id)
+    let hay = std.bytes.of_str(text)
+    let matches: Vec<(u64, u64)> = []
+    let cursor: u64 = 0
+    let fl = ReFlags { ci, ml }
+    let steps = REGEX_MAX_STEPS
+    if !has_match_from(p.states, frag.start, hay, fl, mut steps) { return DevOut { ok: true, text: "No matches for /$pattern/$flags", copy: "" } }
+    while cursor <= hay.len() && matches.len() < REGEX_SHOWN && steps > 0 {
+        match nfa_match_at(p.states, frag.start, hay, cursor, fl, mut steps) {
+            .Some(end_pos) => {
+                matches.push((cursor, end_pos))
+                cursor = if end_pos > cursor { end_pos } else { cursor + letter_at(hay, cursor).1 }
+            }
+            .None => cursor += letter_at(hay, cursor).1
+        }
+    }
+    if steps == 0 {
+        return DevOut { ok: false, text: "This pattern takes too long to finish on this text. Try less text or a more exact pattern.", copy: "" }
+    }
+    let more = if matches.len() == REGEX_SHOWN && cursor <= hay.len() && has_more(p.states, frag.start, hay, cursor, fl, mut steps) { "The first " } else { "" }
+    let lines: Vec<str> = ["$more${matches.len()} match${if matches.len() == 1 { "" } else { "es" }} for /$pattern/$flags:"]
+    let found_texts: Vec<str> = []
+    for i in 0..matches.len() {
+        let (a, b) = matches[i]
+        let safe_a = text.floor_char_boundary(a)
+        let safe_b = text.floor_char_boundary(b)
+        let slice = text[safe_a..safe_b].clone()
+        found_texts.push(slice.clone())
+        lines.push("  #${i + 1} [$safe_a..$safe_b]: “$slice”")
+    }
+    if !text.contains("\n") && text.len() <= 100 {
+        let bar = ""
+        let at: u64 = 0
+        while at < hay.len() {
+            bar.push(for (a, b) in matches { if at == a { break "^" } else if at > a && at < b { break "~" } } else { " " })
+            at += letter_at(hay, at).1
+        }
+        lines.push("")
+        lines.push("  $text")
+        lines.push("  $bar")
+    }
+    DevOut { ok: true, text: std.text.join(lines, "\n"), copy: std.text.join(found_texts, "\n") }
+}
+
+fn ReParser.add(mut p: ReParser, op: ReOp) -> u64 {
+    let id = p.states.len()
+    p.states.push(ReState { op: op.clone() })
+    id
+}
+
+fn ReParser.patch(mut p: ReParser, outs: Vec<u64>, target: u64) {
+    for id in outs {
+        if id < p.states.len() {
+            match p.states[id].op.clone() {
+                .Split { a, b } => {
+                    if a == REGEX_MAX_STATES { p.states[id].op = .Split { a: target, b } }
+                    else if b == REGEX_MAX_STATES { p.states[id].op = .Split { a, b: target } }
+                }
+                _ => p.states[id].out = .Some(target)
+            }
+        }
+    }
+}
+
+fn ReParser.parse_alt(mut p: ReParser) -> Option<Frag> {
+    let .Some(left) = p.parse_concat() else { return .None }
+    while p.pos < p.pat.len() && p.pat[p.pos] == '|' {
+        p.pos += 1
+        let .Some(right) = p.parse_concat() else { return .None }
+        if p.states.len() >= REGEX_MAX_STATES { p.err = "pattern is too complex"; return .None }
+        let sp = p.add(.Split { a: left.start, b: right.start })
+        let outs = left.outs.clone()
+        for o in right.outs { outs.push(o) }
+        left = Frag { start: sp, outs }
+    }
+    .Some(left)
+}
+
+fn ReParser.parse_concat(mut p: ReParser) -> Option<Frag> {
+    let acc: Option<Frag> = .None
+    while p.pos < p.pat.len() && p.pat[p.pos] != ')' && p.pat[p.pos] != '|' {
+        let .Some(next) = p.parse_quant() else { return .None }
+        match acc {
+            .None => acc = .Some(next)
+            .Some(prev) => {
+                p.patch(prev.outs, next.start)
+                acc = .Some(Frag { start: prev.start, outs: next.outs })
+            }
+        }
+    }
+    match acc {
+        .Some(f) => .Some(f)
+        .None => {
+            let sp = p.add(.Split { a: REGEX_MAX_STATES, b: REGEX_MAX_STATES })
+            .Some(Frag { start: sp, outs: [sp] })
+        }
+    }
+}
+
+fn ReParser.parse_quant(mut p: ReParser) -> Option<Frag> {
+    let atom_start = p.pos
+    let .Some(base) = p.parse_atom() else { return .None }
+    if p.pos >= p.pat.len() { return .Some(base) }
+    let q = p.pat[p.pos]
+    if q == '*' || q == '+' || q == '?' {
+        p.pos += 1
+        return p.apply_simple_quant(base, q, p.takes_lazy())
+    }
+    if q == '{' {
+        let save = p.pos
+        if p.parse_brace_bounds() is .Some((lo, hi)) {
+            return p.apply_repeat(atom_start, save, base, lo, hi, p.takes_lazy())
+        }
+        p.pos = save
+    }
+    .Some(base)
+}
+
+/// Whether a question mark follows, which asks for as little as possible.
+fn ReParser.takes_lazy(mut p: ReParser) -> bool {
+    if p.pos < p.pat.len() && p.pat[p.pos] == '?' { p.pos += 1; true } else { false }
+}
+
+fn ReParser.apply_simple_quant(mut p: ReParser, base: Frag, q: u32, lazy: bool) -> Option<Frag> {
+    if p.states.len() >= REGEX_MAX_STATES { p.err = "pattern is too complex"; return .None }
+    let sp = p.add(if lazy { .Split { a: REGEX_MAX_STATES, b: base.start } } else { .Split { a: base.start, b: REGEX_MAX_STATES } })
+    if q == '?' {
+        let outs = base.outs.clone()
+        outs.push(sp)
+        return .Some(Frag { start: sp, outs })
+    }
+    p.patch(base.outs, sp)
+    .Some(Frag { start: if q == '*' { sp } else { base.start }, outs: [sp] })
+}
+
+fn ReParser.apply_repeat(mut p: ReParser, atom_start: u64, atom_end: u64, first: Frag, lo: u64, hi: Option<u64>, lazy: bool) -> Option<Frag> {
+    if lo > REGEX_MAX_REPEAT { p.err = "repetition count exceeds $REGEX_MAX_REPEAT"; return .None }
+    if hi is .Some(h) && (h < lo || h > REGEX_MAX_REPEAT) { p.err = "invalid repetition bounds"; return .None }
+    let end_pos = p.pos
+    let acc: Option<Frag> = if lo > 0 { .Some(first.clone()) } else { .None }
+    for _ in 1..lo {
+        let .Some(copy) = p.reparse_atom(atom_start, atom_end) else { return .None }
+        acc = .Some(p.chain_frags(acc, copy))
+    }
+    match hi {
+        .None => {
+            let .Some(tail) = p.reparse_atom(atom_start, atom_end) else { return .None }
+            let .Some(star) = p.apply_simple_quant(tail, '*', lazy) else { return .None }
+            acc = .Some(p.chain_frags(acc, star))
+        }
+        .Some(h) => for _ in lo..h {
+            let .Some(opt_base) = p.reparse_atom(atom_start, atom_end) else { return .None }
+            let .Some(opt) = p.apply_simple_quant(opt_base, '?', lazy) else { return .None }
+            acc = .Some(p.chain_frags(acc, opt))
+        }
+    }
+    p.pos = end_pos
+    match acc {
+        .Some(f) => .Some(f)
+        .None => { let sp = p.add(.Split { a: REGEX_MAX_STATES, b: REGEX_MAX_STATES }); .Some(Frag { start: sp, outs: [sp] }) }
+    }
+}
+
+fn ReParser.reparse_atom(mut p: ReParser, start: u64, end_pos: u64) -> Option<Frag> {
+    let saved = p.pos
+    p.pos = start
+    let got = p.parse_atom()
+    if p.pos != end_pos { p.err = "internal repeat error"; return .None }
+    p.pos = saved
+    got
+}
+
+fn ReParser.chain_frags(mut p: ReParser, prev: Option<Frag>, next: Frag) -> Frag {
+    match prev {
+        .None => next.clone()
+        .Some(a) => { p.patch(a.outs, next.start); Frag { start: a.start, outs: next.outs.clone() } }
+    }
+}
+
+fn ReParser.parse_brace_bounds(mut p: ReParser) -> Option<(u64, Option<u64>)> {
+    p.pos += 1
+    let .Some(lo) = p.read_digits() else { return .None }
+    if p.pos < p.pat.len() && p.pat[p.pos] == '}' { p.pos += 1; return .Some((lo, .Some(lo))) }
+    if p.pos >= p.pat.len() || p.pat[p.pos] != ',' { return .None }
+    p.pos += 1
+    if p.pos < p.pat.len() && p.pat[p.pos] == '}' { p.pos += 1; return .Some((lo, .None)) }
+    let .Some(hi) = p.read_digits() else { return .None }
+    if p.pos >= p.pat.len() || p.pat[p.pos] != '}' { return .None }
+    p.pos += 1
+    .Some((lo, .Some(hi)))
+}
+
+fn ReParser.read_digits(mut p: ReParser) -> Option<u64> {
+    let start = p.pos
+    let val: u64 = 0
+    while p.pos < p.pat.len() && p.pat[p.pos] >= '0' && p.pat[p.pos] <= '9' {
+        // Too many is too many, and stays one number, so that the reason can be said.
+        val = std.num.min<u64>(val * 10 + (p.pat[p.pos] - '0').to_u64(), 1001)
+        p.pos += 1
+    }
+    if p.pos == start { .None } else { .Some(val) }
+}
+
+fn ReParser.parse_atom(mut p: ReParser) -> Option<Frag> {
+    if p.states.len() >= REGEX_MAX_STATES { p.err = "pattern is too complex"; return .None }
+    if p.pos >= p.pat.len() { p.err = "unexpected end of pattern"; return .None }
+    let c = p.pat[p.pos]
+    if c == '(' {
+        p.pos += 1
+        if p.pos < p.pat.len() && p.pat[p.pos] == '?' {
+            if p.pos + 1 >= p.pat.len() || p.pat[p.pos + 1] != ':' { p.err = "of the groups that begin with (? only (?: can be used here"; return .None }
+            p.pos += 2
+        }
+        let .Some(inner) = p.parse_alt() else { return .None }
+        if p.pos >= p.pat.len() || p.pat[p.pos] != ')' { p.err = "unclosed group '('"; return .None }
+        p.pos += 1
+        return .Some(inner)
+    }
+    if c == '[' { return p.parse_class() }
+    if c == '.' { p.pos += 1; let id = p.add(.Dot); return .Some(Frag { start: id, outs: [id] }) }
+    if c == '^' { p.pos += 1; let id = p.add(.Start); return .Some(Frag { start: id, outs: [id] }) }
+    if c == '$' { p.pos += 1; let id = p.add(.End); return .Some(Frag { start: id, outs: [id] }) }
+    if c == '\\' {
+        p.pos += 1
+        if p.pos >= p.pat.len() { p.err = "dangling backslash"; return .None }
+        let .Some(op) = p.read_escape() else { return .None }
+        let id = p.add(op)
+        return .Some(Frag { start: id, outs: [id] })
+    }
+    if c == '*' || c == '+' || c == '?' { p.err = "nothing to repeat at position ${p.pos + 1}"; return .None }
+    p.pos += 1
+    let id = p.add(.Lit { ch: c })
+    .Some(Frag { start: id, outs: [id] })
+}

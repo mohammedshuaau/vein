@@ -1,0 +1,109 @@
+/// Settings affect both navigation and rendering and survive a preferences round trip.
+namespace vein
+
+test "outside clicks and resume are independent and old settings get the new defaults" {
+    let .Ok(prefs) = try std.json.decode<Prefs>("{}") else { assert false; return }
+    assert prefs.resume_panel && !prefs.keep_open
+    let s = State.new(prefs, [])
+    send(mut s, .Shown)
+    s.go(.Links)
+    send(mut s, .Typed { text: "work" })
+    s.customize(.KeepOpen)
+    send(mut s, .Focused { on: true })
+    send(mut s, .Focused { on: false })
+    send(mut s, .Outside)
+    assert s.shown && !s.focused && s.query == "work"
+    send(mut s, .Hide)
+    assert !s.shown
+    reopen_panel(mut s)
+    assert s.query == "work"
+    s.customize(.KeepOpen)
+    s.customize(.Resume)
+    send(mut s, .Outside)
+    assert !s.shown && s.at_home()
+    reopen_panel(mut s)
+    assert s.at_home() && s.effects.contains(.SavePrefs)
+}
+
+test "Quick Tools reorder and visibility apply to the same actions by mouse and keyboard" {
+    let s = sample()
+    s.shown = true
+    s.customize(.Move { row: 1, to: 0 })
+    s.customize(.Toggle { row: 2 })
+    assert s.prefs.visible_tools() == [1u64, 0u64]
+    s.tile = .None
+    s.widget = .Some(0)
+    assert s.selected_tool() == .Some(1)
+    send(mut s, .Step { by: -1 })
+    assert s.widget == .Some(1)
+    send(mut s, .Run)
+    assert s.purpose == .Tools { op: .CalNew }
+    s.leave_page()
+    send(mut s, .Tools { msg: .ActivateWidget { at: 1 } })
+    assert s.purpose == .Tools { op: .CalNew }
+    s.leave_page()
+    let .Ok(again) = try std.json.decode<Prefs>(std.json.encode(s.prefs)) else { assert false; return }
+    assert again.visible_tools() == s.prefs.visible_tools()
+    s.customize(.Toggle { row: 1 })
+    s.customize(.Toggle { row: 0 })
+    assert s.widgets_h() == 0.0 && s.widget is .None
+    send(mut s, .Tools { msg: .ActivateWidget { at: 0 } })
+    assert !s.tools.focus.active
+    s.customize(.ResetTools)
+    assert s.prefs.visible_tools() == [0u64, 1u64, 2u64]
+}
+
+test "unknown and duplicate tool keys do not create duplicate controls or out of range selections" {
+    let s = State.new(Prefs { quick_order: ["notes", "missing", "notes"], quick_hidden: ["focus"] }, [])
+    assert s.prefs.visible_tools() == [2u64, 0u64]
+    s.customize(.Move { row: 0, to: 99 })
+    s.customize(.Toggle { row: 99 })
+    assert s.effects.is_empty()
+    s.customize(.Tab { tab: .Quick })
+    assert s.settings_tab == .Quick && s.effects.is_empty()
+}
+
+test "Quick Tools drag inserts across two slots and saves once only on drop" {
+    let s = State.new(Prefs { quick_hidden: ["focus"] }, [])
+    s.customize(.Tab { tab: .Quick })
+    s.update_tiles(.DragStart { key: "events", index: 0 })
+    s.update_tiles(.DragMove { dy: 200.0 })
+    assert s.preview_tools() == [1u64, 2u64, 0u64] && s.prefs.tool_order() == [0u64, 1u64, 2u64]
+    s.update_tiles(.DragCancel)
+    assert s.effects.is_empty() && s.preview_tools() == s.prefs.tool_order()
+    s.update_tiles(.DragStart { key: "notes", index: 2 })
+    s.update_tiles(.DragMove { dy: -120.0 })
+    s.update_tiles(.DragEnd)
+    s.update_tiles(.DragEnd)
+    assert s.prefs.visible_tools() == [2u64, 0u64] && s.quick_row == 0
+    assert s.effects.len() == 1 && s.effects[0] is .SavePrefs
+    s.update_tiles(.DragStart { key: "events", index: 0 })
+    assert s.tile_drag is .None
+}
+
+test "Home Tiles and Recents hide independently and leave tools and search usable" {
+    let .Ok(prefs) = try std.json.decode<Prefs>("{}") else { assert false; return }
+    assert prefs.show_home_tiles && prefs.show_recents
+    let s = State.new(prefs, [Use { target: "sample", count: 1, last: 1 }])
+    s.apps = [Item { kind: .App, title: "Sample", detail: "App", target: "sample" }]
+    s.reindex()
+    s.refresh()
+    assert s.results.len() == 1 && s.tiles_h() > 0.0
+    let before = s.tiles()
+    s.customize(.ShowTiles)
+    assert s.tiles_h() == 0.0 && s.results.len() == 1 && s.widgets_h() > 0.0
+    s.customize(.ShowRecents)
+    assert s.results.is_empty() && s.uses.len() == 1 && s.widget == .Some(0) && s.tile is .None
+    let .Ok(again) = try std.json.decode<Prefs>(std.json.encode(s.prefs)) else { assert false; return }
+    assert !again.show_home_tiles && !again.show_recents
+    s.customize(.ShowTiles)
+    assert s.tiles() == before && s.results.is_empty()
+    s.customize(.ShowRecents)
+    assert s.results.len() == 1
+    s.prefs.favourites = ["sample"]
+    s.customize(.ShowRecents)
+    assert s.results.len() == 1
+    s.query = "Sample"
+    s.refresh()
+    assert !s.results.is_empty()
+}

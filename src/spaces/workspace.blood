@@ -1,0 +1,171 @@
+/// Workspaces: what one holds, what is accepted into it, and how it reads.
+namespace vein
+
+pub const SPACES_MAX: u64 = 64
+const SPACE_ITEMS_MAX: u64 = 32
+const SPACE_WINDOWS_MAX: u64 = 64
+const SPACE_NAME_MAX: u64 = 60
+
+@derive(Eq, std.Json) pub struct SpaceApp { name: str = "", path: str = "" }
+
+/// Where a window was, in hundredths of a percent of its display, so that another resolution still fits.
+@derive(Eq, std.Json) pub struct SpaceWindow {
+    app: str = ""
+    /// Counts the windows of one app, front to back.
+    order: u32 = 0
+    display: str = ""
+    x: u32 = 0
+    y: u32 = 0
+    w: u32 = 0
+    h: u32 = 0
+}
+
+/// Everything that opens together. All of it was chosen or saved by the user.
+@derive(Eq, std.Json) pub struct Workspace {
+    name: str = ""
+    profile: str = ""
+    /// A project folder, and the app it opens with. Without an app the folder itself opens.
+    project: str = ""
+    editor: str = ""
+    apps: Vec<SpaceApp> = []
+    places: Vec<str> = []
+    sites: Vec<str> = []
+    terminals: Vec<str> = []
+    containers: Vec<str> = []
+    windows: Vec<SpaceWindow> = []
+    /// Paths of scripts to run first, and when the workspace is closed.
+    first: str = ""
+    last: str = ""
+    at: Option<SpaceTime> = .None
+}
+
+pub fn space_target(name: str) -> str { "space:open:$name" }
+
+pub fn space_name_of(target: str) -> Option<str> {
+    if target.starts_with("space:open:") { .Some(target[11..target.len()].clone()) } else { .None }
+}
+
+pub fn valid_space_name(name: str) -> bool { !name.is_empty() && name.len() <= SPACE_NAME_MAX && name == name.trim() && !has_control_chars(name) && visible(name) == name }
+
+/// Things typed into one field. A semicolon separates them, because commas appear in names and addresses.
+pub fn split_things(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(";") {
+        let t = part.trim()
+        if !t.is_empty() && !out.contains(t) { out.push(t) }
+    }
+    out
+}
+
+pub fn join_things(list: Vec<str>) -> str { std.text.join(list, "; ") }
+
+/// Checks each thing of one field. The error names the first that cannot be used.
+pub fn checked_things(text: str, check: |str| -> Result<str, str>) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    for t in split_things(text) {
+        match check(t) { .Ok(good) => if !out.contains(good) { out.push(good) }, .Err(why) => return .Err(why) }
+    }
+    if out.len() > SPACE_ITEMS_MAX { return .Err("One field holds at most $SPACE_ITEMS_MAX things") }
+    .Ok(out)
+}
+
+/// A full folder or file path. Apps have a field of their own. Other programs are found out when opening, where a folder with such a name can be told apart.
+pub fn space_place(text: str) -> Result<str, str> {
+    if text.len() > 1024 || has_control_chars(text) || !is_path(text) || text.replace("\\", "/").contains("/..") { return .Err("“${shorten(visible(text), 40)}” is not a full path") }
+    // Some terminals read a semicolon as the end of a command.
+    if text.contains(";") { return .Err("“${shorten(visible(text), 40)}” has a semicolon in it") }
+    if is_app(text) { return .Err("“${shorten(path_name(text), 30)}” is an app. Add it under Apps") }
+    .Ok(text.clone())
+}
+
+/// A web address. One without a scheme gets https, except on this computer, where servers under development have none.
+pub fn space_site(text: str) -> Result<str, str> {
+    let bad = "“${shorten(visible(text), 40)}” is not a web address"
+    if text.len() > 2048 || has_control_chars(text) || text.contains(" ") { return .Err(bad) }
+    let low = lower(text)
+    let here = low.starts_with("localhost") || low.starts_with("127.0.0.1")
+    let full = if low.starts_with("https://") || low.starts_with("http://") { text.clone() }
+        else if text.contains("://") || (!here && !text.contains(".")) { return .Err(bad) }
+        else if here { "http://$text" } else { "https://$text" }
+    let parsed: Option<std.url.Url> = try std.url.parse(full)
+    let .Some(u) = parsed else { return .Err(bad) }
+    if u.host.is_empty() { return .Err(bad) }
+    if !u.password().is_empty() { return .Err("Leave the password out of the address") }
+    .Ok(full)
+}
+
+/// The name of a container, as Docker allows it. It can never be read as an option.
+pub fn space_container(text: str) -> Result<str, str> {
+    let ok = !text.is_empty() && text.len() <= 128 && is_word_byte(text.byte(0)) && (for i in 0..text.len() {
+        let b = text.byte(i)
+        if !is_word_byte(b) && b != '_' && b != '.' && b != '-' { break false }
+    } else { true })
+    if ok { .Ok(text.clone()) } else { .Err("“${shorten(visible(text), 40)}” is not a container name") }
+}
+
+fn is_word_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
+fn how_many(n: u64, one: str, more: str) -> str { if n == 1 { "1 $one" } else { "$n $more" } }
+
+/// What it holds, in one line.
+pub fn space_summary(w: Workspace) -> str {
+    let parts: Vec<str> = []
+    if !w.project.is_empty() { parts.push(path_name(w.project)) }
+    if !w.apps.is_empty() { parts.push(how_many(w.apps.len(), "app", "apps")) }
+    if !w.places.is_empty() { parts.push(how_many(w.places.len(), "place", "places")) }
+    if !w.sites.is_empty() { parts.push(how_many(w.sites.len(), "website", "websites")) }
+    if !w.terminals.is_empty() { parts.push(how_many(w.terminals.len(), "terminal", "terminals")) }
+    if !w.containers.is_empty() { parts.push(how_many(w.containers.len(), "container", "containers")) }
+    if w.at is .Some(t) { parts.push(t.label()) }
+    if parts.is_empty() { "Nothing in it yet" } else { std.text.join(parts, " · ") }
+}
+
+pub fn space_is_empty(w: Workspace) -> bool {
+    w.project.is_empty() && w.apps.is_empty() && w.places.is_empty() && w.sites.is_empty() && w.terminals.is_empty() && w.containers.is_empty() && w.first.is_empty()
+}
+
+/// Reads what the system says is open: one line for each window, or for an app without one.
+/// `path TAB name TAB display TAB x TAB y TAB w TAB h`
+pub fn read_setup(raw: str) -> (Vec<SpaceApp>, Vec<SpaceWindow>) {
+    let (apps, windows): (Vec<SpaceApp>, Vec<SpaceWindow>) = ([], [])
+    for line in raw.lines() {
+        let f = line.split("\t")
+        if f.len() != 7 || !is_abs_path(f[0]) || f[1].trim().is_empty() || has_control_chars(f[0]) { continue }
+        let known = for a in apps { if a.path == f[0] { break true } } else { false }
+        if !known {
+            if apps.len() >= SPACE_ITEMS_MAX { continue }
+            // A semicolon would split the name in the form.
+            apps.push(SpaceApp { name: f[1].replace(";", ",").trim(), path: f[0].clone() })
+        }
+        if f[2].is_empty() || windows.len() >= SPACE_WINDOWS_MAX { continue }
+        let n: Vec<u32> = []
+        for i in 3..7 { let v: Option<u32> = try std.num.parse_u32(f[i]); if v is .Some(x) && x <= 10_000 { n.push(x) } }
+        if n.len() != 4 || n[2] == 0 || n[3] == 0 { continue }
+        let order: u32 = 0
+        for w in windows { if w.app == f[0] { order += 1 } }
+        windows.push(SpaceWindow { app: f[0].clone(), order, display: f[2].clone(), x: n[0], y: n[1], w: n[2], h: n[3] })
+    }
+    (apps, windows)
+}
+
+/// Keeps only what a well-formed workspace can hold, for files that were edited by hand.
+pub fn tidy_spaces(list: Vec<Workspace>) -> Vec<Workspace> {
+    let out: Vec<Workspace> = []
+    for w in list {
+        let taken = for o in out { if lower(o.name) == lower(w.name) { break true } } else { false }
+        if taken || !valid_space_name(w.name) || out.len() >= SPACES_MAX { continue }
+        out.push(Workspace {
+            apps: [a.clone() for a in w.apps if (is_abs_path(a.path) || lives_in_store(a.path)) && is_app(a.path) && !has_control_chars(a.path)]
+            places: [p.clone() for p in w.places if space_place(p) is .Ok(_)]
+            terminals: [p.clone() for p in w.terminals if space_place(p) is .Ok(_)]
+            sites: [x.clone() for x in w.sites if space_site(x) is .Ok(_)]
+            containers: [c.clone() for c in w.containers if space_container(c) is .Ok(_)]
+            project: if space_place(w.project) is .Ok(_) { w.project.clone() } else { "" }
+            editor: if is_safe_open_app(w.editor) { w.editor.clone() } else { "" }
+            windows: [x.clone() for x in w.windows if x.w > 0 && x.h > 0 && x.w <= 10_000 && x.h <= 10_000 && x.x <= 10_000 && x.y <= 10_000]
+            at: match w.at.clone() { .Some(t) => if t.minute < 1440 { .Some(t) } else { .None }, .None => .None }
+            ..w.clone()
+        })
+    }
+    out
+}

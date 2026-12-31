@@ -1,0 +1,221 @@
+/// Saving what is open, and opening or closing a workspace. Runs on the script runner threads, because apps take a while to appear.
+namespace vein
+
+/// How long the windows of apps that just started are waited for. Nothing tells when they appear, so they are looked for a few times
+/// a second, only while a workspace opens.
+const SPACE_PATIENCE_NS: u64 = 20_000_000_000
+const SPACE_LOOK_AGAIN: i64 = 300
+const CONTAINER_TIMEOUT_NS: u64 = 30_000_000_000
+const CONTAINER_LOOK_NS: u64 = 250_000_000
+
+/// One request for a runner thread. In a test `only_in` is the test's own folder, and nothing outside it is opened.
+struct SpaceJob { work: SpaceEffect, terminal: str, dark: bool, only_in: str }
+
+/// Hands work to the thread that suits it.
+fn carry_space(home: str, work: SpaceEffect, jobs: std.sync.Channel<Job>, runs: std.sync.Channel<Chore>, mut r: ui.app.Runner<Win, Msg>, mut s: State)
+    needs { ui.WindowHost, Native } {
+    match work {
+        .Load => { let _ = jobs.send(.Spaces) }
+        .Save => s.keep_file("workspaces.json", std.json.encode(s.spaces.list))
+        _ => {
+            let job = SpaceJob { work: work.clone(), terminal: s.prefs.space_terminal.clone(), dark: s.dark(), only_in: if s.aloof { home.clone() } else { "" } }
+            if runs.send(.Space { job }) is .Err { tell(mut r, mut s, .Noted { note: Note { text: "Could not start. Reopen Vein.", ok: false } }) }
+        }
+    }
+}
+
+/// The file can be encrypted, and then nobody could turn the places in it when Vein's folder moved.
+fn scripts_moved(list: Vec<Workspace>, old: str, new: str) -> Vec<Workspace> {
+    if old.is_empty() { return list.clone() }
+    [Workspace { first: moved_path(w.first, old, new), last: moved_path(w.last, old, new), ..w.clone() } for w in list]
+}
+
+fn moved_path(path: str, old: str, new: str) -> str { if path.starts_with("$old/") { "$new${path[old.len()..path.len()]}" } else { path.clone() } }
+
+fn load_spaces(home: str) -> Answer needs { std.sys.Fs, std.sys.Stdio, Native } {
+    let unopened = Unopened {}
+    let raw = scripts_moved(load_vault<Vec<Workspace>>(home, "workspaces.json", mut unopened) ?? [], old_data_folder(home), data_folder(home))
+    let list = tidy_spaces(raw)
+    if list == raw { return .SpacesLoaded { list, unopened, changed: false } }
+    // Something in it was written by hand and cannot be used. The next save would lose it.
+    if keep_copy("${data_folder(home)}/workspaces.json") { .SpacesLoaded { list, unopened, changed: true } }
+    else { unopened.locked.push("workspaces.json"); .SpacesLoaded { list, unopened, changed: false } }
+}
+
+fn space_job(home: str, path_list: str, env_vars: Vec<(str, str)>, job: SpaceJob) -> Answer needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let msg: SpaceMsg = match job.work.clone() {
+        .Capture { run, name, tabs } => {
+            let (apps, windows) = read_setup(open_setup())
+            let (sites, silent, missed): (Vec<str>, Vec<str>, bool) = if tabs && job.only_in.is_empty() { open_tabs(apps) } else { ([], [], false) }
+            .Captured { run, name, apps, windows, sites: if tabs { .Some(sites) } else { .None }, silent, missed }
+        }
+        .Open { space, script } => .Opened { name: space.name.clone(), problems: open_everything(home, path_list, env_vars, job, space, script) }
+        .Close { space, script } => .Closed { name: space.name.clone(), problems: close_everything(home, path_list, env_vars, job, space, script) }
+        _ => .Loaded { list: [] }
+    }
+    .Spaces { msg }
+}
+
+/// What the system says is open. It can grow between asking for its size and reading it, so there is room to spare.
+fn open_setup() -> str needs { Native } {
+    let none: [u8; 0] = []
+    let need = Native.list_setup(mut none)
+    if need == 0 || need > 1_048_576 { return "" }
+    let buf: Vec<u8> = [0u8 for _ in 0..need * 2 + 4096]
+    let got = Native.list_setup(mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { return "" }
+    match try std.text.from_utf8_slice(buf.view_of()[0..got]) { .Ok(text) => text, .Err(_) => "" }
+}
+
+/// Containers and the script come first, because what opens after them may need them.
+fn open_everything(home: str, path_list: str, env_vars: Vec<(str, str)>, job: SpaceJob, w: Workspace, script: Option<Script>) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let bad: Vec<str> = []
+    let paths = tool_path(home, path_list)
+    run_containers(resolve_program("docker", paths), paths, env_vars, "start", if job.only_in.is_empty() { w.containers.clone() } else { [] }, mut bad)
+    run_space_script(home, path_list, env_vars, job.dark, script, mut bad)
+    // Nothing more opens once Vein is quitting.
+    for app in w.apps { if stopped() { return bad }; open_target(home, app, job.only_in, mut bad) }
+    if stopped() { return bad }
+    if !w.project.is_empty() {
+        let folder = expand(home, w.project)
+        if w.editor.is_empty() { open_target(home, SpaceApp { name: path_name(w.project), path: w.project.clone() }, job.only_in, mut bad) }
+        else if !may_open(folder, job.only_in) || !is_folder(folder) { bad.push("The folder ${path_name(w.project)} was not found") }
+        else {
+            let (program, args) = open_with_app_command(folder, w.editor)
+            if !start_briefly(program, args, home, paths, env_vars, ["VEIN_OPEN_APP=${w.editor}", "VEIN_OPEN_TARGET=$folder"]) { bad.push("${path_name(w.project)} could not be opened with ${w.editor}") }
+        }
+    }
+    for place in w.places { open_target(home, SpaceApp { name: path_name(place), path: place.clone() }, job.only_in, mut bad) }
+    if job.only_in.is_empty() {
+        for site in w.sites { if stopped() { return bad }; if space_site(site) is .Ok(url) && Native.open(std.bytes.of_str(url)) == 1 {} else { bad.push("${shorten(site, 60)} could not be opened") } }
+    }
+    for place in w.terminals {
+        if stopped() { return bad }
+        let folder = expand(home, place)
+        if !may_open(folder, job.only_in) || !is_folder(folder) { bad.push("The folder ${path_name(place)} was not found, so no terminal opened there"); continue }
+        if !is_safe_open_app(job.terminal) { bad.push("The terminal app has an unusable name"); break }
+        let (program, args) = terminal_command(folder, job.terminal)
+        if !start_terminal(program, args, folder, paths, env_vars) { bad.push("A terminal could not be opened in ${path_name(place)}") }
+    }
+    if job.only_in.is_empty() { place_windows(w, mut bad) }
+    bad
+}
+
+/// Whether there is a folder, also behind a link.
+fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    found is .Ok(st) && st.kind == .Dir
+}
+
+fn may_open(path: str, only_in: str) -> bool { only_in.is_empty() || path.starts_with("$only_in/") }
+
+/// Opens an app, a folder or a file that is still there.
+fn open_target(home: str, what: SpaceApp, only_in: str, mut bad: Vec<str>) needs { std.sys.Fs, Native } {
+    let full = expand(home, what.path)
+    if !may_open(full, only_in) || (!lives_in_store(full) && !(std.sys.Fs.exists(full) ?? false)) { bad.push("${what.name} was not found"); return }
+    // Only an app chosen as one may start a program. A folder can have any name.
+    if !is_app(full) && runs_when_opened(full) && !is_folder(full) { bad.push("${what.name} is a program, so it was not opened. Use a script for it"); return }
+    if Native.open(std.bytes.of_str(full)) != 1 { bad.push("${what.name} could not be opened") }
+}
+
+/// The program is looked up in full first. Behind a word of the system it would be looked for in the folder it starts in, where a project can have put one.
+fn start_terminal(program: str, args: Vec<str>, folder: str, paths: str, env_vars: Vec<(str, str)>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let found = resolve_program(program, paths)
+    let (run, words) = in_a_window(found, args)
+    !found.is_empty() && !run.is_empty() && start_briefly(run, words, folder, paths, env_vars, [])
+}
+
+/// Starts a program that only passes the request on. One that is still running after a moment is a window of its own, and stays.
+fn start_briefly(program: str, args: Vec<str>, folder: str, paths: str, env_vars: Vec<(str, str)>, extra: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let found = resolve_program(program, paths)
+    if found.is_empty() { return false }
+    let cmd = std.sys.command(found)
+    cmd.args = args.clone()
+    cmd.cwd = folder.clone()
+    cmd.env = .Some(own_app_env(paths, env_vars, extra))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false, detached: true }
+    let .Ok(child) = try std.sys.spawn_io(cmd, opts) else { return false }
+    let ended = try child.wait_within(1_500_000_000)
+    let ok = match ended { .Ok(.Some(.Code { code })) => code == 0, .Ok(.None) => true, _ => false }
+    if ended is .Ok(.None) {
+        match move child.detach() { .Ok(_) => {}, .Err(refused) => { let std.sys.IoDetachError { child: kept, .. } = move refused; kept.abort() } }
+    } else { child.abort() }
+    ok
+}
+
+/// `docker start` or `docker stop`, one container at a time so that each can be named when it fails.
+fn run_containers(docker: str, paths: str, env_vars: Vec<(str, str)>, verb: str, names: Vec<str>, mut bad: Vec<str>) needs { std.sys.Process, Native } {
+    for name in names {
+        if stopped() { return }
+        if space_container(name) is .Err(why) { bad.push(why); continue }
+        let cmd = std.sys.command(docker)
+        cmd.args = [verb.clone(), name.clone()]
+        cmd.env = .Some(safe_child_env(paths, env_vars, []))
+        let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false, detached: false }
+        let .Ok(child) = try std.sys.spawn_io(cmd, opts) else { bad.push("Docker could not be started, so its containers were left alone"); return }
+        let ended: Result<Option<std.sys.Exit>, std.sys.IoError> = .Ok(.None)
+        // In short waits, so that quitting is noticed.
+        for _ in 0..CONTAINER_TIMEOUT_NS / CONTAINER_LOOK_NS { ended = try child.wait_within(CONTAINER_LOOK_NS); if !(ended is .Ok(.None)) || stopped() { break } }
+        child.abort()
+        if stopped() { return }
+        if !(ended is .Ok(.Some(.Code { code: 0 }))) { bad.push("The container $name did not $verb. Check that Docker is running") }
+    }
+}
+
+fn run_space_script(home: str, path_list: str, env_vars: Vec<(str, str)>, dark: bool, script: Option<Script>, mut bad: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let .Some(k) = script else { return }
+    if !unchanged_script(k) { bad.push("The script “${k.title}” changed. Run it once by itself to allow it"); return }
+    let (ok, said) = run_script(home, path_list, env_vars, dark, k, [], { _ => stopped() })
+    if !ok { bad.push("The script “${k.title}” failed: ${shorten(last_line(said), 100)}") }
+}
+
+/// Puts windows back as they appear. An app that opens fewer than it had is not waited for to the end.
+fn place_windows(w: Workspace, mut bad: Vec<str>) needs { std.sys.Clock, Native } {
+    let left = w.windows.clone()
+    let began = std.sys.Clock.now()
+    let last_seen = began
+    let begins = true
+    while !left.is_empty() && !stopped() {
+        let later: Vec<SpaceWindow> = []
+        for at in left {
+            match Native.place_setup(std.bytes.of_str(at.app), std.bytes.of_str(at.display), if begins { 1 } else { 0 }, at.x, at.y, at.w, at.h) {
+                1 => last_seen = std.sys.Clock.now()
+                -1 => { bad.push("The windows stayed where they were. ${permission_request("move windows")}"); return }
+                -2 => { bad.push("Windows cannot be moved on this system"); return }
+                _ => later.push(at.clone())
+            }
+            begins = false
+        }
+        left = later
+        let now = std.sys.Clock.now()
+        // Apps are given the whole time to start. After the first windows, the others usually follow at once.
+        let only_more = for at in left { if at.order == 0 { break false } } else { true }
+        if now - began > SPACE_PATIENCE_NS || (only_more && now - last_seen > SPACE_PATIENCE_NS / 5) { break }
+        if !left.is_empty() { std.sys.Clock.sleep(std.time.millis(SPACE_LOOK_AGAIN)) }
+    }
+    for app in w.apps {
+        let n: u64 = 0
+        for at in left { if at.app == app.path { n += 1 } }
+        if n > 0 { bad.push("${app.name} did not show ${how_many(n, "window", "windows")} that it had before") }
+    }
+}
+
+/// The script runs first, while everything is still there. Apps are asked to quit, so each can still ask about unsaved work.
+fn close_everything(home: str, path_list: str, env_vars: Vec<(str, str)>, job: SpaceJob, w: Workspace, script: Option<Script>) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let bad: Vec<str> = []
+    run_space_script(home, path_list, env_vars, job.dark, script, mut bad)
+    for app in w.apps {
+        if stopped() { return bad }
+        if !may_open(app.path, job.only_in) { continue }
+        match Native.quit_setup(std.bytes.of_str(app.path)) {
+            -1 => bad.push("${app.name} did not quit")
+            -2 => { bad.push("Apps cannot be quit from here on this system"); break }
+            _ => {}
+        }
+    }
+    let paths = tool_path(home, path_list)
+    run_containers(resolve_program("docker", paths), paths, env_vars, "stop", if job.only_in.is_empty() { w.containers.clone() } else { [] }, mut bad)
+    bad
+}

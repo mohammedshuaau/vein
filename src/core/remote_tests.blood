@@ -1,0 +1,379 @@
+/// Other machines from the launcher: its views, forms, questions, late answers, and tunnels with AI work that waits.
+namespace vein
+
+fn travelling() -> State {
+    let s = sample()
+    let found: Vec<Machine> = [Machine { name: "nas", host: "nas.local", user: "me", configured: true }, Machine { name: "web-1", configured: true }]
+    let book = RemoteBook {
+        machines: [OwnMachine { name: "attic", host: "attic.local", wake: "a4:83:e7:12:34:56" }]
+        commands: [RemoteCommand { name: "Update", machine: "nas", run: "apt upgrade", ask: true }, RemoteCommand { name: "Uptime", machine: "nas", run: "uptime" }]
+        tunnels: [Tunnel { name: "Database", machine: "nas", port: 5432, to: 5432 }]
+    }
+    send(mut s, .Remote { msg: .Loaded { book, found } })
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Remote })
+    s.effects = []
+    s
+}
+
+fn asked_there(s: State) -> Vec<RemoteEffect> { let out: Vec<RemoteEffect> = []; for e in s.effects { if e is .Remote { work } { out.push(work.clone()) } }; out }
+
+fn begin_line(mut s: State, target: str) { let c = ui.Cmds.new<Msg>(); s.begin_remote(target, mut c) }
+
+fn do_line(mut s: State, deed: RemoteDeed, target: str) { let c = ui.Cmds.new<Msg>(); s.perform_remote(deed, line(s, target), mut c) }
+
+fn fill_in(mut s: State, values: Vec<str>) { for i in 0..values.len() { send(mut s, .Value { at: i, text: values[i].clone() }) }; send(mut s, .Run) }
+
+fn told(s: State) -> str { match s.note.clone() { .Some(n) => n.text, .None => "" } }
+
+/// The number of the last opening of the tunnel in these tests.
+fn gate(s: State) -> u64 { s.remote.gates.get_cloned("Database") ?? 0 }
+
+test "machines, commands and tunnels are found from Home, and nothing connects by itself" {
+    let s = travelling()
+    assert asked_there(s).is_empty()
+    send(mut s, .Go { place: .Home })
+    send(mut s, .Typed { text: "attic" })
+    assert titles(s)[0] == "attic"
+    send(mut s, .Run)
+    assert s.place == .Remote && s.remote.view == .Machine && s.remote.at == "attic" && asked_there(s) == [.ReadSettings]
+    send(mut s, .Typed { text: "" })
+    send(mut s, .Escape)
+    assert s.remote.view == .Overview && s.place == .Remote
+    send(mut s, .Escape)
+    assert s.place == .Home
+    send(mut s, .Typed { text: "ssh:" })
+    assert s.place == .Remote && titles(s).contains("Database") && titles(s).contains("Update")
+}
+
+test "browsing goes in, up and back, and an old answer is dropped" {
+    let s = travelling()
+    begin_line(mut s, "ssh:of:nas")
+    begin_line(mut s, "ssh:do:files")
+    let first = s.remote.asking
+    assert s.remote.view == .Files && s.remote_empty() == "Asking nas…" && s.results.is_empty()
+    begin_line(mut s, "ssh:to:/srv")
+    send(mut s, .Remote { msg: .Listed { run: first, place: "/home/me", files: [RemoteFile { name: "late" }], why: "" } })
+    assert s.remote.files.is_empty() && s.remote.asking != 0
+    send(mut s, .Remote { msg: .Listed { run: s.remote.asking, place: "/srv", files: [RemoteFile { name: "sub", folder: true }, RemoteFile { name: "a.txt", size: 5 }], why: "" } })
+    assert s.remote.folder == "/srv" && titles(s).contains("sub") && titles(s).contains("Folder Above")
+    begin_line(mut s, "ssh:file:sub")
+    assert asked_there(s)[asked_there(s).len() - 1] is .List { folder: "/srv/sub", .. } && s.remote.files.is_empty()
+    send(mut s, .Escape)
+    assert s.remote.folder == "/srv" && s.remote.view == .Files
+    send(mut s, .Escape)
+    send(mut s, .Escape)
+    assert s.remote.view == .Machine && s.remote.files.is_empty()
+}
+
+test "a look that fails says why, and can be tried again" {
+    let s = travelling()
+    begin_line(mut s, "ssh:of:nas")
+    begin_line(mut s, "ssh:do:boxes")
+    send(mut s, .Remote { msg: .Boxes { run: s.remote.asking, list: [], why: "nas does not answer" } })
+    assert s.page == .Output && !s.worked && s.output == "nas does not answer"
+    send(mut s, .Escape)
+    assert titles(s) == ["Try Again"]
+    begin_line(mut s, "ssh:again")
+    assert asked_there(s)[asked_there(s).len() - 1] is .Boxes { .. } && s.remote.asking != 0
+}
+
+test "a command runs once at a time, and its answer waits for whoever left" {
+    let s = travelling()
+    begin_line(mut s, "ssh:of:nas")
+    begin_line(mut s, "ssh:do:run")
+    fill_in(mut s, ["  ", ""])
+    assert s.page == .Arguments
+    fill_in(mut s, ["df -h", "Space"])
+    let run = match s.remote.doing { .Some(j) => j.run, .None => 0 }
+    assert s.page == .Busy && s.remote.book.commands.len() == 3 && asked_there(s).contains(.Run { run, machine: s.machine_named("nas") ?? Machine { name: "" }, title: "Space", command: "df -h" })
+    send(mut s, .Escape)
+    assert s.results[0].target == "ssh:stop-run"
+    begin_line(mut s, "ssh:cmd:Uptime")
+    assert s.page == .List && told(s).contains("still running")
+    send(mut s, .Remote { msg: .Did { run: run + 7, title: "other", out: DevOut { ok: true, text: "x", copy: "" } } })
+    assert s.remote.doing is .Some(_)
+    send(mut s, .Remote { msg: .Did { run, title: "Space on nas", out: DevOut { ok: true, text: "50%", copy: "50%" } } })
+    assert s.page == .List && s.remote.doing is .None && told(s).contains("done")
+    begin_line(mut s, "ssh:last")
+    assert s.page == .Output && s.output == "50%"
+}
+
+test "a saved command that asks shows the whole command first" {
+    let s = travelling()
+    begin_line(mut s, "ssh:cmd:Update")
+    assert s.page == .Ask && asked_there(s).is_empty() && s.remote_question(.AskRun { name: "Update" }).2 == "apt upgrade"
+    send(mut s, .Escape)
+    assert asked_there(s).is_empty()
+    begin_line(mut s, "ssh:cmd:Update")
+    send(mut s, .Run)
+    assert s.page == .Busy && asked_there(s).len() == 1
+}
+
+test "stopping a container asks, and the list is asked for again afterwards" {
+    let s = travelling()
+    begin_line(mut s, "ssh:of:nas")
+    begin_line(mut s, "ssh:do:boxes")
+    send(mut s, .Remote { msg: .Boxes { run: s.remote.asking, list: [RemoteBox { name: "web", image: "nginx", status: "Up 1 day", runs: true }], why: "" } })
+    s.effects = []
+    assert [a.title.clone() for a in s.remote_actions(line(s, "ssh:box:web"))] == ["Restart", "Stop", "Copy Name"]
+    do_line(mut s, .Stop, "ssh:box:web")
+    assert s.page == .Ask && asked_there(s).is_empty()
+    send(mut s, .Run)
+    let run = match s.remote.doing { .Some(j) => j.run, .None => 0 }
+    assert asked_there(s).len() == 1 && asked_there(s)[0] is .Change { service: false, name: "web", verb: "stop", .. }
+    send(mut s, .Remote { msg: .Changed { run, said: "web was stopped", ok: true } })
+    assert s.page == .List && s.remote.asking != 0 && told(s) == "web was stopped"
+}
+
+test "copying goes on behind the launcher, one at a time, and can be stopped" {
+    let s = travelling()
+    begin_line(mut s, "ssh:of:nas")
+    begin_line(mut s, "ssh:do:files")
+    send(mut s, .Remote { msg: .Listed { run: s.remote.asking, place: "/srv", files: [RemoteFile { name: "a.txt", size: 5 }], why: "" } })
+    s.effects = []
+    begin_line(mut s, "ssh:file:a.txt")
+    assert asked_there(s).len() == 1 && asked_there(s)[0] is .Fetch { from: "/srv/a.txt", folder: false, size: 5, .. } && s.page == .List
+    begin_line(mut s, "ssh:file:a.txt")
+    assert asked_there(s).len() == 1 && told(s).contains("not done yet")
+    let run = match s.remote.copying { .Some(j) => j.run, .None => 0 }
+    send(mut s, .Remote { msg: .Progress { run, part: 40 } })
+    assert s.results[0].target == "ssh:stop-copy" && s.results[0].detail == "40% done"
+    send(mut s, .Hide)
+    send(mut s, .Remote { msg: .Copied { run, said: "a.txt is in Downloads", ok: true } })
+    assert s.remote.copying is .None && s.hud is .Some(h) && h.ok
+}
+
+test "a file from this computer can be sent from Home" {
+    let s = travelling()
+    let file = Item { kind: .File, title: "n.txt", detail: "", target: "/x/n.txt" }
+    assert [a.title.clone() for a in s.remote_actions(file)] == ["Copy to Another Machine"]
+    let c = ui.Cmds.new<Msg>()
+    s.perform_remote(.SendFile, file, mut c)
+    fill_in(mut s, ["nas", "/srv/up"])
+    assert asked_there(s).len() == 1 && asked_there(s)[0] is .Send { from: "/x/n.txt", folder: "/srv/up", .. }
+}
+
+test "adding a machine refuses what could be an option, and a secret never moves to another address" {
+    let s = travelling()
+    begin_line(mut s, "ssh:add")
+    fill_in(mut s, ["-x", "a", "", "", ""])
+    assert s.page == .Arguments && s.value_at == 0
+    fill_in(mut s, ["box", "-oProxyCommand=x", "", "", ""])
+    assert s.page == .Arguments && s.value_at == 1
+    fill_in(mut s, ["NAS", "a.local", "", "", ""])
+    assert s.page == .Arguments && told(s).contains("already")
+    fill_in(mut s, ["box", "box.local", "me", "70000", ""])
+    assert s.page == .Arguments && s.value_at == 3
+    fill_in(mut s, ["box", "box.local", "me", "2222", "zz"])
+    assert s.page == .Arguments && s.value_at == 4
+    fill_in(mut s, ["box", "box.local", "me", "2222", ""])
+    assert s.page == .List && s.machine_named("box") is .Some(m) && m.port == 2222 && asked_there(s).contains(.Save)
+    send(mut s, .Remote { msg: .SecretKept { name: "box", kind: "password", place: "me@box.local:2222", why: "" } })
+    assert s.machine_named("box") is .Some(m) && m.secret == "password"
+    s.effects = []
+    do_line(mut s, .Edit, "ssh:of:box")
+    fill_in(mut s, ["box", "other.local", "me", "2222", ""])
+    assert s.machine_named("box") is .Some(m) && m.secret.is_empty() && asked_there(s).contains(.DropSecret { name: "box" })
+}
+
+test "details of a configured machine are kept beside it, and go when nothing is left" {
+    let s = travelling()
+    do_line(mut s, .Edit, "ssh:of:nas")
+    fill_in(mut s, ["A4-83-E7-12-34-56"])
+    assert s.machine_named("nas") is .Some(m) && m.wake == "a4:83:e7:12:34:56" && m.host == "nas.local"
+    do_line(mut s, .Wake, "ssh:of:nas")
+    assert asked_there(s).contains(.Wake { name: "nas", card: "a4:83:e7:12:34:56" })
+    do_line(mut s, .Edit, "ssh:of:nas")
+    fill_in(mut s, [""])
+    assert s.remote.book.machines.len() == 1
+}
+
+test "deleting takes shortcuts and the secret along, after a question" {
+    let s = travelling()
+    send(mut s, .Remote { msg: .SecretKept { name: "attic", kind: "password", place: "me@box.local:2222", why: "" } })
+    s.prefs.favourites = ["ssh:of:attic"]
+    do_line(mut s, .Delete, "ssh:of:attic")
+    assert s.page == .Ask && s.machine_named("attic") is .Some(_)
+    send(mut s, .Run)
+    assert asked_there(s).contains(.DropSecret { name: "attic" })
+    send(mut s, .Remote { msg: .SecretDropped { name: "attic", ok: true } })
+    assert s.machine_named("attic") is .None && s.prefs.favourites.is_empty() && asked_there(s).contains(.Save)
+}
+
+test "a tunnel opens and closes, and tells when it ends by itself" {
+    let s = travelling()
+    begin_line(mut s, "ssh:tun:Database")
+    assert asked_there(s).len() == 1 && s.remote.opening == ["Database"] && s.verb(line(s, "ssh:tun:Database")) == "Close"
+    send(mut s, .Remote { msg: .TunnelNow { name: "Database", run: gate(s), on: true, why: "" } })
+    assert s.remote.open == ["Database"] && told(s).contains("127.0.0.1:5432")
+    send(mut s, .Remote { msg: .TunnelNow { name: "Database", run: gate(s), on: false, why: "The connection ended" } })
+    assert s.remote.open.is_empty() && told(s) == "The connection ended"
+    begin_line(mut s, "ssh:tun:Database")
+    begin_line(mut s, "ssh:tun:Database")
+    assert asked_there(s).contains(.CloseTunnel { name: "Database" }) && s.remote.opening.is_empty()
+    // It stood just when it was closed.
+    send(mut s, .Remote { msg: .TunnelNow { name: "Database", run: gate(s), on: true, why: "" } })
+    assert s.remote.open.is_empty()
+}
+
+test "a new tunnel gets a port that is free here" {
+    let s = travelling()
+    begin_line(mut s, "ssh:new-tunnel")
+    fill_in(mut s, ["Web", "nas", "80", "", ""])
+    assert s.tunnel_named("Web") is .Some(t) && t.port == 8080 && t.to == 80 && s.remote.opening == ["Web"]
+    begin_line(mut s, "ssh:new-tunnel")
+    fill_in(mut s, ["Other", "nas", "81", "5432", ""])
+    assert s.page == .Arguments && told(s).contains("Database already uses")
+    fill_in(mut s, ["Other", "nas", "81", "80", ""])
+    assert s.page == .Arguments && s.value_at == 3
+}
+
+test "a question for AI waits until its tunnel is open" {
+    let s = travelling()
+    begin_line(mut s, "ssh:of:nas")
+    begin_line(mut s, "ssh:do:models")
+    fill_in(mut s, ["Ollama", "", ""])
+    let .Some(p) = s.active_ai_provider() else { assert false; return }
+    let .Some(t) = s.tunnel_named("Ollama on nas") else { assert false; return }
+    assert p.base_url == "http://127.0.0.1:${t.port}/v1" && t.to == 11434 && !p.needs_key && s.remote.opening == [t.name.clone()]
+    let ai = { let n: u64 = 0; for e in s.effects { if e is .Ai { work: .FetchModels { .. } } { n += 1 } }; n }
+    assert ai == 0 && s.remote.held.len() == 1
+    send(mut s, .Remote { msg: .TunnelNow { name: t.name.clone(), run: s.remote.gates.get_cloned(t.name) ?? 0, on: true, why: "" } })
+    assert s.remote.held.is_empty() && s.effects.contains(.Ai { work: .FetchModels { provider: p.clone() } })
+    send(mut s, .Ai { msg: .ModelsFetched { provider: p.clone(), models: ["orchid-7b"] } })
+    assert s.active_ai_provider() is .Some(q) && q.model == "orchid-7b"
+    // The address is one of this computer, and the files would still go to the other one.
+    // Nobody guesses which model a computer has for that.
+    send(mut s, .Ai { msg: .BuildSemanticNow })
+    assert s.page != .Ask
+    s.prefs.ai_providers[0].embed_model = "nomic-embed-text"
+    send(mut s, .Ai { msg: .BuildSemanticNow })
+    assert s.page == .Ask && !(for e in s.effects { if e is .Ai { work: .BuildSemantic { .. } } { break true } } else { false })
+    assert s.review() is .Some(r) && r.details.contains("nas")
+}
+
+test "a question for AI says why when its tunnel does not open" {
+    let s = travelling()
+    s.prefs.ai_providers = [AiProvider { id: "far", name: "Far", base_url: "http://127.0.0.1:5432/v1", model: "m", needs_key: false }]
+    s.prefs.ai_active = "far"
+    s.start_quick_ask("hello", AiAskOpts { title: "Ask AI" })
+    assert s.page == .Busy && s.remote.held.len() == 1 && s.remote.opening == ["Database"]
+    send(mut s, .Remote { msg: .TunnelNow { name: "Database", run: gate(s), on: false, why: "nas does not answer" } })
+    assert s.remote.held.is_empty() && s.page != .Busy && !s.ai.panel_waiting
+}
+
+test "leaving Vein's data behind closes the tunnels" {
+    let s = travelling()
+    begin_line(mut s, "ssh:tun:Database")
+    s.forget_machines()
+    assert asked_there(s).contains(.CloseTunnel { name: "Database" }) && s.remote.book == RemoteBook {} && s.machines().len() == 2
+}
+
+test "lines of the moment cannot be a favourite, and a machine can" {
+    let s = travelling()
+    begin_line(mut s, "ssh:of:nas")
+    assert !app_offers(s, line(s, "ssh:do:files")).contains("Add to Favourites")
+    begin_line(mut s, "ssh:home")
+    let offers = app_offers(s, line(s, "ssh:of:nas"))
+    assert offers.contains("Add to Favourites") && offers.contains("Edit Details") && !offers.contains("Delete Machine") && app_offers(s, line(s, "ssh:of:attic")).contains("Delete Machine")
+}
+
+test "looks that begin at Home get their answer" {
+    let s = travelling()
+    send(mut s, .Go { place: .Home })
+    send(mut s, .Typed { text: "nas" })
+    s.effects = []
+    do_line(mut s, .Files, "ssh:of:nas")
+    let work = asked_there(s)
+    assert s.place == .Remote && s.remote.view == .Files && s.remote.asking != 0 && work[work.len() - 1] is .List { .. }
+    send(mut s, .Remote { msg: .Listed { run: s.remote.asking, place: "/home/me", files: [RemoteFile { name: "a.txt" }], why: "" } })
+    assert titles(s).contains("a.txt")
+    send(mut s, .Go { place: .Home })
+    send(mut s, .Typed { text: "nas" })
+    do_line(mut s, .Services, "ssh:of:nas")
+    assert s.remote.view == .Services && s.remote.asking != 0
+}
+
+test "an answer behind another page is there when that page is left" {
+    let s = travelling()
+    begin_line(mut s, "ssh:of:nas")
+    begin_line(mut s, "ssh:do:services")
+    let one = RemoteService { name: "web.service", about: "Web", runs: true, failed: false }
+    send(mut s, .Remote { msg: .Services { run: s.remote.asking, list: [one.clone()], why: "" } })
+    do_line(mut s, .Restart, "ssh:svc:web.service")
+    send(mut s, .Run)
+    send(mut s, .Remote { msg: .Changed { run: match s.remote.doing { .Some(j) => j.run, .None => 0 }, said: "nas wants a password for this. Do it in a terminal", ok: false } })
+    assert s.page == .Output && s.remote.asking != 0
+    send(mut s, .Remote { msg: .Services { run: s.remote.asking, list: [RemoteService { name: "new.service", ..one }], why: "" } })
+    send(mut s, .Escape)
+    assert s.page == .List && titles(s).contains("new")
+}
+
+test "the answer of a command does not take the page of another machine" {
+    let s = travelling()
+    begin_line(mut s, "ssh:cmd:Uptime")
+    let run = match s.remote.doing { .Some(j) => j.run, .None => 0 }
+    send(mut s, .Escape)
+    begin_line(mut s, "ssh:of:web-1")
+    begin_line(mut s, "ssh:do:load")
+    let page = s.run
+    send(mut s, .Remote { msg: .Did { run, title: "Uptime on nas", out: DevOut { ok: true, text: "up", copy: "" } } })
+    assert s.page == .Busy
+    send(mut s, .Remote { msg: .Facts { run: page, facts: .Some(MachineFacts { system: "Orchid OS" }), why: "" } })
+    assert s.page == .Output && s.output.contains("Orchid OS")
+}
+
+test "a question that was cancelled does not wait for its tunnel, and an old tunnel says nothing about a new one" {
+    let s = travelling()
+    s.prefs.ai_providers = [AiProvider { id: "far", name: "Far", base_url: "http://127.0.0.1:5432/v1", model: "m", needs_key: false }]
+    s.prefs.ai_active = "far"
+    s.start_quick_ask("hello", AiAskOpts { title: "Ask AI" })
+    let old = gate(s)
+    send(mut s, .Escape)
+    assert s.remote.held.is_empty()
+    begin_line(mut s, "ssh:tun:Database")
+    begin_line(mut s, "ssh:tun:Database")
+    assert gate(s) != old && s.remote.opening == ["Database"]
+    send(mut s, .Remote { msg: .TunnelNow { name: "Database", run: old, on: false, why: "old" } })
+    assert s.remote.opening == ["Database"]
+    send(mut s, .Remote { msg: .TunnelNow { name: "Database", run: gate(s), on: true, why: "" } })
+    assert s.remote.open == ["Database"] && !(for e in s.effects { if e is .Ai { work: .Chat { .. } } { break true } } else { false })
+}
+
+test "a chosen file is sent by exactly its name, and encryption covers the machines too" {
+    let s = travelling()
+    let c = ui.Cmds.new<Msg>()
+    s.perform_remote(.SendFile, Item { kind: .File, title: "a;b .txt", detail: "", target: "/x/a;b .txt" }, mut c)
+    fill_in(mut s, ["nas", "~/docs"])
+    assert asked_there(s)[0] is .Send { from: "/x/a;b .txt", folder: "docs", .. }
+    s.effects = []
+    send(mut s, .Polish { msg: .VaultKeyReady { ok: true } })
+    assert asked_there(s) == [.Save]
+}
+
+test "a secret for a machine that is gone does not stay" {
+    let s = travelling()
+    send(mut s, .Remote { msg: .SecretKept { name: "nowhere", kind: "password", place: "x", why: "" } })
+    assert asked_there(s).contains(.DropSecret { name: "nowhere" }) && !(for m in s.remote.book.machines { if m.name == "nowhere" { break true } } else { false })
+}
+
+test "deleting a machine names what stops working, and its tunnel says so later" {
+    let s = travelling()
+    let (_, _, about) = s.remote_question(.DeleteMachine { name: "nas" })
+    assert about.contains("Database")
+    s.remote.found = []
+    send(mut s, .Shown)
+    s.flip_tunnel("Database")
+    let run = for e in asked_there(s) { if e is .OpenTunnel { run, machine, .. } && machine.name.is_empty() { break run } } else { 0 }
+    assert run != 0
+    send(mut s, .Remote { msg: .TunnelNow { name: "Database", run, on: false, why: "nas is not in the list any more, so this tunnel leads nowhere" } })
+    assert told(s).contains("nas") && s.remote.opening.is_empty()
+}
+
+test "a password that is replaced while Vein quits stays, because the book says that there is one" {
+    let s = travelling()
+    assert s.secret_is_unknown("attic") && s.secret_is_unknown("nobody")
+    s.remote.book.machines[0].secret = "password"
+    assert !s.secret_is_unknown("attic")
+}

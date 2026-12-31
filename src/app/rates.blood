@@ -1,0 +1,63 @@
+/// On-demand currency & cryptocurrency rate fetching with local offline caching (`CALC-12`, `CALC-13`).
+/// Never runs at startup or while hidden: only runs once on the errands thread when a user converts money.
+namespace vein
+
+const FIAT_URL: str = "https://open.er-api.com/v6/latest/USD"
+const CRYPTO_URL: str = "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,tether,usd-coin,ripple,dogecoin,cardano,litecoin&vs_currencies=usd"
+const RATE_TIMEOUT_NS: u64 = 5_000_000_000
+const RATE_OUT_MAX: u64 = 262_144
+
+fn load_rates(home: str) -> RateTable needs { std.sys.Fs, std.sys.Stdio } {
+    match load<RateTable>("${data_folder(home)}/rates.json") {
+        .Some(t) => if t.entries.is_empty() { default_rates() } else { t }
+        .None => default_rates()
+    }
+}
+
+fn fetch_json_url(home: str, path_list: str, url: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let paths = tool_path(home, path_list)
+    let cmd = std.sys.command(resolve_program("curl", paths))
+    for a in ["-q", "--silent", "--show-error", "--fail", "--proto", "=https", "--proto-redir", "=https", "--location", "--max-time", "4", "--max-filesize", "262144", url.clone()] { cmd.args.push(a.clone()) }
+    let env: Vec<str> = [w.clone() for w in system_env()]
+    env.push("PATH=$paths"); env.push("HOME=$home")
+    cmd.env = .Some(env)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false, detached: false
+    }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else { return .None }
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + RATE_TIMEOUT_NS
+    let ok = true
+    loop {
+        if buf.len() > RATE_OUT_MAX { ok = false; break }
+        let now = std.sys.Clock.now()
+        if now >= deadline { ok = false; break }
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, deadline - now)
+        match got {
+            .Ok(0) => break
+            .Ok(_) => {}
+            .Err(_) => { ok = false; break }
+        }
+    }
+    child.abort()
+    if !ok || buf.is_empty() { return .None }
+    let text: Option<str> = try buf.to_str()
+    text
+}
+
+/// Fetches latest fiat and crypto rates over HTTPS, merges with `current`, persists `rates.json`, and falls back offline.
+fn fetch_live_rates(home: str, path_list: str, today: str, current: RateTable) -> Option<RateTable>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let next = current.clone()
+    let got_any = false
+    if fetch_json_url(home, path_list, FIAT_URL) is .Some(fiat_json) {
+        if parse_fiat_rates_json(fiat_json, today, next) is .Some(merged) { next = merged; got_any = true }
+    }
+    if fetch_json_url(home, path_list, CRYPTO_URL) is .Some(crypto_json) {
+        if parse_crypto_rates_json(crypto_json, today, next) is .Some(merged) { next = merged; got_any = true }
+    }
+    if !got_any { return .None }
+    let _ = save(home, "rates.json", next)
+    .Some(next)
+}

@@ -1,0 +1,337 @@
+/// The action menu: everything that can be done with the chosen result.
+namespace vein
+
+/// What an action does. The menu is data, so a new action is a line in `actions_for` and one in `State.perform`.
+@derive(Copy, Eq) pub enum Deed {
+    Main, Reveal, Edit, CopyPath, CopyName, CopyAddress, CopyAnswer, CopySum
+    RunWith, Distrust, DistrustExt, DistrustTheme, ExtAct { index: u64 }, Forget, Favour, SetAlias, SetKeys
+    EditLink, DeleteLink, MakeLink, ToggleFallback, MoveLinkUp, MoveLinkDown
+    EditSnippet, DeleteSnippet, CopySnippet
+    ToggleHomeTile, MoveTileUp, MoveTileDown
+    DeleteEvent, DeleteContact, MailContact, DeleteAiChat, DeleteAiCmd, DeleteAiMemory, RemoveMcp
+    Space { deed: SpaceDeed }, Monitor { deed: MonitorDeed }, Media { deed: MediaDeed }, Shot { deed: ShotDeed }, Manage { deed: ManagerDeed }, Remote { deed: RemoteDeed }, Day { deed: DayDeed }, HideCmd
+    Moment { deed: MomentDeed }, Sync { deed: SyncDeed }, Shelf { deed: ShelfDeed }, UpdateExt, UpdateExtFrom, PreviewFile, FetchFavicon, ToggleScriptFallback
+    CopyClip, PastePermit, Preview, Pin, OpenClip, DeleteClip, IgnoreApp
+    EditClip, PasteMarkdown, PasteJson, TagClip, QueueClip
+}
+
+/// Whether a line is there only for now, so that no favourite, short word or shortcut could lead to it later.
+fn is_passing(target: str) -> bool {
+    is_passing_shelf(target) || is_passing_sync(target) || is_passing_moment(target) || is_passing_remote(target) || is_passing_day(target) || read_ext_result(target) is .Some(_)
+        || target.starts_with("winopen:") || target.starts_with("winmenu:")
+}
+
+@derive(Eq) pub struct Action {
+    deed: Deed
+    title: str
+    symbol: str
+    /// Keys that do the same without opening the menu.
+    keys: Vec<str> = []
+    /// For `RunWith`: what the script is given.
+    values: Vec<str> = []
+}
+
+fn action(deed: Deed, title: str, symbol: str, keys: Vec<str>) -> Action {
+    Action { deed, title: title.clone(), symbol: symbol.clone(), keys: keys.clone() }
+}
+
+/// What can be done with `item`, most useful first.
+pub fn State.actions_for(s: State, item: Item) -> Vec<Action> {
+    let out: Vec<Action> = []
+    match item.kind {
+        .App | .File | .Script => {
+            out.push(action(.Main, if item.kind == .Script { "Run" } else { "Open" }, if item.kind == .Script { "play.fill" } else { "arrow.up.forward.app.fill" }, ["↩"]))
+            if item.kind == .Script {
+                for k in s.scripts { if k.path == item.target {
+                    for own in k.actions { out.push(Action { deed: .RunWith, title: own.title.clone(), symbol: "bolt.fill", values: own.values.clone() }) }
+                    if k.arguments.len() == 1 {
+                        let on = k.fallback || s.prefs.script_fallbacks.contains(k.path)
+                        out.push(action(.ToggleScriptFallback, if on { "Remove from Fallback Commands" } else { "Use as Fallback Command" }, "magnifyingglass", []))
+                    }
+                } }
+                out.push(action(.Edit, "Edit Script", "pencil", []))
+            }
+            if item.kind == .File { out.push(action(.PreviewFile, "File Details & Preview", "eye.fill", [held(.Main), "Y"])) }
+            out.push(action(.Reveal, show_in_files(), "folder.fill", [held(.Main), "↩"]))
+            out.push(action(.CopyPath, "Copy Path", "doc.on.doc.fill", [held(.Alt), held(.Main), "C"]))
+            out.push(action(.CopyName, "Copy Name", "textformat", [held(.Shift), held(.Main), "C"]))
+        }
+        .Link => {
+            out.push(action(.Main, "Open", "arrow.up.forward.app.fill", ["↩"]))
+            out.push(action(.EditLink, "Edit Quicklink", "pencil", []))
+            out.push(action(.FetchFavicon, "Fetch Site Icon", "photo.circle.fill", []))
+            if s.link_at(item.title) is .Some(l) && labels(l.link).len() == 1 {
+                out.push(action(.ToggleFallback, if l.fallback { "Remove from Fallback Searches" } else { "Use as Fallback Search" }, "magnifyingglass", []))
+            }
+            if s.link_index(item.title) is .Some(i) {
+                if i > 0 { out.push(action(.MoveLinkUp, "Move Up in Order", "arrow.up", [])) }
+                if i + 1 < s.links.len() { out.push(action(.MoveLinkDown, "Move Down in Order", "arrow.down", [])) }
+            }
+            out.push(action(.CopyAddress, "Copy Address", "doc.on.doc.fill", [held(.Alt), held(.Main), "C"]))
+        }
+        .Clip => if s.clip_at(item.target) is .Some(c) {
+            if s.can_paste { out.push(action(.Main, if c.app.is_empty() { "Paste" } else { "Paste into the App in Front" }, "doc.on.clipboard.fill", ["↩"])) }
+            out.push(action(.CopyClip, "Copy", "doc.on.doc.fill", if s.can_paste { [held(.Main), "↩"] } else { ["↩"] }))
+            if c.kind != "image" {
+                out.push(action(.EditClip, "Edit Before Pasting", "pencil", []))
+                out.push(action(.PasteMarkdown, "Paste as Markdown", "text.badge.checkmark", []))
+                out.push(action(.PasteJson, "Paste as JSON", "curlybraces", []))
+            }
+            out.push(action(.QueueClip, if s.clip_queue.contains(c.id) { "Remove from Paste Queue" } else { "Add to Paste Queue" }, "list.number", []))
+            out.push(action(.TagClip, "Set Collection & Tags", "tag.fill", []))
+            out.push(action(.Preview, "Show All of It", "eye.fill", [held(.Main), "Y"]))
+            if c.kind != "text" && c.kind != "colour" { out.push(action(.OpenClip, "Open", "arrow.up.forward.app.fill", [])) }
+            out.push(action(.Pin, if c.pinned { "Unpin" } else { "Pin" }, "pin.fill", [held(.Main), "."]))
+            out.push(action(.DeleteClip, "Delete", "trash.fill", if other_key_is_free() { [held(.Other), "X"] } else { [] }))
+            if !c.app_id.is_empty() { out.push(action(.IgnoreApp, "Never Keep Copies from ${c.app}", "nosign", [])) }
+            if !s.can_paste { out.push(action(.PastePermit, "Let Return Paste Straight Away", "hand.raised.fill", [])) }
+        }
+        .Pane | .Command | .Extension | .Dev | .Ai | .Tool => {
+            let verb = s.verb(item)
+            out.push(action(.Main, verb, verb_symbol(verb), ["↩"]))
+            if space_name_of(item.target) is .Some(_) { for a in s.space_actions() { out.push(a.clone()) } }
+            if is_running_thing(item.target) || is_managed_thing(item.target) { for a in s.monitor_actions(item.target) { out.push(a.clone()) }; for a in s.manager_actions(item) { out.push(a.clone()) }; return out }
+            for a in s.remote_actions(item) { out.push(a.clone()) }; if item.target.starts_with("day:") { for a in s.day_actions(item) { out.push(a.clone()) } }
+            for a in s.shelf_actions(item) { out.push(a.clone()) }; for a in s.sync_actions(item) { out.push(a.clone()) }; for a in s.moment_actions(item) { out.push(a.clone()) }
+            if is_passing(item.target) { return out }
+            if item.target.starts_with("tool:event:") { out.push(action(.DeleteEvent, "Delete Event", "trash.fill", [])) }
+            if item.target.starts_with("tool:contact:") {
+                out.push(action(.MailContact, "Send Email", "envelope.fill", []))
+                out.push(action(.DeleteContact, "Delete Contact", "trash.fill", []))
+            }
+            if item.target.starts_with("ai:open-chat:") { out.push(action(.DeleteAiChat, "Delete Chat", "trash.fill", [])) }
+            if item.target.starts_with("ai:cmd:custom-") { out.push(action(.DeleteAiCmd, "Delete Custom AI Command", "trash.fill", [])) }
+            if item.target.starts_with("ai:mem:") { out.push(action(.DeleteAiMemory, "Delete AI Memory", "trash.fill", [])) }
+            if item.target.starts_with("ai:mcp:") { out.push(action(.RemoveMcp, "Remove MCP Server", "trash.fill", [])) }
+        }
+        .Place => {
+            out.push(action(.Main, "Open", "arrow.up.forward.app.fill", ["↩"]))
+            if parse_place_target(item.target) is .Some(p) {
+                if s.home_shows(p) {
+                    out.push(action(.ToggleHomeTile, "Hide from Home", "eye.slash", []))
+                    if s.home_index(p) is .Some(idx) {
+                        if idx > 0 { out.push(action(.MoveTileUp, "Move Earlier on Home", "arrow.left", [])) }
+                        if idx + 1 < s.shown_places().len() { out.push(action(.MoveTileDown, "Move Later on Home", "arrow.right", [])) }
+                    }
+                } else {
+                    out.push(action(.ToggleHomeTile, "Show on Home", "plus.circle.fill", []))
+                }
+            }
+        }
+        .Window => {
+            out.push(action(.Main, s.verb(item), "macwindow", ["↩"]))
+            if is_passing(item.target) { return out }
+        }
+        .Snippet => {
+            if s.can_paste { out.push(action(.Main, "Paste Snippet", "doc.on.clipboard.fill", ["↩"])) }
+            out.push(action(.CopySnippet, "Copy Snippet", "doc.on.doc.fill", if s.can_paste { [held(.Main), "↩"] } else { ["↩"] }))
+            out.push(action(.EditSnippet, "Edit Snippet", "pencil", []))
+            out.push(action(.DeleteSnippet, "Delete Snippet", "trash.fill", []))
+        }
+        .Skin => {
+            out.push(action(.Main, "Apply Skin", "paintpalette.fill", ["↩"]))
+            if parse_skin_target(item.target) is .Some(name) && s.skin_entry(name) is .Some(e) && !e.path.is_empty() {
+                out.push(action(.Edit, "Edit Skin", "pencil", []))
+                out.push(action(.Reveal, show_in_files(), "folder.fill", [held(.Main), "↩"]))
+            }
+        }
+        .Web => {
+            out.push(action(.Main, s.verb(item), "globe", ["↩"]))
+            out.push(action(.CopyAddress, "Copy Address", "doc.on.doc.fill", [held(.Alt), held(.Main), "C"]))
+        }
+        .Calc => {
+            out.push(action(.CopyAnswer, "Copy Answer", "equal", ["↩"]))
+            out.push(action(.CopySum, "Copy Sum and Answer", "plus.forwardslash.minus", []))
+        }
+    }
+    for a in s.shot_actions(item) { out.push(a.clone()) }
+    if item.kind == .App { for a in s.manager_actions(item) { out.push(a.clone()) } }
+    for a in s.media_actions(item) { out.push(a.clone()) }
+    if item.kind == .File { for a in s.remote_actions(item) { out.push(a.clone()) } }
+    if item.kind != .Web && item.kind != .Calc && item.kind != .Clip {
+        out.push(action(.Favour, if s.prefs.favourites.contains(item.target) { "Remove from Favourites" } else { "Add to Favourites" }, "star.fill", [held(.Shift), held(.Main), "F"]))
+        out.push(action(.SetAlias, "Set Short Word", "character.cursor.ibeam", []))
+        out.push(action(.SetKeys, if s.keys_of(item.target).is_empty() { "Set Shortcut" } else { "Change Shortcut" }, "command", []))
+        // Files stand at Home in a list of their own. And whoever hides the way back never finds anything again.
+        if item.kind != .File && item.target != "pol:unhide" { out.push(action(.HideCmd, "Hide from Search", "eye.slash", [])) }
+    }
+    if item.kind == .File || item.kind == .Web { out.push(action(.MakeLink, "Make a Quicklink", "link", [])) }
+    if item.kind == .Link { out.push(action(.DeleteLink, "Delete Quicklink", "trash.fill", [])) }
+    if item.kind == .Script {
+        if s.script_at(item.target) is .Some(k) && s.is_script_trusted(k) { out.push(action(.Distrust, "Ask Before Running Again", "lock.fill", [])) }
+    }
+    if item.kind == .Extension && parse_ext_target(item.target) is .Some((ext_name, _)) {
+        if s.ext_manifest(ext_name) is .Some(ext) {
+            if !ext.source.is_empty() { out.push(action(.UpdateExt, "Update Extension", "arrow.triangle.2.circlepath", [])) }
+            out.push(action(.UpdateExtFrom, "Update from…", "square.and.arrow.down.fill", []))
+            if s.prefs.trusted_extensions.contains(trust_key(ext)) { out.push(action(.DistrustExt, "Ask Before Running Again", "lock.fill", [])) }
+        }
+    }
+    for a in s.own_skin_actions(item) { out.push(a.clone()) }
+    let (count, _) = s.use_of(item.target)
+    if count > 0 { out.push(action(.Forget, "Forget It Was Used", "clock.arrow.circlepath", [])) }
+    out
+}
+
+/// Opens the menu for the chosen result, or for the active extension view.
+fn State.open_menu(mut s: State) {
+    if s.page == .Ext {
+        let (title, actions, _) = s.ext_current_actions()
+        if actions.is_empty() { return }
+        s.subject = .None
+        s.heading = title
+        s.note = .None
+        s.page = .Actions
+        s.offset = 0.0
+        s.hold_ext_menu()
+        s.filter_menu("")
+        return
+    }
+    if s.page != .List || s.tile is .Some(_) || s.widget is .Some(_) || s.sel >= s.results.len() || !s.open() { return }
+    s.subject = .Some(s.results[s.sel].clone())
+    s.heading = s.results[s.sel].title.clone()
+    s.note = .None
+    s.page = .Actions
+    s.offset = 0.0
+    s.filter_menu("")
+}
+
+fn State.filter_menu(mut s: State, text: str) {
+    s.menu_query = text.clone()
+    s.menu_at = 0
+    s.offset = 0.0
+    let all: Vec<Action> = if s.subject.clone() is .Some(item) { s.actions_for(item) } else { menu_of(s.ext_menu.actions) }
+    s.menu = [a.clone() for a in all if text.trim().is_empty() || matches(text.trim(), a.title)]
+}
+
+fn State.close_menu(mut s: State) {
+    if s.ext is .Some(_) && s.subject is .None {
+        s.menu = []
+        s.menu_query = ""
+        s.page = .Ext
+        s.offset = 0.0
+        s.wheel = false
+        return
+    }
+    s.leave_page()
+    s.follow()
+}
+
+fn State.move_menu(mut s: State, by: i64) {
+    let n = s.menu.len()
+    if n == 0 { return }
+    s.wheel = false
+    s.menu_to(if by > 0 { (s.menu_at + 1) % n } else { (s.menu_at + n - 1) % n })
+}
+
+fn State.menu_to(mut s: State, at: u64) {
+    s.menu_at = at
+    let y = s.menu_at.to_f32() * ACTION_H
+    if s.offset > y { s.offset = y }
+    let below = y + ACTION_H + LIST_PAD * 2.0 - s.list_h()
+    if s.offset < below { s.offset = below }
+}
+
+/// Copies something about `item` and says so, without closing Vein.
+fn State.put_on_clipboard(mut s: State, text: str, what: str) {
+    s.effects.push(.CopyText { text: text.clone() })
+    s.note = .Some(.{ text: "$what copied" })
+}
+
+/// Does `a` to `item`. The menu is already closed.
+fn State.perform(mut s: State, a: Action, item: Item, mut cmds: ui.Cmds<Msg>) {
+    match a.deed {
+        .Main | .CopyAnswer => s.begin(item, mut cmds)
+        .Edit => {
+            let path = if item.kind == .Skin { match parse_skin_target(item.target) { .Some(n) => match s.skin_entry(n) { .Some(e) => e.path, .None => "" }, .None => "" } } else { item.target.clone() }
+            if !path.is_empty() { s.effects.push(.Edit { target: path }); s.hide() }
+        }
+        .Reveal => {
+            if item.kind == .Skin {
+                if parse_skin_target(item.target) is .Some(n) && s.skin_entry(n) is .Some(e) && !e.path.is_empty() { s.effects.push(.Reveal { target: e.path }); s.hide() }
+            } else { s.launch(item, true) }
+        }
+        .CopyPath => s.put_on_clipboard(item.target, "Path")
+        .CopyName => s.put_on_clipboard(item.title, "Name")
+        .CopyAddress => if item.kind == .Link { if s.link_at(item.title) is .Some(l) { s.put_on_clipboard(l.link, "Address") } }
+            else if s.web_address(item) is .Some(address) { s.put_on_clipboard(address, "Address") } else { s.say(s.copy_unknown(), false) }
+        .CopyClip | .PastePermit | .Preview | .OpenClip | .Pin | .DeleteClip | .IgnoreApp
+        | .EditClip | .PasteMarkdown | .PasteJson | .TagClip | .QueueClip => s.perform_clip_deed(a.deed, item, mut cmds)
+        .Favour => s.favour(item.target)
+        .SetAlias => {
+            let word = s.alias_of(item.target)
+            // A quicklink or snippet keeps its word with it.
+            if item.kind == .Link { if s.link_at(item.title) is .Some(l) { s.edit_link(l, item.title, mut cmds) } }
+            else if item.kind == .Snippet { if s.snippet_at(item.title) is .Some(sn) { s.edit_snippet(sn, item.title, mut cmds) } }
+            else { s.show_form(.SetAlias { target: item.target.clone() }, item.title, [Argument { placeholder: "Short word. Empty removes it", optional: true }], [word], mut cmds) }
+        }
+        .SetKeys => s.ask_keys(item)
+        .EditLink => if s.link_at(item.title) is .Some(l) { s.edit_link(l, item.title, mut cmds) }
+        .EditSnippet => if s.snippet_at(item.title) is .Some(sn) { s.edit_snippet(sn, item.title, mut cmds) }
+        .DeleteSnippet => { s.ask_about(.DeleteSnippet { name: item.title.clone() }, item.title) }
+        .CopySnippet => s.open_snippet(item.title, false, mut cmds)
+        .ToggleHomeTile => if parse_place_target(item.target) is .Some(p) { s.toggle_home_tile(p.key()) }
+        .MoveTileUp => if parse_place_target(item.target) is .Some(p) { s.move_home_tile(p.key(), -1) }
+        .MoveTileDown => if parse_place_target(item.target) is .Some(p) { s.move_home_tile(p.key(), 1) }
+        .DeleteEvent => if item.target.starts_with("tool:event:") { s.ask_about(.Tools { op: .DeleteEvent { id: item.target[11..item.target.len()].clone() } }, item.title) }
+        .DeleteContact => if item.target.starts_with("tool:contact:") { s.ask_about(.Tools { op: .DeleteContact { id: item.target[13..item.target.len()].clone() } }, item.title) }
+        .MailContact => if item.target.starts_with("tool:contact:") {
+            let id = item.target[13..item.target.len()].clone()
+            for c in s.tools.contacts { if c.id == id && !c.email.is_empty() && is_safe_email(c.email) { s.effects.push(.Open { target: "mailto:${c.email}" }); s.hide(); break } }
+        }
+        .DeleteAiChat => if item.target.starts_with("ai:open-chat:") { s.ask_about(.Ai { op: .DeleteChat { id: item.target[13..item.target.len()].clone() } }, item.title) }
+        .DeleteAiCmd => if item.target.starts_with("ai:cmd:") { s.ask_about(.Ai { op: .DeleteCommand { id: item.target[7..item.target.len()].clone() } }, item.title) }
+        .DeleteAiMemory => if item.target.starts_with("ai:mem:") { s.ask_about(.Ai { op: .DeleteMemory { id: item.target[7..item.target.len()].clone() } }, item.title) }
+        .RemoveMcp => if item.target.starts_with("ai:mcp:") { s.ask_about(.Ai { op: .RemoveMcp { name: item.target[7..item.target.len()].clone() } }, item.title) }
+        .Space { deed } => s.perform_space(deed, item.target, mut cmds)
+        .Monitor { deed } => s.perform_monitor(deed, item.target)
+        .Media { deed } => s.perform_media(deed, item, mut cmds), .Shot { deed } => s.perform_shot(deed, item)
+        .Manage { deed } => s.perform_manager(deed, item, mut cmds), .Remote { deed } => s.perform_remote(deed, item, mut cmds), .Day { deed } => s.perform_day(deed, item, mut cmds)
+        .Shelf { deed } => s.perform_shelf(deed, item, mut cmds), .Sync { deed } => s.perform_sync(deed, item, mut cmds), .Moment { deed } => s.perform_moment(deed, item)
+        .HideCmd => {
+            if !s.prefs.hidden_targets.contains(item.target) { s.prefs.hidden_targets.push(item.target.clone()) }
+            s.effects.push(.SavePrefs); s.settle("Hidden “${item.title}” (run Unhide Hidden Commands to restore)")
+        }
+        .PreviewFile => {
+            s.run += 1; s.heading = item.title.clone(); s.purpose = .PreviewFile; s.page = .Busy
+            s.effects.push(.Polish { work: .PreviewFile { run: s.run, path: item.target.clone() } })
+        }
+        .FetchFavicon => if s.link_at(item.title) is .Some(l) {
+            s.effects.push(.Polish { work: .FetchFavicon { name: l.name, url: l.link } })
+            s.note = .Some(Note { text: "Fetching the icon from the site itself…" })
+        }
+        .ToggleScriptFallback => s.toggle_script_fallback(item.target)
+        .ToggleFallback => s.toggle_fallback(item.title)
+        .MoveLinkUp => s.move_link(item.title, -1), .MoveLinkDown => s.move_link(item.title, 1)
+        .MakeLink => s.edit_link(Link { name: if item.kind == .Web { "" } else { item.title.clone() }, link: item.target.clone() }, "", mut cmds)
+        .DeleteLink => { s.ask_about(.DeleteLink { name: item.title.clone() }, item.title) }
+        .CopySum => s.put_on_clipboard("${calc_sum(item)} = ${item.title}", "Sum")
+        .RunWith => s.start_with(item.target, a.values)
+        .Distrust => {
+            s.prefs.trusted.retain({ path => path != item.target && !path.starts_with("${item.target}|") })
+            s.effects.push(.SavePrefs)
+            s.note = .Some(.{ text: "Vein will ask before running it" })
+        }
+        .DistrustExt => if parse_ext_target(item.target) is .Some((ext_name, _)) {
+            s.prefs.trusted_extensions.retain({ k => !k.starts_with("$ext_name|") })
+            s.effects.push(.SavePrefs); s.effects.push(.Ext { work: .Stop { name: ext_name } }); s.renew_menu_lines()
+            s.note = .Some(.{ text: "Vein will ask before running it" })
+        }
+        .UpdateExt => if parse_ext_target(item.target) is .Some((ext_name, _)) { s.update_ext_named(ext_name, mut cmds) }
+        .UpdateExtFrom => if parse_ext_target(item.target) is .Some((ext_name, _)) { s.ask_ext_source(ext_name, mut cmds) }
+        .DistrustTheme => if parse_skin_target(item.target) is .Some(name) {
+            s.prefs.trusted_themes.retain({ k => !k.starts_with("$name|") })
+            s.effects.push(.SavePrefs)
+            s.settle("Vein will ask before running $name again")
+        }
+        .ExtAct { .. } => {}
+        .Forget => {
+            s.uses.retain({ u => u.target != item.target })
+            s.effects.push(.SaveUses)
+            s.refresh()
+            s.note = .Some(.{ text: "Forgotten" })
+        }
+    }
+}
+
+fn State.can_run_action(s: State) -> bool { s.page == .Actions && s.menu_at < s.menu.len() }

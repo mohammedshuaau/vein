@@ -1,0 +1,74 @@
+/// What Return does on a question and in a form, in one word. Each new form has to be named here, because the button must never say something else.
+namespace vein
+
+/// On a question.
+pub fn State.ask_verb(s: State) -> str {
+    match s.purpose {
+        .DeleteLink { .. } | .DeleteSnippet { .. } | .DeleteFindIndex => "Delete"
+        .ClearClips => "Clear"
+        .RunExt { .. } | .TrustTheme { .. } | .Reach { .. } => "Allow"
+        .ConfirmExportLinks { .. } | .ConfirmExportSnippets { .. } => "Overwrite"
+        .SystemAction { code } => sys_label(code)
+        .Ai { op } => match op {
+            .ConfirmScreen => "Capture"
+            .ClearChats => "Clear"
+            .ApproveTool | .TrustMcp { .. } => "Allow"
+            .ConfirmSemantic => "Send"
+            .ConfirmCoding => "Run"
+            .DropKey { .. } | .DeleteChat { .. } | .DeleteCommand { .. } | .DeleteMemory { .. } => "Delete"
+            .RemoveMcp { .. } => "Remove"
+            .SwapKey { provider_id } => if s.ai.has_key.get_cloned(provider_id) is .None { "Save" } else { "Replace" }
+            .Ask { .. } | .AttachAsk | .ScreenPrompt | .SummarizeUrl | .GenImage | .ComfyImage | .DraftAutomation | .SuggestCmds | .CodingAgent | .RunCommand { .. }
+            | .AddProvider | .SwitchModel | .NewCommand | .EditProfile | .AddMemory | .AddMcp | .SetApproval => s.form_verb()
+        }
+        .Tools { op } => match op {
+            .ConfirmExportIcs { .. } | .ConfirmExportVcf { .. } => "Overwrite"
+            .DeleteEvent { .. } | .DeleteContact { .. } => "Delete"
+            .NewNote | .FocusStart | .FocusAddBlock | .CalNew | .CalIcs | .ContactNew | .ContactImport | .Translate | .Flight => s.form_verb()
+        }
+        .Polish { op } => match op {
+            .ConfirmExportSettings { .. } | .ConfirmExportAll { .. } => "Overwrite"
+            .ClearCalcHistory => "Clear"
+            .ExtReplace { .. } | .ConfirmImport => "Replace"
+            .FollowLink { .. } => "Open"
+            .DeleteEverything => "Delete"
+            .LightDarkSkins | .UiScale | .SearchIcon | .SearchTuning | .PanelBehaviour | .PrivateClip | .ImportSettings | .ExportSettings | .ExportAll | .UnhideCommand | .EditClip { .. }
+            | .TagClip { .. } | .ClipSensitiveTtl | .WinNewPos | .WinNewLayout | .WinGap | .SnipIgnored | .DarkSchedule | .AutoQuitIdle | .ScriptFolders | .ExtInstall | .ExtPickPrefs
+            | .ExtEditPrefs { .. } | .ExtUpdateFrom { .. } => s.form_verb()
+        }
+        .Space { .. } | .Media { .. } | .Shots { .. } | .Manage { .. } | .Remote { .. } | .Sync { .. } | .Shelf { .. } | .Day { .. } | .Moment { .. } => s.form_verb()
+        _ => "Run"
+    }
+}
+
+/// In a form.
+pub fn State.form_verb(s: State) -> str {
+    match s.purpose {
+        .SaveLink { .. } | .SaveSnippet { .. } | .SetAlias { .. } | .FindAddExclude | .Limits => "Save"
+        .FindAddRoot => "Add"
+        .FindContent => "Search"
+        .OpenLink { .. } => "Open"
+        .UseSnippet { paste, .. } => if paste && s.can_paste { "Paste" } else { "Copy" }
+        .ImportLinks | .ImportSnippets => "Import"
+        .ExportLinks | .ExportSnippets => "Export"
+        .WatchDevice { .. } | .WatchLaunch | .WatchRecipe => "Watch"
+        .ScheduleRecipe { remove } => if remove { "Stop" } else { "Schedule" }
+        .AddRecipeStep { .. } => if !s.values.is_empty() && s.values[s.values.len() - 1] == "save" { "Save" } else { "Continue" }
+        .DevTool { .. } => "Run"
+        .Ai { op } => match op { .AddProvider | .SwitchModel | .NewCommand | .EditProfile | .AddMemory | .AddMcp | .SetApproval => "Save", _ => "Ask" }
+        .Tools { op } => match op { .Translate => "Translate", .Flight => "Track", .FocusStart => "Start"
+            .CalIcs | .ContactImport => if !s.values.is_empty() && s.values[0] == "export" { "Export" } else { "Import" }, _ => "Save" }
+        .Space { op } => space_verb(op)
+        .Media { op } => s.media_verb(op)
+        .Shots { op } => match op { .Film { .. } => "Record", .Settings => "Save", .Forget => "Forget" }
+        .Manage { op } => manager_form_verb(op)
+        .Remote { op } => remote_form_verb(op), .Sync { op } => sync_form_verb(op), .Shelf { op } => shelf_form_verb(op)
+        .Day { op } => day_form_verb(op), .Moment { op } => moment_form_verb(op)
+        .Polish { op } => match op {
+            .ExportSettings | .ExportAll => "Export", .ImportSettings => "Import", .ExtInstall => "Install", .ExtPickPrefs => "Continue", .ExtUpdateFrom { .. } => "Update"
+            .EditClip { paste, .. } => if paste && s.can_paste { "Paste" } else { "Copy" }
+            _ => "Save"
+        }
+        _ => "Continue"
+    }
+}

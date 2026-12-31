@@ -1,0 +1,154 @@
+/// Names for new files, renaming many files, and sorting a folder. Nothing here touches a disk.
+namespace vein
+
+/// One file that gets another place or name.
+@derive(Eq) pub struct FileMove { from: str, to: str }
+
+pub const NAME_MAX: u64 = 240
+/// What disks take.
+const NAME_BYTES: u64 = 255
+
+/// Whether every system would accept this as the name of a file.
+pub fn valid_file_name(name: str) -> bool {
+    if name.is_empty() || name.len() > NAME_MAX || name != name.trim() || name.ends_with(".") { return false }
+    let start = cap_str(name, 80)
+    while start.ends_with(".") || start.ends_with(" ") { start = start[0..start.len() - 1].clone() }
+    valid_safe_name(start) && !has_control_chars(name) && (for mark in ["/", "\\", "|", ":", "*", "?", "\"", "<", ">"] { if name.contains(mark) { break false } } else { true })
+}
+
+/// The name to try for the `n`th time: `photo-small.jpg`, then `photo-small-2.jpg`.
+pub fn free_name(stem: str, word: str, end: str, n: u64) -> str {
+    let tail = "${if word.is_empty() { "" } else { "-$word" }}${if n < 2 { "" } else { "-$n" }}${if end.is_empty() { "" } else { ".$end" }}"
+    // A name that is there already fits, so it stays whole unless something is added.
+    let most = if n < 2 && word.is_empty() { NAME_BYTES } else { NAME_MAX - 20 }
+    let kept = cap_str(stem, most - std.num.min<u64>(tail.len(), 100))
+    // Windows cannot open a name that ends in a space or a dot, and such a name can come to every system.
+    if tail.is_empty() { while kept.len() > 1 && (kept.ends_with(" ") || kept.ends_with(".")) { kept = kept[0..kept.len() - 1].clone() } }
+    "$kept$tail"
+}
+
+/// How many files are renamed.
+@derive(Eq) pub struct RenameRule { pattern: str = "{name}", find: str = "", put: str = "", case: str = "keep", first: u64 = 1 }
+
+/// The new name of the `at`th file of `count`. The ending never changes, because it says what the file is.
+pub fn RenameRule.apply(r: RenameRule, path: str, folder: bool, date: str, at: u64, count: u64) -> Result<str, str> {
+    let old = file_name(path)
+    let end = if folder { "" } else { old[file_stem(path).len()..old.len()].clone() }
+    let stem = if folder { old.clone() } else { file_stem(path) }
+    if !r.find.is_empty() { stem = stem.replace(r.find, r.put) }
+    let number = "${r.first + at}"
+    while number.len() < "${r.first + count - 1}".len() { number = "0$number" }
+    // Taken apart first, so that a name with {n} in it is not read as a pattern.
+    let made = ""
+    let rest = r.pattern.clone()
+    while !rest.is_empty() {
+        if rest.starts_with("{name}") { made.push(stem); rest = rest[6..rest.len()].clone() }
+        else if rest.starts_with("{n}") { made.push(number); rest = rest[3..rest.len()].clone() }
+        else if rest.starts_with("{date}") { made.push(date); rest = rest[6..rest.len()].clone() }
+        else {
+            let next: Option<u64> = try rest.find("{")
+            // A brace is one byte, so this never cuts through a letter.
+            let cut = match next { .Some(0) => 1, .Some(i) => i, .None => rest.len() }
+            made.push(rest[0..cut])
+            rest = rest[cut..rest.len()].clone()
+        }
+    }
+    made = match r.case { "lower" => std.text.lower(made), "upper" => std.text.upper(made), "title" => title_case(made), _ => made }
+    let name = "${made.trim()}$end"
+    if made.trim().is_empty() { return .Err("“${shorten(visible(old), 40)}” would have no name") }
+    if name.starts_with(".") && !old.starts_with(".") { return .Err("“${shorten(visible(old), 40)}” would become a hidden file") }
+    if !valid_file_name(name) { return .Err("“${shorten(visible(name), 50)}” cannot be a file name everywhere") }
+    .Ok(name)
+}
+
+fn title_case(text: str) -> str {
+    let out = ""
+    let begins = true
+    for c in text.chars() {
+        let one = ""
+        std.text.push_char(mut one, c)
+        out.push(if begins { std.text.upper(one) } else { std.text.lower(one) })
+        begins = one == " " || one == "-" || one == "_"
+    }
+    out
+}
+
+/// Why these cannot all be done together, or nothing.
+pub fn moves_clash(moves: Vec<FileMove>) -> Option<str> {
+    let seen: Map<str, bool> = Map.new()
+    for m in moves {
+        // Most disks take `A.txt` and `a.txt` for the same file.
+        let key = std.text.lower(m.to)
+        if seen.get_view(key) is .Some(_) { return .Some("Two files would both be called “${shorten(visible(file_name(m.to)), 40)}”") }
+        seen.insert(key, true)
+    }
+    .None
+}
+
+/// The same moves in an order in which no name is taken when its turn comes. Files that swap names go through `spare` names.
+pub fn order_moves(moves: Vec<FileMove>, spare: str) -> Vec<FileMove> {
+    let held: Map<str, u64> = Map.new()
+    let left: Vec<FileMove> = [m.clone() for m in moves if m.from != m.to]
+    for i in 0..left.len() { held.insert(std.text.lower(left[i].from), i) }
+    let done: Vec<bool> = [false for _ in left]
+    let (out, ends): (Vec<FileMove>, Vec<FileMove>) = ([], [])
+    for start in 0..left.len() {
+        if done[start] { continue }
+        // Follow who stands in whose way, then move them from the last to the first.
+        let chain: Vec<u64> = []
+        let at = start
+        let round = false
+        loop {
+            done[at] = true
+            chain.push(at)
+            let key = std.text.lower(left[at].to)
+            let .Some(next) = held.get_cloned(key) else { break }
+            // Only its capitals change.
+            if next == at { break }
+            if done[next] { round = chain.contains(next); break }
+            at = next
+        }
+        let i = chain.len()
+        if round {
+            // The last one steps aside, which makes room for the others.
+            i -= 1
+            let last = left[chain[i]].clone()
+            let aside = inside(folder_of(last.from), "${cap_str(file_name(last.from), NAME_MAX - 60)}.$spare-$start")
+            out.push(FileMove { from: last.from, to: aside.clone() })
+            ends.push(FileMove { from: aside, to: last.to })
+        }
+        while i > 0 { i -= 1; out.push(left[chain[i]].clone()) }
+    }
+    for e in ends { out.push(e.clone()) }
+    out
+}
+
+/// How to go back, last step first.
+pub fn undo_moves(moves: Vec<FileMove>) -> Vec<FileMove> {
+    let n = moves.len()
+    [FileMove { from: moves[n - 1 - i].to.clone(), to: moves[n - 1 - i].from.clone() } for i in 0..n]
+}
+
+/// The folder in which a file is put when a folder is organized. `month` is such as `2026-12`.
+pub fn sorted_folder(by: str, f: MediaFile, month: str) -> str {
+    match by {
+        "month" => month.clone()
+        "ending" => { let end = file_end(f.path); if end.is_empty() || !valid_file_name(end) { "Other" } else { std.text.upper(end) } }
+        _ => match f.kind() {
+            .Picture => "Pictures", .Pdf | .Document => "Documents", .Video => "Videos", .Sound => "Sound", .Archive => "Archives"
+            _ => if is_app(f.path) || runs_when_opened(f.path) || lower(f.path).ends_with(".dmg") || lower(f.path).ends_with(".exe") { "Apps and Installers" }
+                else if is_one_of(file_end(f.path), ["xls", "xlsx", "csv", "numbers", "ods", "ppt", "pptx", "key", "odp", "pages", "epub"]) { "Documents" } else { "Other" }
+        }
+    }
+}
+
+/// What will happen, one line for each file.
+pub fn moves_text(moves: Vec<FileMove>, base: str) -> str {
+    let lines: Vec<str> = []
+    for m in moves {
+        if lines.len() >= 400 { lines.push("and ${moves.len() - 400} more"); break }
+        let to = if !base.is_empty() && m.to.starts_with("$base/") { m.to[base.len() + 1..m.to.len()].clone() } else if folder_of(m.to) == folder_of(m.from) { file_name(m.to) } else { m.to.clone() }
+        lines.push("${visible(file_name(m.from))}  →  ${visible(to)}")
+    }
+    std.text.join(lines, "\n")
+}

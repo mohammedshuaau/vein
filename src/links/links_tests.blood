@@ -1,0 +1,57 @@
+/// Quicklinks, addresses and paths.
+namespace vein
+
+test "gaps are found, asked once and filled" {
+    let link = "https://x.com/{argument name=\"User\"}/s?q={argument name=\"Word\"}&u={argument name=\"User\"}"
+    assert labels(link) == ["User", "Word"]
+    assert fill_link(link, ExpandCtx { values: ["a b", "c&d"] }) == "https://x.com/a%20b/s?q=c%26d&u=a%20b"
+    assert labels("https://x.com/{query}") == ["Text"] && labels("~/Down{loads}") == []
+    assert brief("https://www.google.com/search?q={query}") == "google.com" && brief("https://a.b/c") == "a.b/c" && brief("~/x") == "~/x"
+    // A path is not a web address, so nothing is encoded.
+    assert fill_link("~/Projects/{argument}", ExpandCtx { values: ["my app"] }) == "~/Projects/my app"
+}
+
+test "typed addresses are told from other text" {
+    assert as_address("example.com") == .Some("https://example.com")
+    assert as_address("http://a.b/c") == .Some("http://a.b/c")
+    assert as_address("localhost:3000/x") == .Some("http://localhost:3000/x")
+    for t in ["hello", "3.14", "main.rs", "me@example.com", "two words.com", ".com", "https://", "file:///etc"] { assert as_address(t) is .None }
+}
+
+test "typing a path walks through folders" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/u/me/Projects")?
+        std.sys.Fs.make_dir_all("/u/me/.hidden")?
+        std.sys.Fs.make_dir_all("/u/me/Pictures")?
+        std.sys.write_text("/u/me/plan.txt", "x")?
+        let names = [i.title.clone() for i in list_folder("/u/me", "~/p")]
+        // Folders first, whatever the letter case, and nothing hidden.
+        assert names == ["Pictures", "Projects", "plan.txt"]
+        assert list_folder("/u/me", "~/.h").len() == 1
+        assert list_folder("/u/me", "~/")[0].target == "/u/me"
+        assert list_folder("/u/me", "/nowhere/").is_empty()
+    }
+}
+
+test "local quicklink paths block traversal, addresses reject control bytes, and UNC paths are refused" {
+    assert fill_link("~/Projects/{argument}", ExpandCtx { values: ["../../.ssh/id_rsa"] }) == "~/Projects/.ssh/id_rsa"
+    assert fill_link("~/Projects/{argument}", ExpandCtx { values: ["foo\nbar"] }) == "~/Projects/foobar"
+    assert as_address("example.com\t/evil") is .None && as_address("example.com\n") is .None
+    assert is_path("C:\\Projects\\Vein") && !is_path("\\\\evil\\share\\file") && !is_path("//evil/share")
+    assert path_name("C:\\Users\\demo\\file.txt") == "file.txt"
+}
+
+test "tags are small words, each once" {
+    assert parse_tags_csv("#Work, work, two words, , ${"x".repeat(33)}, a\tb, home") == ["work", "home"]
+}
+
+test "a value is changed first and then written into an address, and is never read as a placeholder" {
+    let ctx = ExpandCtx { clipboard: " Hello World ", values: ["A b"], now_s: 1_766_761_500 }
+    assert fill_link("https://x.example/{clipboard | slug}", ctx) == "https://x.example/hello-world"
+    assert fill_link("https://x.example/{clipboard | trim}", ctx) == "https://x.example/Hello%20World"
+    assert fill_link("https://x.example/{argument name=\"Q\" | uppercase}", ctx) == "https://x.example/A%20B"
+    assert fill_link("https://x.example/{time}", ctx) == "https://x.example/3%3A05%20PM"
+    assert fill_link("~/x/{argument}/y", ExpandCtx { values: [".{cursor}."] }) == "~/x/.{cursor}./y"
+    assert fill_link("https://x.example/{argument}", ExpandCtx { clipboard: "secret", values: ["{clipboard}"] }) == "https://x.example/%7Bclipboard%7D"
+    assert names_clipboard("https://x/{clipboard | trim}") && !names_clipboard("https://x/{argument}")
+}

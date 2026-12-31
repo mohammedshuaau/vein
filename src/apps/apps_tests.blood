@@ -1,0 +1,125 @@
+/// The app manager's rules: what belongs to an app, which version is newer, and what odd answers do.
+namespace vein
+
+const DAY_S: u64 = 86_400
+
+test "facts are read, and lines that make no sense are left out" {
+    let f = read_app_facts("id\ta.b.c\nversion\t1.2\nused\t100\nstore\t1\nask\tX\nright\tY\nused\tnever\todd\nversion\nnoise\t3\n")
+    assert f.id == "a.b.c" && f.version == "1.2" && f.used == .Some(100) && f.store && f.asks == ["X"] && f.rights == ["Y"]
+    assert read_app_facts("") == AppFacts {}
+    assert read_app_facts("used\t-4").used is .None
+}
+
+test "running apps and starters are read, and broken lines are left out" {
+    let r = read_running("12\t0\t/A/Mail.app\tMail\n13\t1\t/A/Clip.app\t\nx\t0\t/A/B.app\tB\n14\t2\t\tC\n15\t0\n")
+    assert r.len() == 2 && r[0].shows == .Open && r[1].shows == .Menu && r[1].name == "Clip"
+    let s = read_starters("0\t1\ta.b.c\t/bin/x\t/L/a.plist\n2\t0\t\t\t/L/b.plist\n1\t2\tn\tp\t\n")
+    assert s.len() == 2 && s[0].who == .User && s[0].when == .Login && s[1].name == "b.plist" && s[1].when == .Needed
+    assert starter_page(s[1]).contains("all rights")
+}
+
+test "files belong to an app by its exact identifier" {
+    let app = ("com.maker.Notes", "Notes")
+    for name in ["com.maker.Notes", "com.maker.notes.plist", "com.maker.Notes.savedState", "com.maker.Notes.helper.plist"] { assert(belongs_to(name, .Id, app, [])) }
+    for name in ["com.maker.Notes2", "com.maker", "com.maker.plist", "Notes", "xcom.maker.Notes", ".com.maker.Notes", "", "com.other.Notes"] { assert(!belongs_to(name, .Id, app, [])) }
+}
+
+test "files of another app with a longer identifier stay" {
+    let app = ("com.maker.Browser", "Browser")
+    let beta: Vec<(str, str)> = [("com.maker.Browser.beta", "Browser Beta")]
+    assert belongs_to("com.maker.Browser.beta.plist", .Id, app, [])
+    assert !belongs_to("com.maker.Browser.beta.plist", .Id, app, beta) && !belongs_to("com.maker.Browser.beta.helper", .Id, app, beta)
+    assert belongs_to("com.maker.Browser.plist", .Id, app, beta)
+    // A second copy of the same app still needs them.
+    assert !belongs_to("com.maker.Browser.plist", .Id, app, [("com.maker.browser", "Browser copy")])
+}
+
+test "names count only where apps use them, whole, and when nobody else has them" {
+    let app = ("com.maker.Notes", "Notes")
+    assert belongs_to("Notes", .IdOrName, app, []) && belongs_to("notes", .IdOrName, app, [])
+    assert !belongs_to("Notes Backup", .IdOrName, app, []) && !belongs_to("Notes", .Id, app, []) && !belongs_to("Notes", .IdOrName, app, [("x.y.z", "notes")])
+    assert !belongs_to("Google", .IdOrName, ("com.google.x", "Google"), []) && !belongs_to("Go", .IdOrName, ("org.go.x", "Go"), []) && !belongs_to("", .IdOrName, ("", ""), [])
+}
+
+test "editions of one maker keep the folder with the name, and so does a second copy" {
+    let fox = ("org.maker.fox", "Fox")
+    assert belongs_to("Fox", .IdOrName, fox, [("org.else.bird", "Bird")])
+    assert !belongs_to("Fox", .IdOrName, fox, [("org.maker.foxdeveloper", "Fox Developer")]) && !belongs_to("Fox", .IdOrName, fox, [("org.maker.fox", "Fox 115")])
+}
+
+test "a package name cannot smuggle a command into the terminal" {
+    let odd = read_packages("{\"casks\":[{\"name\":\"x; rm y\"},{\"name\":\"-f\"},{\"name\":\"$$(x)\"},{\"name\":\"good-one@2\",\"current_version\":\"2\"}]}") ?? []
+    assert odd.len() == 1 && odd[0].name == "good-one@2"
+}
+
+test "only encrypted addresses are asked, and what was not measured is said" {
+    assert is_feed_address("https://a.b/x", false) && !is_feed_address("http://a.b/x", false) && !is_feed_address("http://127.0.0.1:1/x", false) && is_feed_address("http://127.0.0.1:1/x", true)
+    assert !is_feed_address("file:///x", true) && !is_feed_address("", true)
+    let parts: Vec<AppPart> = [AppPart { path: "/a", size: .Some(5_000_000) }, AppPart { path: "/b" }]
+    assert parts_size_words(parts) == "at least ${disk_size(5_000_000)}" && parts_text(parts).contains("not measured")
+}
+
+test "an identifier that says too little finds nothing" {
+    for id in ["", "a", "chrome", "com.x", "com.maker", "com..app", "com.maker.", "com.a/../b.c", "com.maker.a b", "..", "..."] { assert(!is_full_id(id)) }
+    assert is_full_id("com.maker.app") && is_full_id("com.maker.my-app_2")
+    assert !belongs_to("com.maker.other", .Id, ("com.maker", "Maker Thing"), [])
+}
+
+test "a shared folder of a maker goes only with the last of its apps" {
+    let app = ("com.maker.Notes", "Notes")
+    assert belongs_to("group.com.maker.Notes", .Group, app, []) && belongs_to("AB12CD34.com.maker.Notes", .Group, app, [("com.else.x", "X")])
+    assert !belongs_to("group.com.maker.Notes", .Group, app, [("com.maker.Mail", "Mail")]) && !belongs_to("AB12CD34.Office", .Group, app, [])
+}
+
+test "leftovers need a full identifier of a maker that has nothing here any more" {
+    let makers: Vec<str> = ["com.here"]
+    assert orphan_id("com.gone.Tool.helper.plist", makers) == .Some("com.gone.tool")
+    for name in ["com.here.Old", "com.apple.Mail", "app.vein.launcher", "Tool", "1234.gone.tool", "com.gone", ".com.gone.tool", "homebrew.mxcl.thing"] { assert(orphan_id(name, makers) is .None) }
+}
+
+test "versions are compared as people read them" {
+    for (a, b) in [("1.9", "1.10"), ("2.0b3", "2.0"), ("1.0", "1.0.1"), ("3", "4"), ("2.0b3", "2.0b12"), ("1.0-rc1", "1.0"), ("9", "20260101000000000000000001"), ("", "1")] {
+        assert(compare_versions(a, b) == .Less)
+        assert(compare_versions(b, a) == .Greater)
+    }
+    for (a, b) in [("1.0", "1.0.0"), ("1.02", "1.2"), ("", ""), ("v1.0", "V1.0"), ("1.0 ", "1.0")] { assert(compare_versions(a, b) == .Equal) }
+}
+
+test "the newest version in a feed is found, and versions for testers are left out" {
+    let first = "<rss><item><sparkle:version>90</sparkle:version><sparkle:shortVersionString>1.9</sparkle:shortVersionString></item>"
+    let second = "<item><enclosure url=\"x\" sparkle:version=\"100\" sparkle:shortVersionString=\"1.10\"/></item>"
+    let feed = "$first$second<item><sparkle:channel>beta</sparkle:channel><sparkle:version>200</sparkle:version></item></rss>"
+    assert read_feed(feed) == .Some(FeedVersion { build: "100", shown: "1.10" })
+    assert read_feed("<item><sparkle:version><![CDATA[7]]></sparkle:version></item>") == .Some(FeedVersion { build: "7", shown: "7" })
+    for odd in ["", "<html>é</html>", "<item>", "<item><sparkle:version>", "<item><sparkle:version></sparkle:version></item>"] { assert(read_feed(odd) is .None) }
+}
+
+test "answers of stores and package programs are read, and nonsense is refused" {
+    assert read_store("{\"resultCount\":1,\"results\":[{\"bundleId\":\"a.b.c\",\"version\":\"2.0\",\"more\":{}},{\"kind\":\"x\"}]}") == .Some([("a.b.c", "2.0")])
+    assert read_store("<html>") is .None && read_store("{}") == .Some([])
+    let casks = read_packages("{\"formulae\":[],\"casks\":[{\"name\":\"orchid\",\"installed_versions\":[\"1.0\"],\"current_version\":\"1.1\"}]}") ?? []
+    assert casks.len() == 1 && casks[0].name == "orchid" && newer_line(casks[0]).starts_with("1.0  →  1.1")
+    assert read_packages("Orchid\torg.x.Orchid\t2.0\nodd line\n") is .Some(l) && l.len() == 1 && l[0].new == "2.0"
+    assert read_packages("") == .Some([]) && read_packages("{oops") is .None
+}
+
+test "an app is unused after three months, never when nothing is known or when the system owns it" {
+    let now = 1000 * DAY_S
+    let old = ManagedApp { path: "/A/Old.app", name: "Old", facts: AppFacts { used: .Some(now - 91 * DAY_S) } }
+    assert old.is_unused(now) && !old.is_unused(0) && !ManagedApp { system: true, ..old.clone() }.is_unused(now)
+    assert !ManagedApp { facts: AppFacts { used: .Some(now - 89 * DAY_S) }, ..old.clone() }.is_unused(now) && !ManagedApp { facts: AppFacts {}, ..old }.is_unused(now)
+    assert opened_ago(now, now) == "today" && opened_ago(now + 5, now) == "today" && opened_ago(now - DAY_S, now) == "1 day ago" && opened_ago(now - 400 * DAY_S, now) == "13 months ago"
+}
+
+test "the largest app comes first, unmeasured ones by name, the system's last" {
+    let all: Vec<ManagedApp> = [ManagedApp { path: "s", name: "Sys", size: .Some(900), system: true }, ManagedApp { path: "b", name: "beta" }, ManagedApp { path: "a", name: "Alpha" },
+        ManagedApp { path: "c", name: "Big", size: .Some(5) }]
+    by_size(mut all)
+    assert [a.name.clone() for a in all] == ["Big", "Alpha", "beta", "Sys"]
+}
+
+test "a line about an app says what is known, and rights are named once" {
+    let a = ManagedApp { path: "/A", name: "A", size: .Some(1_000_000), facts: AppFacts { version: "2.1" } }
+    assert installed_line(a, 0).contains("Version 2.1") && !installed_line(ManagedApp { facts: AppFacts {}, ..a }, 0).contains("Version")
+    assert known_words(["x", "y", "x", "z"], { k => if k == "z" { "" } else { k.clone() } }) == ["x", "y"]
+}

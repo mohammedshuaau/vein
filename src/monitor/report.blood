@@ -1,0 +1,229 @@
+/// Readings in words: one line for the list, and a page with everything.
+namespace vein
+
+/// One thing that is measured.
+@derive(Copy, Eq) pub enum Dial { Processor, Memory, Graphics, Battery, Storage, Heat, Network }
+
+pub const DIALS: [Dial; 7] = [.Processor, .Memory, .Graphics, .Battery, .Storage, .Heat, .Network]
+
+/// How a dial is listed. `words` find it too.
+pub struct DialSign { key: str, title: str, symbol: str, about: str, words: str }
+
+pub fn Dial.sign(d: Dial) -> DialSign {
+    match d {
+        .Processor => DialSign { key: "cpu", title: "Processor", symbol: "cpu.fill", about: "How busy it is, and each core", words: "cpu processor cores load busy usage" }
+        .Memory => DialSign { key: "memory", title: "Memory", symbol: "memorychip.fill", about: "What is in use, and what is left", words: "memory ram swap usage" }
+        .Graphics => DialSign { key: "gpu", title: "Graphics", symbol: "display", about: "How busy the graphics card is", words: "gpu graphics card vram usage" }
+        .Battery => DialSign { key: "battery", title: "Battery", symbol: "battery.75percent", about: "Charge, health, cycles and power", words: "battery health cycles charge power watts" }
+        .Storage => DialSign { key: "disk", title: "Storage", symbol: "internaldrive.fill", about: "Free space on each disk", words: "storage disk drive free space volume" }
+        .Heat => DialSign { key: "heat", title: "Temperatures", symbol: "thermometer.medium", about: "How warm it is, where the system tells", words: "temperature temperatures heat thermal hot degrees sensors" }
+        .Network => DialSign { key: "network", title: "Network Speed", symbol: "arrow.up.arrow.down", about: "What comes in and goes out now", words: "network speed bandwidth traffic download upload internet" }
+    }
+}
+
+pub fn dial_of_key(key: str) -> Option<Dial> {
+    for d in DIALS { if d.sign().key == key { return .Some(d) } }
+    .None
+}
+
+/// `23%`, and `3.4%` where a whole number would hide the difference.
+pub fn percent(thousandths: u64) -> str {
+    if thousandths > 0 && thousandths < 100 { "${thousandths / 10}.${thousandths % 10}%" } else { "${(thousandths + 5) / 10}%" }
+}
+
+pub fn degrees(hundredths: u64) -> str { "${(hundredths + 50) / 100} °C" }
+
+/// Disks are counted the way this system's file manager does.
+pub fn disk_bytes(bytes: u64) -> str {
+    let giga = disk_giga()
+    let tenths = (bytes.to_f64() * 10.0 / giga.to_f64()).round().to_u64()
+    if tenths >= 10_000 { let t = (tenths + 500) / 1000; return "${t / 10}.${t % 10} TB" }
+    if tenths >= 1000 { "${(tenths + 5) / 10} GB" } else { "${tenths / 10}.${tenths % 10} GB" }
+}
+
+fn hours(minutes: u64) -> str { if minutes < 60 { "$minutes min" } else { "${minutes / 60} h ${minutes % 60} min" } }
+
+fn long_time(seconds: u64) -> str {
+    let (d, h, m) = (seconds / 86_400, seconds % 86_400 / 3600, seconds % 3600 / 60)
+    if d > 0 { "${how_many(d, "day", "days")}, ${how_many(h, "hour", "hours")}" } else if h > 0 { "${how_many(h, "hour", "hours")}, $m min" } else { "$m min" }
+}
+
+fn pressure_words(p: Pressure) -> str { match p { .Unknown | .Fine => "", .Tight => "getting full", .Critical => "full" } }
+
+fn heat_words(h: Heat) -> str {
+    match h { .Unknown => "", .Fine => "Cool enough", .Warm => "A little warm", .Hot => "Hot, so the system slows down", .Critical => "Too hot, so the system slows down a lot" }
+}
+
+fn charge_words(c: Charge) -> str { match c { .Used => "on battery", .Charging => "charging", .PluggedIn => "plugged in" } }
+
+fn speeds(links: Vec<LinkUse>) -> (u64, u64) {
+    let (received, sent): (u64, u64) = (0, 0)
+    for l in links { received += l.received; sent += l.sent }
+    (received, sent)
+}
+
+/// The line beside a dial, or nothing where this computer has no such thing.
+pub fn dial_line(d: Dial, r: Readings) -> Option<str> {
+    let parts: Vec<str> = []
+    match d {
+        .Processor => {
+            if r.core_count == 0 { return .None }
+            parts.push(if r.processor is .Some(p) { percent(p) } else { "Measuring…" })
+            parts.push(how_many(r.core_count, "core", "cores"))
+        }
+        .Memory => {
+            let .Some(m) = r.memory else { return .None }
+            parts.push(percent(thousandths(m.used, m.total)))
+            parts.push("${format_bytes(m.used)} of ${format_bytes(m.total)}")
+            if !pressure_words(m.pressure).is_empty() { parts.push(pressure_words(m.pressure)) }
+        }
+        .Graphics => {
+            if r.graphics.is_empty() { return .None }
+            for g in r.graphics { parts.push("${g.busy}%"); parts.push(shorten(g.name, 30)) }
+        }
+        .Battery => {
+            let .Some(b) = r.battery else { return .None }
+            parts.push("${b.level}%")
+            parts.push(charge_words(b.charge))
+            if b.minutes is .Some(m) { parts.push("${hours(m)} ${if b.charge == .Charging { "until full" } else { "left" }}") }
+            if b.health is .Some(h) { parts.push("$h% health") }
+        }
+        .Storage => {
+            if r.disks.is_empty() { return .None }
+            parts.push("${disk_bytes(r.disks[0].free)} free of ${disk_bytes(r.disks[0].total)}")
+            if r.disks.len() > 1 { parts.push(how_many(r.disks.len() - 1, "more disk", "more disks")) }
+        }
+        .Heat => {
+            if !r.warm.is_empty() { let w = warmest(r); parts.push("${shorten(w.name, 30)} ${degrees(w.value)}") }
+            if !heat_words(r.heat).is_empty() { parts.push(heat_words(r.heat)) }
+            if parts.is_empty() { return .None }
+        }
+        .Network => {
+            if !r.connected { return .None }
+            if r.links is .Some(l) { let (received, sent) = speeds(l); parts.push("↓ ${format_bytes(received)}/s"); parts.push("↑ ${format_bytes(sent)}/s") }
+            else { parts.push("Measuring…") }
+        }
+    }
+    .Some(std.text.join(parts, " · "))
+}
+
+/// How full a dial is, in thousandths, for its little picture. The network has no "full".
+pub fn dial_level(d: Dial, r: Readings) -> Option<u64> {
+    match d {
+        .Processor => r.processor
+        .Memory => match r.memory { .Some(m) => .Some(thousandths(m.used, m.total)), .None => .None }
+        .Graphics => if r.graphics.is_empty() { .None } else { .Some(r.graphics[0].busy * 10) }
+        .Battery => match r.battery { .Some(b) => .Some(b.level * 10), .None => .None }
+        .Storage => if r.disks.is_empty() { .None } else { .Some(thousandths(r.disks[0].total - r.disks[0].free, r.disks[0].total)) }
+        .Heat | .Network => .None
+    }
+}
+
+/// `name      value`, so that the values stand under each other.
+fn fact(name: str, value: str) -> str { "${pad_to(name, 16)}$value" }
+
+fn pad_to(text: str, width: u64) -> str {
+    let n: u64 = 0
+    for i in 0..text.len() { if text.byte(i) & 192 != 128 { n += 1 } }
+    if n >= width { "$text " } else { "$text${" ".repeat(width - n)}" }
+}
+
+fn bar(level: u64) -> str {
+    let full = (if level > 1000 { 1000 } else { level } + 25) / 50
+    "${"█".repeat(full)}${"░".repeat(20 - full)}"
+}
+
+/// Everything known about a dial.
+pub fn dial_page(d: Dial, r: Readings) -> str {
+    let out: Vec<str> = []
+    match d {
+        .Processor => {
+            out.push(fact("In use", if r.processor is .Some(p) { percent(p) } else { "Measuring…" }))
+            out.push(fact("Cores", "${r.core_count}"))
+            if r.load is .Some(l) { out.push(fact("Programs busy", "${show_number((l * 10.0).round() / 10.0)} on average in the last minute")) }
+            if r.up > 0 { out.push(fact("Since restart", long_time(r.up))) }
+            if !r.cores.is_empty() { out.push("") }
+            for i in 0..r.cores.len() { out.push(fact("Core ${i + 1}", "${bar(r.cores[i])} ${percent(r.cores[i])}")) }
+        }
+        .Memory => if r.memory is .Some(m) {
+            out.push(fact("In use", "${format_bytes(m.used)} of ${format_bytes(m.total)}, ${percent(thousandths(m.used, m.total))}"))
+            if m.apps > 0 { out.push(fact("Apps", format_bytes(m.apps))) }
+            if m.wired > 0 { out.push(fact("System", format_bytes(m.wired))) }
+            if m.compressed > 0 { out.push(fact("Compressed", format_bytes(m.compressed))) }
+            if m.cached > 0 { out.push(fact("Kept files", "${format_bytes(m.cached)}, given back when needed")) }
+            if m.swap > 0 { out.push(fact("Moved to disk", format_bytes(m.swap))) }
+            if m.pressure != .Unknown { out.push(fact("Room", if m.pressure == .Fine { "Enough" } else if m.pressure == .Tight { "Getting tight" } else { "Not enough" })) }
+        }
+        .Graphics => for g in r.graphics {
+            out.push(fact("Name", g.name))
+            out.push(fact("In use", "${bar(g.busy * 10)} ${g.busy}%"))
+            if g.memory > 0 { out.push(fact("Memory", format_bytes(g.memory))) }
+            out.push("")
+        }
+        .Battery => if r.battery is .Some(b) {
+            out.push(fact("Charge", "${bar(b.level * 10)} ${b.level}%"))
+            out.push(fact("Now", charge_words(b.charge)))
+            if b.minutes is .Some(m) { out.push(fact(if b.charge == .Charging { "Until full" } else { "Left" }, hours(m))) }
+            if b.milliwatts is .Some(w) && w >= 100 { out.push(fact(if b.charge == .Used { "Using" } else { "Into battery" }, "${w / 1000}.${w % 1000 / 100} W")) }
+            if b.health is .Some(h) { out.push(fact("Health", "Holds $h% of what it was made for")) }
+            if b.cycles is .Some(c) { out.push(fact("Full charges", "$c")) }
+        }
+        .Storage => for k in r.disks {
+            let used = thousandths(k.total - k.free, k.total)
+            out.push(k.name.clone())
+            out.push(fact("Free", "${disk_bytes(k.free)} of ${disk_bytes(k.total)}"))
+            out.push(fact("In use", "${bar(used)} ${percent(used)}"))
+            out.push(fact("Found at", k.path))
+            out.push("")
+        }
+        .Heat => {
+            if !heat_words(r.heat).is_empty() { out.push(fact("Now", heat_words(r.heat))) }
+            for w in r.warm { out.push(fact(shorten(w.name, 15), degrees(w.value))) }
+        }
+        .Network => match r.links {
+            .Some(all) => for l in all { out.push(fact(shorten(l.name, 15), "↓ ${pad_to("${format_bytes(l.received)}/s", 12)} ↑ ${format_bytes(l.sent)}/s")) }
+            .None => out.push("Measuring…")
+        }
+    }
+    if out.is_empty() { "This computer does not tell" } else { std.text.join(out, "\n").trim() }
+}
+
+fn use_line(share: Option<u64>, memory: Option<u64>) -> str {
+    let mem = match memory { .Some(m) => format_bytes(m), .None => "" }
+    match share { .Some(s) => "${percent(s)} · $mem", .None => mem }
+}
+
+pub fn app_line(a: AppUse) -> str {
+    let line = use_line(a.share, .Some(a.memory))
+    if a.count > 1 { "$line · ${a.count} processes" } else { line }
+}
+
+pub fn process_line(p: ProcessUse) -> str {
+    if p.memory is .None { "Number ${p.pid} · belongs to the system or another user" } else { "Number ${p.pid} · ${use_line(p.share, p.memory)}" }
+}
+
+/// Processes on an app's page. An app with more than this is a build of many small programs.
+const PAGE_PROCESSES: u64 = 100
+
+pub fn app_page(a: AppUse, own: Vec<ProcessUse>) -> str {
+    let out: Vec<str> = [fact("Processor", if a.share is .Some(s) { "${percent(s)} of the whole computer" } else { "Measuring…" }), fact("Memory", format_bytes(a.memory)), fact("Processes", "${a.count}")]
+    if a.path.contains("/") || a.path.contains("\\") { out.push(fact("Found at", a.path)) }
+    out.push("")
+    let sorted = own.clone()
+    sorted.sort_by { x, y => (y.memory ?? 0).cmp(x.memory ?? 0) }
+    for i in 0..std.num.min<u64>(sorted.len(), PAGE_PROCESSES) {
+        let p = sorted[i].clone()
+        out.push("${pad_to("${p.pid}", 8)}${pad_to(if p.share is .Some(s) { percent(s) } else { "" }, 7)}${pad_to(format_bytes(p.memory ?? 0), 10)}${p.name}")
+    }
+    if sorted.len() > PAGE_PROCESSES { out.push("and ${sorted.len() - PAGE_PROCESSES} more") }
+    std.text.join(out, "\n")
+}
+
+pub fn process_page(p: ProcessUse, app: str) -> str {
+    let out: Vec<str> = [fact("Number", "${p.pid}")]
+    if !app.is_empty() && app != p.name { out.push(fact("Part of", app)) }
+    if p.share is .Some(s) { out.push(fact("Processor", "${percent(s)} of the whole computer")) }
+    if p.memory is .Some(m) { out.push(fact("Memory", format_bytes(m))) } else { out.push(fact("Use", "Not told: it belongs to the system or another user")) }
+    if !p.path.is_empty() { out.push(fact("Found at", p.path)) }
+    std.text.join(out, "\n")
+}

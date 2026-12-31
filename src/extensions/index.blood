@@ -1,0 +1,200 @@
+/// An index (`EXT-41`): a folder or Git repository with `index.json`, which people add to. It lists extensions, and skins (`src/skin/offer.blood`). Here is what it may say, and what an extension
+/// needs beside itself (`EXT-42`). An index only points: what is installed has to be exactly the files it describes.
+namespace vein
+
+pub const INDEXES_MAX: u64 = 5
+const INDEX_FORMAT: str = "vein-index-v1"
+const INDEX_ENTRIES_MAX: u64 = 2000
+const NEEDS_MAX: u64 = 8
+/// One extension with everything that it uses.
+const TOGETHER_MAX: u64 = 16
+
+/// Programs that have to be on this computer, and other extensions whose files this one uses.
+@derive(Eq, std.Json) pub struct ExtNeeds { programs: Vec<str> = [], extensions: Vec<str> = [] }
+
+/// One extension in an index. Without a `source` its files lie in the index itself, in the folder `path`.
+@derive(Eq, std.Json) pub struct IndexEntry {
+    name: str = "", title: str = "", version: str = "", description: str = "", author: str = ""
+    keywords: Vec<str> = []
+    source: str = "", path: str = ""
+    /// The commit in `source` that was looked at.
+    commit: str = ""
+    /// The fingerprint of its files, as `vein --check-extension` prints it.
+    digest: str = ""
+    /// The key it is signed with, if it is.
+    key: str = ""
+    permissions: Vec<str> = []
+    needs: ExtNeeds = ExtNeeds {}
+}
+
+@derive(Eq, std.Json) pub struct IndexFile { format: str = "", name: str = "", note: str = "", extensions: Vec<IndexEntry> = [], skins: Vec<SkinOffer> = [] }
+
+/// An index this computer knows, in `ext-indexes.json`. `slug` stands for it in addresses.
+@derive(Eq, std.Json) pub struct ExtIndex { slug: str = "", name: str = "", note: str = "", source: str = "", read: u64 = 0, entries: Vec<IndexEntry> = [], skins: Vec<SkinOffer> = [], left_out: u64 = 0 }
+
+/// Reads `index.json` as it came from `source`. A broken entry is left out and counted, so one mistake does not hide the others.
+pub fn read_index(text: str, source: str) -> Result<ExtIndex, str> {
+    let raw: Option<IndexFile> = try std.json.decode<IndexFile>(text)
+    let .Some(f) = raw else { return .Err("Its index.json cannot be read. Check it for a missing comma or quote.") }
+    if f.format != INDEX_FORMAT { return .Err("Its index.json is not for this version of Vein. The format has to be $INDEX_FORMAT.") }
+    let name = one_line(f.name.trim())
+    if name.is_empty() || name.len() > 60 { return .Err("Its index.json needs a name of at most 60 letters.") }
+    if f.extensions.len() > INDEX_ENTRIES_MAX { return .Err("Its index.json holds more than $INDEX_ENTRIES_MAX extensions.") }
+    if f.skins.len() > OFFERS_MAX { return .Err("Its index.json holds more than $OFFERS_MAX skins.") }
+    let entries: Vec<IndexEntry> = []
+    let known: Map<str, u64> = Map.new()
+    for e in f.extensions {
+        if !entry_problem(e, source).is_empty() || known.get_cloned(lower(e.name)) is .Some(_) { continue }
+        known.insert(lower(e.name), 1)
+        entries.push(tidy_entry(e))
+    }
+    let skins: Vec<SkinOffer> = []
+    let known_skins: Map<str, u64> = Map.new()
+    for o in f.skins {
+        if !offer_problem(o, source).is_empty() || known_skins.get_cloned(lower(o.name)) is .Some(_) { continue }
+        known_skins.insert(lower(o.name), 1)
+        skins.push(tidy_offer(o))
+    }
+    let left_out = f.extensions.len() - entries.len() + f.skins.len() - skins.len()
+    .Ok(ExtIndex { slug: team_slug(name), name, note: one_line(shorten(f.note.trim(), 200)), source: source.clone(), entries, skins, left_out })
+}
+
+fn tidy_entry(e: IndexEntry) -> IndexEntry {
+    IndexEntry {
+        title: one_line(shorten(if e.title.trim().is_empty() { e.name } else { e.title.trim() }, 80)), version: one_line(shorten(e.version.trim(), 40))
+        description: one_line(shorten(e.description.trim(), 200)), author: one_line(shorten(e.author.trim(), 60))
+        keywords: [one_line(shorten(e.keywords[i], 40)) for i in 0..std.num.min<u64>(e.keywords.len(), 16)], digest: lower(e.digest), commit: lower(e.commit), key: lower(e.key), ..e.clone()
+    }
+}
+
+/// Why an entry cannot be used, or nothing.
+pub fn entry_problem(e: IndexEntry, index_source: str) -> str {
+    if !valid_ext_name(e.name) || visible(e.name) != e.name { return "The name cannot be used" }
+    if !is_hex_of(e.digest, 64) { return "digest has to be the 64 letters that vein --check-extension prints" }
+    if !e.key.is_empty() && !is_hex_of(e.key, 64) { return "key has to have 64 letters from 0 to 9 and a to f" }
+    if !e.path.is_empty() && !good_inner_path(e.path) { return "path has to be a folder inside the repository" }
+    let long = for p in e.permissions { if p.len() > 120 || visible(p) != p { break true } } else { false }
+    if long || e.permissions.len() > PERMISSIONS_MAX { return "It asks for too many permissions" }
+    if !needs_problem(e.needs).is_empty() { return needs_problem(e.needs) }
+    source_problem(EntryFiles { source: e.source.clone(), path: e.path.clone(), commit: e.commit.clone() }, index_source)
+}
+
+/// Where an entry says that its files are, for an extension or a skin.
+struct EntryFiles { source: str, path: str, commit: str }
+
+fn source_problem(at: EntryFiles, index_source: str) -> str {
+    if at.source.is_empty() { return if at.path.is_empty() { "It needs a source or a path" } else { "" } }
+    if !is_hex_of(at.commit, 40) { return "commit has to name the exact commit" }
+    match validate_install_source(at.source) {
+        .Ok(.GitHttps { .. }) => ""
+        // With the user's own keys an index could otherwise make this computer knock on any door.
+        .Ok(.GitSsh { url }) => if validate_install_source(index_source) is .Ok(.GitSsh { url: own }) && ssh_host(own) == ssh_host(url) { "" } else { "source over SSH has to be on the server of the index" }
+        _ => "source has to be a Git address"
+    }
+}
+
+/// A folder inside another, written the plain way.
+fn good_inner_path(path: str) -> bool {
+    if path.len() > 300 || has_control_chars(path) || path.contains("\\") || path.contains(":") { return false }
+    for part in path.split("/") { if !valid_safe_name(part) || part.starts_with(".") { return false } }
+    true
+}
+
+pub fn is_hex_of(text: str, len: u64) -> bool {
+    if text.len() != len { return false }
+    for i in 0..len { let b = text.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false } }
+    true
+}
+
+/// Why `needs` cannot be used, or nothing.
+pub fn needs_problem(n: ExtNeeds) -> str {
+    if n.programs.len() > NEEDS_MAX || n.extensions.len() > NEEDS_MAX { return "It needs more than $NEEDS_MAX things of one kind" }
+    for p in n.programs { if !valid_safe_name(p) || p.starts_with("-") || visible(p) != p { return "A program it needs has a name that cannot be used" } }
+    for x in n.extensions { if !valid_safe_name(x) || visible(x) != x { return "An extension it needs has a name that cannot be used" } }
+    ""
+}
+
+/// Stands for an entry of an index where an address is expected. The app side knows where that leads.
+pub const INDEX_SOURCE: str = "index:"
+
+pub fn index_address(slug: str, name: str) -> str { "$INDEX_SOURCE$slug/$name" }
+
+/// The same with a mark of what the question showed, so that nothing else is installed when the index was read again meanwhile.
+pub fn promised_address(slug: str, e: IndexEntry) -> str { "${index_address(slug, e.name)}#${mark_of(std.json.encode(e))}" }
+
+/// Splits the mark off again. It is empty where nothing was promised.
+pub fn without_promise(source: str) -> (str, str) {
+    if !source.starts_with(INDEX_SOURCE) { return (source.clone(), "") }
+    // The last one, because a name may have such a sign too.
+    let .Ok(at) = try source.rfind("#") else { return (source.clone(), "") }
+    (source[0..at].clone(), source[at + 1..source.len()].clone())
+}
+
+/// The index and the extension behind such an address.
+pub fn read_index_address(source: str) -> Option<(str, str)> {
+    if !source.starts_with(INDEX_SOURCE) { return .None }
+    let parts = source[INDEX_SOURCE.len()..source.len()].clone().split("/")
+    if parts.len() != 2 || !valid_safe_name(parts[0]) || !valid_safe_name(parts[1]) { return .None }
+    .Some((parts[0].clone(), parts[1].clone()))
+}
+
+/// Puts an index in the place of its older state. Another one of the same name is refused before (`index_problem`).
+pub fn with_index(list: Vec<ExtIndex>, x: ExtIndex) -> Vec<ExtIndex> {
+    let out = [old.clone() for old in list if old.slug != x.slug && old.source != x.source]
+    out.push(x.clone())
+    out.sort_by { a, b => lower(a.name).cmp(lower(b.name)) }
+    out
+}
+
+pub fn index_problem(list: Vec<ExtIndex>, x: ExtIndex) -> str {
+    for old in list { if old.slug == x.slug && old.source != x.source { return "You already have an index called ${x.name}. Remove it first." } }
+    let known = for old in list { if old.source == x.source { break true } } else { false }
+    if !known && list.len() >= INDEXES_MAX { "Vein holds $INDEXES_MAX indexes. Remove one first." } else { "" }
+}
+
+pub fn entry_in(indexes: Vec<ExtIndex>, source: str) -> Option<IndexEntry> {
+    let .Some((slug, name)) = read_index_address(source) else { return .None }
+    for x in indexes { if x.slug == slug { for e in x.entries { if e.name == name { return .Some(e.clone()) } } } }
+    .None
+}
+
+/// The extensions to install so that `entry` works: what it needs first, itself last. `missing` are those that neither the index nor this computer has.
+pub struct InstallPlan { entries: Vec<IndexEntry> = [], missing: Vec<str> = [] }
+
+fn ExtIndex.entry(x: ExtIndex, name: str) -> Option<IndexEntry> { for e in x.entries { if e.name == name { return .Some(e.clone()) } }; .None }
+
+fn manifest_named(all: Vec<ExtManifest>, name: str) -> Option<ExtManifest> { for e in all { if e.name == name { return .Some(e.clone()) } }; .None }
+
+pub fn plan_install(index: ExtIndex, entry: IndexEntry, installed: Vec<str>) -> InstallPlan {
+    let plan = InstallPlan {}
+    let seen: Vec<str> = [entry.name.clone()]
+    let waiting: Vec<IndexEntry> = [entry.clone()]
+    let at: u64 = 0
+    while at < waiting.len() {
+        for name in waiting[at].needs.extensions.clone() {
+            if seen.contains(name) || installed.contains(name) { continue }
+            seen.push(name.clone())
+            let next: Option<IndexEntry> = if waiting.len() < TOGETHER_MAX { index.entry(name) } else { .None }
+            match next { .Some(e) => waiting.push(e), .None => plan.missing.push(name.clone()) }
+        }
+        at += 1
+    }
+    for i in 0..waiting.len() { plan.entries.push(waiting[waiting.len() - 1 - i].clone()) }
+    plan
+}
+
+/// What `name` uses of other extensions, also through them, each once. `.Err` says what is wrong with that.
+pub fn needed_extensions(all: Vec<ExtManifest>, name: str) -> Result<Vec<ExtManifest>, str> {
+    let out: Vec<ExtManifest> = []
+    let waiting: Vec<str> = [name.clone()]
+    let at: u64 = 0
+    while at < waiting.len() {
+        let .Some(m) = manifest_named(all, waiting[at]) else { return .Err("the extension “${waiting[at]}”, which is not installed") }
+        if at > 0 { out.push(m.clone()) }
+        for next in m.needs.extensions { if !waiting.contains(next) { waiting.push(next.clone()) } }
+        if waiting.len() > TOGETHER_MAX { return .Err("too many other extensions") }
+        at += 1
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    .Ok(out)
+}

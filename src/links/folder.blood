@@ -1,0 +1,35 @@
+/// Walking through folders by typing their path.
+namespace vein
+
+const FOLDER_MAX: u64 = 300
+
+pub fn expand(home: str, path: str) -> str {
+    if path == "~" { home.clone() }
+    else if path.starts_with("~/") || path.starts_with("~\\") { "$home${path[1..path.len()]}" }
+    else { path.clone() }
+}
+
+/// What is in the folder that `typed` names, limited to names that start with its last part.
+pub fn list_folder(home: str, typed: str) -> Vec<Item> needs { std.sys.Fs } {
+    if is_unc_path(typed) { return [] }
+    let path = if typed == "~" { "$home/" } else { expand(home, typed) }
+    let cut = folder_end(path)
+    let dir = path[0..cut].clone()
+    let start = folded(path[cut..path.len()].clone())
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let folders: Vec<Item> = []
+    let files: Vec<Item> = []
+    for e in entries ?? [] {
+        if !folded(e.name).starts_with(start) || (e.name.starts_with(".") && !start.starts_with(".")) { continue }
+        let is_folder = e.kind == .Dir && !is_app(e.name)
+        let item = Item { kind: .File, title: e.name.clone(), detail: if is_folder { "Folder" } else { "" }, target: "$dir${e.name}" }
+        if is_folder { folders.push(item) } else { files.push(item) }
+    }
+    folders.sort_by { a, b => lower(a.title).cmp(lower(b.title)) }
+    files.sort_by { a, b => lower(a.title).cmp(lower(b.title)) }
+    let out: Vec<Item> = []
+    if start.is_empty() && dir.len() > 1 && entries is .Some(_) { out.push(Item { kind: .File, title: "Open this folder", detail: dir[0..dir.len() - 1].clone(), target: dir[0..dir.len() - 1].clone() }) }
+    for i in folders { if out.len() < FOLDER_MAX { out.push(i.clone()) } }
+    for i in files { if out.len() < FOLDER_MAX { out.push(i.clone()) } }
+    out
+}

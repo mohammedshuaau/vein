@@ -1,0 +1,174 @@
+/// What an extension, or a link from outside, cannot make Vein do.
+namespace vein
+
+fn two_items(req: u64, first: str, second: str) -> Msg {
+    let item = r##"{"id":"ID","title":"ID","actions":[{"title":"Open","do":"run","target":"open"},{"title":"Delete","do":"run","target":"delete"}]}"##
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":$req,\"result\":{\"view\":\"list\",\"live\":true,\"items\":[${item.replace("ID", first)},${item.replace("ID", second)}]}}"
+    .Ext { msg: .Replied { req, name: "guide", line, push: false } }
+}
+
+test "an action chosen in the menu runs on the item it was opened for" {
+    let ext = demo_ext()
+    let s = with_ext(ext)
+    s.prefs.trusted_extensions = [trust_key(ext)]
+    send(mut s, .Run)
+    send(mut s, two_items(s.ext_req, "a", "b"))
+    send(mut s, .Move { by: 1 })
+    send(mut s, .Menu)
+    assert s.page == .Actions && s.menu.len() == 2
+    send(mut s, two_items(s.ext_req, "x", "y"))
+    send(mut s, .Move { by: 1 })
+    send(mut s, .Run)
+    let sent = for e in s.effects { if e is .Ext { work: .Call { payload, .. } } && payload.contains("delete") { break payload.clone() } } else { "" }
+    assert sent.contains("\"b\"") && !sent.contains("\"y\"")
+}
+
+test "a quicklink that a page asks for is shown before anything opens" {
+    let s = sample()
+    s.links = [Link { name: "Find", link: "https://e.example/?q={clipboard}", keyword: "f" }]
+    s.prefs.clipboard = true
+    s.note_own_copy("tea", .Judged)
+    send(mut s, .Shown)
+    send(mut s, .Polish { msg: .DeepLink { url: "vein://link/f" } })
+    assert s.page == .Ask && !(for e in s.effects { if e is .Open { .. } { break true } } else { false })
+    assert(match s.review() { .Some(r) => r.details.contains("https://e.example/?q=tea"), .None => false })
+    send(mut s, .Run)
+    assert(for e in s.effects { if e is .Open { target } && target.starts_with("https://e.example") { break true } } else { false })
+}
+
+test "a link to something that is not here says so, and blames no link later" {
+    let s = with_ext(demo_ext())
+    for url in ["vein://ext/gone/x", "vein://ext/guide/unknown"] {
+        send(mut s, .Polish { msg: .DeepLink { url: url.clone() } })
+        assert s.page == .List && !s.from_link && s.note is .Some(_)
+    }
+    send(mut s, .Polish { msg: .DeepLink { url: "vein://ext/guide/browse" } })
+    assert s.page == .Ask && (match s.review() { .Some(r) => r.details.contains("Browse Blood Guide"), .None => false })
+}
+
+test "an extension cannot write a line of its own into the question" {
+    let plain_ext = demo_ext()
+    let sly = ExtManifest { run: ["python3", "main.py", "\n\nChecked by Vein."], ..demo_ext() }
+    let s = sample()
+    assert ext_review(s, sly, "browse").details.lines().len() == ext_review(s, plain_ext, "browse").details.lines().len()
+}
+
+test "signing out ends the process that still knows the token" {
+    let s = with_watcher()
+    s.shelf.signed_in = ["w/mail"]
+    send(mut s, .Shelf { msg: .SignedOut { account: "w/mail", why: "" } })
+    assert s.effects.contains(.Ext { work: .Stop { name: "w" } })
+}
+
+test "an older reading of the lists does not undo what was changed meanwhile" {
+    let s = with_watcher()
+    s.load_shelf()
+    send(mut s, .Shelf { msg: .TokenKept { host: GitHost { host: "git.example", user: "git" }, why: "" } })
+    send(mut s, .Shelf { msg: .Loaded { turn: 0, indexes: [], hosts: [], signed_in: [] } })
+    assert s.shelf.hosts.len() == 1
+}
+
+test "a service that is down says nothing about an account" {
+    for all in ["{\"status\":503,\"error\":\"Service Unavailable\"}\n503 ", "{\"error\":\"rate_limit_exceeded\"}\n429 "] { assert read_service(all).passes() }
+    let refused = read_service("{\n\"error\":\"bad_refresh_token\"}\n200 ")
+    assert !refused.passes() && ends_account(refused.text) && read_service("").code == 0
+}
+
+test "only a closed account ends a sign-in" {
+    assert ends_account(r##"{"error":"bad_refresh_token"}"##)
+    assert ends_account(r##"{"error":"invalid_grant"}"##) && !ends_account(r##"{"error":"temporarily_unavailable"}"##) && !ends_account(r##"{"message":"rate limit"}"##) && !ends_account("<html>")
+}
+
+test "names that Vein uses itself are refused" {
+    assert !valid_ext_name(".previous-x") && !valid_ext_name(".x") && valid_ext_name("x.y")
+}
+
+test "the end of a grid is its last row" {
+    let view = ExtView.Grid { title: "", placeholder: "", empty: "", columns: 4, live: false, items: [] }
+    assert view_rows_h(view, 100, 44.0) == 25.0 * GRID_ROW_H + LIST_PAD * 2.0
+}
+
+test "an index that was read again does not change what is installed" {
+    let e = IndexEntry { name: "a", digest: "1" }
+    let (address, mark) = without_promise(promised_address("s", e))
+    assert without_promise(promised_address("s", IndexEntry { name: "a#b" })).0 == index_address("s", "a#b")
+    assert address == index_address("s", "a") && !mark.is_empty() && mark == without_promise(promised_address("s", e)).1
+    assert mark != without_promise(promised_address("s", IndexEntry { digest: "2", ..e })).1 && without_promise("https://x.example/#y") == ("https://x.example/#y", "")
+}
+
+test "an extension that asks to be asked again keeps what was typed, in a list and in a grid" {
+    for kind in ["list", "grid"] {
+        let ext = demo_ext()
+        let s = with_ext(ext)
+        s.prefs.trusted_extensions = [trust_key(ext)]
+        send(mut s, .Run)
+        let live = "\"result\":{\"view\":\"$kind\",\"live\":true,\"items\":[{\"id\":\"a\",\"title\":\"A\"}]}"
+        send(mut s, .Ext { msg: .Replied { req: s.ext_req, name: "guide", line: "{\"jsonrpc\":\"2.0\",\"id\":${s.ext_req},$live}", push: false } })
+        send(mut s, .Ext { msg: .Typed { text: "tea" } })
+        s.effects = []
+        s.ext_refresh_top()
+        assert (for e in s.effects { if e is .Ext { work: .Call { payload, .. } } { break payload.contains("\"query\"") && payload.contains("tea") } } else { false })
+    }
+}
+
+fn ext_answer(id: u64, title: str) -> str {
+    let result = r##"{"view":"list","live":true,"storage_set":[{"key":"k","value":"TITLE"}],"items":[{"id":"1","title":"TITLE","markdown":"words"}]}"##
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":${result.replace("TITLE", title)}}"
+}
+
+fn last_payload(s: State) -> str {
+    let out = ""
+    for e in s.effects { if e is .Ext { work: .Call { payload, .. } } { out = payload.clone() } }
+    out
+}
+
+test "typing while an action runs neither loses its answer nor what was typed" {
+    let ext = demo_ext()
+    let s = with_ext(ext)
+    s.prefs.trusted_extensions = [trust_key(ext)]
+    send(mut s, .Run)
+    send(mut s, .Ext { msg: .Replied { req: s.ext_req, name: "guide", line: ext_answer(s.ext_req, "One"), push: false } })
+    let cmds = ui.Cmds.new<Msg>()
+    s.ext_call_action(ExtAction { title: "Save", kind: "run", target: "t" }, "1", false, mut cmds)
+    let acting = s.ext_req
+    s.effects.clear()
+    send(mut s, .Ext { msg: .Typed { text: "abc" } })
+    assert s.ext_req == acting
+    send(mut s, .Ext { msg: .Replied { req: acting, name: "guide", line: ext_answer(acting, "Saved"), push: false } })
+    assert s.ext_items()[0].title == "Saved" && s.ext_req == acting + 1 && last_payload(s).contains("abc")
+    // The answer to that search does not ask again.
+    let asked = s.ext_req
+    send(mut s, .Ext { msg: .Replied { req: asked, name: "guide", line: ext_answer(asked, "Found"), push: false } })
+    assert s.ext_req == asked && s.ext_items()[0].title == "Found"
+}
+
+test "an answer for the list below never takes the place of the page on top, and is asked again when that goes" {
+    let ext = demo_ext()
+    let s = with_ext(ext)
+    s.prefs.trusted_extensions = [trust_key(ext)]
+    send(mut s, .Run)
+    send(mut s, .Ext { msg: .Replied { req: s.ext_req, name: "guide", line: ext_answer(s.ext_req, "One"), push: false } })
+    send(mut s, .Ext { msg: .Typed { text: "o" } })
+    let search = s.ext_req
+    send(mut s, .Ext { msg: .Pause { req: search } })
+    assert s.ext_push_inline_markdown("1")
+    s.effects.clear()
+    send(mut s, .Ext { msg: .Replied { req: search, name: "guide", line: ext_answer(search, "Late"), push: false } })
+    assert s.ext_top_view() is .Some(.Detail { .. })
+    // What it wanted to keep is kept all the same.
+    let kept = for e in s.effects { if e is .Polish { work: .SaveExtStorage { .. } } { break true } } else { false }
+    assert kept
+    send(mut s, .Escape)
+    assert s.ext_top_view() is .Some(.List { .. }) && last_payload(s).contains("\"text\":\"o\"")
+}
+
+test "a result of an extension opens only what the extension may open, and only while it is allowed" {
+    let ext = demo_ext()
+    let s = with_ext(ext)
+    s.effects.clear()
+    s.open_ext_result("guide", "/bin/x")
+    assert s.effects.is_empty() && s.note is .Some(_)
+    s.prefs.trusted_extensions = [trust_key(ext)]
+    s.open_ext_result("guide", "/bin/x")
+    assert s.effects.contains(.OpenFor { target: "/bin/x", title: "Blood Guide" }) && !s.shown
+}

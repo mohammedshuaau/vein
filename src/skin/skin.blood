@@ -1,0 +1,230 @@
+/// Skins: every colour, layout, typography and chrome choice of the launcher, as plain data.
+/// A skin file holds only what it changes; the rest comes from Liquid's defaults. `examples/skins` has some to start from.
+namespace vein
+
+/// One look, dark or light. Colours are `#RRGGBB` or `#RRGGBBAA`.
+@derive(Eq, std.Json) pub struct Shades {
+    /// Laid over the glass, to keep text readable.
+    fill: str = "#16161A00"
+    /// Used from top to bottom (or left to right) where the system has no glass.
+    solid: str = "#34343CF7"
+    solid_low: str = "#222228F7"
+    rim: str = "#FFFFFF14"
+    line: str = "#FFFFFF08"
+    text: str = "#FFFFFF"
+    soft: str = "#D2D2DA"
+    faint: str = "#BDBDC7"
+    pick: str = "#FFFFFF0C"
+    hover: str = "#FFFFFF05"
+    chip: str = "#FFFFFF0E"
+    accent: str = "#FF4D5E"
+}
+
+fn light_glass() -> Shades {
+    Shades {
+        fill: "#FFFFFF00", solid: "#FFFFFFFA", solid_low: "#F1F1F5FA", rim: "#00000030", line: "#00000020"
+        text: "#101014", soft: "#3E3E47", faint: "#50505A", pick: "#0000002C", hover: "#00000012", chip: "#00000020", accent: "#DC2F45"
+    }
+}
+
+@derive(Eq, std.Json) pub struct Skin {
+    name: str = "Liquid"
+    author: str = "Vein"
+    description: str = ""
+    /// `regular` or `clear` glass, or `none`.
+    glass: str = "regular"
+    /// Result layout: `list`, `grid` (two columns), `floating` (spaced cards) or `compact`.
+    layout: str = "list"
+    /// Where the search bar sits: `top` or `bottom`.
+    bar_position: str = "top"
+    /// Corner shape: `rounded`, `squircle`, `sharp` or `pill`.
+    corners: str = "rounded"
+    /// Typography: `sans` or `mono`.
+    font: str = "sans"
+    /// Home tiles: `cards`, `pills` or `hidden`.
+    tile_style: str = "cards"
+    /// Footer bar: `full`, `minimal` or `hidden`.
+    footer: str = "full"
+    /// Background gradient direction when `glass` is `none`: `vertical` or `horizontal`.
+    gradient_angle: str = "vertical"
+    /// Custom search prompt prefix (such as `❯ ` or `▶ `) drawn instead of the magnifying glass.
+    prompt: str = ""
+    /// Draw a bold vertical accent stripe on the selected row.
+    accent_bar: bool = false
+    /// Whether result rows show icons.
+    icons: bool = true
+    /// Panel border width in points (0 to 6).
+    border_w: f32 = 1.0
+    /// Extra vertical gap between rows or cards (0 to 16).
+    row_gap: f32 = 0.0
+    /// Open as a search bar only, without the home screen, and grow when there is something to show.
+    bar_first: bool = false
+    /// Shrink to fit the results, or always keep the full height.
+    fit: bool = true
+    /// Say what kind of thing each result is, on the right.
+    kinds: bool = false
+    /// Hairlines between the search field, the results and the footer.
+    lines: bool = false
+    width: f32 = 680.0
+    /// The height of the results at most.
+    list: f32 = 376.0
+    head: f32 = 60.0
+    row: f32 = 48.0
+    foot: f32 = 44.0
+    radius: f32 = 30.0
+    pick_radius: f32 = 16.0
+    /// Text sizes: the search field, and results.
+    query: f32 = 22.0
+    title: f32 = 14.5
+    icon: f32 = 32.0
+    dark: Shades = Shades {}
+    light: Shades = light_glass()
+}
+
+/// Every skin built into Vein. A file of the user with the same name replaces it.
+pub fn builtin_skins() -> Vec<Skin> { [liquid(), classic(), terminal_skin(), brutalist(), bottom_deck(), arcade()] }
+
+pub fn liquid() -> Skin { Skin { description: "The default: soft glass with round corners" } }
+
+/// The first look Vein had: solid, structured and steady.
+pub fn classic() -> Skin {
+    Skin {
+        name: "Classic", description: "Solid, structured and steady with hairlines and kind labels"
+        glass: "none", bar_first: false, fit: false, kinds: true, lines: true
+        width: 760.0, list: 360.0, head: 66.0, row: 46.0, foot: 46.0, radius: 18.0, pick_radius: 10.0, query: 21.0, icon: 30.0
+        dark: Shades {
+            fill: "#17171B00", solid: "#17171B", solid_low: "#17171B", rim: "#FFFFFF0E", line: "#FFFFFF06"
+            text: "#F5F5F7", soft: "#A3A3AD", faint: "#85858F", pick: "#FFFFFF09", hover: "#FFFFFF03", chip: "#FFFFFF08"
+        }
+        light: Shades {
+            fill: "#F8F8FA00", solid: "#F8F8FA", solid_low: "#F8F8FA", rim: "#00000038", line: "#00000026"
+            text: "#1B1B1F", soft: "#5F5F69", faint: "#6B6B75", pick: "#00000024", hover: "#0000000F", chip: "#00000021", accent: "#DC2F45"
+        }
+    }
+}
+
+/// Sharp monospace cyberdeck CLI: pitch black, phosphor green, zero icons, prompt prefix.
+pub fn terminal_skin() -> Skin {
+    Skin {
+        name: "Terminal", description: "Sharp monospace CLI with phosphor green prompt and zero icons"
+        glass: "none", layout: "compact", corners: "sharp", font: "mono", tile_style: "pills", footer: "minimal"
+        prompt: "❯ ", accent_bar: true, icons: false, border_w: 2.0, lines: true, kinds: true
+        width: 740.0, list: 368.0, head: 54.0, row: 38.0, foot: 38.0, radius: 0.0, pick_radius: 0.0, query: 19.0, title: 13.5, icon: 24.0
+        dark: Shades {
+            fill: "#080C0A00", solid: "#080C0A", solid_low: "#050806", rim: "#00FF6666", line: "#00FF6624"
+            text: "#D9FFE7", soft: "#72C994", faint: "#4B9468", pick: "#00FF661A", hover: "#00FF660A", chip: "#00FF6622", accent: "#00FF66"
+        }
+        light: Shades {
+            fill: "#F3F8F400", solid: "#F3F8F4", solid_low: "#E8F2EB", rim: "#006B2E66", line: "#006B2E26"
+            text: "#092414", soft: "#235E3B", faint: "#3D7A56", pick: "#008A3C22", hover: "#008A3C10", chip: "#008A3C24", accent: "#008A3C"
+        }
+    }
+}
+
+/// High-contrast neo-brutalist cards: thick borders, sharp corners, electric yellow & stark ink.
+pub fn brutalist() -> Skin {
+    Skin {
+        name: "Brutalist", description: "Thick borders, sharp floating cards and stark high-contrast ink"
+        glass: "none", layout: "floating", corners: "sharp", tile_style: "pills", footer: "full"
+        accent_bar: true, border_w: 3.5, row_gap: 6.0, lines: true, kinds: true
+        width: 720.0, list: 388.0, head: 62.0, row: 50.0, foot: 44.0, radius: 0.0, pick_radius: 0.0, query: 21.0, title: 14.5, icon: 30.0
+        dark: Shades {
+            fill: "#0E0E0E00", solid: "#121212", solid_low: "#121212", rim: "#FFE500FF", line: "#FFE50044"
+            text: "#FFFDF2", soft: "#D4CEB0", faint: "#A8A286", pick: "#FFE50026", hover: "#FFFFFF0E", chip: "#FFE50028", accent: "#FFE500"
+        }
+        light: Shades {
+            fill: "#FFFDF000", solid: "#FFFDF0", solid_low: "#F7F3DC", rim: "#111111FF", line: "#11111138"
+            text: "#111111", soft: "#3B3930", faint: "#595649", pick: "#0033FF24", hover: "#11111112", chip: "#1111111C", accent: "#0033FF"
+        }
+    }
+}
+
+/// Inverted command deck: search bar anchored at the bottom, two-column card grid above.
+pub fn bottom_deck() -> Skin {
+    Skin {
+        name: "Bottom Deck", description: "Bottom search bar with a two-column card grid growing upward"
+        glass: "regular", layout: "grid", bar_position: "bottom", corners: "rounded", tile_style: "pills", footer: "minimal"
+        gradient_angle: "horizontal", accent_bar: false, border_w: 1.5, row_gap: 6.0, lines: true
+        width: 760.0, list: 380.0, head: 60.0, row: 56.0, foot: 38.0, radius: 26.0, pick_radius: 14.0, query: 21.0, title: 14.0, icon: 30.0
+        dark: Shades {
+            fill: "#09121E00", solid: "#0F1D2EF7", solid_low: "#17142EF7", rim: "#38BDF838", line: "#38BDF81C"
+            text: "#F0F9FF", soft: "#A8C8E0", faint: "#7CA2BF", pick: "#38BDF824", hover: "#38BDF810", chip: "#38BDF822", accent: "#38BDF8"
+        }
+        light: Shades {
+            fill: "#F0F9FF00", solid: "#F4FAFFFA", solid_low: "#EEF2FFFA", rim: "#0284C738", line: "#0284C722"
+            text: "#0C1E33", soft: "#335473", faint: "#507294", pick: "#0284C722", hover: "#0284C710", chip: "#0284C720", accent: "#0284C7"
+        }
+    }
+}
+
+/// Retro synthwave arcade: ultraviolet gradient, neon magenta glow, monospace prompt, floating cards.
+pub fn arcade() -> Skin {
+    Skin {
+        name: "Arcade", description: "Synthwave ultraviolet gradient, neon magenta glow and floating cards"
+        glass: "none", layout: "floating", corners: "rounded", font: "mono", tile_style: "pills", footer: "full"
+        gradient_angle: "horizontal", prompt: "▶ ", accent_bar: true, border_w: 2.0, row_gap: 5.0, lines: true
+        width: 720.0, list: 384.0, head: 58.0, row: 46.0, foot: 42.0, radius: 14.0, pick_radius: 8.0, query: 20.0, title: 13.5, icon: 28.0
+        dark: Shades {
+            fill: "#180A2B00", solid: "#1B0B32", solid_low: "#2E1065", rim: "#FF2E9780", line: "#FF2E972E"
+            text: "#FFF1FA", soft: "#E5B4DE", faint: "#B985BE", pick: "#FF2E9728", hover: "#22D3EE14", chip: "#FF2E972E", accent: "#FF2E97"
+        }
+        light: Shades {
+            fill: "#FFF0F800", solid: "#FFF2FA", solid_low: "#EDE9FE", rim: "#D9167A55", line: "#D9167A22"
+            text: "#2B0C38", soft: "#6B347A", faint: "#8C529C", pick: "#D9167A22", hover: "#7C3AED12", chip: "#D9167A22", accent: "#D9167A"
+        }
+    }
+}
+
+/// Keeps a hand-written or scripted skin usable: sizes and options stay within safe bounds.
+pub fn Skin.sane(s: Skin) -> Skin {
+    let layout = if s.layout == "grid" || s.layout == "floating" || s.layout == "compact" { s.layout.clone() } else { "list" }
+    let bar_position = if s.bar_position == "bottom" { "bottom" } else { "top" }
+    let corners = if s.corners == "sharp" || s.corners == "squircle" || s.corners == "pill" { s.corners.clone() } else { "rounded" }
+    let font = if s.font == "mono" { "mono" } else { "sans" }
+    let tile_style = if s.tile_style == "pills" || s.tile_style == "hidden" { s.tile_style.clone() } else { "cards" }
+    let footer = if s.footer == "minimal" || s.footer == "hidden" { s.footer.clone() } else { "full" }
+    let gradient_angle = if s.gradient_angle == "horizontal" { "horizontal" } else { "vertical" }
+    let glass = if s.glass == "clear" || s.glass == "none" { s.glass.clone() } else { "regular" }
+    let prompt = one_line(if s.prompt.len() > 12 { s.prompt[0..s.prompt.floor_char_boundary(12)].clone() } else { s.prompt.clone() })
+    let name = if s.name.len() > 80 { s.name[0..s.name.floor_char_boundary(80)].clone() } else { s.name.clone() }
+    let author = one_line(if s.author.len() > 80 { s.author[0..s.author.floor_char_boundary(80)].clone() } else { s.author.clone() })
+    let description = one_line(if s.description.len() > 240 { s.description[0..s.description.floor_char_boundary(240)].clone() } else { s.description.clone() })
+    Skin {
+        name, author, description
+        glass, layout, bar_position, corners, font, tile_style, footer, gradient_angle, prompt
+        border_w: within(s.border_w, 0.0, 6.0), row_gap: within(s.row_gap, 0.0, 16.0)
+        width: within(s.width, 420.0, 1200.0), list: within(s.list, 120.0, 800.0), head: within(s.head, 40.0, 120.0)
+        row: within(s.row, 32.0, 96.0), foot: within(s.foot, 32.0, 80.0), radius: within(s.radius, 0.0, 60.0)
+        pick_radius: within(s.pick_radius, 0.0, 48.0), query: within(s.query, 12.0, 40.0), title: within(s.title, 10.0, 24.0)
+        icon: within(s.icon, 16.0, 64.0), dark: s.dark.sane(), light: s.light.sane(), ..s.clone()
+    }
+}
+
+/// A colour that cannot be read shows in magenta, and is not kept, because it could be of any length.
+fn Shades.sane(s: Shades) -> Shades {
+    Shades {
+        fill: hex_or_magenta(s.fill), solid: hex_or_magenta(s.solid), solid_low: hex_or_magenta(s.solid_low), rim: hex_or_magenta(s.rim), line: hex_or_magenta(s.line), text: hex_or_magenta(s.text)
+        soft: hex_or_magenta(s.soft), faint: hex_or_magenta(s.faint), pick: hex_or_magenta(s.pick), hover: hex_or_magenta(s.hover), chip: hex_or_magenta(s.chip), accent: hex_or_magenta(s.accent)
+    }
+}
+
+fn hex_or_magenta(text: str) -> str { if text.len() == 7 || text.len() == 9 { text.clone() } else { "#FF00FF" } }
+
+/// Maps `Skin.corners` onto Blood's `CornerShape` (rounded stays rounded when glass is active).
+pub fn Skin.corner_shape(s: Skin, glass: bool) -> ui.CornerShape {
+    if glass { return .Rounded }
+    match s.corners { "sharp" => .Sharp, "pill" => .Capsule, "squircle" => .Squircle, _ => .Rounded }
+}
+
+/// Maps `Skin.corners` for inner row/card selection highlights.
+pub fn Skin.pick_shape(s: Skin) -> ui.CornerShape {
+    match s.corners { "sharp" => .Sharp, "pill" => .Capsule, _ => .Squircle }
+}
+
+/// Returns monospace when the skin chooses `"mono"`, else the requested face.
+pub fn Skin.face(s: Skin, normal: u8) -> u8 { if s.font == "mono" { ui.FACE_MONO } else { normal } }
+
+/// Height of the row slot including vertical spacing between floating cards.
+pub fn Skin.stride(s: Skin) -> f32 { s.row + s.row_gap }
+
+fn within(x: f32, low: f32, high: f32) -> f32 { if x > low { if x < high { x } else { high } } else { low } }

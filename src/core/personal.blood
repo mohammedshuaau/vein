@@ -1,0 +1,344 @@
+/// What people attach to things: a short word, a place among the favourites, a shortcut, a quicklink.
+namespace vein
+
+/// Blood allows 32 system-wide shortcuts, and Vein's own is one of them.
+const SHORTCUTS_MAX: u64 = 24
+pub const SHORTCUT_ID: u32 = 100
+
+/// What the form or the question on screen is for.
+@derive(Eq) pub enum Purpose {
+    WatchDevice { source: DeviceSource }
+    WatchLaunch, WatchRecipe
+    ScheduleRecipe { remove: bool }
+    ChooseRecipe { draft: Recipe }, CopyRecipe, SaveRecipe { draft: Recipe }, AddRecipeStep { draft: Recipe, title: str }, ApproveRecipe
+    PreviewFile
+    Script, OpenLink { name: str }, SaveLink { old: str }, DeleteLink { name: str }
+    SetAlias { target: str }, ClearClips, RunExt { name: str, cmd: str }, TrustTheme { name: str }
+    ImportLinks, ExportLinks, ConfirmExportLinks { path: str }
+    SaveSnippet { old: str }, DeleteSnippet { name: str }, UseSnippet { name: str, paste: bool }
+    Reach { op: ReachAsk }, ImportSnippets, ExportSnippets, ConfirmExportSnippets { path: str }
+    SystemAction { code: u32 }, DevTool { tool: DevTool }, DeleteFindIndex, FindAddRoot, FindAddExclude, FindContent, Ai { op: AiForm }, Tools { op: ToolsForm }, Polish { op: PolishForm }, Space { op: SpaceForm }
+    Media { op: MediaForm }, Shots { op: ShotForm }, Manage { op: ManagerForm }, Remote { op: RemoteForm }, Day { op: DayForm }, Moment { op: MomentForm }, Sync { op: SyncForm }, Shelf { op: ShelfForm }, Limits
+}
+
+pub fn State.link_at(s: State, name: str) -> Option<Link> {
+    // Lines that belong to no quicklink have no name of one either.
+    if name.is_empty() { return .None }
+    for l in s.links { if l.name == name { return .Some(l.clone()) } }
+    .None
+}
+
+pub fn State.link_index(s: State, name: str) -> Option<u64> {
+    for i in 0..s.links.len() { if s.links[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The thing with this target, wherever it comes from.
+pub fn State.item_at(s: State, target: str) -> Option<Item> {
+    for e in s.index { if e.item.target == target { return .Some(e.item.clone()) } }
+    // A shortcut also works for a workspace of the profile that is not showing.
+    if space_name_of(target) is .Some(name) { return match s.space_at(name) { .Some(w) => .Some(space_item(w)), .None => .None } }
+    if moment_command(target) is .Some(c) { return .Some(c.item()) }
+    if target.starts_with("day:edit:") { return .Some(day_item("Edit Sticky Note", "", DayLook { target: target[4..target.len()].clone(), symbol: "note.text" })) }
+    // Files are not kept in memory. An app that is missing here was removed, or apps are turned off.
+    if !is_abs_path(target) || is_app(target) || !s.prefs.files || s.script_at(target) is .Some(_) { return .None }
+    if is_script_path(target) { return .None }
+    .Some(Item { kind: .File, title: path_name(target), detail: "", target: target.clone() })
+}
+
+pub fn State.alias_of(s: State, target: str) -> str {
+    for a in s.prefs.aliases { if a.target == target { return a.word.clone() } }
+    for l in s.links { if link_target(l.name) == target { return l.keyword.clone() } }
+    for sn in s.snippets { if snippet_target(sn.name) == target { return sn.keyword.clone() } }
+    ""
+}
+
+/// The keys that run `target` from anywhere, ready to draw.
+pub fn State.keys_of(s: State, target: str) -> Vec<str> {
+    for k in s.prefs.shortcuts { if k.target == target { return k.names() } }
+    []
+}
+
+pub fn Shortcut.names(k: Shortcut) -> Vec<str> {
+    let out: Vec<str> = []
+    if k.ctrl { out.push(held(.Other)) }
+    if k.opt { out.push(held(.Alt)) }
+    if k.shift { out.push(held(.Shift)) }
+    if k.cmd { out.push(held(.Main)) }
+    out.push(key_name(k.key))
+    out
+}
+
+/// Shows a form with these fields and asks for the first.
+fn State.show_form(mut s: State, purpose: Purpose, heading: str, move fields: Vec<Argument>, move values: Vec<str>, mut cmds: ui.Cmds<Msg>) {
+    s.note = .None
+    s.purpose = purpose.clone()
+    s.heading = heading.clone()
+    s.fields = fields
+    s.values = values
+    s.value_at = 0
+    s.offset = 0.0
+    s.page = .Arguments
+    cmds.focus(value_id(0))
+}
+
+fn State.edit_link(mut s: State, l: Link, old: str, mut cmds: ui.Cmds<Msg>) {
+    let fields: Vec<Argument> = [
+        Argument { placeholder: "Name" }
+        Argument { placeholder: "Address or path.  {argument} marks what you type" }
+        Argument { placeholder: "Short word, such as gh", optional: true }
+        Argument { placeholder: "Offer it for anything you type", kind: "dropdown", data: [Choice { title: "No", value: "no" }, Choice { title: "Yes", value: "yes" }] }
+        Argument { placeholder: "Tags (comma-separated, e.g. dev, docs)", optional: true }
+        Argument { placeholder: "Open with app", optional: true }
+        Argument { placeholder: "Icon emoji. Empty for none", optional: true }
+    ]
+    let values: Vec<str> = [l.name.clone(), l.link.clone(), l.keyword.clone(), if l.fallback { "yes" } else { "no" }, format_tags_csv(l.tags), l.app.clone(), if l.site() is .Some(_) { OWN_ICON } else { l.icon.clone() }]
+    s.show_form(.SaveLink { old: old.clone() }, if old.is_empty() { "New Quicklink" } else { "Edit Quicklink" }, move fields, move values, mut cmds)
+}
+
+/// Stands in the form for an icon that came from the site of the link.
+const OWN_ICON: str = "From its site"
+
+/// Saves what the link form says; a problem is told in the footer.
+fn State.save_link(mut s: State, old: str) {
+    let name = s.values[0].trim()
+    let word = lower(s.values[2].trim())
+    if word.contains(" ") { s.note = .Some(.{ text: "The short word cannot have spaces", ok: false }); return }
+    for l in s.links {
+        if l.name == old { continue }
+        if l.name == name { s.note = .Some(.{ text: "There is already a quicklink called $name", ok: false }); return }
+        if !word.is_empty() && lower(l.keyword) == word { s.note = .Some(.{ text: "${l.name} already uses “$word”", ok: false }); return }
+    }
+    let address = s.values[1].trim()
+    let link = if address.contains(":") || is_path(address) { address } else { "https://$address" }
+    let app = if s.values.len() > 5 { s.values[5].trim() } else { "" }
+    if !is_safe_open_app(app) { s.note = .Some(.{ text: "Write only the name of the app, without paths or signs such as ;", ok: false }); return }
+    let tags = if s.values.len() > 4 { parse_tags_csv(s.values[4]) } else { [] }
+    let kept = match s.link_at(old) { .Some(l) => l.icon.clone(), .None => "" }
+    let icon = if s.values.len() < 7 || s.values[6].trim() == OWN_ICON { kept } else { s.values[6].trim() }
+    let next = Link { name: name.clone(), keyword: word, link, icon, fallback: s.values[3] == "yes", tags, app }
+    // The icon of the old site says nothing about another one.
+    if next.site() is .Some(host) && link_host(next.link) != host { next.icon = "" }
+    let replaced = false
+    for l in mut s.links { if l.name == old { l = next.clone(); replaced = true } }
+    if !replaced { s.links.push(next) }
+    if replaced && old != name { s.rename_target(link_target(old), link_target(name)) }
+    s.effects.push(.SaveLinks)
+    s.settle("$name saved")
+}
+
+/// Toggles whether a single-argument quicklink appears in fallback web searches.
+fn State.toggle_fallback(mut s: State, name: str) {
+    let on = false
+    for l in mut s.links {
+        if l.name == name { l.fallback = !l.fallback; on = l.fallback; break }
+    }
+    s.effects.push(.SaveLinks)
+    s.settle(if on { "$name added to fallback searches" } else { "$name removed from fallback searches" })
+}
+
+/// Reorders a quicklink up (`by < 0`) or down (`by > 0`), updating fallback command order.
+fn State.move_link(mut s: State, name: str, by: i64) {
+    let .Some(i) = s.link_index(name) else { return }
+    if by < 0 && i == 0 { return }
+    if by > 0 && i + 1 >= s.links.len() { return }
+    let j = if by < 0 { i - 1 } else { i + 1 }
+    let a = s.links[i].clone()
+    let b = s.links[j].clone()
+    s.links[i] = b
+    s.links[j] = a
+    s.effects.push(.SaveLinks)
+    s.settle(if by < 0 { "Moved $name up" } else { "Moved $name down" })
+}
+
+/// Applies quicklinks loaded from a JSON file and saves `links.json`, preserving existing names.
+fn State.imported_links(mut s: State, found: Option<Vec<Link>>) {
+    let .Some(list) = found else { s.say_late("Could not read quicklinks JSON", false); return }
+    if list.is_empty() { s.say_late("No valid quicklinks found in that file", false); return }
+    let (merged, count) = merge_links(s.links, list)
+    let skipped = list.len() - count
+    if count == 0 {
+        s.say_late("All $skipped quicklinks already exist and were kept", true)
+        return
+    }
+    s.links = merged
+    s.effects.push(.SaveLinks)
+    let msg = if skipped > 0 { "Imported $count quicklinks ($skipped existing kept)" } else { "Imported $count quicklinks" }
+    s.reindex()
+    s.say_late(msg, true)
+}
+
+/// A file is there already, which can take a while to find out. The question comes only to whoever still waits for it, and never over something else.
+fn State.ask_to_overwrite(mut s: State, purpose: Purpose, path: str) {
+    if !s.shown || s.page != .List { s.say_late("There is a file at $path already, so nothing was exported. Export again to replace it", false); return }
+    s.ask_about(purpose, "Overwrite file?")
+}
+
+/// Back to the list after a change, with word of what happened.
+fn State.settle(mut s: State, said: str) {
+    s.leave_page()
+    s.reindex()
+    let _ = s.refresh_chosen()
+    s.follow()
+    s.note = .Some(.{ text: said.clone() })
+}
+
+/// An answer that comes later. It closes nothing that was opened meanwhile, and is told where the user is.
+fn State.say_late(mut s: State, said: str, ok: bool) {
+    let note = Note { text: said.clone(), ok }
+    if !s.shown { s.hud = .Some(note) } else if s.page == .List { s.settle(said); s.note = .Some(note) } else { s.note = .Some(note) }
+}
+
+fn State.save_alias(mut s: State, target: str) {
+    let word = lower(s.values[0].trim())
+    if word.contains(" ") { s.note = .Some(.{ text: "The short word cannot have spaces", ok: false }); return }
+    if !word.is_empty() {
+        for e in s.index { if e.item.target != target && e.alias == word { s.note = .Some(.{ text: "${e.item.title} already uses “$word”", ok: false }); return } }
+    }
+    s.prefs.aliases.retain({ a => a.target != target })
+    if !word.is_empty() { s.prefs.aliases.push(Alias { target: target.clone(), word: word.clone() }) }
+    s.effects.push(.SavePrefs)
+    s.settle(if word.is_empty() { "Short word removed" } else { "“$word” now finds it first" })
+}
+
+fn State.favour(mut s: State, target: str) {
+    let was = s.prefs.favourites.contains(target)
+    if was { s.prefs.favourites.retain({ f => f != target }) } else { s.prefs.favourites.push(target.clone()) }
+    s.effects.push(.SavePrefs)
+    s.settle(if was { "Removed from favourites" } else { "Added to favourites" })
+}
+
+/// Opens a link, asking first for whatever it needs.
+fn State.open_link(mut s: State, name: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some(l) = s.link_at(name) else { return }
+    let asked = labels(l.link)
+    if asked.is_empty() { s.follow_link(l, []); return }
+    let fields = [Argument { placeholder: a.clone() } for a in asked]
+    let blank = ["" for _ in asked]
+    s.show_form(.OpenLink { name: name.clone() }, name, move fields, move blank, mut cmds)
+}
+
+/// What fills the gaps of `link`. A long copy is only looked at when the link asks for it, because this runs while somebody types.
+fn State.link_ctx(s: State, link: str, values: Vec<str>) -> ExpandCtx {
+    ExpandCtx { now_s: s.now, tz_offset_s: s.tz_offset, clipboard: if names_clipboard(link) { s.copied_now() } else { "" }, uuid_seed: s.clock + s.now, values: values.clone() }
+}
+
+/// Opens an address with the app that a quicklink names, or with the usual one.
+fn State.open_with(mut s: State, app: str, target: str) {
+    if app.is_empty() { s.effects.push(.Open { target: target.clone() }) } else { s.effects.push(.Polish { work: .OpenWithApp { target: target.clone(), app: app.clone() } }) }
+}
+
+fn State.follow_link(mut s: State, l: Link, values: Vec<str>) {
+    if names_clipboard(l.link) && s.copied_now().trim().is_empty() { s.say(s.copy_unknown(), false); return }
+    // Any page can send a link, and this one can hold what was copied last.
+    if s.from_link { s.ask_about(.Polish { op: .FollowLink { name: l.name.clone(), values: values.clone() } }, l.name); return }
+    s.remember(link_target(l.name))
+    let filled = fill_link(l.link, s.link_ctx(l.link, values))
+    s.open_with(l.app, filled)
+    s.leave_page(); s.hide()
+}
+
+/// What Return does with a thing: scripts and links may ask first, everything else just opens.
+fn State.begin(mut s: State, item: Item, mut cmds: ui.Cmds<Msg>) {
+    if item.target == ICON_SWITCH { s.flip_icon(false); return }
+    if item.target.starts_with("reach:") { s.begin_reach(item.target); return }
+    if item.target.starts_with("space:") { s.begin_space(item.target, mut cmds); return }
+    if item.target.starts_with("media:") { s.begin_media(item.target, mut cmds); return }; if item.target.starts_with("shot:") { s.begin_shots(item.target, mut cmds); return }
+    if item.target.starts_with("mon:") { s.begin_monitor(item.target, mut cmds); return }
+    if item.target.starts_with("apps:") { s.begin_manager(item.target, mut cmds); return }
+    if item.target.starts_with("ssh:") { s.begin_remote(item.target, mut cmds); return }; if item.target.starts_with("sync:") { s.begin_sync(item.target, mut cmds); return }
+    if item.target.starts_with("shelf:") { s.begin_shelf(item.target, mut cmds); return }
+    if item.target.starts_with("day:") { s.begin_day(item.target, mut cmds); return }; if item.target.starts_with("now:") { s.begin_moment(item.target, mut cmds); return }
+    if item.target.starts_with("auto:") { s.begin_recipe(item.target, mut cmds); return }
+    if item.kind == .Clip { if s.clip_at(item.target) is .Some(c) { s.use_clip(c, s.can_paste) } }
+    else if item.target == "clip-clear" { s.ask_about(.ClearClips, "Clipboard") }
+    else if item.target == "clip-paste-next" { s.paste_next_queued() }
+    else if item.target == "clip-copy-queue" { s.copy_all_queued() }
+    else if item.target == "clip-clear-queue" { s.clip_queue = []; s.settle("Paste Queue cleared") }
+    else if item.target == CLIP_WORDS_SWITCH { s.flip_clip_words(mut cmds) } else if item.target == "clip-on" { s.set_clipboard(true); s.go(.Clipboard) }
+    else if item.target == "clip-off" { s.set_clipboard(false); s.note = .Some(.{ text: "Vein no longer keeps what you copy" }) }
+    else if item.target.starts_with("scriptfb:") {
+        let rest = item.target[9..item.target.len()].clone()
+        if (try rest.find("\t")) is .Ok(cut) {
+            let path = rest[0..cut].clone()
+            let arg = rest[cut + 1..rest.len()].clone()
+            s.start_with(path, [arg])
+        }
+    } else if item.kind == .Script { s.start(item.target, mut cmds) }
+    else if item.kind == .Extension { match read_ext_result(item.target) { .Some((name, opens)) => s.open_ext_result(name, opens), .None => s.start_ext(item.target, mut cmds) } }
+    else if item.kind == .Skin { if parse_skin_target(item.target) is .Some(name) { s.choose_skin(name) } }
+    else if item.kind == .Link { s.open_link(item.title, mut cmds) }
+    else if item.kind == .Snippet { s.open_snippet(item.title, s.can_paste, mut cmds) }
+    else if item.kind == .Dev { if parse_dev_target(item.target) is .Some(tool) { s.open_dev(tool, mut cmds) } }
+    else if item.kind == .Ai { s.begin_ai(item, mut cmds) }
+    else if item.kind == .Tool { s.begin_tools(item, mut cmds) }
+    else if s.begin_find(item, mut cmds) {}
+    else if s.begin_polish(item.target, mut cmds) {}
+    else if item.kind == .Place {
+        if parse_place_target(item.target) is .Some(p) { s.go(p); cmds.focus(field_id()) }
+    } else if item.kind == .Window {
+        s.begin_window_item(item)
+    } else if parse_sys_target(item.target) is .Some(code) {
+        if sys_needs_confirm(code) { s.ask_about(.SystemAction { code }, sys_label(code)) }
+        else { s.remember(item.target); s.hide(); s.effects.push(.SystemAction { code }) }
+    } else if item.target == "new-link" { s.edit_link(Link {}, "", mut cmds) }
+    else if item.target == "import-links" {
+        s.show_form(.ImportLinks, "Import Quicklinks", [Argument { placeholder: "Path to quicklinks .json file" }], ["~/Downloads/quicklinks.json"], mut cmds)
+    } else if item.target == "export-links" {
+        s.show_form(.ExportLinks, "Export Quicklinks", [Argument { placeholder: "Where to save quicklinks .json" }], ["~/Desktop/vein-quicklinks.json"], mut cmds)
+    } else if item.target == "new-snippet" { s.edit_snippet(Snippet {}, "", mut cmds) }
+    else if item.target == "import-snippets" {
+        s.show_form(.ImportSnippets, "Import Snippets", [Argument { placeholder: "Path to snippets .json file" }], ["~/Downloads/snippets.json"], mut cmds)
+    } else if item.target == "export-snippets" {
+        s.show_form(.ExportSnippets, "Export Snippets", [Argument { placeholder: "Where to save snippets .json" }], ["~/Desktop/vein-snippets.json"], mut cmds)
+    } else { s.launch(item, false) }
+}
+
+/// Whether running `item` ends with something to look at or to answer.
+fn State.would_show(s: State, item: Item) -> bool {
+    let probe = s.clone()
+    let cmds = ui.Cmds.new<Msg>()
+    probe.leave_page()
+    // Vein can still stand in the very place that the command opens. The real way begins at Home too.
+    probe.place = .Home
+    probe.begin(item, mut cmds)
+    probe.page != .List || probe.place != .Home
+}
+
+/// A shortcut was pressed somewhere on the computer. The panel opens only when something must be asked or shown.
+fn State.hot(mut s: State, at: u64, mut cmds: ui.Cmds<Msg>) {
+    if at >= s.prefs.shortcuts.len() { return }
+    let target = s.prefs.shortcuts[at].target.clone()
+    // It changes nothing that is open.
+    if target == ICON_SWITCH { s.flip_icon(false); return }
+    let .Some(item) = s.item_at(target) else { s.hud = .Some(.{ text: "What this shortcut opened is gone", ok: false }); return }
+    let panel = match item.kind {
+        .Script => match s.script_at(target) { .Some(k) => !k.arguments.is_empty() || k.confirm || k.mode == .Full || !s.is_script_trusted(k), .None => false }
+        .Extension | .Dev | .Ai | .Tool => true
+        .Skin => match parse_skin_target(target) { .Some(name) => match s.skin_entry(name) { .Some(e) => e.source == .Script && !s.is_theme_trusted(e), .None => false }, .None => false }
+        .Link => match s.link_at(item.title) { .Some(l) => !labels(l.link).is_empty(), .None => false }
+        .Snippet => match s.snippet_at(item.title) { .Some(sn) => !template_labels(sn.text).is_empty(), .None => false }
+        .Window => false
+        .Place => true
+        // What it does is tried on a copy first: a question or a place has to be seen. Commands for the app in front have to know that app before.
+        .Command => item.target.starts_with("now:") || s.would_show(item)
+        _ => false
+    }
+    // A capture leaves whatever is open in Vein as it is.
+    if !panel && target.starts_with("shot:") { if s.shown { s.pause_panel() }; s.begin_shots(target, mut cmds); return }
+    if s.ext is .Some(_) { s.ext_exit() }
+    s.paused_panel = false
+    if s.shown || !panel {
+        // What was said on the last visit is not about this.
+        s.note = .None
+        if !s.shown { s.hud = .None }
+        s.leave_page()
+        // A form that opens takes the keyboard after this.
+        if s.shown { s.focus_list(mut cmds) }
+        s.begin(item, mut cmds)
+        // Nobody sees the footer of a closed panel.
+        if !s.shown && s.hud is .None { s.hud = s.note.clone(); s.note = .None }
+        return
+    }
+    s.leave_page(); s.go(.Home); s.pending = .Some(target); s.effects.push(.Moment { work: .Front {} }); s.effects.push(.Place)
+}

@@ -1,0 +1,149 @@
+/// Currency and cryptocurrency exchange rates: built-in offline reference rates + live JSON parsers (`CALC-12`, `CALC-13`).
+namespace vein
+
+@derive(Eq, std.Json) pub struct RateEntry {
+    code: str = ""
+    /// Value of 1 unit of `code` in US Dollars.
+    usd: f64 = 0.0
+}
+
+@derive(Eq, std.Json) pub struct RateTable {
+    date: str = "2026-12-26"
+    live: bool = false
+    /// The same for cryptocurrencies, which another service knows.
+    coins_date: str = "2026-12-26"
+    coins_live: bool = false
+    entries: Vec<RateEntry> = []
+}
+
+/// Built-in offline reference rates so currency and crypto conversions work immediately with no network.
+pub fn default_rates() -> RateTable {
+    RateTable {
+        date: "2026-12-26", live: false
+        entries: [
+            RateEntry { code: "USD", usd: 1.0 }, RateEntry { code: "EUR", usd: 1.08 }
+            RateEntry { code: "GBP", usd: 1.27 }, RateEntry { code: "JPY", usd: 0.0065 }
+            RateEntry { code: "CAD", usd: 0.72 }, RateEntry { code: "AUD", usd: 0.65 }
+            RateEntry { code: "CHF", usd: 1.13 }, RateEntry { code: "CNY", usd: 0.14 }
+            RateEntry { code: "INR", usd: 0.0118 }, RateEntry { code: "MVR", usd: 0.0649 }
+            RateEntry { code: "SGD", usd: 0.74 }, RateEntry { code: "AED", usd: 0.2723 }
+            RateEntry { code: "BRL", usd: 0.18 }, RateEntry { code: "KRW", usd: 0.00072 }
+            RateEntry { code: "MXN", usd: 0.052 }
+            RateEntry { code: "BTC", usd: 95000.0 }, RateEntry { code: "ETH", usd: 3400.0 }
+            RateEntry { code: "SOL", usd: 190.0 }, RateEntry { code: "USDT", usd: 1.0 }
+            RateEntry { code: "USDC", usd: 1.0 }, RateEntry { code: "XRP", usd: 2.10 }
+            RateEntry { code: "DOGE", usd: 0.32 }, RateEntry { code: "ADA", usd: 0.90 }
+            RateEntry { code: "LTC", usd: 105.0 }
+        ]
+    }
+}
+
+/// Whether a code is one of the cryptocurrencies.
+fn is_coin(code: str) -> bool { for c in ["BTC", "ETH", "SOL", "USDT", "USDC", "XRP", "DOGE", "ADA", "LTC"] { if c == code { break true } } else { false } }
+
+/// How old the rates behind a conversion are: as old as the older of the two.
+pub fn RateTable.age_words(t: RateTable, from: str, to: str) -> str {
+    let coins = is_coin(from) || is_coin(to)
+    let money = !is_coin(from) || !is_coin(to)
+    let live = (!coins || t.coins_live) && (!money || t.live)
+    let date = if !coins || (money && t.date < t.coins_date) { t.date.clone() } else { t.coins_date.clone() }
+    if live { "rates $date" } else { "offline rates $date" }
+}
+
+pub fn RateTable.usd_of(t: RateTable, code: str) -> Option<f64> {
+    for e in t.entries { if e.code == code && e.usd > 0.0 && std.f64.is_finite(e.usd) { return .Some(e.usd) } }
+    .None
+}
+
+fn RateTable.set(mut t: RateTable, code: str, usd: f64) {
+    if !(usd > 0.0 && std.f64.is_finite(usd)) { return }
+    for e in mut t.entries { if e.code == code { e.usd = usd; return } }
+    t.entries.push(RateEntry { code: code.clone(), usd })
+}
+
+/// Maps a currency or cryptocurrency token (symbol, code or name) to its canonical uppercase code.
+pub fn currency_code(u: str) -> str {
+    match u {
+        "usd" | "$" | "dollar" | "dollars" => "USD"
+        "eur" | "€" | "euro" | "euros" => "EUR"
+        "gbp" | "£" | "pound sterling" | "sterling" => "GBP"
+        "jpy" | "¥" | "yen" => "JPY"
+        "cad" => "CAD"
+        "aud" => "AUD"
+        "chf" => "CHF"
+        "cny" | "rmb" => "CNY"
+        "inr" | "₹" | "rupee" | "rupees" => "INR"
+        "mvr" | "rf" | "rufiyaa" => "MVR"
+        "sgd" => "SGD"
+        "aed" => "AED"
+        "brl" => "BRL"
+        "krw" | "₩" => "KRW"
+        "mxn" => "MXN"
+        "btc" | "bitcoin" => "BTC"
+        "eth" | "ethereum" => "ETH"
+        "sol" | "solana" => "SOL"
+        "usdt" | "tether" => "USDT"
+        "usdc" => "USDC"
+        "xrp" | "ripple" => "XRP"
+        "doge" | "dogecoin" => "DOGE"
+        "ada" | "cardano" => "ADA"
+        "ltc" | "litecoin" => "LTC"
+        _ => ""
+    }
+}
+
+/// True only when `query` is a currency or cryptocurrency conversion (so Vein fetches rates only on first use).
+pub fn needs_live_rates(query: str) -> bool {
+    let .Some(low) = without_groups(lower(query.trim())) else { return false }
+    let sep = if low.contains(" to ") { " to " } else if low.contains(" in ") { " in " } else { return false }
+    let .Ok(cut) = try low.find(sep) else { return false }
+    let left = low[0..cut].trim()
+    let dst = low[cut + sep.len()..low.len()].trim()
+    let .Some((_, src)) = split_num_unit(left) else { return false }
+    !currency_code(src).is_empty() && !currency_code(dst).is_empty()
+}
+
+/// Parses `open.er-api.com/v6/latest/USD` JSON (`{"rates": {"EUR": 0.92, ...}}`) into `base`.
+pub fn parse_fiat_rates_json(src: str, today: str, base: RateTable) -> Option<RateTable> {
+    let root = std.json.Cursor.new(std.bytes.of_str(src))
+    let .Ok(rates) = try root.field("rates") else { return .None }
+    let out = base.clone()
+    let updated: u64 = 0
+    for code in ["USD", "EUR", "GBP", "JPY", "CAD", "AUD", "CHF", "CNY", "INR", "MVR", "SGD", "AED", "BRL", "KRW", "MXN"] {
+        let .Ok(v) = try rates.field(code) else { continue }
+        let .Ok(per_usd) = try v.as_f64() else { continue }
+        if per_usd > 0.0 && std.f64.is_finite(per_usd) {
+            out.set(code, 1.0 / per_usd)
+            updated += 1
+        }
+    }
+    if updated == 0 { return .None }
+    out.date = today.clone()
+    out.live = true
+    .Some(out)
+}
+
+/// Parses CoinGecko `simple/price` JSON (`{"bitcoin": {"usd": 96500}, ...}`) into `base`.
+pub fn parse_crypto_rates_json(src: str, today: str, base: RateTable) -> Option<RateTable> {
+    let root = std.json.Cursor.new(std.bytes.of_str(src))
+    let out = base.clone()
+    let updated: u64 = 0
+    let pairs: [(str, str); 9] = [
+        ("bitcoin", "BTC"), ("ethereum", "ETH"), ("solana", "SOL"), ("tether", "USDT")
+        ("usd-coin", "USDC"), ("ripple", "XRP"), ("dogecoin", "DOGE"), ("cardano", "ADA"), ("litecoin", "LTC")
+    ]
+    for p in pairs {
+        let (coin, code) = p
+        let .Ok(obj) = try root.field(coin) else { continue }
+        let .Ok(val) = try obj.field("usd") else { continue }
+        let .Ok(usd) = try val.as_f64() else { continue }
+        if usd > 0.0 && std.f64.is_finite(usd) {
+            out.set(code, usd)
+            updated += 1
+        }
+    }
+    if updated == 0 { return .None }
+    out.coins_date = today.clone()
+    out.coins_live = true
+    .Some(out)
+}

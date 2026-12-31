@@ -1,0 +1,79 @@
+/// Letters in a pattern: kinds in square brackets, and what follows a backslash.
+namespace vein
+
+fn ReParser.parse_class(mut p: ReParser) -> Option<Frag> {
+    p.pos += 1
+    let neg = false
+    if p.pos < p.pat.len() && p.pat[p.pos] == '^' { neg = true; p.pos += 1 }
+    let ranges: Vec<(u32, u32)> = []
+    while p.pos < p.pat.len() && p.pat[p.pos] != ']' {
+        let .Some(c1) = p.read_class_letter(mut ranges) else { if !p.err.is_empty() { return .None }; continue }
+        if p.pos + 1 < p.pat.len() && p.pat[p.pos] == '-' && p.pat[p.pos + 1] != ']' {
+            p.pos += 1
+            let .Some(c2) = p.read_class_letter(mut ranges) else { if !p.err.is_empty() { return .None }; continue }
+            if c1 > c2 { p.err = "a range in [ ] goes backwards"; return .None }
+            ranges.push((c1, c2))
+        } else { ranges.push((c1, c1)) }
+    }
+    if p.pos >= p.pat.len() { p.err = "unclosed character class '['"; return .None }
+    p.pos += 1
+    let id = p.add(.Class { neg, ranges })
+    .Some(Frag { start: id, outs: [id] })
+}
+
+/// One letter in square brackets. Nothing when a whole kind of letters went into `bulk`.
+fn ReParser.read_class_letter(mut p: ReParser, mut bulk: Vec<(u32, u32)>) -> Option<u32> {
+    let c = p.pat[p.pos]
+    p.pos += 1
+    if c != '\\' || p.pos >= p.pat.len() { return .Some(c) }
+    if p.pat[p.pos] == 'b' { p.pos += 1; return .Some(8) }
+    let op = p.read_escape()?
+    match op {
+        .Lit { ch } => .Some(ch)
+        .Class { neg: false, ranges } => { for r in ranges { bulk.push(r) }; .None }
+        _ => { p.err = "this escape cannot stand in [ ]"; .None }
+    }
+}
+
+/// What follows a backslash. What this tester does not know is said, because reading it as a letter would give a wrong answer.
+fn ReParser.read_escape(mut p: ReParser) -> Option<ReOp> {
+    let c = p.pat[p.pos]
+    p.pos += 1
+    let op: ReOp = match c {
+        'd' => .Class { neg: false, ranges: digit_ranges() }
+        'D' => .Class { neg: true, ranges: digit_ranges() }
+        'w' => .Class { neg: false, ranges: word_ranges() }
+        'W' => .Class { neg: true, ranges: word_ranges() }
+        's' => .Class { neg: false, ranges: space_ranges() }
+        'S' => .Class { neg: true, ranges: space_ranges() }
+        'b' => .Edge { yes: true }
+        'B' => .Edge { yes: false }
+        'n' => .Lit { ch: 10 }
+        't' => .Lit { ch: 9 }
+        'r' => .Lit { ch: 13 }
+        'f' => .Lit { ch: 12 }
+        'v' => .Lit { ch: 11 }
+        'x' => return p.read_hex(2)
+        'u' => return p.read_hex(4)
+        _ => {
+            let digit = c >= '0' && c <= '9'
+            if digit || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+                p.err = if digit { "a reference back to a group cannot be used here" } else { "unknown escape at position ${p.pos - 1}" }
+                return .None
+            }
+            .Lit { ch: c }
+        }
+    }
+    .Some(op)
+}
+
+fn ReParser.read_hex(mut p: ReParser, digits: u64) -> Option<ReOp> {
+    let value: u32 = 0
+    for _ in 0..digits {
+        let c = if p.pos < p.pat.len() { p.pat[p.pos] } else { 0 }
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { p.err = "$digits hexadecimal digits have to follow"; return .None }
+        value = value * 16 + d
+        p.pos += 1
+    }
+    .Some(.Lit { ch: value })
+}

@@ -1,0 +1,156 @@
+/// Names, history, marks, painting and PNG files of captures.
+namespace vein
+
+const NOON: u64 = 1_798_545_605
+
+fn blank(w: u64, h: u64) -> Pixels { Pixels { w, h, rgba: [255u8 for _ in 0..w * h * 4] } }
+
+fn Pixels.at(p: Pixels, x: u64, y: u64) -> (u8, u8, u8) { let i = (y * p.w + x) * 4; (p.rgba[i], p.rgba[i + 1], p.rgba[i + 2]) }
+
+fn stroke_of(tool: MarkTool, spots: Vec<Spot>) -> Mark { Mark { tool, ink: 0xff0000, wide: 4.0, spots: spots.clone() } }
+
+test "only what works here is offered, and reading needs a region too" {
+    assert ShotKind.Region.works(SHOT_REGION) && !ShotKind.Words.works(SHOT_REGION) && !ShotKind.Words.works(SHOT_WORDS)
+    assert ShotKind.Words.works(SHOT_REGION | SHOT_WORDS) && !ShotKind.Gif.works(SHOT_FILM) && ShotKind.Gif.works(SHOT_FILM | SHOT_GIF)
+    for k in SHOT_KINDS { assert shot_kind_of(shot_target(k)) == .Some(k) && !k.works(0) }
+    assert shot_kind_of("shot:do:nothing") is .None
+}
+
+test "a new file is named after the day and time where the user is" {
+    let f = ShotFacts { at: NOON, offset: 0 }
+    let (day, time) = shot_moment(NOON, 0)
+    assert shot_name("Screenshot {date} at {time}", f) == "Screenshot $day at $time"
+    assert shot_moment(0, 0) == ("1970-01-01", "12.00.00 AM") && shot_moment(43200, 0).1 == "12.00.00 PM" && shot_moment(3661, 18000) == ("1970-01-01", "6.01.01 AM")
+    // Before the clock was read, or with a zone west of the first day.
+    assert shot_moment(0, -3600).0 == "1970-01-01"
+    assert shot_name("Screenshot {date}", ShotFacts { film: true, ..f }) == "Recording $day"
+}
+
+test "whatever is on the screen, the name is one that every system accepts" {
+    let f = ShotFacts { at: 0, app: "../../etc", words: "Pay: 20/12 <now>\nor \"else\" five six seven" }
+    let name = shot_name("{app} {words}", f)
+    assert valid_file_name(name) && !name.contains("/") && !name.contains(":") && !name.starts_with(".") && !name.contains("seven")
+    assert shot_name("{words}", ShotFacts { words: "" }) == "Screenshot 1970-01-01 at 12.00.00 AM"
+    assert shot_name("...", ShotFacts {}).starts_with("Screenshot") && shot_name("con", ShotFacts {}).starts_with("Screenshot")
+    assert shot_name("{words}", ShotFacts { words: "say {time} {date}" }) == "say {time} {date}"
+    let long = ""
+    for _ in 0..100 { long.push("é😀 ") }
+    assert valid_file_name(shot_name(long, ShotFacts {})) && valid_file_name(shot_name("{words} {app}", ShotFacts { words: long.clone(), app: long }))
+    assert shot_name("a {b {date}", ShotFacts {}) == "a {b 1970-01-01"
+}
+
+test "settings that were edited badly take their defaults" {
+    let p = (ShotPrefs { folder: "relative", name: " ", end: "exe", after: "format", wait: 9_000_000, words: true }).tidy()
+    assert p == (ShotPrefs { wait: 30, words: true })
+    assert (ShotPrefs { folder: "~/a/../../b" }).tidy().folder == ShotPrefs {}.folder && (ShotPrefs { folder: "~/Shots..x" }).tidy().folder == "~/Shots..x"
+}
+
+test "the history keeps the newest, once each, and has a limit" {
+    let list: Vec<Shot> = []
+    for i in 0..SHOTS_MAX + 5 { add_shot(mut list, Shot { path: "/s/$i.png", at: i }) }
+    assert list.len() == SHOTS_MAX && list[0].path == "/s/${SHOTS_MAX + 4}.png"
+    let long = ""
+    for _ in 0..3000 { long.push("é ") }
+    add_shot(mut list, Shot { path: "/s/9.png", words: long })
+    assert list[0].path == "/s/9.png" && list[0].words.len() <= SHOT_WORDS_MAX && (for i in 1..list.len() { if list[i].path == "/s/9.png" { break false } } else { true })
+    let tidy = tidy_shots([Shot { path: "/a.png" }, Shot { path: "a.png" }, Shot { path: "/a.png", at: 3 }, Shot { path: "/b\n.png" }])
+    assert tidy == [Shot { path: "/a.png" }]
+}
+
+test "a capture is found by its name and by the words in it" {
+    let s = Shot { path: "/s/Trip.png", words: "Orchid INVOICE\nTotal 4821", at: 0, w: 10, h: 20, size: 1000 }
+    let key = shot_key(s)
+    assert shot_fits("invoice 48", key) && shot_fits("trip total", key) && !shot_fits("receipt", key) && shot_fits("", key)
+    assert shot_line("total", s) == "Total 4821" && shot_line("trip", s) == ""
+    assert shot_detail(s, 0).starts_with("10 × 20 · ") && shot_detail(s, 0).ends_with("1970-01-01, 12:00 AM")
+}
+
+test "a mark stays inside the picture, and a click without a drag is none" {
+    let m = stroke_of(.Box, [Spot { x: 5.0, y: 5.0 }])
+    assert !m.counts()
+    m.reach(Spot { x: 500.0, y: -40.0 }, 100.0, 80.0)
+    assert m.spots == [Spot { x: 5.0, y: 5.0 }, Spot { x: 100.0, y: 0.0 }] && m.counts()
+    m.reach(Spot { x: 50.0, y: 50.0 }, 100.0, 80.0)
+    assert m.spots.len() == 2
+    m.nudge(400.0, 400.0, 100.0, 80.0)
+    assert m.bounds() == (55.0, 35.0, 100.0, 80.0)
+    m.stretch(-500.0, 0.0, 100.0, 80.0)
+    assert m.spots[1].x == 0.0
+    let pen = stroke_of(.Pen, [Spot { x: 0.0, y: 0.0 }])
+    for i in 0..9000u64 { pen.reach(Spot { x: (i % 90).to_f32(), y: 7.0 }, 100.0, 80.0) }
+    assert pen.spots.len() <= 2000
+}
+
+test "lines, boxes and covers colour what they should and nothing else" {
+    let p = blank(60, 40)
+    p.paint([stroke_of(.Line, [Spot { x: 10.0, y: 20.0 }, Spot { x: 50.0, y: 20.0 }])], 1.0)
+    assert p.at(30, 20) == (255, 0, 0) && p.at(30, 30) == (255, 255, 255) && p.at(2, 20) == (255, 255, 255)
+    p = blank(60, 40)
+    p.paint([stroke_of(.Box, [Spot { x: 50.0, y: 35.0 }, Spot { x: 10.0, y: 5.0 }])], 1.0)
+    assert p.at(10, 20) == (255, 0, 0) && p.at(30, 35) == (255, 0, 0) && p.at(30, 20) == (255, 255, 255)
+    p = blank(60, 40)
+    p.paint([stroke_of(.Cover, [Spot { x: 0.0, y: 0.0 }, Spot { x: 60.0, y: 20.0 }])], 1.0)
+    assert p.at(0, 0) == (255, 0, 0) && p.at(59, 20) == (255, 0, 0) && p.at(59, 22) == (255, 255, 255)
+    // Half the size, half the place.
+    p = blank(30, 20)
+    p.paint([stroke_of(.Line, [Spot { x: 10.0, y: 20.0 }, Spot { x: 50.0, y: 20.0 }])], 0.5)
+    assert p.at(15, 10) == (255, 0, 0) && p.at(15, 16) == (255, 255, 255)
+}
+
+test "a marker lets the picture through, also where it crosses itself" {
+    let p = blank(60, 40)
+    p.paint([stroke_of(.Marker, [Spot { x: 5.0, y: 20.0 }, Spot { x: 55.0, y: 20.0 }, Spot { x: 5.0, y: 20.0 }])], 1.0)
+    let (r, g, _) = p.at(30, 20)
+    assert r == 255 && g > 100 && g < 200
+}
+
+test "blurring leaves nothing of what was there but a few large squares" {
+    let p = blank(200, 90)
+    for y in 0..90u64 { for x in 0..200u64 { let v: u8 = if (x / 2 + y / 3) % 2 == 0 { 0 } else { 255 }; for k in 0..3u64 { p.rgba[(y * 200 + x) * 4 + k] = v } } }
+    p.paint([stroke_of(.Blur, [Spot { x: 20.0, y: 10.0 }, Spot { x: 180.0, y: 80.0 }])], 1.0)
+    let seen: Map<u64, bool> = Map.new()
+    for y in 10..80u64 { for x in 20..180u64 { let (r, g, b) = p.at(x, y); seen.insert(r.to_u64() << 16 | g.to_u64() << 8 | b.to_u64(), true) } }
+    // 160 by 70 in squares of 24.
+    assert seen.len() <= 21
+    assert p.at(5, 40).0 == 0 || p.at(5, 40).0 == 255
+}
+
+test "the last square of a blur is no strip that shows more than the others" {
+    // Every dot has a colour of its own from left to right, so each square can be told by its width.
+    let p = blank(100, 100)
+    for y in 0..100u64 { for x in 0..100u64 { p.rgba[(y * 100 + x) * 4] = (x * 2).to_u8() } }
+    p.blur(0, 0, 100, 100, 1.0)
+    let (runs, from): (Vec<u64>, u64) = ([], 0)
+    for x in 1..=100u64 { if x == 100 || p.rgba[x * 4] != p.rgba[(x - 1) * 4] { runs.push(x - from); from = x } }
+    for w in runs { assert w >= 33 }
+}
+
+test "odd marks and pictures never stop the app" {
+    let nothing = Pixels { w: 0, h: 0, rgba: [] }
+    nothing.paint([stroke_of(.Pen, [Spot { x: 1.0, y: 1.0 }, Spot { x: 2.0, y: 2.0 }])], 1.0)
+    for tool in MARK_TOOLS {
+        let p = blank(7, 5)
+        p.paint([stroke_of(tool, []), stroke_of(tool, [Spot { x: 3.0, y: 3.0 }]), stroke_of(tool, [Spot { x: 3.0, y: 3.0 }, Spot { x: 3.0, y: 3.0 }])], 1.0)
+        p.paint([stroke_of(tool, [Spot { x: -900.0, y: -900.0 }, Spot { x: 900.0, y: 900.0 }]), stroke_of(tool, [Spot { x: 7.0, y: 5.0 }, Spot { x: 7.0, y: 5.0 }])], 0.01)
+        assert p.rgba.len() == 140
+    }
+}
+
+test "a PNG says its size, keeps every pixel, and refuses numbers that do not fit" {
+    let p = blank(3, 2)
+    p.rgba[4] = 9
+    let .Some(png) = png_of(p) else { assert false; return }
+    assert png[1] == 'P' && png[19] == 3 && png[23] == 2 && png[24] == 8 && png[25] == 2
+    let at: u64 = 33 + 13
+    let n = png[at].to_u64() << 24 | png[at + 1].to_u64() << 16 | png[at + 2].to_u64() << 8 | png[at + 3].to_u64()
+    let raw: Option<Vec<u8>> = try std.compress.deflate.inflate_zlib(png.view_of()[at + 8..at + 8 + n], std.compress.deflate.Options { max_out: 1000 })
+    assert raw is .Some(r) && r == [0u8, 255, 255, 255, 9, 255, 255, 255, 255, 255, 2, 0, 0, 0, 246, 0, 0, 0, 0, 0]
+    p.rgba[3] = 0
+    assert png_of(p) is .Some(clear) && clear[25] == 6
+    assert png_of(Pixels { w: 9, h: 9, rgba: [] }) is .None && png_of(Pixels { w: 60_000, h: 60_000, rgba: [] }) is .None && png_of(blank(0, 4)) is .None
+}
+
+test "a GIF is made without a shell and only from a file" {
+    let c = gif_command("/a b/in.mov", "/a b/out.gif")
+    assert c.contains("file:/a b/in.mov") && c[c.len() - 1] == "file:/a b/out.gif" && c.contains("-protocol_whitelist")
+}

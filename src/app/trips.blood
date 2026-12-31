@@ -1,0 +1,51 @@
+/// Files that go to a place the user names, or come from one: imports and exports. Such a place can be a disk on the network that does not answer, so this is
+/// done by the thread for errands and never by the loop.
+namespace vein
+
+enum Trip {
+    /// Whether something is at `path` already, and what to say in either case.
+    Look { path: str, there: Msg, free: Msg }
+    Write { path: str, text: str, done: Msg, failed: Msg }
+    Links { path: str }
+    Snippets { path: str }
+    /// Never over a file that is there.
+    New { path: str, text: str }
+}
+
+fn run_trip(home: str, move trip: Trip) -> Msg needs { std.sys.Fs } {
+    match move trip {
+        .Look { path, there, free } => if std.sys.Fs.exists(expand(home, path.trim())) ?? false { there } else { free }
+        .Write { path, text, done, failed } => if write_named(home, path, text) { done } else { failed }
+        .Links { path } => .LinksImported { found: match read_named(home, path) { .Some(text) => parse_links_json(text), .None => .None } }
+        .Snippets { path } => .Snip { msg: .Imported { found: match read_named(home, path) { .Some(text) => parse_snippets_json(text), .None => .None } } }
+        .New { path, text } => { let why = export_text(home, path, text); .Day { msg: .Exported { path, why } } }
+    }
+}
+
+/// At most 1 MB. Nothing for a file that cannot be read, or that is no text.
+fn read_named(home: str, raw_path: str) -> Option<str> needs { std.sys.Fs } {
+    let path = expand(home, raw_path.trim())
+    if is_unc_path(path) || has_control_chars(path) { return .None }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, 1_048_576)
+    let .Some(b) = raw else { return .None }
+    try b.to_str()
+}
+
+/// Writes in one step and only for the user, and makes the folder when it is missing.
+fn write_named(home: str, raw_path: str, text: str) -> bool needs { std.sys.Fs } {
+    let path = expand(home, raw_path.trim())
+    if !is_safe_export_path(path) { return false }
+    if (try std.path.parent(path)) is .Ok(folder) && !folder.is_empty() && (try std.sys.Fs.make_dir_all(folder)) is .Err { return false }
+    write_private_atomic(path, std.bytes.of_str(text)) is .Ok
+}
+
+fn pretty(json: str) -> str { std.json.format_pretty(json) ?? json }
+
+/// Calendars and contacts.
+fn look_before(path: str, is_vcf: bool) -> Trip {
+    .Look { path: path.clone(), there: .Tools { msg: .ExportExists { path: path.clone(), is_vcf, exists: true } }, free: .Tools { msg: .ExportExists { path: path.clone(), is_vcf, exists: false } } }
+}
+
+fn tools_trip(path: str, text: str) -> Trip {
+    .Write { path: path.clone(), text: text.clone(), done: .Tools { msg: .IcsExported { ok: true, path: path.clone() } }, failed: .Tools { msg: .IcsExported { ok: false, path: path.clone() } } }
+}

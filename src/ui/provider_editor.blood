@@ -1,0 +1,61 @@
+/// A self-contained editor inside the AI & Data tab, using the shared Settings palette.
+namespace vein
+
+fn editor_button(key: str, label: str, selected: bool, move change: ProviderChange, p: Pal, mut v: ui.View<Msg>) {
+    let bg = if selected { p.accent } else { p.chip }
+    let st = v.style(ui.Style { bg: .Some(bg), radius: 8.0, corners: .Squircle })
+    let color = if selected { p.on_accent() } else { p.text }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+        v.on_click(.Ai { msg: .Provider { change: move change } })
+        v.text("label", label, v.style(type_of(12.5, ui.FACE_MEDIUM, color)))
+        if key != "save" && key != "confirm" { say_chosen(mut v, selected) }
+    }
+}
+
+fn provider_input(row: u64, label: str, hint: str, value: str, p: Pal, mut v: ui.View<Msg>) {
+    let input = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(if value.is_empty() { p.faint } else { p.text })
+        caret_ink: .Some(p.accent), bg: .Some(p.hover), radius: 8.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 6.0)
+        border_w: 1.0, border: .Some(p.line)
+    })
+    v.row_ix(row, ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.col("key", ui.Box { w: .Fixed(102.0) }) { mut v => v.text("lbl", label, v.style(type_of(12.5, ui.FACE_MEDIUM, p.soft))) }
+        v.field("value", hint, value, ui.FieldSpec { h: .Fixed(34.0), style: input }) { move text =>
+            .Ai { msg: .Provider { change: .Field { row, value: text } } }
+        }
+        name_field(mut v, label)
+    }
+}
+
+fn draw_provider_editor(e: ProviderEditor, p: Pal, mut v: ui.View<Msg>) {
+    let d = e.draft.clone()
+    let note = v.style(type_of(12.0, ui.FACE_REGULAR, p.soft))
+    v.col("provider", ui.Box { w: .Fill, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.text("title", "Edit provider", v.style(type_of(16.0, ui.FACE_SEMIBOLD, p.text)))
+        v.row("protocol", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            editor_button("openai", "OpenAI-compatible", d.protocol == .OpenAi, .Protocol { protocol: .OpenAi }, p, mut v)
+            editor_button("anthropic", "Anthropic", d.protocol == .Anthropic, .Protocol { protocol: .Anthropic }, p, mut v)
+            editor_button("gemini", "Gemini", d.protocol == .Gemini, .Protocol { protocol: .Gemini }, p, mut v)
+        }
+        provider_input(0, "Name", "Display name", d.name, p, mut v)
+        provider_input(1, "Base URL", "https://example.org/v1", d.base_url, p, mut v)
+        provider_input(2, "Model", "Chat model ID", d.model, p, mut v)
+        provider_input(3, "Embeddings", "Optional embedding model", d.embed_model, p, mut v)
+        v.row("auth", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            editor_button("key", if d.needs_key { "API key: used" } else { "API key: none" }, d.needs_key, .ToggleKey, p, mut v)
+            v.text("privacy", "Existing keys stay in the system keychain.", note)
+        }
+        inset_rule(mut v, "line", p)
+        if !e.error.is_empty() { v.text("error", e.error, v.style(type_of(12.0, ui.FACE_MEDIUM, p.grave()))) }
+        if e.review {
+            v.text("review", if e.removing { "Remove this provider and delete its saved key?" } else { "Allow the saved key to be sent to this endpoint on future requests?" }, note)
+        }
+        v.row("actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            if !e.review { editor_button("remove", "Remove…", false, .Remove, p, mut v) }
+            v.space()
+            editor_button("cancel", "Cancel", false, .Cancel, p, mut v)
+            if e.review { editor_button("confirm", if e.removing { "Delete provider" } else { "Allow and save" }, true, .Confirm, p, mut v) }
+            else { editor_button("save", "Save changes", true, .Save, p, mut v) }
+        }
+    }
+}

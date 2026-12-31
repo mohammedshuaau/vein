@@ -1,0 +1,307 @@
+/// Commands that fit the app in front, at work: what is read, what is asked before it, and what follows from the answers.
+namespace vein
+
+fn State.begin_moment(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) {
+    if moment_command(target) is .Some(c) { s.do_moment_command(c, mut cmds); return }
+    if after(target, "now:tab:") is .Some(at) {
+        let app = s.moment.app.clone()
+        for t in s.moment.tabs.clone() { if at == "${t.at}" { s.hide(); s.effects.push(.Moment { work: .SwitchTab { app: app.clone(), tab: t.clone() } }) } }
+        return
+    }
+    if after(target, "now:ssh:") is .Some(name) {
+        if s.machine_named(name) is .Some(m) { s.effects.push(.Remote { work: .Terminal { machine: m, app: s.prefs.space_terminal.clone() } }); s.hide() }
+        return
+    }
+    if s.moment_line(target) is .Some(line) {
+        // Some terminals would run each line of a longer one at once, and a hidden mark can do the same.
+        let paste = s.can_paste && !has_control_chars(line)
+        s.hide()
+        if paste { s.effects.push(.PasteText { text: line }) } else { s.effects.push(.CopyText { text: line }); s.hud = .Some(Note { text: "Copied" }) }
+        return
+    }
+    if after(target, "now:project:") is .Some(at) {
+        for i in 0..s.moment.projects.len() { if at == "$i" { let p = s.moment.projects[i].clone(); s.use_godot(p, mut cmds); return } }
+        return
+    }
+    match target {
+        "now:home" => { if s.place != .Moment { s.go(.Moment) } else { s.show_moment(.Overview) }; cmds.focus(field_id()) }
+        "now:stop" => if s.moment.doing is .Some(j) { s.effects.push(.Moment { work: .Stop { run: j.run } }) }
+        "now:last" => if s.moment.last.clone() is .Some((title, out)) { s.show_dev_output(title, out) }
+        _ => {}
+    }
+}
+
+/// The whole command behind a line of the history. The line on the screen can be shorter.
+fn State.moment_line(s: State, target: str) -> Option<str> {
+    let .Some(at) = after(target, "now:line:") else { return .None }
+    let .Some(i) = amount(at) else { return .None }
+    if i < s.moment.lines.len() { .Some(s.moment.lines[i].clone()) } else { .None }
+}
+
+fn State.moment_actions(s: State, item: Item) -> Vec<Action> {
+    if s.can_paste && s.moment_line(item.target) is .Some(_) { [action(.Moment { deed: .Copy }, "Copy", "doc.on.doc.fill", [])] } else { [] }
+}
+
+fn State.perform_moment(mut s: State, deed: MomentDeed, item: Item) { match deed { .Copy => if s.moment_line(item.target) is .Some(line) { s.put_on_clipboard(line, "Command") } } }
+
+/// Entering a place forgets what was read before, so a new list is filled in after this.
+fn State.show_moment(mut s: State, view: MomentView) {
+    if s.place != .Moment { s.go(.Moment) } else { s.leave_page() }
+    s.moment.view = view
+    s.clear()
+}
+
+/// Back to the list of commands. False when it shows already.
+fn State.moment_step_out(mut s: State) -> bool {
+    if s.moment.view == .Overview { return false }
+    s.forget_moment()
+    s.show_moment(.Overview)
+    true
+}
+
+/// Nothing that was read in other apps is kept once nobody looks at it.
+fn State.forget_moment(mut s: State) {
+    s.moment.view = .Overview
+    s.moment.tabs = []
+    s.moment.lines = []
+    s.moment.projects = []
+    s.moment.work = .None
+}
+
+/// For a page that is left: its question is no longer waited for, and what it was about is gone.
+fn State.drop_moment(mut s: State) {
+    s.moment.asking = 0
+    s.moment.text = ""
+    s.moment.around = Around {}
+    s.moment.plan = .None
+    s.moment.presets = []
+}
+
+fn State.front_changed(mut s: State, app: FrontApp) {
+    if app == s.moment.app { return }
+    let before = [i.target.clone() for i in s.moment_own()]
+    s.moment.app = app.clone()
+    s.forget_moment()
+    // Most changes are between apps that nothing is offered for.
+    if before != [i.target.clone() for i in s.moment_own()] || !s.index_offers_moment() { s.reindex() }
+    s.refresh()
+}
+
+fn State.index_offers_moment(s: State) -> bool { for e in s.index { if e.item.target == "now:home" { break true } } else { !s.offers(.Moment) } }
+
+fn State.do_moment_command(mut s: State, c: MomentCommand, mut cmds: ui.Cmds<Msg>) {
+    s.note = .None
+    if !c.fits(s.moment.app) { s.say(if s.moment.app.at == 0 { "Vein cannot tell which app is in front" } else { "“${c.title}” does nothing for ${s.moment_name()}" }, false); return }
+    if s.moment_locked("now:do:${c.key}") { s.ask_to_look(); return }
+    if !s.can_moment(c) {
+        let to_ai = c.does == .PageSummary || c.does == .Rewrite || c.does == .TextSummary || c.does == .Ask
+        s.say(if to_ai && s.is_ignored_app(s.moment.app) { "${s.moment_name()} is an ignored app, so nothing from it goes to an AI" }
+            else if to_ai { "Add an AI provider first" } else if c.does == .Machines { "Add a machine first, in Other Machines" } else { "Vein cannot do this here" }, false)
+        return
+    }
+    match c.does {
+        .Machines => { s.show_moment(.Machines); cmds.focus(field_id()) }
+        _ => {
+            if c.does is .Work { work } && work != .Play && !work.is_git() && s.moment_busy() { return }
+            s.ask_moment(match c.does { .History => "Reading…", .Projects => "Looking for projects…", _ => "Asking ${s.moment_name()}…" })
+            s.effects.push(.Moment { work: .Read { run: s.moment.asking, app: s.moment.app.clone(), what: c.does } })
+        }
+    }
+}
+
+fn State.ask_to_look(mut s: State) {
+    s.leave_page()
+    if permission_can_prompt() { s.effects.push(.CanPaste { ask: 2 }) }
+    s.say(moment_request(), false)
+}
+
+fn State.moment_busy(mut s: State) -> bool {
+    let .Some(j) = s.moment.doing.clone() else { return false }
+    s.say("“${j.title}” is still running. Stop it first, or wait", false)
+    true
+}
+
+/// The page that waits for an answer from another app or a program.
+fn State.ask_moment(mut s: State, says: str) {
+    s.moment.runs += 1
+    s.moment.asking = s.moment.runs
+    s.moment.waiting = says.clone()
+    s.heading = s.moment_name()
+    s.note = .None
+    s.purpose = .Moment { op: .Wait }
+    s.page = .Busy
+}
+
+fn State.waits_for_moment(s: State, run: u64) -> bool { s.shown && s.page == .Busy && s.moment.asking == run && s.purpose is .Moment { .. } }
+
+/// Back to the list, with the reason in the footer.
+fn State.moment_refused(mut s: State, why: str, mut cmds: ui.Cmds<Msg>) { s.leave_page(); cmds.focus(field_id()); s.say(why, false) }
+
+fn State.update_moment(mut s: State, move msg: MomentMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Front { app } => s.front_changed(app)
+        .Files { run, what, files, folder } => if s.waits_for_moment(run) { s.use_chosen(what, files, folder, mut cmds) }
+        .Page { run, what, address } => if s.waits_for_moment(run) { s.use_page(what, address, mut cmds) }
+        .Tabs { run, tabs } => if s.waits_for_moment(run) {
+            if tabs.is_empty() { s.moment_refused("${s.moment_name()} does not tell its tabs", mut cmds); return }
+            s.show_moment(.Tabs)
+            s.moment.tabs = tabs
+            s.refresh()
+            cmds.focus(field_id())
+        }
+        .Text { run, what, text } => if s.waits_for_moment(run) { s.use_text(what, text, mut cmds) }
+        .Around { run, around } => if s.waits_for_moment(run) { s.ask_around(around, mut cmds) }
+        .History { run, lines } => if s.waits_for_moment(run) {
+            if lines.is_empty() { s.moment_refused("No history was found", mut cmds); return }
+            s.show_moment(.History)
+            s.moment.lines = lines
+            s.refresh()
+            cmds.focus(field_id())
+        }
+        .Projects { run, work, list } => if s.waits_for_moment(run) {
+            if list.is_empty() { s.moment_refused("Godot has no projects in its list", mut cmds); return }
+            s.show_moment(.Projects)
+            s.moment.projects = list
+            s.moment.work = work
+            s.refresh()
+            cmds.focus(field_id())
+        }
+        .Presets { run, project, list } => if s.waits_for_moment(run) { s.ask_preset(project, list, mut cmds) }
+        .Planned { run, plan } => if s.waits_for_moment(run) { s.ask_plan(plan) }
+        .Trouble { run, why } => if s.waits_for_moment(run) { s.moment_refused(why, mut cmds) }
+        .Denied { run } => if s.waits_for_moment(run) { s.ask_to_look(); cmds.focus(field_id()) }
+        .Failed { why } => { let said = Note { text: why, ok: false }; if s.shown { s.note = .Some(said) } else { s.hud = .Some(said) } }
+        .Did { run, out } => s.moment_did(run, out)
+    }
+}
+
+fn State.use_chosen(mut s: State, what: MomentDo, files: Vec<MediaFile>, folder: str, mut cmds: ui.Cmds<Msg>) {
+    if what == .Terminal {
+        if folder.is_empty() { s.moment_refused("${s.moment_name()} does not tell its folder", mut cmds); return }
+        s.hide()
+        s.effects.push(.Moment { work: .OpenTerminal { folder: folder.clone(), app: s.prefs.space_terminal.clone() } })
+        return
+    }
+    if what == .CopyPath {
+        let paths: Vec<str> = if files.is_empty() && !folder.is_empty() { [folder.clone()] } else { [f.path.clone() for f in files] }
+        if paths.is_empty() { s.moment_refused("Select something in ${s.moment_name()} first", mut cmds); return }
+        s.copied_from_moment(std.text.join(paths, "\n"), if paths.len() == 1 { "Path copied" } else { "${paths.len()} paths copied" })
+        return
+    }
+    if files.is_empty() { s.moment_refused("Select something in ${s.moment_name()} first", mut cmds); return }
+    s.open_tool(match what { .Rename => .Rename, .Convert => .Convert, .Resize => .Resize, _ => .Pack }, files, mut cmds)
+}
+
+/// The file tools take over, with these files chosen.
+fn State.open_tool(mut s: State, tool: MediaTool, files: Vec<MediaFile>, mut cmds: ui.Cmds<Msg>) {
+    let refused = tool.refuses(files)
+    if refused is .Some(why) { s.moment_refused(why, mut cmds); return }
+    if !tool.works(s.media.can ?? 0) { s.moment_refused("This computer has nothing that can do it", mut cmds); return }
+    s.media.choices += 1
+    s.media.files = files.clone()
+    s.media.made = []
+    s.go(.Media)
+    cmds.focus(field_id())
+    s.ask_media(tool, mut cmds)
+}
+
+fn State.copied_from_moment(mut s: State, text: str, said: str) {
+    s.effects.push(.CopyText { text: text.clone() })
+    s.hide()
+    s.hud = .Some(Note { text: said.clone() })
+}
+
+fn State.use_page(mut s: State, what: MomentDo, address: str, mut cmds: ui.Cmds<Msg>) {
+    if address.is_empty() { s.moment_refused("${s.moment_name()} does not tell its address", mut cmds); return }
+    if what == .Address { s.copied_from_moment(address, "Address copied"); return }
+    if address.len() > 1024 { s.moment_refused("The address of this page is too long", mut cmds); return }
+    if validate_web_fetch_url(address) is .None { s.moment_refused("Only public web pages can be summarized", mut cmds); return }
+    s.moment.text = address.clone()
+    s.confirm_moment(.SendPage, "Summarize This Page")
+}
+
+fn State.use_text(mut s: State, what: MomentDo, text: str, mut cmds: ui.Cmds<Msg>) {
+    if text.trim().is_empty() { s.moment_refused("Select some text in ${s.moment_name()} first", mut cmds); return }
+    s.moment.text = text.trim()
+    s.moment.tone = ""
+    if what == .TextSummary { s.confirm_moment(.SendText, "Summarize Selected Text"); return }
+    let tones = [option("Professional", "professional"), option("Friendly", "friendly"), option("Shorter", "concise"), option("Casual", "casual"), option("Only correct mistakes", "correct")]
+    s.show_form(.Moment { op: .Tone }, "Rewrite Selected Text", [choices("How it should sound", [t.clone() for t in tones])], ["professional"], mut cmds)
+}
+
+fn State.confirm_moment(mut s: State, op: MomentForm, heading: str) {
+    s.moment.asking = 0
+    s.ask_about(.Moment { op }, heading)
+}
+
+/// Projects of Godot are picked from a list when its window does not tell which one is open.
+fn State.use_godot(mut s: State, p: GodotProject, mut cmds: ui.Cmds<Msg>) {
+    let program = s.moment.app.program.clone()
+    let .Some(work) = s.moment.work else {
+        s.hide()
+        s.effects.push(.Moment { work: .Launch { program, args: ["--editor", "--path", p.folder.clone()], folder: p.folder.clone() } })
+        return
+    }
+    if work == .Build {
+        s.ask_moment("Reading its presets…")
+        s.effects.push(.Moment { work: .Presets { run: s.moment.asking, project: p.clone() } })
+        cmds.focus(field_id())
+        return
+    }
+    s.ask_plan(godot_plan(program, p, work))
+}
+
+/// A game is code. It is allowed once for each project, like the commands of other projects.
+pub fn godot_plan(program: str, p: GodotProject, work: ProjectWork) -> ProjectPlan {
+    ProjectPlan { work, folder: p.folder.clone(), task: godot_task(program, p.folder, work, GodotPreset {}, false), key: "${p.folder}|godot", name: p.name.clone() }
+}
+
+fn State.ask_preset(mut s: State, project: GodotProject, list: Vec<GodotPreset>, mut cmds: ui.Cmds<Msg>) {
+    let ready = [p.clone() for p in list if !p.to.is_empty()]
+    if ready.is_empty() {
+        s.moment_refused(if list.is_empty() { "Make an export preset in Godot first, under Project, Export" } else { "Set an export path for a preset in Godot first" }, mut cmds)
+        return
+    }
+    let options = [option(if p.platform.is_empty() || p.platform == p.name { p.name } else { "${p.name} (${p.platform})" }, p.name) for p in ready]
+    s.moment.project = project.clone()
+    s.moment.presets = ready
+    let kinds = [option("For testing", "debug"), option("For release", "release")]
+    s.moment.asking = 0
+    s.show_form(.Moment { op: .Preset }, "Build ${shorten(s.moment.project.name, 50)}", [choices("Preset", options), choices("Build", [k.clone() for k in kinds])], [s.moment.presets[0].name.clone(), "debug"], mut cmds)
+}
+
+/// Asks before the first time. A build is asked for each time, because it replaces the one before.
+fn State.ask_plan(mut s: State, plan: ProjectPlan) {
+    if plan.work != .Play && s.moment_busy() { s.leave_page(); return }
+    if !plan.key.is_empty() && s.prefs.trusted_projects.contains(plan.key) { s.start_plan(plan); return }
+    s.moment.plan = .Some(plan.clone())
+    s.confirm_moment(.Work, plan.work.title())
+}
+
+fn State.start_plan(mut s: State, plan: ProjectPlan) {
+    if plan.work == .Play {
+        s.hide()
+        s.effects.push(.Moment { work: .Launch { program: plan.task.program.clone(), args: plan.task.args.clone(), folder: plan.folder.clone() } })
+        return
+    }
+    let title = "${plan.work.title()} · ${plan.called(40)}"
+    s.leave_page()
+    s.ask_moment(if plan.work.is_git() { "Asking Git…" } else { "${plan.task.line()} is running. Escape hides this. The answer will be in This App." })
+    s.moment.doing = .Some(MomentJob { run: s.moment.asking, title: title.clone() })
+    s.heading = title
+    // The list behind the page has the line that stops it.
+    if s.place == .Moment { s.refresh() }
+    s.effects.push(.Moment { work: .Start { run: s.moment.asking, plan: plan.clone() } })
+}
+
+fn State.moment_did(mut s: State, run: u64, out: DevOut) {
+    let .Some(j) = s.moment.doing.clone() else { return }
+    if j.run != run { return }
+    let waiting = s.waits_for_moment(run)
+    s.moment.doing = .None
+    if waiting { s.leave_page(); s.moment.last = .None; if s.place == .Moment { s.refresh() }; s.show_dev_output(j.title, out); return }
+    let said = Note { text: "${j.title}: ${if out.ok { "done" } else { "failed" }}. The answer is in This App", ok: out.ok }
+    s.moment.last = .Some((j.title, out.clone()))
+    if s.place == .Moment && s.page == .List { s.refresh_followed() }
+    if s.shown { s.note = .Some(said) } else { s.hud = .Some(said) }
+}

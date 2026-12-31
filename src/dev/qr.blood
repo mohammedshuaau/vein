@@ -1,0 +1,344 @@
+/// ISO/IEC 18004 QR Code encoder in pure Blood (`DEV-16`), Byte mode, Error Correction Level M (Versions 1–10).
+namespace vein
+
+pub struct QrMatrix { size: u64, version: u64, modules: Vec<u8> }
+
+/// Parameters for QR Versions 1–10 at Error Correction Level M.
+@derive(Copy) struct QrVer { ver: u64, data_cw: u64, ec_per_blk: u64, b1_cnt: u64, b1_len: u64, b2_cnt: u64, b2_len: u64 }
+
+fn qr_version_spec(byte_len: u64) -> Option<QrVer> {
+    let specs: [QrVer; 10] = [
+        QrVer { ver: 1, data_cw: 16, ec_per_blk: 10, b1_cnt: 1, b1_len: 16, b2_cnt: 0, b2_len: 0 }
+        QrVer { ver: 2, data_cw: 28, ec_per_blk: 16, b1_cnt: 1, b1_len: 28, b2_cnt: 0, b2_len: 0 }
+        QrVer { ver: 3, data_cw: 44, ec_per_blk: 26, b1_cnt: 1, b1_len: 44, b2_cnt: 0, b2_len: 0 }
+        QrVer { ver: 4, data_cw: 64, ec_per_blk: 18, b1_cnt: 2, b1_len: 32, b2_cnt: 0, b2_len: 0 }
+        QrVer { ver: 5, data_cw: 86, ec_per_blk: 24, b1_cnt: 2, b1_len: 43, b2_cnt: 0, b2_len: 0 }
+        QrVer { ver: 6, data_cw: 108, ec_per_blk: 16, b1_cnt: 4, b1_len: 27, b2_cnt: 0, b2_len: 0 }
+        QrVer { ver: 7, data_cw: 124, ec_per_blk: 18, b1_cnt: 4, b1_len: 31, b2_cnt: 0, b2_len: 0 }
+        QrVer { ver: 8, data_cw: 154, ec_per_blk: 22, b1_cnt: 2, b1_len: 38, b2_cnt: 2, b2_len: 39 }
+        QrVer { ver: 9, data_cw: 182, ec_per_blk: 22, b1_cnt: 3, b1_len: 36, b2_cnt: 2, b2_len: 37 }
+        QrVer { ver: 10, data_cw: 216, ec_per_blk: 26, b1_cnt: 4, b1_len: 43, b2_cnt: 1, b2_len: 44 }
+    ]
+    for s in specs {
+        let header_bits: u64 = if s.ver >= 10 { 20 } else { 12 }
+        if header_bits + byte_len * 8 <= s.data_cw * 8 { return .Some(s) }
+    }
+    .None
+}
+
+/// Encodes `text` (up to 213 UTF-8 bytes) as a standards-compliant QR Code matrix (EC Level M).
+pub fn qr_encode(text: str) -> Option<QrMatrix> {
+    let payload = std.bytes.of_str(text)
+    if payload.is_empty() { return .None }
+    let .Some(spec) = qr_version_spec(payload.len()) else { return .None }
+    let data = qr_build_data(payload, spec)
+    let codewords = qr_interleave(data, spec)
+    let size = 17 + 4 * spec.ver
+    let base: Vec<u8> = [0 for _ in 0..(size * size)]
+    let func: Vec<u8> = [0 for _ in 0..(size * size)]
+    qr_draw_functions(size, spec.ver, mut base, mut func)
+    qr_place_bits(size, codewords, func, mut base)
+    let best_pen: u64 = 1_000_000_000
+    let best_grid = base.clone()
+    for mask in 0..8u64 {
+        let grid = base.clone()
+        qr_apply_mask(size, mask, func, mut grid)
+        qr_draw_format(size, mask, mut grid)
+        if spec.ver >= 7 { qr_draw_version(size, spec.ver, mut grid) }
+        let pen = qr_penalty(size, grid)
+        if pen < best_pen { best_pen = pen; best_grid = grid }
+    }
+    .Some(QrMatrix { size, version: spec.ver, modules: best_grid })
+}
+
+/// Renders a QR matrix into an RGBA image with a crisp 4-module white quiet zone.
+pub fn qr_to_rgba(qr: QrMatrix, target_px: u64) -> (u64, u64, Vec<u8>) {
+    let quiet: u64 = 4
+    let total_mods = qr.size + quiet * 2
+    let scale = if target_px / total_mods >= 2 { target_px / total_mods } else { 2 }
+    let dim = total_mods * scale
+    let rgba: Vec<u8> = [255 for _ in 0..(dim * dim * 4)]
+    for my in 0..qr.size {
+        for mx in 0..qr.size {
+            if qr.modules[my * qr.size + mx] == 0 { continue }
+            let py0 = (my + quiet) * scale
+            let px0 = (mx + quiet) * scale
+            for dy in 0..scale {
+                let row_off = (py0 + dy) * dim
+                for dx in 0..scale {
+                    let idx = (row_off + px0 + dx) * 4
+                    rgba[idx] = 18; rgba[idx + 1] = 18; rgba[idx + 2] = 22; rgba[idx + 3] = 255
+                }
+            }
+        }
+    }
+    (dim, dim, rgba)
+}
+
+/// Renders a compact UTF-8 half-block text QR code with a 2-module quiet zone for clipboard/terminal use.
+pub fn qr_to_unicode(qr: QrMatrix) -> str {
+    let q: u64 = 2
+    let total = qr.size + q * 2
+    let lines: Vec<str> = []
+    let y: u64 = 0
+    while y < total {
+        let row = ""
+        for x in 0..total {
+            let top = qr_at(qr, x, y, q)
+            let bot = if y + 1 < total { qr_at(qr, x, y + 1, q) } else { false }
+            row.push(if top && bot { "█" } else if top { "▀" } else if bot { "▄" } else { " " })
+        }
+        lines.push(row)
+        y += 2
+    }
+    std.text.join(lines, "\n")
+}
+
+fn qr_at(qr: QrMatrix, x: u64, y: u64, q: u64) -> bool {
+    if x < q || y < q || x >= qr.size + q || y >= qr.size + q { return false }
+    qr.modules[(y - q) * qr.size + (x - q)] != 0
+}
+
+fn qr_build_data(payload: [u8], spec: QrVer) -> Vec<u8> {
+    let bits: Vec<u8> = []
+    push_bits(mut bits, 0b0100, 4)
+    push_bits(mut bits, payload.len(), if spec.ver >= 10 { 16 } else { 8 })
+    for b in payload { push_bits(mut bits, b.to_u64(), 8) }
+    let max_bits = spec.data_cw * 8
+    let term: u64 = 0
+    while term < 4 && bits.len() < max_bits { bits.push(0); term += 1 }
+    while bits.len() % 8 != 0 { bits.push(0) }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bits.len() {
+        let byte: u8 = 0
+        for k in 0..8u64 { byte = (byte << 1) | bits[i + k] }
+        out.push(byte)
+        i += 8
+    }
+    let pad_toggle = true
+    while out.len() < spec.data_cw {
+        out.push(if pad_toggle { 0xEC } else { 0x11 })
+        pad_toggle = !pad_toggle
+    }
+    out
+}
+
+fn push_bits(mut bits: Vec<u8>, val: u64, count: u64) {
+    let i = count
+    while i > 0 {
+        i -= 1
+        bits.push(((val >> i) & 1).to_u8())
+    }
+}
+
+fn qr_interleave(data: Vec<u8>, spec: QrVer) -> Vec<u8> {
+    let blocks: Vec<Vec<u8>> = []
+    let eccs: Vec<Vec<u8>> = []
+    let gen = rs_generator(spec.ec_per_blk)
+    let off: u64 = 0
+    for _ in 0..spec.b1_cnt {
+        let blk = data.slice(off, off + spec.b1_len)
+        eccs.push(rs_remainder(blk, gen))
+        blocks.push(blk)
+        off += spec.b1_len
+    }
+    for _ in 0..spec.b2_cnt {
+        let blk = data.slice(off, off + spec.b2_len)
+        eccs.push(rs_remainder(blk, gen))
+        blocks.push(blk)
+        off += spec.b2_len
+    }
+    let out: Vec<u8> = []
+    let max_data = if spec.b2_len > spec.b1_len { spec.b2_len } else { spec.b1_len }
+    for i in 0..max_data { for b in blocks { if i < b.len() { out.push(b[i]) } } }
+    for i in 0..spec.ec_per_blk { for e in eccs { out.push(e[i]) } }
+    out
+}
+
+fn gf_mul(x_in: u8, y_in: u8) -> u8 {
+    let x = x_in.to_u64()
+    let y = y_in.to_u64()
+    let z: u64 = 0
+    for _ in 0..8u64 {
+        if (y & 1) != 0 { z ^= x }
+        let hi = (x & 0x80) != 0
+        x = (x << 1) & 0xff
+        if hi { x ^= 0x1d }
+        y >>= 1
+    }
+    z.to_u8()
+}
+
+fn rs_generator(degree: u64) -> Vec<u8> {
+    let poly: Vec<u8> = [0 for _ in 0..degree]
+    poly[degree - 1] = 1
+    let root: u8 = 1
+    for _ in 0..degree {
+        for j in 0..degree {
+            poly[j] = gf_mul(poly[j], root)
+            if j + 1 < degree { poly[j] ^= poly[j + 1] }
+        }
+        root = gf_mul(root, 2)
+    }
+    poly
+}
+
+fn rs_remainder(data: Vec<u8>, gen: Vec<u8>) -> Vec<u8> {
+    let rem: Vec<u8> = [0 for _ in 0..gen.len()]
+    for b in data {
+        let factor = b ^ rem[0]
+        for j in 0..(gen.len() - 1) { rem[j] = rem[j + 1] ^ gf_mul(gen[j], factor) }
+        rem[gen.len() - 1] = gf_mul(gen[gen.len() - 1], factor)
+    }
+    rem
+}
+
+fn qr_set(size: u64, x: u64, y: u64, dark: bool, mut grid: Vec<u8>, mut func: Vec<u8>) {
+    grid[y * size + x] = if dark { 1 } else { 0 }
+    func[y * size + x] = 1
+}
+
+fn qr_draw_finder(size: u64, ox: u64, oy: u64, mut grid: Vec<u8>, mut func: Vec<u8>) {
+    for dy in 0..9u64 {
+        for dx in 0..9u64 {
+            let x = ox + dx
+            let y = oy + dy
+            if x == 0 || y == 0 || x > size || y > size { continue }
+            let px = x - 1
+            let py = y - 1
+            let dark = dx >= 1 && dx <= 7 && dy >= 1 && dy <= 7
+                && (dx == 1 || dx == 7 || dy == 1 || dy == 7 || (dx >= 3 && dx <= 5 && dy >= 3 && dy <= 5))
+            qr_set(size, px, py, dark, mut grid, mut func)
+        }
+    }
+}
+
+fn qr_align_coords(ver: u64) -> Vec<u64> {
+    match ver {
+        2 => [6, 18], 3 => [6, 22], 4 => [6, 26], 5 => [6, 30], 6 => [6, 34]
+        7 => [6, 22, 38], 8 => [6, 24, 42], 9 => [6, 26, 46], 10 => [6, 28, 50]
+        _ => []
+    }
+}
+
+fn qr_draw_functions(size: u64, ver: u64, mut grid: Vec<u8>, mut func: Vec<u8>) {
+    for i in 0..size {
+        qr_set(size, 6, i, i % 2 == 0, mut grid, mut func)
+        qr_set(size, i, 6, i % 2 == 0, mut grid, mut func)
+    }
+    qr_draw_finder(size, 0, 0, mut grid, mut func)
+    qr_draw_finder(size, size - 7, 0, mut grid, mut func)
+    qr_draw_finder(size, 0, size - 7, mut grid, mut func)
+    let coords = qr_align_coords(ver)
+    for cy in coords {
+        for cx in coords {
+            let skip = (cx == 6 && cy == 6) || (cx == 6 && cy == size - 7) || (cx == size - 7 && cy == 6)
+            if skip { continue }
+            for dy in 0..5u64 {
+                for dx in 0..5u64 {
+                    let dark = dx == 0 || dx == 4 || dy == 0 || dy == 4 || (dx == 2 && dy == 2)
+                    qr_set(size, cx - 2 + dx, cy - 2 + dy, dark, mut grid, mut func)
+                }
+            }
+        }
+    }
+    // Reserve format areas and dark module.
+    for i in 0..9u64 { func[8 * size + i] = 1; func[i * size + 8] = 1 }
+    for i in 0..8u64 { func[8 * size + (size - 1 - i)] = 1; func[(size - 1 - i) * size + 8] = 1 }
+    qr_set(size, 8, size - 8, true, mut grid, mut func)
+    if ver >= 7 {
+        for i in 0..6u64 { for j in 0..3u64 { func[(size - 11 + j) * size + i] = 1; func[i * size + (size - 11 + j)] = 1 } }
+    }
+}
+
+fn qr_place_bits(size: u64, cw: Vec<u8>, func: Vec<u8>, mut grid: Vec<u8>) {
+    let bit_idx: u64 = 0
+    let total_bits = cw.len() * 8
+    let up = true
+    let right = size
+    while right > 0 {
+        if right == 7 { right = 6 }
+        for step in 0..size {
+            let y = if up { size - 1 - step } else { step }
+            for col_off in 0..2u64 {
+                if right <= col_off { continue }
+                let x = right - 1 - col_off
+                if func[y * size + x] != 0 { continue }
+                let dark = if bit_idx < total_bits { ((cw[bit_idx / 8] >> (7 - (bit_idx % 8)).to_u8()) & 1) != 0 } else { false }
+                grid[y * size + x] = if dark { 1 } else { 0 }
+                bit_idx += 1
+            }
+        }
+        up = !up
+        right = if right >= 2 { right - 2 } else { 0 }
+    }
+}
+
+fn qr_apply_mask(size: u64, mask: u64, func: Vec<u8>, mut grid: Vec<u8>) {
+    for y in 0..size {
+        for x in 0..size {
+            if func[y * size + x] != 0 { continue }
+            let invert = match mask {
+                0 => (x + y) % 2 == 0
+                1 => y % 2 == 0
+                2 => x % 3 == 0
+                3 => (x + y) % 3 == 0
+                4 => (y / 2 + x / 3) % 2 == 0
+                5 => (x * y) % 2 + (x * y) % 3 == 0
+                6 => ((x * y) % 2 + (x * y) % 3) % 2 == 0
+                _ => ((x + y) % 2 + (x * y) % 3) % 2 == 0
+            }
+            if invert { grid[y * size + x] ^= 1 }
+        }
+    }
+}
+
+fn qr_draw_format(size: u64, mask: u64, mut grid: Vec<u8>) {
+    let data = mask & 7
+    let rem = data
+    for _ in 0..10u64 { rem = (rem << 1) ^ ((rem >> 9) * 0x537) }
+    let bits = ((data << 10) | rem) ^ 0x5412
+    for i in 0..6u64 { grid[i * size + 8] = ((bits >> i) & 1).to_u8() }
+    grid[7 * size + 8] = ((bits >> 6) & 1).to_u8()
+    grid[8 * size + 8] = ((bits >> 7) & 1).to_u8()
+    grid[8 * size + 7] = ((bits >> 8) & 1).to_u8()
+    for i in 9..15u64 { grid[8 * size + (14 - i)] = ((bits >> i) & 1).to_u8() }
+    for i in 0..8u64 { grid[8 * size + (size - 1 - i)] = ((bits >> i) & 1).to_u8() }
+    for i in 8..15u64 { grid[(size - 15 + i) * size + 8] = ((bits >> i) & 1).to_u8() }
+    grid[(size - 8) * size + 8] = 1
+}
+
+fn qr_draw_version(size: u64, ver: u64, mut grid: Vec<u8>) {
+    let rem = ver
+    for _ in 0..12u64 { rem = (rem << 1) ^ ((rem >> 11) * 0x1F25) }
+    let bits = (ver << 12) | rem
+    for i in 0..18u64 {
+        let bit = ((bits >> i) & 1).to_u8()
+        let a = size - 11 + (i % 3)
+        let b = i / 3
+        grid[a * size + b] = bit
+        grid[b * size + a] = bit
+    }
+}
+
+fn qr_penalty(size: u64, grid: Vec<u8>) -> u64 {
+    let pen: u64 = 0
+    for y in 0..size {
+        let r_run: u64 = 1
+        let c_run: u64 = 1
+        for x in 1..size {
+            if grid[y * size + x] == grid[y * size + x - 1] { r_run += 1 } else { if r_run >= 5 { pen += r_run - 2 }; r_run = 1 }
+            if grid[x * size + y] == grid[(x - 1) * size + y] { c_run += 1 } else { if c_run >= 5 { pen += c_run - 2 }; c_run = 1 }
+        }
+        if r_run >= 5 { pen += r_run - 2 }
+        if c_run >= 5 { pen += c_run - 2 }
+    }
+    for y in 0..(size - 1) {
+        for x in 0..(size - 1) {
+            let v = grid[y * size + x]
+            if v == grid[y * size + x + 1] && v == grid[(y + 1) * size + x] && v == grid[(y + 1) * size + x + 1] { pen += 3 }
+        }
+    }
+    pen
+}

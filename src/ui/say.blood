@@ -1,0 +1,51 @@
+/// Words that are in a window only for a screen reader: what the eye takes from a picture, a colour or a key. They take no room and are
+/// clear, and belong to the button they stand in.
+namespace vein
+
+/// The smallest width that still counts as being there.
+const HAIR: f32 = 0.02
+
+fn unseen(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { font: ui.Font.sized(8.0, ui.FACE_REGULAR), color: .Some(ui.Color.clear()) }) }
+
+/// For a row or column without gaps between its parts.
+fn say(mut v: ui.View<Msg>, key: str, words: str) {
+    let st = unseen(mut v)
+    v.text_box(key, words, .Fixed(HAIR), .Fixed(10.0), st)
+}
+
+/// A symbol that is a button by itself, or stands for a word.
+fn named_symbol(mut v: ui.View<Msg>, key: str, words: str, name: str, square: f32, size: f32, weight: u8, color: ui.Color) {
+    v.stack(key, ui.Box { w: .Fixed(square), h: .Fixed(square) }) { mut v =>
+        let st = unseen(mut v)
+        v.text_box("n", words, .Fill, .Fill, st)
+        draw_symbol(mut v, "s", name, square, size, weight, color)
+    }
+}
+
+/// Keys that are pressed together, drawn as keys and said by their names. `words` stands in front of them.
+fn caps(mut v: ui.View<Msg>, key: str, words: str, keys: Vec<str>, gap: f32, p: Pal) {
+    if keys.is_empty() { return }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center }) { mut v =>
+        say(mut v, "n", "$words ${key_words(keys)}".trim())
+        v.row("k", ui.Box { w: .Hug, h: .Fixed(20.0), gap }) { mut v => for i in 0..keys.len() { cap(mut v, "k$i", keys[i], p) } }
+        v.decorative()
+    }
+}
+
+/// One of several choices that belong together, such as the tabs of Settings. Call it inside a row without gaps.
+fn say_chosen(mut v: ui.View<Msg>, on: bool) { if on { say(mut v, "chosen", "Chosen") } }
+
+/// Marks a line of a list, which was just closed, with its name and whether it is the chosen one.
+fn name_line(mut v: ui.View<Msg>, title: str, chosen: bool) { v.describe(ui.SELECTABLE | (if chosen { ui.SELECTED } else { 0 }), title) }
+
+/// Gives the field that was just drawn its real name. The library takes the hint inside an empty field for the name, and "Type here" says
+/// nothing about what to type. Only the name in the field's own mark changes: a second mark would hide its text from the editing keys.
+fn name_field(mut v: ui.View<Msg>, name: str) {
+    if v.decl.marks.is_empty() { return }
+    let last = v.decl.marks.len() - 1
+    let old = v.decl.marks[last]
+    if old.field_label is .None { return }
+    let at = v.decl.bytes.len().to_u32()
+    std.buf.push_str(mut v.decl.bytes.items, name)
+    v.decl.marks[last] = ui.engine.Mark { field_label: .Some((at, name.len().to_u32())), ..old }
+}

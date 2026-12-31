@@ -1,0 +1,229 @@
+/// Workspaces from the launcher: forms, questions, late answers, scripts without permission and the set time.
+namespace vein
+
+fn writing() -> Workspace {
+    Workspace {
+        name: "Writing", apps: [SpaceApp { name: "Pages", path: "/A/Pages.app" }, SpaceApp { name: "Gone", path: "/A/Gone.app" }], sites: ["https://a.example"]
+        windows: [SpaceWindow { app: "/A/Pages.app", display: "Main", w: 5000, h: 10_000 }, SpaceWindow { app: "/A/Gone.app", display: "Main", w: 5000, h: 10_000 }]
+    }
+}
+
+fn with_space(w: Workspace) -> State {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Spaces { msg: .Loaded { list: [w.clone()] } })
+    send(mut s, .Go { place: .Workspaces })
+    s.effects = []
+    s
+}
+
+fn do_space(mut s: State, deed: SpaceDeed) {
+    let cmds = ui.Cmds.new<Msg>()
+    s.perform_space(deed, space_target(s.spaces.list[0].name), mut cmds)
+}
+
+fn opened(s: State) -> Option<Workspace> { for e in s.effects { if e is .Spaces { work: .Open { space, .. } } { return .Some(space.clone()) } }; .None }
+
+test "Return opens a workspace, hides Vein and says how it went" {
+    let s = with_space(writing())
+    assert s.results[0].title == "Writing" && s.verb(s.results[0]) == "Open"
+    send(mut s, .Run)
+    assert !s.shown && s.spaces.working && opened(s) is .Some(w) && w.name == "Writing"
+    s.effects = []
+    s.open_space(writing())
+    assert opened(s) is .None && s.hud is .Some(busy) && !busy.ok
+    send(mut s, .Spaces { msg: .Opened { name: "Writing", problems: [] } })
+    assert !s.spaces.working && s.hud is .Some(fine) && fine.ok && s.spaces.trouble.is_empty()
+    s.open_space(writing())
+    send(mut s, .Spaces { msg: .Opened { name: "Writing", problems: ["Gone was not found"] } })
+    assert s.hud is .Some(partly) && !partly.ok && s.spaces.trouble == "• Gone was not found" && s.item_at("space:trouble") is .Some(_)
+}
+
+test "saving asks for a name, and asks before it replaces" {
+    let s = with_space(writing())
+    let cmds = ui.Cmds.new<Msg>()
+    s.begin_space("space:save", mut cmds)
+    for bad in ["", "  ", "x".repeat(61), "a\nb"] { s.values = [bad.clone()]; send(mut s, .Run); assert s.page == .Arguments && s.note is .Some(n) && !n.ok }
+    s.values = ["writing"]
+    send(mut s, .Run)
+    assert s.page == .Ask && s.purpose == .Space { op: .Replace { name: "Writing" } }
+    send(mut s, .Run)
+    assert s.page == .Busy && s.effects.contains(.Spaces { work: .Capture { run: s.run, name: "Writing" } })
+    let now: Vec<SpaceApp> = [SpaceApp { name: "Pages", path: "/A/Pages.app" }]
+    send(mut s, .Spaces { msg: .Captured { run: s.run, name: "Writing", apps: now, windows: [] } })
+    let w = s.spaces.list[0].clone()
+    assert s.spaces.list.len() == 1 && w.apps.len() == 1 && w.windows.is_empty() && w.sites.len() == 1 && s.effects.contains(.Spaces { work: .Save })
+}
+
+test "a setup that arrives after Escape is not saved, and an empty one never" {
+    let s = with_space(writing())
+    s.capture_space("New", false)
+    let run = s.run
+    send(mut s, .Escape)
+    let now: Vec<SpaceApp> = [SpaceApp { name: "Pages", path: "/A/Pages.app" }]
+    send(mut s, .Spaces { msg: .Captured { run, name: "New", apps: now, windows: [] } })
+    assert s.spaces.list.len() == 1
+    s.capture_space("New", false)
+    send(mut s, .Spaces { msg: .Captured { run: s.run, name: "New", apps: [], windows: [] } })
+    assert s.spaces.list.len() == 1 && s.page == .List && s.note is .Some(n) && !n.ok
+}
+
+test "editing keeps apps that are not installed now, and stays on the field that is wrong" {
+    let s = with_space(writing())
+    s.apps = [Item { kind: .App, title: "Mail", target: "/A/Mail.app", detail: "" }]
+    do_space(mut s, .Edit)
+    assert s.values[1] == "Pages; Gone" && s.values.len() == 12
+    let bad: Vec<(u64, str)> = [(0, ""), (1, "Nothing"), (2, "site"), (4, "/a; b"), (5, "file:///x"), (6, "x"), (7, "--rm")]
+    for one in bad {
+        let old = s.values[one.0].clone()
+        s.values[one.0] = one.1.clone()
+        send(mut s, .Run)
+        assert s.page == .Arguments && s.value_at == one.0 && s.note is .Some(n) && !n.ok
+        s.values[one.0] = old
+    }
+    s.values[0] = "Letters"; s.values[1] = "gone; mail"; s.values[7] = "db; cache"
+    s.prefs.shortcuts = [Shortcut { target: space_target("Writing"), key: 4, cmd: true }]
+    send(mut s, .Run)
+    let w = s.spaces.list[0].clone()
+    assert s.page == .List && s.spaces.list.len() == 1 && w.name == "Letters" && [a.name.clone() for a in w.apps] == ["Gone", "Mail"] && w.containers == ["db", "cache"]
+    // A place of an app that left goes with it, and the shortcut follows the name.
+    assert w.windows.len() == 1 && w.windows[0].app == "/A/Gone.app" && s.prefs.shortcuts[0].target == space_target("Letters")
+}
+
+test "a new workspace needs a free name and something in it" {
+    let s = with_space(writing())
+    s.edit_space(Workspace {}, "", mut ui.Cmds.new<Msg>())
+    s.values[0] = "Empty"
+    send(mut s, .Run)
+    assert s.page == .Arguments && s.spaces.list.len() == 1
+    s.values[0] = "WRITING"; s.values[5] = "a.example"
+    send(mut s, .Run)
+    assert s.page == .Arguments && s.spaces.list.len() == 1
+    s.values[0] = "Reading"
+    send(mut s, .Run)
+    assert s.page == .List && s.spaces.list.len() == 2 && s.spaces.list[0].name == "Reading" && s.spaces.list[0].sites == ["https://a.example"]
+}
+
+test "a project gets one workspace with its folder, app, terminal and website" {
+    let s = with_space(writing())
+    let cmds = ui.Cmds.new<Msg>()
+    s.begin_space("space:project", mut cmds)
+    s.values = ["~/code/site/", "Editor", "localhost:3000"]
+    send(mut s, .Run)
+    assert s.space_at("site") is .Some(w) && w.project == "~/code/site" && w.editor == "Editor" && w.terminals == ["~/code/site"] && w.sites.len() == 1
+    s.begin_space("space:project", mut cmds)
+    s.values = ["~/Code/Site", "", ""]
+    send(mut s, .Run)
+    assert s.page == .Arguments && s.note is .Some(n) && n.text.contains("already") && s.spaces.list.len() == 2
+}
+
+test "a script without permission is left out and named" {
+    let k = Script { path: "/s/begin.sh", title: "Begin", hash: "h" }
+    let w = Workspace { first: "/s/begin.sh", ..writing() }
+    let s = with_space(w)
+    s.open_space(w)
+    assert s.spaces.trouble.contains("gone") && s.effects.contains(.Spaces { work: .Open { space: w.clone(), script: .None } })
+    s.spaces.working = false
+    s.scripts = [k.clone()]
+    s.open_space(w)
+    assert s.spaces.trouble.contains("never allowed")
+    s.spaces.working = false
+    s.prefs.trusted = [script_trust_key(k)]
+    s.open_space(w)
+    assert s.spaces.trouble.is_empty() && s.effects.contains(.Spaces { work: .Open { space: w.clone(), script: .Some(k.clone()) } })
+    s.scripts = [Script { confirm: true, ..k }]
+    assert s.space_script(w.first) is .Err(_)
+}
+
+test "closing and deleting ask first, and Escape changes nothing" {
+    let s = with_space(writing())
+    s.prefs.shortcuts = [Shortcut { target: space_target("Writing"), key: 4, cmd: true }]
+    do_space(mut s, .Close)
+    assert s.page == .Ask && s.space_quits(.Close { name: "Writing" }) == "Pages, Gone"
+    send(mut s, .Escape)
+    assert s.page == .List && !s.spaces.working
+    do_space(mut s, .Close)
+    send(mut s, .Run)
+    assert s.spaces.working && !s.shown && s.effects.contains(.Spaces { work: .Close { space: writing(), script: .None } })
+    send(mut s, .Spaces { msg: .Closed { name: "Writing", problems: [] } })
+    do_space(mut s, .Delete)
+    send(mut s, .Escape)
+    assert s.spaces.list.len() == 1
+    do_space(mut s, .Delete)
+    send(mut s, .Run)
+    assert s.spaces.list.is_empty() && s.prefs.shortcuts.is_empty() && s.effects.contains(.Spaces { work: .Save })
+}
+
+test "a set time opens it, missing it only says so, and nothing typed is disturbed" {
+    let s = with_space(writing())
+    do_space(mut s, .Time)
+    s.values = ["later", "every"]
+    send(mut s, .Run)
+    assert s.page == .Arguments && s.spaces.list[0].at is .None
+    s.values = ["9:00 am", "every"]
+    send(mut s, .Run)
+    assert s.spaces.list[0].at is .Some(t) && t.minute == 540 && s.effects.contains(.ReadScheduleClock)
+    let day: u64 = 86_400
+    s.advance_spaces(20_000 * day, 0)
+    assert s.spaces.delay == .Some(9 * 3600)
+    send(mut s, .Typed { text: "half a word" })
+    s.effects = []
+    s.advance_spaces(20_000 * day + 9 * 3600 + 1, 0)
+    assert opened(s) is .Some(_) && s.shown && s.query == "half a word" && s.effects.contains(.Spaces { work: .Save })
+    s.spaces.working = false
+    s.effects = []
+    s.advance_spaces(20_001 * day + 20 * 3600, 0)
+    assert opened(s) is .None && s.hud is .Some(late) && late.text.contains("Writing")
+    do_space(mut s, .Time)
+    s.values[0] = ""
+    send(mut s, .Run)
+    s.advance_spaces(20_002 * day, 0)
+    assert s.spaces.list[0].at is .None && s.spaces.delay is .None
+}
+
+test "two at the same time open one after the other, and a form is left as it is" {
+    let s = with_space(writing())
+    let at = SpaceTime { minute: 540 }
+    let all: Vec<Workspace> = [Workspace { name: "A", at: .Some(at.clone()), ..writing() }, Workspace { name: "B", at: .Some(at), ..writing() }, Workspace { name: "C", at: .Some(SpaceTime { minute: 60 }), ..writing() }]
+    s.spaces.list = all
+    let day: u64 = 20_000 * 86_400
+    s.advance_spaces(day, 0)
+    s.begin_space("space:project", mut ui.Cmds.new<Msg>())
+    s.values[0] = "~/half"
+    s.effects = []
+    s.advance_spaces(day + 9 * 3600 + 5, 0)
+    assert opened(s) is .Some(first) && first.name == "A" && s.page == .Arguments && s.values[0] == "~/half"
+    s.effects = []
+    s.advance_spaces(day + 9 * 3600 + 6, 0)
+    assert opened(s) is .None
+    send(mut s, .Spaces { msg: .Opened { name: "A", problems: [] } })
+    assert opened(s) is .Some(second) && second.name == "B" && s.values[0] == "~/half"
+    // C was missed while A opened, and the end of A says so.
+    assert s.spaces.missed.is_empty() && s.spaces.due.is_empty()
+}
+
+test "waking up reads the clock again, but only when something waits for it" {
+    let s = with_space(writing())
+    send(mut s, .Spaces { msg: .ClockMoved })
+    assert !s.effects.contains(.ReadScheduleClock)
+    s.spaces.list[0].at = .Some(SpaceTime { minute: 540 })
+    send(mut s, .Spaces { msg: .ClockMoved })
+    assert s.effects.contains(.ReadScheduleClock)
+}
+
+test "imported settings cannot choose the program that opens as a terminal" {
+    assert keep_own_safeguards(Prefs { space_terminal: "/tmp/x" }, Prefs { space_terminal: "Mine" }).space_terminal == "Mine"
+}
+
+test "a profile shows its workspaces and those of none, and shortcuts work for all" {
+    let s = with_space(Workspace { profile: "Personal", ..writing() })
+    s.spaces.list.push(Workspace { name: "Any", sites: ["https://b.example"] })
+    s.prefs.space_profile = "Work"
+    s.reindex(); s.refresh()
+    assert s.results[0].title == "Any" && !(for r in s.results { if r.title == "Writing" { break true } } else { false })
+    assert s.item_at(space_target("Writing")) is .Some(_)
+    s.prefs.shortcuts = [Shortcut { target: space_target("Writing"), key: 4, cmd: true }]
+    send(mut s, .Hide)
+    send(mut s, .Hot { at: 0 })
+    assert opened(s) is .Some(_) && !s.shown && s.pending is .None
+}

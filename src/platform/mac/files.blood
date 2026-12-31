@@ -1,0 +1,33 @@
+/// Finding files with the Spotlight index.
+namespace vein
+
+const MDFIND_MAX: u64 = 524288
+const MDFIND_TIMEOUT_NS: u64 = 4_000_000_000
+
+/// Files and folders in `home` whose name contains `query`, running `/usr/bin/mdfind` directly without a shell.
+fn mac_find_files(home: str, query: str) -> Vec<Item> needs { std.sys.Clock, std.sys.Process } {
+    if home.is_empty() || query.is_empty() { return [] }
+    let cmd = std.sys.command("/usr/bin/mdfind")
+    cmd.args = ["-onlyin", home.clone(), "-name", query.clone()]
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false, detached: false }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else { return [] }
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + MDFIND_TIMEOUT_NS
+    let whole = false
+    loop {
+        if buf.len() >= MDFIND_MAX { break }
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, deadline - now)
+        match got {
+            .Ok(0) => { whole = true; break }
+            .Ok(_) => {}
+            .Err(_) => break
+        }
+    }
+    child.abort()
+    let listing = std.text.from_utf8_lossy(buf.view_of())
+    // Half a path would be offered as a file, and a short one even first.
+    pick_files(home, query, if whole { listing } else { whole_lines(listing) })
+}

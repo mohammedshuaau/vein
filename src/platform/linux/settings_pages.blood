@@ -1,0 +1,30 @@
+/// The pages of the settings of GNOME. Other desktops have settings of their own, which Vein does not know.
+namespace vein
+
+struct LinuxPage { title: str, panel: str, symbol: str, words: str }
+
+fn linux_page(move p: LinuxPage) -> Item {
+    Item { kind: .Pane, title: p.title, detail: "", target: "gnome-control-center:${p.panel}", symbol: p.symbol, words: p.words }
+}
+
+/// Whether the settings of GNOME are among these apps.
+pub fn has_linux_settings(apps: Vec<Item>) -> bool {
+    for a in apps { if a.target.ends_with("/org.gnome.Settings.desktop") || a.target.ends_with("/gnome-control-center.desktop") { break true } } else { false }
+}
+
+pub fn linux_settings_pages() -> Vec<Item> {
+    [
+        linux_page(.{ title: "Wi-Fi", panel: "wifi", symbol: "wifi", words: "internet wireless network" })
+        linux_page(.{ title: "Bluetooth", panel: "bluetooth", symbol: "wave.3.right", words: "headphones devices pair" })
+        linux_page(.{ title: "Network", panel: "network", symbol: "network", words: "ethernet dns ip vpn" })
+        linux_page(.{ title: "Notifications", panel: "notifications", symbol: "bell.badge.fill", words: "alerts banners" })
+        linux_page(.{ title: "Sound", panel: "sound", symbol: "speaker.wave.3.fill", words: "volume audio output input microphone" })
+        linux_page(.{ title: "Displays", panel: "display", symbol: "display", words: "monitor screen resolution brightness" })
+        linux_page(.{ title: "Appearance", panel: "background", symbol: "circle.lefthalf.filled", words: "dark mode light theme accent" })
+        linux_page(.{ title: "Power", panel: "power", symbol: "battery.100", words: "battery energy sleep" })
+        linux_page(.{ title: "Privacy", panel: "privacy", symbol: "hand.raised.fill", words: "permissions security lock" })
+        linux_page(.{ title: "Keyboard", panel: "keyboard", symbol: "keyboard.fill", words: "shortcuts input typing" })
+        linux_page(.{ title: "Users", panel: "system", symbol: "person.2.fill", words: "account login" })
+        linux_page(.{ title: "Date & Time", panel: "datetime", symbol: "clock.fill", words: "timezone clock" })
+    ]
+}

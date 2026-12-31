@@ -1,0 +1,27 @@
+{
+  "name": "Minimal Bar",
+  "author": "Vein",
+  "description": "Compact Spotlight-style search bar that expands only when typing",
+  "glass": "regular",
+  "bar_first": true,
+  "fit": true,
+  "kinds": false,
+  "lines": false,
+  "width": 580,
+  "head": 56,
+  "row": 44,
+  "foot": 40,
+  "radius": 16,
+  "pick_radius": 10,
+  "query": 20,
+  "title": 14,
+  "icon": 28,
+  "dark": {
+    "accent": "#60A5FA",
+    "pick": "#60A5FA1C"
+  },
+  "light": {
+    "accent": "#2563EB",
+    "pick": "#2563EB20"
+  }
+}

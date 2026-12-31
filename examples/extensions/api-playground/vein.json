@@ -1,0 +1,63 @@
+{
+  "name": "api-playground",
+  "title": "API Playground",
+  "version": "1.0.0",
+  "protocol": 1,
+  "icon": "🔌",
+  "description": "Saved REST & GraphQL request runner with forms, formatted responses and curl export",
+  "run": ["python3", "main.py"],
+  "commands": [
+    {
+      "name": "endpoints",
+      "title": "API Playground",
+      "description": "Run, filter, edit and export saved HTTP/HTTPS API endpoints",
+      "icon": "🔌",
+      "keywords": ["api", "http", "rest", "graphql", "postman", "curl", "request", "endpoint"]
+    },
+    {
+      "name": "new",
+      "title": "New API Endpoint",
+      "description": "Save a new reusable REST or GraphQL request in API Playground",
+      "icon": "➕",
+      "keywords": ["api", "new", "save", "endpoint", "http", "request"]
+    },
+    {
+      "name": "quick",
+      "title": "Quick API Request",
+      "description": "Send a one-off HTTP or HTTPS request and inspect the formatted response",
+      "icon": "⚡",
+      "keywords": ["api", "quick", "curl", "http", "fetch", "request", "test"]
+    },
+    {
+      "name": "curl",
+      "title": "Import / Run from curl",
+      "description": "Paste a curl command to run immediately or save as a reusable endpoint",
+      "icon": "📋",
+      "keywords": ["api", "curl", "paste", "import", "http", "rest", "request"]
+    }
+  ],
+  "permissions": ["network:*", "clipboard:write"],
+  "preferences": [
+    {
+      "name": "timeout_s",
+      "title": "Request timeout (1-8 seconds)",
+      "type": "text",
+      "default": "5",
+      "placeholder": "5"
+    },
+    {
+      "name": "default_base_url",
+      "title": "Default base URL for relative paths",
+      "type": "text",
+      "default": "",
+      "placeholder": "https://api.example.com"
+    },
+    {
+      "name": "allow_localhost",
+      "title": "Allow localhost / loopback requests (yes or no)",
+      "type": "text",
+      "default": "no",
+      "placeholder": "no"
+    }
+  ]
+}

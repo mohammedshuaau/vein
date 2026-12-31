@@ -1,0 +1,222 @@
+/// Turns Markdown into wrapped, styled lines for an extension's detail page.
+namespace vein
+
+pub const MD_LINES_MAX: u64 = 2000
+
+@derive(Copy, Eq) pub enum MdKind { H1, H2, H3, Body, Bullet, Quote, Code, Rule, Blank }
+
+@derive(Eq) pub struct MdLine { kind: MdKind, text: str = "", lang: str = "" }
+
+/// Height of one Markdown line, in points.
+pub fn md_line_height(kind: MdKind) -> f32 {
+    match kind {
+        .H1 => 30.0
+        .H2 => 25.0
+        .H3 => 22.0
+        .Body | .Bullet | .Quote => 20.0
+        .Code => 20.0
+        .Rule => 14.0
+        .Blank => 10.0
+    }
+}
+
+/// Height of row `i` in `lines`, adding top/bottom card padding on the first and last lines of a code block.
+pub fn md_row_height(lines: Vec<MdLine>, i: u64) -> f32 {
+    let base = md_line_height(lines[i].kind)
+    if lines[i].kind != .Code { return base }
+    let top_pad: f32 = if i == 0 || lines[i - 1].kind != .Code { 6.0 } else { 0.0 }
+    let bot_pad: f32 = if i + 1 >= lines.len() || lines[i + 1].kind != .Code { 6.0 } else { 0.0 }
+    base + top_pad + bot_pad
+}
+
+/// Parses Markdown text into wrapped lines that fit in `cols` body characters.
+pub fn parse_markdown(text: str, cols: u64) -> Vec<MdLine> {
+    let width = if cols < 24 { 24 } else { cols }
+    let out: Vec<MdLine> = []
+    let in_code = false
+    let code_lang = ""
+    for raw in text.lines() {
+        if out.len() >= MD_LINES_MAX {
+            out.push(MdLine { kind: .Body, text: "… and more. Copy to see everything." })
+            break
+        }
+        let trimmed = raw.trim()
+        if trimmed.starts_with("```") {
+            in_code = !in_code
+            code_lang = if in_code { normalize_lang(trimmed[3..trimmed.len()].trim()) } else { "" }
+            if !in_code && !out.is_empty() && out[out.len() - 1].kind != .Blank { out.push(MdLine { kind: .Blank }) }
+            continue
+        }
+        if in_code {
+            push_wrapped_lang(mut out, .Code, raw, width, code_lang)
+            continue
+        }
+        if trimmed.is_empty() {
+            if !out.is_empty() && out[out.len() - 1].kind != .Blank { out.push(MdLine { kind: .Blank }) }
+            continue
+        }
+        if is_rule(trimmed) {
+            out.push(MdLine { kind: .Rule })
+            continue
+        }
+        if trimmed.starts_with("### ") {
+            push_wrapped(mut out, .H3, strip_inline(trimmed[4..trimmed.len()].trim()), width - 4)
+        } else if trimmed.starts_with("## ") {
+            push_wrapped(mut out, .H2, strip_inline(trimmed[3..trimmed.len()].trim()), width - 8)
+        } else if trimmed.starts_with("# ") {
+            push_wrapped(mut out, .H1, strip_inline(trimmed[2..trimmed.len()].trim()), width - 12)
+        } else if trimmed.starts_with("> ") || trimmed == ">" {
+            let body = if trimmed.len() > 2 { trimmed[2..trimmed.len()].trim() } else { "" }
+            push_wrapped(mut out, .Quote, strip_inline(body), width - 4)
+        } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+            push_bullet(mut out, "• ", strip_inline(trimmed[2..trimmed.len()].trim()), width - 4)
+        } else if ordered_prefix(trimmed) is .Some((prefix, rest)) {
+            push_bullet(mut out, "$prefix ", strip_inline(rest), width - 4)
+        } else {
+            push_wrapped(mut out, .Body, strip_inline(trimmed), width)
+        }
+    }
+    while !out.is_empty() && out[out.len() - 1].kind == .Blank { out.truncate(out.len() - 1) }
+    out
+}
+
+fn push_wrapped(mut out: Vec<MdLine>, kind: MdKind, text: str, width: u64) {
+    push_wrapped_lang(mut out, kind, text, width, "")
+}
+
+fn push_wrapped_lang(mut out: Vec<MdLine>, kind: MdKind, text: str, width: u64, lang: str) {
+    let w = if width < 16 { 16 } else { width }
+    for part in wrap(text, w) {
+        if out.len() >= MD_LINES_MAX { return }
+        out.push(MdLine { kind, text: part.clone(), lang: lang.clone() })
+    }
+}
+
+fn push_bullet(mut out: Vec<MdLine>, prefix: str, text: str, width: u64) {
+    let w = if width < 16 { 16 } else { width }
+    let parts = wrap(text, w)
+    for i in 0..parts.len() {
+        if out.len() >= MD_LINES_MAX { return }
+        let line = if i == 0 { "$prefix${parts[i]}" } else { "  ${parts[i]}" }
+        out.push(MdLine { kind: .Bullet, text: line })
+    }
+}
+
+fn is_rule(s: str) -> bool {
+    if s.len() < 3 { return false }
+    let ch = s.byte(0)
+    if ch != '-' && ch != '*' && ch != '_' { return false }
+    let count: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ch { count += 1 } else if b != ' ' { return false }
+    }
+    count >= 3
+}
+
+/// Recognizes `"1. text"` and returns `("1.", "text")`.
+fn ordered_prefix(s: str) -> Option<(str, str)> {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    if i == 0 || i + 1 >= s.len() { return .None }
+    if s.byte(i) == '.' && s.byte(i + 1) == ' ' {
+        return .Some((s[0..i + 1].clone(), s[i + 2..s.len()].trim()))
+    }
+    .None
+}
+
+/// Removes common inline Markdown markers (`**`, `*`, `` ` ``, `[label](url)`) in guaranteed `O(n)` time.
+pub fn strip_inline(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = text.len()
+    let no_more_links = false
+    while i < n {
+        let b = text.byte(i)
+        if b == '[' && !no_more_links {
+            match link_end(text, i) {
+                .Found { label, after } => {
+                    out.push_str(label)
+                    i = after
+                    continue
+                }
+                .NoneAhead => { no_more_links = true }
+            }
+        }
+        if b == '`' { i += 1; continue }
+        if b == '*' && i + 1 < n && text.byte(i + 1) == '*' { i += 2; continue }
+        if b == '_' && i + 1 < n && text.byte(i + 1) == '_' { i += 2; continue }
+        if b == '*' && (i == 0 || text.byte(i - 1) == ' ' || i + 1 == n || text.byte(i + 1) == ' ' || text.byte(i + 1) == '.' || text.byte(i + 1) == ',') {
+            i += 1
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+enum LinkScan { Found { label: str, after: u64 }, NoneAhead }
+
+/// Reads `[label](url)` starting at `at`, reporting `.NoneAhead` when no `](` / `)` pair exists later in the line.
+fn link_end(text: str, at: u64) -> LinkScan {
+    let close_sq: Option<u64> = try text.find_from("](", at + 1)
+    let .Some(mid) = close_sq else { return .NoneAhead }
+    let close_p: Option<u64> = try text.find_from(")", mid + 2)
+    let .Some(end) = close_p else { return .NoneAhead }
+    .Found { label: text[at + 1..mid].clone(), after: end + 1 }
+}
+
+/// Normalizes a Markdown fence tag or title hint into a canonical syntax language tag (`LOOK-19`).
+pub fn normalize_lang(raw: str) -> str {
+    let low = lower(raw.trim())
+    if low.is_empty() { return "" }
+    let first = low.split(" ")[0].trim()
+    match first {
+        "json" | "jsonc" | "jsonl" => "json"
+        "blood" => "blood"
+        "py" | "python" | "python3" => "py"
+        "ts" | "tsx" | "typescript" | "js" | "jsx" | "javascript" | "mjs" => "js"
+        "rs" | "rust" => "rust"
+        "swift" | "go" | "c" | "h" | "cpp" | "cc" | "objc" | "m" | "java" | "kt" | "cs" | "zig" => "c"
+        "sh" | "bash" | "zsh" | "shell" | "fish" => "sh"
+        "sql" | "postgres" | "sqlite" | "mysql" => "sql"
+        "xml" | "html" | "htm" | "svg" | "plist" => "xml"
+        "yaml" | "yml" | "toml" | "ini" => "yaml"
+        "diff" | "patch" => "diff"
+        _ => ""
+    }
+}
+
+/// Infers a syntax language hint from an Output page heading (Dev Tools, File Preview, etc.).
+pub fn infer_output_lang(heading: str) -> str {
+    let low = lower(heading.trim())
+    if low.contains("json") || low.contains("jwt") { return "json" }
+    if low.contains("xml") || low.contains("html") || low.contains(".plist") || low.contains(".svg") { return "xml" }
+    if low.contains("sql") { return "sql" }
+    if low.contains("diff") || low.contains("compare") { return "diff" }
+    if low.ends_with(".blood") { return "blood" }
+    if low.ends_with(".py") { return "py" }
+    if low.ends_with(".ts") || low.ends_with(".tsx") || low.ends_with(".js") { return "js" }
+    if low.ends_with(".rs") { return "rust" }
+    if low.ends_with(".sh") || low.ends_with(".zsh") || low.ends_with(".bash") { return "sh" }
+    if low.ends_with(".yml") || low.ends_with(".yaml") || low.ends_with(".toml") { return "yaml" }
+    if low.ends_with(".c") || low.ends_with(".m") || low.ends_with(".h") || low.ends_with(".swift") || low.ends_with(".go") { return "c" }
+    ""
+}
+
+/// Whether an unlabelled Output page looks like code/JSON/XML rather than plain prose or hex hashes.
+pub fn looks_like_code_output(lines: Vec<str>) -> bool {
+    let checked: u64 = 0
+    for raw in lines {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        checked += 1
+        if t.starts_with("{") || t.starts_with("[") || t.starts_with("<") || t.starts_with("//") || t.starts_with("///")
+            || t.starts_with("#!") || t.starts_with("fn ") || t.starts_with("pub ") || t.starts_with("let ")
+            || t.starts_with("def ") || t.starts_with("class ") || t.starts_with("import ") || t.starts_with("const ")
+            || t.starts_with("SELECT ") || t.starts_with("namespace ") { return true }
+        if checked >= 6 { break }
+    }
+    false
+}

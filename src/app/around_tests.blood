@@ -1,0 +1,32 @@
+/// Reading the open file for a question about the app in front, in a folder of its own.
+namespace vein
+
+test "the open file is read when it is a text, and never from a private place or a file that is no text" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-around")?
+        defer { let _ = try dir.close() }
+        let home = std.sys.Fs.resolve(dir.path()) ?? dir.path()
+        lay("$home/a.txt", "words é")
+        lay("$home/.ssh/config", "Host x")
+        lay("$home/b.bin", "a\0b")
+        lay("$home/long.txt", std.text.repeat("a", OPEN_TEXT_MAX + 1))
+        assert open_text(home, "$home/a.txt") == "words é"
+        for none in ["$home/.ssh/config", "$home/b.bin", "$home/none.txt", "$home/long.txt", home.clone(), "https://example.org/", ""] { assert open_text(home, none).is_empty() }
+    }
+}
+
+test "what the window tells becomes what can be asked about" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-around")?
+        defer { let _ = try dir.close() }
+        let home = std.sys.Fs.resolve(dir.path()) ?? dir.path()
+        lay("$home/a.py", "x = 1")
+        lay("$home/moment.txt", "title\ta.py\ndoc\t$home/a.py\ntext\tx = 1\ntrouble\tslow\n")
+        let msg = look_around(room_in(home), 4, FrontApp { name: "Editor", id: "code", at: 7 })
+        let .Around { run, around } = msg else { assert false; return }
+        assert run == 4 && around.app == "Editor" && around.text == "x = 1" && around.written == "x = 1" && around.slow
+        assert around.offers() == [.Text, .File, .Window]
+        lay("$home/moment.txt", "denied\n")
+        assert look_around(room_in(home), 5, FrontApp { name: "Editor", id: "code", at: 7 }) is .Denied { .. }
+    }
+}

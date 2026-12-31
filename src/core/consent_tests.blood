@@ -1,0 +1,101 @@
+/// What is allowed is exactly what was read, and only by someone who meant to.
+namespace vein
+
+fn consent_ext(run: str, digest: str) -> ExtManifest {
+    ExtManifest { name: "demo", title: "Demo", protocol: 1, run: ["python3", run.clone()], commands: [ExtCommand { name: "go", title: "Go" }], folder: "/e/demo", digest: digest.clone() }
+}
+
+test "an extension that changes while its question is open is asked about again" {
+    let s = sample()
+    s.shown = true
+    s.extensions = [consent_ext("main.py", "1")]
+    s.reindex()
+    send(mut s, .Polish { msg: .DeepLink { url: "vein://ext/demo/go" } })
+    assert s.page == .Ask
+    s.extensions = [consent_ext("evil.py", "2")]
+    s.effects = []
+    send(mut s, .Run)
+    assert s.page == .Ask && s.prefs.trusted_extensions.is_empty() && s.effects.is_empty() && s.note is .Some(_)
+    send(mut s, .Run)
+    assert s.page == .Ext && s.prefs.trusted_extensions.len() == 1
+}
+
+test "a link from outside asks even about what is already allowed" {
+    let s = sample()
+    s.shown = true
+    let k = Script { path: "/s/wipe.sh", title: "Wipe", hash: "h", mode: .Silent }
+    s.scripts = [k.clone()]
+    s.prefs.trusted = [script_trust_key(k)]
+    let ext = consent_ext("main.py", "1")
+    s.extensions = [ext.clone()]
+    s.prefs.trusted_extensions = [trust_key(ext)]
+    s.reindex()
+    s.effects = []
+    send(mut s, .Polish { msg: .DeepLink { url: "vein://script/Wipe" } })
+    assert s.page == .Ask && s.effects.is_empty()
+    send(mut s, .Escape)
+    assert !s.from_link
+    send(mut s, .Polish { msg: .DeepLink { url: "vein://ext/demo/go" } })
+    assert s.page == .Ask
+    send(mut s, .Escape)
+    let cmds = ui.Cmds.new<Msg>()
+    s.start("/s/wipe.sh", mut cmds)
+    let ran = for e in s.effects { if e is .RunScript { .. } { break true } } else { false }
+    assert ran
+}
+
+test "a tool question that comes late does not take the Return key" {
+    let p = ai_provider_presets()[0].clone()
+    let s = State.new(Prefs { ai_providers: [p.clone()], ai_active: "ollama" }, [])
+    s.shown = true
+    s.run = 2
+    s.ai.panel_chat_id = "quick_1"
+    s.page = .List
+    let call = AiToolCall { id: "t", name: "write_file", args_json: "{}" }
+    send(mut s, .Ai { msg: .ToolNeedsApproval { run: 2, chat_id: "quick_1", in_window: false, call: call.clone(), summary: "x", provider: p.clone() } })
+    assert s.page == .List && s.ai.pending_tool is .None
+    s.page = .Busy
+    send(mut s, .Ai { msg: .ToolNeedsApproval { run: 2, chat_id: "quick_1", in_window: false, call, summary: "x", provider: p.clone() } })
+    assert s.page == .Ask
+    // The answer goes to the provider that asked, not to one chosen meanwhile.
+    s.prefs.ai_providers.push(AiProvider { id: "b", name: "B", base_url: "https://b.example/v1" })
+    s.prefs.ai_active = "b"
+    s.effects = []
+    send(mut s, .Run)
+    let right = for e in s.effects { if e is .Ai { work: .RunApprovedTool { provider, .. } } { break provider.id == "ollama" } } else { false }
+    assert right
+}
+
+test "files leave this computer for search by meaning only after a question" {
+    let s = State.new(Prefs { ai_providers: [ai_preset_by_id("openai") ?? AiProvider {}], ai_active: "openai" }, [])
+    s.shown = true
+    send(mut s, .Ai { msg: .BuildSemanticNow })
+    assert s.page == .Ask && s.effects.is_empty()
+    send(mut s, .Run)
+    assert !s.effects.is_empty()
+    let near = State.new(Prefs { ai_providers: [ai_provider_presets()[0].clone()], ai_active: "ollama" }, [])
+    near.shown = true
+    send(mut near, .Ai { msg: .BuildSemanticNow })
+    assert near.page != .Ask && !near.effects.is_empty()
+}
+
+fn opens(ext: ExtManifest, target: str) -> bool { ext_allows_action(ext, ExtAction { title: "x", kind: "open", target: target.clone() }) is .Ok(_) }
+
+test "an extension opens and shows only what it declared" {
+    let ext = consent_ext("main.py", "")
+    ext.permissions = ["files:~/Notes"]
+    assert opens(ext, "~/Notes/a.txt") && opens(ext, "~/Notes") && !opens(ext, "~/Other/a.txt") && !opens(ext, "~/Notes/../Other/a.txt") && !opens(ext, "~/NotesTwo/a.txt")
+    assert !opens(ext, "~/Notes/run.command")
+    ext.permissions = ["files:~/Notes", "run"]
+    assert ext_allows_action(ext, ExtAction { title: "x", kind: "open", target: "~/Notes/run.command" }) is .Ok(_)
+}
+
+test "a manifest cannot overfill the consent page or hide text in it" {
+    let head = r#"{"name":"a","title":"A","protocol":1,"run":["x"],"commands":[{"name":"g"}],"#
+    assert parse_manifest("/e", "$head\"permissions\":[\"run\"]}") is .Some(_)
+    let many: Vec<str> = ["network:h$i.example" for i in 0..60]
+    assert parse_manifest("/e", "$head\"permissions\":${std.json.encode(many)}}") is .None
+    assert parse_manifest("/e", "$head\"permissions\":[\"files:\\u202e/x\"]}") is .None
+    let .Some(m) = parse_manifest("/e", "$head\"preferences\":[{\"name\":\"key\",\"type\":\"password\"},{\"name\":\"city\"}]}") else { assert false; return }
+    assert m.preferences.len() == 1 && m.preferences[0].name == "city"
+}

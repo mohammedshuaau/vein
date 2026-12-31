@@ -1,0 +1,51 @@
+/// The history of captures: where each file is, and the words in it when the user wants to search them.
+namespace vein
+
+@derive(Eq, std.Json) pub struct Shot {
+    path: str = "", at: u64 = 0, w: u64 = 0, h: u64 = 0, size: u64 = 0
+    /// The words in the picture, and whether it was read. Both only while searching by text is on.
+    words: str = "", read: bool = false
+}
+
+pub const SHOTS_MAX: u64 = 300
+/// The most words kept of one picture, in bytes.
+pub const SHOT_WORDS_MAX: u64 = 4000
+
+/// Puts a new one first. The oldest leave the list, and their files stay where they are.
+pub fn add_shot(mut list: Vec<Shot>, s: Shot) {
+    list.retain({ o => o.path != s.path })
+    let all: Vec<Shot> = [Shot { words: cap_str(s.words, SHOT_WORDS_MAX), ..s.clone() }]
+    for o in list { if all.len() < SHOTS_MAX { all.push(o.clone()) } }
+    list = all
+}
+
+/// The file can be edited by hand, so what is not a path is left out.
+pub fn tidy_shots(list: Vec<Shot>) -> Vec<Shot> {
+    let out: Vec<Shot> = []
+    for s in list {
+        if out.len() >= SHOTS_MAX { break }
+        if !is_abs_path(s.path) || has_control_chars(s.path) || (for o in out { if o.path == s.path { break true } } else { false }) { continue }
+        out.push(Shot { words: cap_str(s.words, SHOT_WORDS_MAX), ..s.clone() })
+    }
+    out
+}
+
+/// Everything a capture is found by, in small letters: its name, a line end, and its words.
+pub fn shot_key(s: Shot) -> str { "${std.text.lower(file_name(s.path))}\n${std.text.lower(s.words)}" }
+
+/// Whether every word that is typed is in it. `typed` is in small letters.
+pub fn shot_fits(typed: str, key: str) -> bool { has_words(typed, key) }
+
+/// The line in which the first typed word was read, to show why a picture was found. Nothing when its name says it.
+pub fn shot_line(typed: str, s: Shot) -> str {
+    let name = std.text.lower(file_name(s.path))
+    line_with(std.text.join([w.clone() for w in typed.split(" ") if !name.contains(w)], " "), s.words)
+}
+
+pub fn shot_detail(s: Shot, offset: i64) -> str {
+    let (day, time) = shot_moment(s.at, offset)
+    let clock = time.split(" ")
+    let parts = clock[0].split(".")
+    let when = "$day, ${parts[0]}:${parts[1]} ${clock[1]}"
+    if s.w == 0 { "${format_bytes(s.size)} · $when" } else { "${s.w} × ${s.h} · ${format_bytes(s.size)} · $when" }
+}

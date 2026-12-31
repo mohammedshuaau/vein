@@ -1,0 +1,149 @@
+/// The pages a script can need: a question, its arguments, waiting, and its output.
+namespace vein
+
+pub fn draw_page(s: State, p: Pal, mut v: ui.View<Msg>) {
+    match s.page {
+        .List => if !s.at_home() || !s.results.is_empty() { if s.results.is_empty() { draw_empty(s, p, mut v) } else { draw_list(s, p, mut v) } }
+        .Actions => draw_menu(s, p, mut v)
+        .Ask => draw_ask(s, p, mut v)
+        .Arguments => draw_arguments(s, p, mut v)
+        .Keys => draw_keys(s, p, mut v)
+        .Busy => draw_busy(s, p, mut v)
+        .Output => draw_output(s, p, mut v)
+        .Picture => draw_picture(s, p, mut v)
+        .Ext => draw_ext_body(s, p, mut v)
+        .Ai => draw_ai_panel_page(s, p, mut v)
+    }
+}
+
+fn draw_ask(s: State, p: Pal, mut v: ui.View<Msg>) {
+    if s.review() is .Some(r) { draw_review(s, r, p, mut v); return }
+    let q = s.question()
+    let title = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center), color: .Some(p.text) })
+    let body = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(p.soft) })
+    let small = v.style(ui.Style { font: ui.Font.aligned(11.5, if q.exact { ui.FACE_MONO } else { ui.FACE_REGULAR }, .Center), color: .Some(p.faint) })
+    v.col("ask", ui.Box { h: .Fixed(s.list_h()), align: .Center, justify: .Center, gap: 9.0, pad: ui.Insets.xy(28.0, 0.0) }) { mut v =>
+        draw_symbol(mut v, "i", q.symbol, 32.0, 25.0, 1, p.accent)
+        v.text("t", q.asks, title)
+        v.text("b", q.why, body)
+        if !q.detail.is_empty() { v.text_box("d", q.detail, .Fill, .Fixed(17.0), small) }
+    }
+}
+
+fn draw_keys(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let wrong = !s.key_problem.is_empty()
+    let title = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center), color: .Some(if wrong { p.accent } else { p.text }) })
+    let body = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(p.soft) })
+    v.col("keys", ui.Box { h: .Fixed(s.list_h()), align: .Center, justify: .Center, gap: 9.0 }) { mut v =>
+        draw_symbol(mut v, "i", if wrong { "exclamationmark.triangle.fill" } else { "command" }, 30.0, 23.0, 1, p.accent)
+        v.text("t", if wrong { s.key_problem } else { "Press the keys that should run it from anywhere" }, title)
+        v.text("b", "Use ${held(.Main)}, ${held(.Alt)} or ${held(.Other)} with another key. Delete removes the shortcut, Escape changes nothing.", body)
+    }
+}
+
+fn draw_arguments(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let label = v.style(type_of(11.5, ui.FACE_SEMIBOLD, p.faint))
+    let choice = v.style(type_of(15.0, ui.FACE_REGULAR, p.text))
+    // A long form scrolls to the field in use. All fields stay drawn, so that the next one can take the keyboard at once.
+    let offset = glide(s, "form", s.form_offset(), ui.motion.SWIFT, mut v)
+    let at = ui.ListAt { first: 0, end: s.values.len(), anchor: 0, top: 6.0 - offset, sticky: .None, count: s.values.len() }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.list("arguments", ui.Box { h: .Fixed(s.list_h()), pad: ui.Insets.xy(16.0, 0.0), style: clip }, at) { mut v =>
+        for i in 0..s.values.len() {
+            let a = s.fields[i].clone()
+            let on = i == s.value_at
+            let st = v.style(ui.Style { radius: s.skin.pick_radius * 0.75, corners: .Squircle, bg: .Some(if on { p.pick } else { p.hover }) })
+            let field = v.style(ui.Style {
+                font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(if s.values[i].is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.accent)
+                bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), border: .Some(ui.Color.clear())
+            })
+            v.col_ix(i, ui.Box { w: .Fill, h: .Fixed(FIELD_H) }) { mut v =>
+                let room = ui.Box { w: .Fill, h: .Fixed(FIELD_H - 8.0), justify: .Center, gap: 3.0, pad: ui.Insets.xy(14.0, 0.0) }
+                if a.kind == "dropdown" {
+                    v.col("box", ui.Box { style: st, ..room }) { mut v =>
+                        v.on_click(.Focus { at: i })
+                        v.row("l", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                            v.text("t", "${a.placeholder}   ", label)
+                            v.text("k", drawable("← →"), label)
+                            v.decorative()
+                        }
+                        v.text("c", choice_title(a, s.values[i]), choice)
+                    }
+                } else {
+                    // The box takes a click beside the field, but lies under it: a screen reader does not look for a field inside a button.
+                    v.stack("box", ui.Box { w: .Fill, h: .Fixed(FIELD_H - 8.0) }) { mut v =>
+                        v.rect("back", ui.Box { w: .Fill, h: .Fill, style: st })
+                        v.on_click(.Focus { at: i })
+                        v.decorative()
+                        v.col("in", room) { mut v =>
+                            v.text("l", if a.optional { "${a.placeholder} (optional)" } else { a.placeholder }, label)
+                            v.field("value", if a.optional { "Leave empty to skip" } else { "Type here" }, s.values[i], ui.FieldSpec { h: .Fixed(20.0), style: field }) { move text => .Value { at: i, text } }
+                            name_field(mut v, a.placeholder)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_busy(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let body = v.style(type_of(13.0, ui.FACE_REGULAR, p.soft))
+    v.col("busy", ui.Box { h: .Fixed(s.list_h()), align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+        wait_mark(s.shown, "i", 22.0, p, mut v)
+        v.text("b", s.busy_words(), body)
+    }
+}
+
+fn draw_picture(s: State, p: Pal, mut v: ui.View<Msg>) {
+    v.col("picture", ui.Box { h: .Fixed(s.list_h()), align: .Center, justify: .Center }) { mut v =>
+        if s.picture is .Some(image) { v.image("image", ui.Size { w: s.picture_w, h: s.picture_h }, image) }
+        else { wait_mark(s.shown, "i", 22.0, p, mut v) }
+    }
+}
+
+/// Only the lines on screen are drawn, with pure-Blood syntax highlighting (`LOOK-19`).
+fn draw_output(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let gliding = glide(s, "output", s.offset, ui.motion.SWIFT, mut v)
+    let offset = if s.wheel { s.offset } else { gliding }
+    let plain_line = v.style(type_of(12.0, ui.FACE_MONO, p.text))
+    let err_line = v.style(type_of(12.0, ui.FACE_MONO, p.accent))
+    let lang = infer_output_lang(s.heading)
+    let colorize = s.worked && (!lang.is_empty() || looks_like_code_output(s.lines))
+    let view_h = s.list_h()
+    let first = if offset > 12.0 { std.num.min<u64>(((offset - 12.0) / LINE_H).to_u64(), s.lines.len()) } else { 0 }
+    let end = std.num.min<u64>(first + (view_h / LINE_H).to_u64() + 3, s.lines.len())
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * LINE_H + 12.0 - offset, sticky: .None, count: s.lines.len() }
+    v.stack("output", ui.Box { w: .Fill, h: .Fixed(view_h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.list("lines", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(24.0, 0.0) }, at) { mut v =>
+            for i in first..end {
+                v.row_ix(i, ui.Box { h: .Fixed(LINE_H), align: .Center, gap: 0.0 }) { mut v =>
+                    if !s.worked { v.text("l", drawable(s.lines[i]), err_line) }
+                    else if colorize { draw_code_line(s.lines[i], lang, 12.0, p, mut v) }
+                    else { v.text("l", drawable(s.lines[i]), plain_line) }
+                }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll { by: dy }), _ => .Pass } }
+}
+
+pub const HUD_W: f32 = 520.0
+pub const HUD_H: f32 = 52.0
+
+/// A brief message near the bottom of the screen, after the panel has closed.
+pub fn draw_hud(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let .Some(note) = s.hud else { return }
+    let st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: p.solid, to: p.solid_low, vertical: true }), corners: .Capsule, border_w: 1.0, border: .Some(p.rim), clip_children: true
+    })
+    let text = v.style(type_of(14.0, ui.FACE_MEDIUM, p.text))
+    v.row("hud", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 0.0), style: st }) { mut v =>
+        note_mark(note.ok, p, mut v)
+        v.text_box("t", note.text, .Fill, .Fixed(20.0), text)
+    }
+}
+
+fn note_mark(ok: bool, p: Pal, mut v: ui.View<Msg>) {
+    draw_symbol(mut v, "m", if ok { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }, 20.0, 15.0, 1, if ok { p.good() } else { p.accent })
+}

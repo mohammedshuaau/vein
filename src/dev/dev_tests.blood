@@ -1,0 +1,143 @@
+/// Unit tests for Developer Toolkit offline tools (`DEV-01`..`DEV-16`) and OKLCH colours.
+namespace vein
+
+test "JSON format, validate, minify, and semantic compare handle valid and malformed inputs" {
+    let f = dev_json_format("{\"b\":2,\"a\":[1,true]}")
+    assert(f.ok && f.copy.contains("\n  \"b\": 2"))
+    let m = dev_json_minify("{\n  \"a\": 1,\n  \"b\": [2, 3]\n}")
+    assert(m.ok && m.copy == "{\"a\":1,\"b\":[2,3]}")
+    let ok = dev_json_check("[1,2,3]")
+    assert(ok.ok && ok.text.contains("array (3 items)"))
+    let bad = dev_json_check("{\"a\": }")
+    assert(!bad.ok && bad.text.contains("Invalid JSON"))
+    let same = dev_json_compare("{\"a\":1,\"b\":2}", "{\"b\":2,\"a\":1}")
+    assert(same.ok && same.text.contains("Identical"))
+    let diff = dev_json_compare("{\"a\":1,\"b\":2}", "{\"a\":1,\"b\":3,\"c\":4}")
+    assert(diff.ok && diff.text.contains("~ $.b") && diff.text.contains("+ $.c"))
+}
+
+test "XML validator and formatter catches mismatched tags and formats nested trees cleanly" {
+    let good = dev_xml_format("<?xml version=\"1.0\"?><root id=\"1\"><item>hi</item><empty/></root>", false)
+    assert(good.ok && good.copy.contains("  <item>hi</item>\n") && good.copy.contains("<empty/>"))
+    let chk = dev_xml_format("<a k='v'><b/></a>", true)
+    assert(chk.ok && chk.text.contains("Valid XML") && chk.text.contains("Elements: 2"))
+    let bad = dev_xml_format("<a><b></a></b>", false)
+    assert(!bad.ok && bad.text.contains("expected </b>, found </a>"))
+    let unclosed = dev_xml_format("<a><b>", false)
+    assert(!unclosed.ok && unclosed.text.contains("unclosed tag <b>"))
+    let bad_attr = dev_xml_format("<a k=unquoted/>", false)
+    assert(!bad_attr.ok && bad_attr.text.contains("malformed attributes"))
+}
+
+test "JWT reader decodes header, payload, and expiry offline without verifying signature" {
+    let hdr = std.enc.base64_str(std.bytes.of_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"), .UrlNoPad)
+    let pay = std.enc.base64_str(std.bytes.of_str("{\"sub\":\"u42\",\"exp\":1700000000}"), .UrlNoPad)
+    let tok = "Bearer $hdr.$pay.sigpart"
+    let expired = dev_jwt_read(tok, 1750000000)
+    assert(expired.ok && expired.text.contains("Algorithm: HS256") && expired.text.contains("EXPIRED") && expired.text.contains("not verified offline"))
+    let active = dev_jwt_read("$hdr.$pay.sig", 1600000000)
+    assert(active.ok && active.text.contains("(active)"))
+    let bad = dev_jwt_read("not.a.valid.jwt.token", 1700000000)
+    assert(!bad.ok)
+}
+
+test "Base64 and URL tools round-trip UTF-8, Base64URL, and mask secret query parameters" {
+    let enc = dev_base64_encode("hello 🌍")
+    assert(enc.ok && enc.copy == "aGVsbG8g8J+MjQ==")
+    let dec = dev_base64_decode(enc.copy)
+    assert(dec.ok && dec.copy == "hello 🌍")
+    let dec_url = dev_base64_decode("aGVsbG8g8J-MjQ")
+    assert(dec_url.ok && dec_url.copy == "hello 🌍")
+    let ue = dev_url_encode("a b&c=1")
+    assert(ue.ok && ue.copy == "a%20b%26c%3D1")
+    let ud = dev_url_decode(ue.copy)
+    assert(ud.ok && ud.copy == "a b&c=1")
+    let insp = dev_url_inspect("https://alice:hunter2@example.com:8443/v1/items?q=hello&api_key=secret123#top")
+    assert(insp.ok && insp.text.contains("alice:*** (password masked)") && insp.text.contains("api_key = *** (masked)") && !insp.text.contains("hunter2") && !insp.text.contains("secret123"))
+}
+
+test "MD5, SHA-256, and SHA-512 match standard test vectors" {
+    let h = dev_hashes("abc")
+    assert(h.ok)
+    assert(h.copy == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert(h.text.contains("900150983cd24fb0d6963f7d28e17f72"))
+    assert(h.text.contains("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"))
+}
+
+test "UUID v4/v7, ULID, and CSPRNG password generators format and validate accurately" {
+    let rnd16: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let u4 = uuid_v4_from_bytes(rnd16)
+    let i4 = dev_uuid_inspect(u4)
+    assert(i4.ok && i4.text.contains("Version: v4"))
+    let u7 = uuid_v7_from_bytes(1735200000123, rnd16)
+    let i7 = dev_uuid_inspect(u7)
+    assert(i7.ok && i7.text.contains("Version: v7") && i7.text.contains("Unix ms: 1735200000123"))
+    let ul = ulid_from_bytes(1735200000123, rnd16)
+    assert(ul.len() == 26)
+    let iu = dev_ulid_inspect(ul)
+    assert(iu.ok && iu.text.contains("Unix ms: 1735200000123"))
+    assert(!dev_ulid_inspect("too-short").ok)
+    let bytes256: Vec<u8> = [((i * 37 + 11) % 256).to_u8() for i in 0..256u64]
+    let pw = password_from_bytes(24, "strong", bytes256)
+    assert(pw.ok && pw.copy.len() == 24 && pw.text.contains("keeps it out of clipboard histories"))
+    let phrase = password_from_bytes(5, "passphrase", bytes256)
+    assert pw.secret && phrase.secret
+    assert(phrase.ok && phrase.copy.split("-").len() == 7 && phrase.text.contains("77 bits"))
+    let all = phrase_words()
+    assert all.len() == PHRASE_WORDS && all[0] == "abandon" && all[2047] == "zoo"
+    for i in 1..all.len() { assert all[i - 1].cmp(all[i]) == .Less }
+    // The first and the last word can both come, and too few bytes are no phrase.
+    let ends: Vec<u8> = [0, 0, 255, 255, 8, 0, 7, 255, 0, 1, 0, 0, 0, 0]
+    assert password_from_bytes(7, "words", ends).copy.starts_with("abandon-zoo-abandon-zoo-ability-") && !password_from_bytes(8, "words", ends).ok
+}
+
+test "Thompson NFA regex engine matches accurately and resists ReDoS backtracking" {
+    let r1 = dev_regex_test("[a-z]+@[a-z]+\\.[a-z]{2,4}", "Contact dev@vein.org or hi@test.io!", "")
+    assert(r1.ok && r1.text.contains("2 matches") && r1.copy == "dev@vein.org\nhi@test.io")
+    let r2 = dev_regex_test("^vein$", "hello\nVEIN\nworld", "im")
+    assert(r2.ok && r2.text.contains("1 match") && r2.copy == "VEIN")
+    // Classic exponential backtracking input finishes immediately in linear time.
+    let redos = dev_regex_test("(a+)+b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!", "")
+    assert(redos.ok && redos.text.contains("No matches"))
+    let bad = dev_regex_test("([unclosed", "abc", "")
+    assert(!bad.ok)
+}
+
+test "Cron writer/explainer and timestamp converter compute exact dates and next runs" {
+    let c1 = dev_cron_explain("weekdays at 9am", 1766750400, 0)
+    assert(c1.ok && c1.copy == "0 9 * * 1-5" && c1.text.contains("Monday through Friday") && c1.text.contains("Next 5 runs"))
+    let c2 = dev_cron_explain("*/15 * * * *", 1766750400, 0)
+    assert(c2.ok && c2.text.contains("Every 15 minutes"))
+    assert(!dev_cron_explain("99 * * * *", 1766750400, 0).ok)
+    let t1 = dev_timestamp("1735200000", 1735203600, fixed_zone(0))
+    assert(t1.ok && t1.text.contains("2024-12-26T08:00:00Z") && t1.text.contains("1 hours ago"))
+    let t2 = dev_timestamp("2024-12-26T08:00:00Z", 1735200000, fixed_zone(0))
+    assert(t2.ok && t2.copy == "1735200000")
+    let conv = convert_timestamp("unix 1735200000", 1735200000, fixed_zone(0))
+    assert(conv is .Some(c) && c.copy == "2024-12-26T08:00:00Z")
+}
+
+test "OKLCH colour conversion round-trips cleanly with HEX, RGB, HSL, and WCAG contrast" {
+    let c = convert_colour("#38bdf8")
+    assert(c is .Some(res) && res.detail.contains("oklch(") && res.swatch == "#38BDF8")
+    let back = convert_colour("oklch(0.754 0.140 232.7)")
+    assert(back is .Some(b) && b.swatch.starts_with("#") && b.title.contains("rgb("))
+    let dev_c = dev_colour_convert("rgb(255, 255, 255)")
+    assert(dev_c.ok && dev_c.text.contains("oklch(1.0000 0.0000 0.00)") && dev_c.text.contains("21.00:1 (AAA)"))
+}
+
+test "Text diff, SQL formatter, and QR code encoder handle normal and edge cases" {
+    let d = dev_diff_texts("one\ntwo\nthree", "one\ntwo-edited\nthree\nfour")
+    assert(d.ok && d.text.contains("- two") && d.text.contains("+ two-edited") && d.text.contains("+ four"))
+    let sql = dev_sql_format("select id, name from users left join orgs on users.org_id = orgs.id where name = 'select from' -- keep comment\n order by id desc")
+    assert(sql.ok && sql.copy.contains("SELECT id,\n  name\nFROM users\nLEFT JOIN orgs") && sql.copy.contains("'select from'"))
+    let qr = qr_encode("https://vein.dev")
+    assert(qr is .Some(m) && m.size == 25 && m.version == 2)
+    if qr is .Some(m) {
+        let (w, h, rgba) = qr_to_rgba(m, 220)
+        assert(w == h && w > 100 && rgba.len() == w * h * 4)
+        let uni = qr_to_unicode(m)
+        assert(uni.contains("█") && uni.contains("▀"))
+    }
+    assert(qr_encode("") is .None)
+}

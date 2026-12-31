@@ -1,0 +1,19 @@
+/// Folders whose names are in the language of the user.
+namespace vein
+
+test "a translated folder is found, and one that was taken away is not the whole home folder" {
+    let told = "# comment\nXDG_DESKTOP_DIR=\"$$HOME/\"\nXDG_DOWNLOAD_DIR=\"$$HOME/Téléchargements\"\nXDG_DOCUMENTS_DIR=\"/data/Papiere/\"\n"
+    assert named_folder("/home/u", told, .Downloads) == .Some("/home/u/Téléchargements") && named_folder("/home/u", told, .Documents) == .Some("/data/Papiere")
+    assert named_folder("/home/u", told, .Desktop) is .None && named_folder("/home/u", told, .Videos) is .None && named_folder("/home/u", "", .Downloads) is .None
+}
+
+test "each terminal is told in its own way what to run" {
+    // Windows has its own, in safety_tests.blood.
+    if std.os.target() is .Windows { return }
+    assert runs_in("/usr/bin/gnome-terminal") == ["--"] && runs_in("xfce4-terminal") == ["-x"] && runs_in("") == ["-e"] && runs_in("konsole") == ["-e"]
+}
+
+test "a control that has no program says which one is missing" {
+    assert control_trouble(8, SYS_MEDIA_PLAY).contains("playerctl") && control_trouble(0, SYS_MEDIA_PLAY).starts_with("Could not")
+    for status in 2..8i32 { assert !control_trouble(status, SYS_EJECT_DISKS).starts_with("Could not") }
+}

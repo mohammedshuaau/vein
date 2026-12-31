@@ -1,0 +1,196 @@
+/// Skins from an index (`LOOK-07`) on disk: installing, updating, and moving one to the trash. New files are gathered and compared with
+/// what the index promised first, so whatever goes wrong, the skin that is here stays. A scripted theme still asks before it runs.
+namespace vein
+
+const SKIN_SOURCES: str = "skin-sources.json"
+
+/// A skin whose files are complete, in a folder of its own.
+struct StagedSkin {
+    folder: str, skin: Skin, version: str = "", digest: str, programs: Vec<str> = [], scripted: bool
+    /// Who the files say made it. A skin that says nothing would otherwise count as Vein's.
+    author: str = ""
+    /// The text of a skin that is only a file, exactly as it was checked.
+    text: str = ""
+}
+
+@derive(std.Json) struct SkinMaker { author: str = "" }
+
+fn known_skin_sources(home: str) -> Vec<ExtSource> needs { std.sys.Fs, std.sys.Stdio } { load<Vec<ExtSource>>("${data_folder(home)}/$SKIN_SOURCES") ?? [] }
+
+/// Puts the skin behind `source` in its place. `digest` names the files that the user was asked about, and `replace` is the user's yes to losing changes made on this computer.
+fn install_skin(room: MediaRoom, source: str, digest: str, replace: bool) -> SkinEnd needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let (from, offer) = match place_of_skin(room.home, source) { .Ok(found) => found, .Err(why) => return .Failed { why } }
+    if offer.digest != digest { return .Failed { why: "The index was read again in the meantime. Choose the skin once more." } }
+    let base = skins_dir(room.home)
+    if !ensure_private_dir(base) { return .Failed { why: "Vein could not make the folder for skins." } }
+    let new = match stage_skin(room, from) { .Ok(done) => done, .Err(why) => return .Failed { why } }
+    let end = match as_offered(new, offer) { .Ok(_) => put_skin(room.home, base, new, offer, source, replace), .Err(why) => SkinEnd.Failed { why } }
+    // After an update this holds the old files, otherwise the new ones that were not wanted.
+    remove_dir_safe(new.folder)
+    end
+}
+
+fn place_of_skin(home: str, source: str) -> Result<(FilePlace, SkinOffer), str> needs { std.sys.Fs, std.sys.Stdio } {
+    let indexes = known_indexes(home)
+    let (Option.Some(o), Option.Some((slug, _))) = (offer_in(indexes, source), read_skin_address(source)) else { return .Err("The index does not have it any more. Refresh the index.") }
+    let whole = if o.source.is_empty() { for x in indexes { if x.slug == slug { break x.source.clone() } } else { "" } } else { o.source.clone() }
+    match validate_install_source(whole) { .Ok(k) => .Ok((FilePlace { source: k, one_file: !o.scripted(), inner: o.path.clone(), commit: o.commit.clone() }, o)), .Err(why) => .Err(why) }
+}
+
+/// Gathers the files. On failure nothing is left behind.
+fn stage_skin(room: MediaRoom, from: FilePlace) -> Result<StagedSkin, str> needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("vein-skin-install")
+    let stage = "${data_folder(room.home)}/tmp/skin-stage-$pid-$nonce"
+    if !ensure_private_dir(stage) { return .Err("Vein could not make a folder for the new files.") }
+    let file = if from.one_file { path_name(from.inner) } else { "" }
+    let done: Result<StagedSkin, str> = match gather_files(room, from, stage) { .Ok(_) => read_staged(stage, file), .Err(why) => .Err(why) }
+    if done is .Err(_) { remove_dir_safe(stage) }
+    done
+}
+
+/// Reads what lies in `stage`: the skin in `file`, or a theme when that is empty.
+fn read_staged(stage: str, file: str) -> Result<StagedSkin, str> needs { std.sys.Fs } {
+    let name = if file.is_empty() { "theme.json" } else { file.clone() }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("$stage/$name", THEME_MANIFEST_MAX)
+    let .Some(b) = raw else { return .Err(if file.is_empty() { "There is no theme.json there, so it is not a theme." } else { "The file $file could not be read." }) }
+    let text: Option<str> = try b.to_str()
+    let .Some(src) = text else { return .Err("$name is not valid text.") }
+    if !file.is_empty() {
+        let read: Option<Skin> = try std.json.decode<Skin>(src)
+        let .Some(k) = read else { return .Err("$file is not a skin.") }
+        let maker: Option<SkinMaker> = try std.json.decode<SkinMaker>(src)
+        return .Ok(StagedSkin { folder: stage.clone(), skin: k.sane(), digest: sha256_hex(b.view_of()), scripted: false, text: src
+            author: match maker { .Some(m) => m.author.clone(), .None => "" } })
+    }
+    let .Some(e) = parse_theme_manifest(stage, src) else { return .Err("Its theme.json needs a name, protocol 1 and run.") }
+    for one in needed_files(e.run) {
+        if one.contains("..") { return .Err("Its command leaves its own folder.") }
+        if !(std.sys.Fs.exists("$stage/$one") ?? false) { return .Err("Its command needs $one, which is missing.") }
+    }
+    let manifest: Option<ThemeManifest> = try std.json.decode<ThemeManifest>(src)
+    let version = match manifest { .Some(m) => one_line(shorten(m.version.trim(), 40)), .None => "" }
+    .Ok(StagedSkin { folder: stage.clone(), skin: Skin { description: e.description.clone(), ..e.skin.clone() }, version, digest: installed_digest(stage, src), programs: theme_programs(e.run), scripted: true
+        author: match manifest { .Some(m) => m.author.clone(), .None => "" } })
+}
+
+/// Whether the files are what an index says about them.
+fn as_offered(new: StagedSkin, o: SkinOffer) -> Result<(), str> {
+    if new.skin.name != o.name || new.digest != o.digest { return .Err("The files are not the ones that the index describes. Refresh the index, and tell its owner if that does not help.") }
+    if !same_look(new.skin, o.preview ?? Skin {}) { return .Err("It looks different from what the index shows, so its entry is wrong.") }
+    if new.scripted && (new.version != o.version || new.programs != o.programs) { return .Err("It has another version or starts another program than the index says, so its entry is wrong.") }
+    // The index may stay silent about these, but not say something else.
+    let own = tidy_offer(SkinOffer { author: new.author.clone(), description: new.skin.description.clone() })
+    if (!o.author.is_empty() && o.author != own.author) || (!o.description.is_empty() && o.description != own.description) {
+        return .Err("It has another author or description than the index says, so its entry is wrong.")
+    }
+    .Ok(())
+}
+
+fn put_skin(home: str, base: str, new: StagedSkin, o: SkinOffer, source: str, replace: bool) -> SkinEnd needs { std.sys.Fs, std.sys.Stdio, Native } {
+    let next = ExtSource { name: o.name.clone(), source: source.clone(), version: o.version.clone(), digest: new.digest.clone(), index: index_behind(home, source) }
+    let to = if new.scripted { "$base/${o.name}" } else { "$base/${o.name}.json" }
+    let known = KnownCode {}
+    let same = [e.clone() for e in read_skin_entries(home, mut known) if lower(e.skin.name) == lower(o.name)]
+    if same.is_empty() {
+        if std.sys.Fs.exists(to) ?? true { return .Failed { why: "There is a file or folder called ${path_name(to)} among your skins already." } }
+        if !place_skin(new, to) { return .Failed { why: "It could not be put into the folder for skins." } }
+        remember_skin(home, next)
+        return .Installed
+    }
+    let old = same[0].clone()
+    if old.origin.source == source && is_other_index(home, old.origin) { return .Failed { why: OTHER_INDEX } }
+    // Vein ended while a file became a theme or the other way round, so both are here. The old one goes now.
+    if same.len() == 2 && old.origin.source == source {
+        let now = [skin_digest(e) for e in same]
+        for i in 0..2u64 { if now[i] == new.digest && now[1 - i] == old.origin.digest && now[i] != now[1 - i] {
+            remove_dir_safe(skin_place_of(same[1 - i]))
+            remember_skin(home, next)
+            return .Updated
+        } }
+    }
+    if same.len() > 1 || old.origin.source != source {
+        let way = if has_trash() { "Move that one to the ${trash_name()} first." } else { "Take it out of the folder for skins first." }
+        return .Failed { why: "You already have a skin called ${old.skin.name}. $way" }
+    }
+    let now = skin_digest(old)
+    if now == new.digest { remember_skin(home, next); return .Current }
+    if now != old.origin.digest && !replace { return .Edited }
+    let stays = "Its files could not be replaced. Close what is using them and try again."
+    if new.scripted && old.source == .Script { if !swap_folders(home, new.folder, old.folder) { return .Failed { why: stays } } }
+    else if !new.scripted && old.source == .Json { if !place_skin(new, old.path) { return .Failed { why: stays } } }
+    // A file became a theme, or the other way round.
+    else {
+        if (std.sys.Fs.exists(to) ?? true) || !place_skin(new, to) { return .Failed { why: stays } }
+        remove_dir_safe(skin_place_of(old))
+    }
+    remember_skin(home, next)
+    .Updated
+}
+
+fn place_skin(new: StagedSkin, to: str) -> bool needs { std.sys.Fs } {
+    if new.scripted { return move_folder(new.folder, to) }
+    write_private_atomic(to, std.bytes.of_str(new.text)) is .Ok(_)
+}
+
+/// The fingerprint of a skin that is here, made the way an index makes it.
+fn skin_digest(e: SkinEntry) -> str needs { std.sys.Fs } {
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(e.path, THEME_MANIFEST_MAX)
+    let .Some(b) = raw else { return "" }
+    if e.source == .Json { sha256_hex(b.view_of()) } else { installed_digest(e.folder, b.to_str() ?? "") }
+}
+
+/// The file or folder that a skin is.
+fn skin_place_of(e: SkinEntry) -> str { if e.source == .Script { e.folder.clone() } else { e.path.clone() } }
+
+fn remember_skin(home: str, one: ExtSource) needs { std.sys.Fs, std.sys.Stdio } { write_skin_sources(home, one.name, .Some(one.clone())) }
+
+/// Two runner threads could write at once, so the list is held while it changes.
+fn write_skin_sources(home: str, name: str, one: Option<ExtSource>) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(held) = hold_file(home, "skins.lock") else { return }
+    let list = known_skin_sources(home)
+    list.retain({ x => x.name != name })
+    if one is .Some(x) { list.push(x.clone()) }
+    if !save(home, SKIN_SOURCES, list) { std.sys.Stdio.eprintln("vein: could not remember where the skin $name came from") }
+    std.sys.Fs.close_quiet(move held)
+}
+
+/// Moves the skin at `place` to the trash, and no other of that name. Answers why that did not work, or nothing.
+fn remove_skin(room: MediaRoom, name: str, place: str) -> str needs { std.sys.Fs, std.sys.Stdio, Native } {
+    let known = KnownCode {}
+    for e in read_skin_entries(room.home, mut known) {
+        if e.skin.name != name || skin_place_of(e) != place { continue }
+        if to_trash(room, place) is .Err(why) && !why.is_empty() { return why }
+    }
+    write_skin_sources(room.home, name, .None)
+    ""
+}
+
+/// `vein --check-skin PATH`: whether a skin could be installed, and the lines for an index. `PATH` is a file or the folder of a theme.
+fn check_skin(path: str) -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let .Some(home) = check_home() else { return 2 }
+    defer remove_dir_safe(home)
+    let whole: Option<str> = try std.sys.Fs.resolve(path)
+    let full = (whole ?? path).replace("\\", "/")
+    let name = path_name(full)
+    let from = if name.ends_with(".json") && full.len() > name.len() { FilePlace { source: .Folder { path: full[0..full.len() - name.len() - 1].clone() }, one_file: true, inner: name.clone() } }
+        else { FilePlace { source: .Folder { path: full.clone() } } }
+    match stage_skin(MediaRoom { home: home.clone(), paths: "", env_vars: [], only_in: "" }, from) {
+        .Err(why) => { std.sys.Stdio.eprintln("Not ready: $why"); 1 }
+        .Ok(new) => {
+            let k = new.skin.clone()
+            let o = tidy_offer(SkinOffer { name: k.name.clone(), version: new.version.clone(), description: k.description.clone(), author: new.author.clone(), digest: new.digest.clone(), programs: new.programs.clone(),
+                path: name, preview: .Some(k) })
+            let why = offer_problem(o, "")
+            if !why.is_empty() { std.sys.Stdio.eprintln("Not ready: $why"); return 1 }
+            print_line(std.json.encode_pretty(o))
+        }
+    }
+}
+
+/// Why the files of an entry in the index at `folder` are not what it says, or nothing.
+fn offer_file_problem(home: str, folder: str, o: SkinOffer) -> str needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    match stage_skin(MediaRoom { home: home.clone(), paths: "", env_vars: [], only_in: "" }, FilePlace { source: .Folder { path: folder.clone() }, one_file: !o.scripted(), inner: o.path.clone() }) {
+        .Ok(new) => { remove_dir_safe(new.folder); match as_offered(new, tidy_offer(o)) { .Ok(_) => "", .Err(why) => why } }
+        .Err(why) => why
+    }
+}

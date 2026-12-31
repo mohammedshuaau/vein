@@ -1,0 +1,105 @@
+/// Settings card for Vein AI: opt-in providers, OS Keychain key status, Chat Window, Usage, and Semantic File Search (`FIND-14`).
+namespace vein
+
+pub fn draw_ai_settings(s: State, p: Pal, mut v: ui.View<Msg>) {
+    if s.ai.editor is .Some(e) { draw_provider_editor(e, p, mut v); return }
+    let name = v.style(type_of(14.0, ui.FACE_MEDIUM, p.text))
+    let note = v.style(type_of(12.0, ui.FACE_REGULAR, p.soft))
+    let pill = v.style(ui.Style { bg: .Some(p.chip), hover_bg: .Some(p.pick), radius: 8.0, corners: .Squircle })
+    let accent_btn = v.style(ui.Style { bg: .Some(p.accent), hover_bg: .Some(p.accent), radius: 8.0, corners: .Squircle })
+    let ok_tx = v.style(type_of(11.5, ui.FACE_SEMIBOLD, p.good()))
+    let warn_tx = v.style(type_of(11.5, ui.FACE_SEMIBOLD, p.wary()))
+    let active = s.active_ai_provider()
+    let summary = match active {
+        .Some(pr) => "${pr.name} · ${pr.model} (${protocol_label(pr.protocol)})"
+        .None => "Off — nothing leaves this computer until you add a provider"
+    }
+    v.col("ai_set", ui.Box { w: .Fill }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(58.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            tile(mut v, "i", "sparkles", 28.0, 0xc084fc, 0x7c3aed)
+            v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text("a", "AI Assistant", name)
+                v.text("b", summary, note)
+            }
+            if active is .Some(_) {
+                v.row("chat", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: accent_btn }) { mut v =>
+                    v.on_click(.Ai { msg: .OpenChatWindow })
+                    v.text("l", "Open Chat", v.style(type_of(12.5, ui.FACE_SEMIBOLD, p.on_accent())))
+                }
+            }
+        }
+        inset_rule(mut v, "r1", p)
+        v.col("presets", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+            v.text("pl", "Add a provider. Keys stay in the system keychain.", note)
+            v.row("p1", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                draw_preset_btn("ollama", "Ollama", pill, p, mut v)
+                draw_preset_btn("lmstudio", "LM Studio", pill, p, mut v)
+                draw_preset_btn("self-hosted", "LAN Server", pill, p, mut v)
+                draw_preset_btn("openai", "OpenAI", pill, p, mut v)
+                draw_preset_btn("anthropic", "Anthropic", pill, p, mut v)
+                draw_preset_btn("gemini", "Gemini", pill, p, mut v)
+                v.space()
+            }
+        }
+        for i in 0..s.prefs.ai_providers.len() {
+            let pr = s.prefs.ai_providers[i].clone()
+            let is_cur = pr.id == s.prefs.ai_active
+            let status = s.ai.has_key.get_cloned(pr.id)
+            inset_rule(mut v, "pr$i", p)
+            v.row_ix(i, ui.Box { h: .Fixed(50.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.row("ln", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        v.text("n", "${if is_cur { "• " } else { "" }}${shorten(pr.name, 21)}", name)
+                        if pr.needs_key {
+                            match status {
+                                .Some(true) => v.text("ks", "In the keychain", ok_tx)
+                                .Some(false) => v.text("ks", "Key missing", warn_tx)
+                                .None => v.text("ks", "Key on use", note)
+                            }
+                        } else {
+                            v.text("kl", "No key needed", ok_tx)
+                        }
+                    }
+                    v.text("u", shorten("${pr.model} · ${pr.base_url}", if is_cur { 40 } else { 33 }), note)
+                }
+                if !is_cur {
+                    v.row("use", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: pill }) { mut v =>
+                        v.on_click(.Ai { msg: .ActivateProvider { id: pr.id.clone() } })
+                        v.text("l", "Use", v.style(type_of(12.0, ui.FACE_MEDIUM, p.text)))
+                    }
+                }
+                v.row("key", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: pill }) { mut v =>
+                    v.on_click(.Ai { msg: .SaveKeyClip { provider_id: pr.id.clone() } })
+                    v.text("l", "Save Key", v.style(type_of(12.0, ui.FACE_MEDIUM, p.text)))
+                }
+                v.row("edit", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: pill }) { mut v =>
+                    v.on_click(.Ai { msg: .Provider { change: .Edit { id: pr.id.clone() } } })
+                    v.text("l", "Edit", v.style(type_of(12.0, ui.FACE_MEDIUM, p.text)))
+                }
+            }
+        }
+        if active is .Some(_) {
+            inset_rule(mut v, "rsem", p)
+            let sem_desc = if s.ai.semantic.building { "Reading your indexed files in the background…" }
+                else if s.ai.semantic.docs > 0 { "${s.ai.semantic.docs} files · ${format_bytes(s.ai.semantic.disk_bytes)} · type meaning: in Files" }
+                else { "Not built yet. Uses the chosen provider to read indexed files" }
+            v.row("sem", ui.Box { h: .Fixed(52.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                v.col("st", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("a", "Search files by meaning", name)
+                    v.text("b", sem_desc, note)
+                }
+                v.row("go", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: pill }) { mut v =>
+                    v.on_click(.Ai { msg: .BuildSemanticNow })
+                    v.text("l", "Build Index", v.style(type_of(12.0, ui.FACE_MEDIUM, p.text)))
+                }
+            }
+        }
+    }
+}
+
+fn draw_preset_btn(id: str, label: str, st: ui.StyleId, p: Pal, mut v: ui.View<Msg>) {
+    v.row(id, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: st }) { mut v =>
+        v.on_click(.Ai { msg: .QuickAddPreset { preset_id: id.clone() } })
+        v.text("l", label, v.style(type_of(11.5, ui.FACE_MEDIUM, p.text)))
+    }
+}

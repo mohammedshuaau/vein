@@ -1,0 +1,86 @@
+/// Persistent navigation and the Home Quick Tools editor in Vein Settings.
+namespace vein
+
+const SETTINGS_TABS: [SettingsTab; 5] = [.General, .Tiles, .Quick, .Search, .Data]
+
+fn settings_tabs(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let track = v.style(ui.Style { bg: .Some(p.line), radius: 11.0, corners: .Squircle })
+    v.row("tabs", ui.Box { w: .Fill, h: .Fixed(38.0), pad: ui.Insets.xy(3.0, 3.0), gap: 2.0, style: track }) { mut v =>
+        for i in 0..SETTINGS_TABS.len() {
+            let tab = SETTINGS_TABS[i]
+            let active = tab == s.settings_tab
+            let st = v.style(ui.Style { bg: .Some(if active { p.card } else { ui.Color.clear() }), hover_bg: .Some(p.hover), radius: 8.0, corners: .Squircle })
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st }) { mut v =>
+                v.on_click(.Customize { change: .Tab { tab } })
+                v.text("label", settings_title(tab), v.style(type_of(12.5, ui.FACE_SEMIBOLD, if active { p.text } else { p.soft })))
+                say_chosen(mut v, active)
+            }
+        }
+    }
+}
+
+fn settings_keys(s: State, mut v: ui.View<Msg>) {
+    let keys: Vec<u32> = ['1', '2', '3', '4', '5']
+    for i in 0..SETTINGS_TABS.len() {
+        v.key(.Char { ch: keys[i] }, ui.Mods { cmd: true }, .Customize { change: .Tab { tab: SETTINGS_TABS[i] } })
+    }
+    if s.settings_tab == .General {
+        v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Customize { change: .Resume })
+        v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Customize { change: .KeepOpen })
+    }
+    if s.settings_tab != .Quick { return }
+    let row = s.quick_row
+    let count = QUICK_KEYS.len()
+    v.key(.Up, ui.Mods {}, .Customize { change: .Select { row: (row + count - 1) % count } })
+    v.key(.Down, ui.Mods {}, .Customize { change: .Select { row: (row + 1) % count } })
+    v.key(.Enter, ui.Mods {}, .Customize { change: .Toggle { row } })
+    if row > 0 { v.key(.Up, ui.Mods { opt: true }, .Customize { change: .Move { row, to: row - 1 } }) }
+    if row + 1 < count { v.key(.Down, ui.Mods { opt: true }, .Customize { change: .Move { row, to: row + 1 } }) }
+    v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Customize { change: .ResetTools })
+    v.key(.Char { ch: 't' }, ui.Mods { cmd: true }, .Tools { msg: .TogglePanelWidgets })
+}
+
+fn setting_toggle(key: str, title: str, detail: str, on: bool, change: SettingChange, p: Pal, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(56.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: v.style(ui.Style { hover_bg: .Some(p.hover) }) }) { mut v =>
+        v.on_click(.Customize { change })
+        v.col("text", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            v.text("label", title, v.style(type_of(14.0, ui.FACE_MEDIUM, p.text)))
+            v.text("detail", detail, v.style(type_of(12.0, ui.FACE_REGULAR, p.soft)))
+        }
+        draw_switch(on, p, mut v)
+    }
+}
+
+fn quick_info(id: u64) -> (str, str, str, u32, u32) {
+    match id {
+        0 => (quick_title(id), "See your agenda or join a meeting", "calendar", 0xff8874, 0xe2484d)
+        1 => (quick_title(id), "Start a timer or check time left", "timer", 0xa78bfa, 0x7c3aed)
+        _ => (quick_title(id), "Open a pinned note or scratchpad", "note.text", 0xffc454, 0xe58e07)
+    }
+}
+
+fn quick_settings(s: State, p: Pal, mut v: ui.View<Msg>) {
+    heading(mut v, "intro", "On Home", p)
+    group(mut v, "master", p) { mut v => draw_widgets_toggle(s, p, mut v) }
+    reorder_heading(true, p, mut v)
+    draw_what_to_show_card(s, p, mut v)
+    let small = v.style(type_of(12.0, ui.FACE_REGULAR, p.soft))
+    let visible = [id for id in s.preview_tools() if s.prefs.panel_widgets && !s.prefs.quick_hidden.contains(QUICK_KEYS[id])]
+    let message = if s.skin.tile_style == "hidden" { "Your skin hides Home tiles and Quick Tools." }
+        else if visible.is_empty() { "No Quick Tools will appear on Home." } else { "Home preview" }
+    heading(mut v, "preview", message, p)
+    if !visible.is_empty() && s.skin.tile_style != "hidden" {
+        v.row("cards", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            for id in visible {
+                let (name, _, icon, top, bottom) = quick_info(id)
+                let st = v.style(ui.Style { bg: .Some(p.card), radius: 10.0, corners: .Squircle, border_w: 1.0, border: .Some(p.line) })
+                v.row_ix(id, ui.Box { w: .Fill, h: .Fixed(52.0), gap: 8.0, align: .Center, justify: .Center, style: st }) { mut v =>
+                    tile(mut v, "icon", icon, 21.0, top, bottom)
+                    v.text("name", name, v.style(type_of(12.0, ui.FACE_MEDIUM, p.text)))
+                }
+            }
+        }
+    }
+    v.text("keys", "Up and Down to select   ·   Return to toggle   ·   ${held(.Alt)} + Up or Down to move", small)
+}
+

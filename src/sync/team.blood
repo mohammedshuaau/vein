@@ -1,0 +1,177 @@
+/// A team shares a folder or a Git repository with `team.json` in it, and extensions beside that. Here is what the file may hold, and what is taken over from it.
+/// What the user made or changed always stays.
+namespace vein
+
+pub const TEAMS_MAX: u64 = 5
+const TEAM_FORMAT: str = "vein-team-v1"
+const TEAM_ITEMS_MAX: u64 = 500
+
+/// Written by hand or by Vein. `settings` names only those that should differ from how Vein comes.
+@derive(Eq, std.Json) pub struct TeamFile { format: str = "", name: str = "", note: str = "", links: Vec<Link> = [], snippets: Vec<Snippet> = [], settings: Prefs = Prefs {} }
+
+/// Something that came from a team, with a fingerprint of how it came, and the short word that it had there.
+@derive(Eq, std.Json) pub struct Taken { key: str = "", mark: str = "", word: str = "" }
+
+/// An extension that lies ready in the copy of a team's folder.
+@derive(Eq, std.Json) pub struct TeamExt { name: str = "", title: str = "", version: str = "", digest: str = "" }
+
+/// A team this computer is in, in `teams.json`. `slug` is the name of its folder in Vein's own.
+@derive(Eq, std.Json) pub struct Team { slug: str = "", name: str = "", note: str = "", source: str = "", taken: Vec<Taken> = [], extensions: Vec<TeamExt> = [], read: u64 = 0 }
+
+/// The name of a team's folder. Names in other letters get one made from the whole name.
+pub fn team_slug(name: str) -> str {
+    let plain = slugify_provider_id(name)
+    if plain == "provider" || !name.is_ascii() { "team-${mark_of(name)[0..12]}" } else { plain }
+}
+
+/// Settings that a team may not set, because they decide what a word or a key does, or hide things.
+const NOT_FOR_TEAMS: [str; 6] = ["set:icon_keys_given", "set:aliases", "set:favourites", "set:hidden_targets", "set:shortcuts", "set:win_layouts"]
+
+fn for_teams(key: str) -> bool { for n in NOT_FOR_TEAMS { if key == n || key.starts_with("$n@") { break false } } else { true } }
+
+pub fn read_team_file(text: str) -> Result<TeamFile, str> {
+    let raw: Option<TeamFile> = try std.json.decode<TeamFile>(text)
+    let .Some(f) = raw else { return .Err("Its team.json cannot be read. Check it for a missing comma or quote.") }
+    if f.format != TEAM_FORMAT { return .Err("Its team.json is not for this version of Vein. The format has to be $TEAM_FORMAT.") }
+    let name = one_line(f.name.trim())
+    if name.is_empty() || name.len() > 60 { return .Err("Its team.json needs a name of at most 60 letters.") }
+    if f.links.len() > TEAM_ITEMS_MAX || f.snippets.len() > TEAM_ITEMS_MAX { return .Err("Its team.json holds more than $TEAM_ITEMS_MAX links or snippets.") }
+    let links = parse_links_json(std.json.encode(f.links)) ?? []
+    // A link that answers everything that is typed would see it all.
+    .Ok(TeamFile { format: TEAM_FORMAT, name, note: one_line(shorten(f.note.trim(), 200)), links: [Link { fallback: false, ..l.clone() } for l in links],
+        snippets: parse_snippets_json(std.json.encode(f.snippets)) ?? [], settings: f.settings })
+}
+
+/// What a team's file holds, as things that can be compared.
+pub fn team_pieces(f: TeamFile) -> Vec<Piece> {
+    let g = Goods { kinds: ["set", "link", "snip"], prefs: f.settings.clone(), links: f.links.clone(), snippets: f.snippets.clone() }
+    [p.clone() for p in g.pieces() if for_teams(p.key) ]
+}
+
+/// What would change, in words, before anything does.
+pub struct TeamPlan { changes: Vec<Arrival>, taken: Vec<Taken>, news: Vec<str>, gone: Vec<str>, stays: Vec<str> }
+
+pub fn TeamPlan.is_empty(p: TeamPlan) -> bool { p.changes.is_empty() }
+
+fn taken_before(list: Vec<Taken>, key: str) -> Taken { for t in list { if t.key == key { return t.clone() } }; Taken {} }
+
+/// Compares a team's things with those here. Something new comes, something that came from the team and was not touched follows it, and all else stays.
+pub fn plan_team(goods: Goods, pieces: Vec<Piece>, before: Vec<Taken>) -> TeamPlan {
+    let here: Map<str, str> = Map.new()
+    let words: Map<str, u64> = Map.new()
+    for p in goods.pieces() { here.insert(p.key.clone(), p.value.clone()) }
+    // A word calls one thing, whatever kind that is.
+    for a in goods.prefs.aliases { words.insert(lower(a.word), 1) }
+    // What the team takes back frees its word for what comes instead.
+    let named: Map<str, u64> = Map.new()
+    for p in pieces { named.insert(p.key.clone(), 1) }
+    let leaves: Vec<str> = []
+    for t in before { if !t.mark.is_empty() && named.get_view(t.key) is .None && here.get_view(t.key) is .Some(v) && settled_mark(t.key, v) == t.mark { leaves.push(t.key.clone()) } }
+    for l in goods.links { if !leaves.contains("link:${l.name}") { words.insert(lower(l.keyword), 1) } }
+    for x in goods.snippets { if !leaves.contains("snip:${x.name}") { words.insert(lower(x.keyword), 1) } }
+    let plan = TeamPlan { changes: [], taken: [], news: [], gone: [], stays: [] }
+    let theirs: Map<str, u64> = Map.new()
+    for p in pieces {
+        theirs.insert(p.key.clone(), 1)
+        let was = taken_before(before, p.key)
+        let mark = was.mark.clone()
+        let own = here.get_cloned(p.key)
+        let line = piece_line(p)
+        let word = word_of(p.key, p.value)
+        let free = match own.clone() { .Some(v) => !mark.is_empty() && settled_mark(p.key, v) == mark, .None => mark.is_empty() }
+        // A word that the team gave it later comes too, unless somebody chose another one here.
+        let gets_word = own is .Some(v) && !mark.is_empty() && word != was.word && word_of(p.key, v) == was.word && !word.is_empty() && words.get_view(lower(word)) is .None
+        if own is .Some(v) && same_thing(p.key, v, p.value) && !gets_word {
+            plan.taken.push(Taken { key: p.key.clone(), mark: if mark.is_empty() { "" } else { settled_mark(p.key, v) }, word: was.word })
+            continue
+        }
+        if !free { plan.stays.push(line); plan.taken.push(Taken { key: p.key.clone(), mark, word: was.word }); continue }
+        let value = if gets_word { p.value.clone() } else { with_fitting_word(p, own, words) }
+        words.insert(lower(word_of(p.key, value)), 1)
+        plan.changes.push(Arrival { key: p.key.clone(), value: .Some(value.clone()) })
+        plan.taken.push(Taken { key: p.key.clone(), mark: settled_mark(p.key, value), word: word.clone() })
+        // As it will be here: a word that is taken already is left out.
+        plan.news.push(piece_line(Piece { key: p.key.clone(), value }))
+    }
+    for t in before {
+        if theirs.get_cloned(t.key) is .Some(_) || t.mark.is_empty() { continue }
+        let .Some(v) = here.get_view(t.key) else { continue }
+        if settled_mark(t.key, v) != t.mark { continue }
+        plan.changes.push(Arrival { key: t.key.clone(), value: .None })
+        plan.gone.push("${goods_title(kind_of(t.key))}: ${record_title(t.key, v)}")
+    }
+    // Things that came with nothing to say about them need no memory.
+    plan.taken.retain({ t => !t.mark.is_empty() })
+    plan
+}
+
+/// A fingerprint that a changed short word does not disturb, because a word that was taken is left out.
+fn settled_mark(key: str, value: str) -> str { mark_of(without_word(key, value)) }
+
+fn same_thing(key: str, a: str, b: str) -> bool { without_word(key, a) == without_word(key, b) }
+
+fn without_word(key: str, value: str) -> str { with_word(key, value, "") }
+
+fn word_of(key: str, value: str) -> str {
+    match kind_of(key) {
+        "link" => match read_value<Link>(.Some(value.clone())) { .Some(l) => l.keyword, .None => "" }
+        "snip" => match read_value<Snippet>(.Some(value.clone())) { .Some(x) => x.keyword, .None => "" }
+        _ => ""
+    }
+}
+
+fn with_word(key: str, value: str, word: str) -> str {
+    match kind_of(key) {
+        "link" => match read_value<Link>(.Some(value.clone())) { .Some(l) => std.json.encode(Link { keyword: word.clone(), ..l }), .None => value.clone() }
+        "snip" => match read_value<Snippet>(.Some(value.clone())) { .Some(x) => std.json.encode(Snippet { keyword: word.clone(), ..x }), .None => value.clone() }
+        _ => value.clone()
+    }
+}
+
+/// The short word that a thing has here stays. One that belongs to something else here is not taken away from it.
+fn with_fitting_word(p: Piece, own: Option<str>, words: Map<str, u64>) -> str {
+    let mine = match own { .Some(v) => word_of(p.key, v), .None => "" }
+    if !mine.is_empty() { return with_word(p.key, p.value, mine) }
+    let word = word_of(p.key, p.value)
+    if word.is_empty() || words.get_view(lower(word)) is .None { p.value.clone() } else { with_word(p.key, p.value, "") }
+}
+
+/// One line that says all that matters about a thing: where a link leads, what a snippet writes, and the word that calls it.
+fn piece_line(p: Piece) -> str {
+    let word = word_of(p.key, p.value)
+    let title = "${goods_title(kind_of(p.key))}: ${record_title(p.key, p.value)}${if word.is_empty() { "" } else { " (short word ${one_line(word)})" }}"
+    match kind_of(p.key) {
+        "link" => match read_value<Link>(.Some(p.value.clone())) { .Some(l) => "$title → ${one_line(l.link)}${if l.app.is_empty() { "" } else { ", with ${one_line(l.app)}" }}", .None => title }
+        "snip" => {
+            let .Some(x) = read_value<Snippet>(.Some(p.value.clone())) else { return title }
+            // All of it, because a second line could hold what the first does not say.
+            "$title: ${one_line(x.text.trim().replace("\n", " ⏎ "))}"
+        }
+        "set" => "$title = ${one_line(shorten(p.value, 80))}"
+        _ => title
+    }
+}
+
+/// The text of the question before a team's things are taken over.
+pub fn team_plan_text(p: TeamPlan) -> str {
+    let parts: Vec<str> = []
+    if !p.news.is_empty() { parts.push("New or changed\n${std.text.join(["• $l" for l in p.news], "\n")}") }
+    if !p.gone.is_empty() { parts.push("No longer shared, so it goes here too\n${std.text.join(["• $l" for l in p.gone], "\n")}") }
+    if !p.stays.is_empty() { parts.push("Yours, or changed or deleted by you, so it stays as it is\n${std.text.join(["• $l" for l in p.stays], "\n")}") }
+    std.text.join(parts, "\n\n")
+}
+
+/// The file for a team, made from what is here. The things that Vein came with are left out.
+pub fn team_file_text(name: str, note: str, g: Goods) -> str {
+    let links: Vec<Link> = if g.kinds.contains("link") { [l.clone() for l in g.links if !starter_links().contains(l)] } else { [] }
+    let snippets: Vec<Snippet> = if g.kinds.contains("snip") { [x.clone() for x in g.snippets if !starter_snippets().contains(x)] } else { [] }
+    let settings: Vec<str> = if g.kinds.contains("set") { ["${std.json.encode(kind_rest(p.key))}: ${p.value}" for p in setting_pieces(g.prefs) if for_teams(p.key) && !p.key.contains("@")] } else { [] }
+    let lists = "\"links\": ${std.json.encode(links)}, \"snippets\": ${std.json.encode(snippets)}, \"settings\": {${std.text.join(settings, ", ")}}"
+    let raw = "{\"format\": ${std.json.encode(TEAM_FORMAT)}, \"name\": ${std.json.encode(name)}, \"note\": ${std.json.encode(note)}, $lists}"
+    std.json.format_pretty(raw) ?? raw
+}
+
+/// What would be in that file, in words.
+pub fn team_file_lines(text: str) -> Vec<str> {
+    match read_team_file(text) { .Ok(f) => [piece_line(p) for p in team_pieces(f)], .Err(_) => [] }
+}

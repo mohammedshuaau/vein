@@ -1,0 +1,113 @@
+/// Drafts stay in Settings. Save updates the same provider id and never writes credentials.
+namespace vein
+
+pub struct ProviderEditor {
+    original: AiProvider
+    draft: AiProvider
+    error: str = ""
+    review: bool = false
+    removing: bool = false
+}
+
+pub enum ProviderChange {
+    Edit { id: str }
+    Field { row: u64, value: str }
+    Protocol { protocol: AiProtocol }
+    ToggleKey
+    Cancel
+    Save
+    Confirm
+    Remove
+}
+
+fn State.edit_provider(mut s: State, move change: ProviderChange) {
+    if !s.settings || s.settings_tab != .Data { return }
+    if change is .Edit { id } {
+        for p in s.prefs.ai_providers {
+            if p.id == id { s.ai.editor = .Some(ProviderEditor { original: p.clone(), draft: p.clone() }); return }
+        }
+        return
+    }
+    let .Some(e) = s.ai.editor.clone() else { return }
+    match move change {
+        .Edit { .. } => return
+        .Cancel => { s.ai.editor = .None; return }
+        .Save => { s.save_provider(e, false); return }
+        .Confirm => if e.review {
+            if e.removing {
+                s.ai.editor = .None
+                s.remove_provider(e.original.id)
+            } else { s.save_provider(e, true) }
+            return
+        }
+        .Remove => { e.review = true; e.removing = true; e.error = ""; s.ai.editor = .Some(e); return }
+        .ToggleKey => e.draft.needs_key = !e.draft.needs_key
+        .Protocol { protocol } => e.draft.protocol = protocol
+        .Field { row, value } => match row {
+            0 => e.draft.name = value
+            1 => e.draft.base_url = value
+            2 => e.draft.model = value
+            3 => e.draft.embed_model = value
+            _ => return
+        }
+    }
+    e.review = false
+    e.removing = false
+    e.error = ""
+    s.ai.editor = .Some(e)
+}
+
+fn provider_problem(p: AiProvider) -> str {
+    if p.name.is_empty() || p.name.len() > 80 || has_control_chars(p.name) { return "Enter a name of up to 80 bytes." }
+    if validate_ai_url(p.base_url) is .None || p.base_url.contains("?") || p.base_url.contains("#") || p.base_url.contains("\\") {
+        return "Use an HTTP or HTTPS base URL without login, query or fragment."
+    }
+    if p.model.is_empty() { return "Enter a model name." }
+    for m in [p.model.clone(), p.embed_model.clone()] {
+        if m.len() > 256 || has_control_chars(m) { return "Use a single line of up to 256 bytes for each model." }
+        if p.protocol == .Gemini && (m.contains("?") || m.contains("#") || m.contains("..") || m.contains(" ")) { return "Check the Gemini model name." }
+    }
+    ""
+}
+
+fn State.save_provider(mut s: State, editor: ProviderEditor, confirmed: bool) {
+    let e = editor.clone()
+    let p = e.draft.clone()
+    p.name = p.name.trim()
+    p.base_url = p.base_url.trim()
+    p.model = p.model.trim()
+    p.embed_model = p.embed_model.trim()
+    e.error = provider_problem(p)
+    if !e.error.is_empty() { s.ai.editor = .Some(e); return }
+    let .Some(url) = validate_ai_url(p.base_url) else { return }
+    p.base_url = url
+    let changed = p.base_url != e.original.base_url || p.protocol != e.original.protocol
+    if !confirmed && p.needs_key && (changed || !e.original.needs_key) {
+        e.review = true
+        s.ai.editor = .Some(e)
+        return
+    }
+    for current in mut s.prefs.ai_providers {
+        if current.id != p.id { continue }
+        if current.base_url != e.original.base_url || current.protocol != e.original.protocol || current.model != e.original.model { break }
+        p.models = if changed { [] } else { current.models.clone() }
+        if !p.models.contains(p.model) { p.models.push(p.model.clone()) }
+        current = p
+        s.ai.editor = .None
+        s.effects.push(.SavePrefs)
+        s.reindex()
+        s.refresh()
+        return
+    }
+    e.error = "This provider changed. Cancel and reopen the editor."
+    s.ai.editor = .Some(e)
+}
+
+fn State.remove_provider(mut s: State, id: str) {
+    s.prefs.ai_providers.retain({ p => p.id != id })
+    if s.prefs.ai_active == id { s.prefs.ai_active = if s.prefs.ai_providers.is_empty() { "" } else { s.prefs.ai_providers[0].id.clone() } }
+    s.effects.push(.SavePrefs)
+    s.effects.push(.Ai { work: .DeleteKey { provider_id: id.clone() } })
+    s.reindex()
+    s.refresh()
+}

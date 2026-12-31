@@ -1,0 +1,50 @@
+/// A sticky note on the screen: its text on coloured paper, with a bar to move, edit and hide it.
+namespace vein
+
+const STICKY_BAR: f32 = 26.0
+/// What fits on the paper. The rest is seen while editing.
+const STICKY_COLUMNS: u64 = 28
+const STICKY_LINES: u64 = 8
+
+/// Paper in the light and in the dark, and ink that can be read on both.
+fn paper(colour: str, dark: bool) -> (u32, u32) {
+    let (light, deep): (u32, u32) = match colour {
+        "pink" => (0xffd6e4, 0x5a2a3e), "blue" => (0xcfe6ff, 0x1f3d5c), "green" => (0xd3f2d6, 0x234a2c), "grey" => (0xe8e8ec, 0x3a3a42), _ => (0xfff1a8, 0x574a17)
+    }
+    if dark { (deep, 0xf6f3e8) } else { (light, 0x2b2718) }
+}
+
+pub fn draw_sticky(s: State, id: u64, mut v: ui.View<Msg>) {
+    let note = for n in s.day.book.stickies { if n.id == id { break n.clone() } } else { return }
+    let (back, front) = paper(note.colour, s.dark())
+    let sheet = v.style(ui.Style { bg: .Some(ink(back, 1.0)), radius: 12.0, corners: .Squircle, border_w: 1.0, border: .Some(ink(front, 0.16)), clip_children: true })
+    let bar = v.style(ui.Style { bg: .Some(ink(front, 0.07)) })
+    let text = v.style(type_of(13.5, ui.FACE_REGULAR, ink(front, 1.0)))
+    let button = v.style(ui.Style { radius: 6.0, hover_bg: .Some(ink(front, 0.14)) })
+    v.col("sticky", ui.Box { w: .Fill, h: .Fill, style: sheet }) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, h: .Fixed(STICKY_BAR), align: .Center, gap: 2.0, pad: ui.Insets.xy(6.0, 0.0), style: bar }) { mut v =>
+            v.row("grip", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                    match ev.kind {
+                        .Move => .Some(.Day { msg: .Drag { id, dx: ev.dx, dy: ev.dy } })
+                        .End | .Cancel => .Some(.Day { msg: .Dropped })
+                        _ => .None
+                    }
+                })
+                v.decorative()
+            }
+            for (key, symbol) in [("edit", "pencil"), ("hide", "xmark")] {
+                v.row(key, ui.Box { w: .Fixed(22.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: button }) { mut v =>
+                    v.on_click(if key == "edit" { .Day { msg: .EditSticky { id } } } else { .Day { msg: .CloseSticky { id } } })
+                    named_symbol(mut v, "i", if key == "edit" { "Edit note" } else { "Hide note" }, symbol, 14.0, 11.0, 1, ink(front, 0.7))
+                }
+            }
+        }
+        v.col("page", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+            let lines = wrap(note.text, STICKY_COLUMNS)
+            for i in 0..std.num.min<u64>(lines.len(), STICKY_LINES) {
+                v.text_box("l$i", if i + 1 == STICKY_LINES && lines.len() > STICKY_LINES { "…" } else { lines[i].clone() }, .Fill, .Fixed(18.0), text)
+            }
+        }
+    }
+}

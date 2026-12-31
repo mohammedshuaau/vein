@@ -1,0 +1,89 @@
+/// The small helper that reads pictures: Vein itself, started once more as `vein --read-pictures HOME`. The system's reader keeps about 90 MB
+/// once it was used, and pictures come from anywhere. In a process of its own the memory goes back, and a picture that breaks the reader ends only that.
+namespace vein
+
+/// What the helper says about one picture, on one line. `tried` is false when it could not be read now, but perhaps later.
+@derive(std.Json) struct ReadSaid { tried: bool = false, text: str = "" }
+
+/// The helper as Vein sees it.
+struct Reader { child: std.sys.IoChild, buf: std.bytes.Bytes }
+
+/// The first picture can take some seconds, because the system gets its reader ready.
+const READ_PATIENCE_NS: u64 = 60_000_000_000
+/// After the last picture the helper goes, and its memory with it.
+const READER_IDLE_NS: u64 = 5_000_000_000
+
+fn start_reader(room: MediaRoom) -> Option<Reader> needs { std.sys.Process, Native } {
+    let program = own_program()
+    if program.is_empty() { return .None }
+    let cmd = std.sys.command(program)
+    cmd.args = ["--read-pictures", room.home.clone()]
+    cmd.env = .Some(safe_child_env(room.paths, room.env_vars, []))
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false, detached: false }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    match move started { .Ok(child) => .Some(Reader { child, buf: std.bytes.Bytes.new() }), .Err(_) => .None }
+}
+
+fn stop_reader(move r: Option<Reader>) needs { std.sys.Process } { if move r is .Some(own) { let Reader { child, buf: _ } = move own; child.abort() } }
+
+/// Asks for one picture. The second answer is false when the helper has to go: it hung, it ended, or Vein quits.
+fn ask_reader(mut r: Reader, path: str) -> (ReadSaid, bool) needs { std.sys.Clock, Native } {
+    // A picture that hangs or ends the helper would do so again, so it counts as one without words.
+    let broken = ReadSaid { tried: true }
+    if (try r.child.write_all(std.bytes.of_str("${std.json.encode(path)}\n"))) is .Err { return (ReadSaid {}, false) }
+    let until = std.sys.Clock.now() + READ_PATIENCE_NS
+    loop {
+        if extract_line(mut r.buf) is .Some(line) {
+            let said: Option<ReadSaid> = try std.json.decode<ReadSaid>(line)
+            return match move said { .Some(one) => (one, true), .None => (broken, false) }
+        }
+        if stopped() { return (ReadSaid {}, false) }
+        if std.sys.Clock.now() >= until || r.buf.len() > 65_536 { return (broken, false) }
+        let got: Result<u64, std.sys.IoError> = try r.child.read_stdout_within(mut r.buf, 250_000_000)
+        match got { .Ok(0) => return (broken, false), .Ok(_) => {}, .Err(e) => if e.kind != .TimedOut { return (broken, false) } }
+    }
+}
+
+/// The helper's own side: a path comes in on each line, and its words go out. It ends when Vein closes the line or ends itself.
+fn read_for_vein(home: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    Native.step_back()
+    let room = MediaRoom { home: home.clone(), paths: std.sys.Env.var("PATH") ?? "", env_vars: std.sys.Env.vars(), only_in: "" }
+    let answers = std.sync.Channel.new<Answer>(0)
+    defer std.sync.Channel.release(move answers)
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let more: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut pending)
+        let .Ok(n) = more else { return 0 }
+        if n == 0 { return 0 }
+        while extract_line(mut pending) is .Some(line) {
+            let path: Option<str> = try std.json.decode<str>(line)
+            let said = read_here(room, path ?? "", answers)
+            if (try std.sys.Stdio.write_out("${std.json.encode(said)}\n")) is .Err { return 1 }
+        }
+    }
+    0
+}
+
+/// Lines that look like a secret are dropped here already, so they never reach the rest of Vein.
+fn read_here(room: MediaRoom, path: str, answers: std.sync.Channel<Answer>) -> ReadSaid needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let .Some(f) = look_at(room, path) else { return ReadSaid {} }
+    let .Ok(work) = own_work_folder(room) else { return ReadSaid {} }
+    defer clear_work(work)
+    let to = inside(work, "out.txt")
+    if Native.media_can() & CAN_READ_PICTURES != 0 {
+        let code = Native.words_make(std.bytes.of_str(f.path), std.bytes.of_str(to))
+        // Nothing in it, no picture, or locked: it stays that way until the file changes.
+        if code == 2 || code == 0 || code == -4 { return ReadSaid { tried: true } }
+        if code != 1 { return ReadSaid {} }
+    } else {
+        if !has_program(room, "tesseract") { return ReadSaid {} }
+        let .Some(name) = copy_in(work, f, "in") else { return ReadSaid {} }
+        // It has a group of its own and would outlive this helper, so it is ended before Vein loses patience with both.
+        let (ok, _) = run_program(room, MediaRunner { program: "tesseract", args: [name, "out"], folder: work.clone(), limit_ns: READ_PATIENCE_NS - 10_000_000_000 }, MediaTell { run: 0, count: 1 }, answers)
+        while answers.try_recv() is .Ok(_) {}
+        if !ok { return ReadSaid { tried: true } }
+    }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(to, TEXT_MAX)
+    let .Some(b) = raw else { return ReadSaid {} }
+    ReadSaid { tried: true, text: words_to_keep(std.text.from_utf8_lossy(b.view_of())) }
+}

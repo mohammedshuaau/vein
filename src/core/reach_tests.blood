@@ -1,0 +1,241 @@
+/// What Vein does beyond its window: pictures of apps, dragging out, keywords in other apps, passwords for scripts, dictation, and tabs of browsers.
+namespace vein
+
+fn reached(s: State) -> Vec<ReachEffect> { let out: Vec<ReachEffect> = []; for e in s.effects { if e is .Reach { work } { out.push(work.clone()) } }; out }
+
+fn with_keyword(keyword: str, text: str) -> State {
+    let s = sample()
+    s.can_paste = true
+    s.prefs.unfold_snippets = true
+    s.snippets = [Snippet { name: "Greeting", keyword: keyword.clone(), text: text.clone() }]
+    s.effects = []
+    s
+}
+
+test "watching what is typed begins only after a yes, and the same command ends it" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.effects = []
+    s.begin_reach("reach:unfold")
+    assert s.page == .Ask && reached(s).is_empty() && !s.prefs.unfold_snippets && s.ask_verb() == "Allow"
+    send(mut s, .Escape)
+    assert !s.prefs.unfold_snippets && reached(s).is_empty()
+    s.begin_reach("reach:unfold")
+    send(mut s, .Run)
+    assert s.prefs.unfold_snippets && s.page == .List && reached(s).contains(.Watch { words: s.keywords(), ask: true })
+    s.effects = []
+    s.begin_reach("reach:unfold")
+    assert !s.prefs.unfold_snippets && reached(s).contains(.Watch { words: "", ask: false })
+}
+
+test "settings from a file or another computer never switch the watching on" {
+    let theirs = Prefs { unfold_snippets: true }
+    assert !keep_own_safeguards(theirs, Prefs {}).unfold_snippets && keep_own_safeguards(Prefs {}, theirs).unfold_snippets
+}
+
+test "only keywords that can unfold by themselves are watched for" {
+    let s = sample()
+    s.snippets = [
+        Snippet { name: "a", keyword: ";a", text: "x" }, Snippet { name: "b", keyword: "b", text: "one letter" }, Snippet { name: "c", keyword: ";c", text: "{argument name=\"Who\"}" }
+        Snippet { name: "d", keyword: "", text: "none" }, Snippet { name: "e", keyword: ";é", text: "y" }, Snippet { name: "f", keyword: "x".repeat(49), text: "long" }
+    ]
+    assert s.keywords() == ";a\n;é"
+}
+
+test "a keyword is taken back and its text follows, with the pointer where it belongs" {
+    let s = with_keyword(";hé", "Hello {cursor}!")
+    send(mut s, .Reach { msg: .Typed { keyword: ";hé" } })
+    let done = reached(s)
+    assert done.len() == 1 && done[0] is .Unfold { letters: 3, text, back: 1, .. } && text == "Hello !"
+    // Not while Vein itself is open, not when it is switched off, and not one that is gone.
+    let open = with_keyword(";h", "x"); open.shown = true
+    send(mut open, .Reach { msg: .Typed { keyword: ";h" } })
+    let off = with_keyword(";h", "x"); off.prefs.unfold_snippets = false
+    send(mut off, .Reach { msg: .Typed { keyword: ";h" } })
+    let gone = with_keyword(";h", "x")
+    send(mut gone, .Reach { msg: .Typed { keyword: ";other" } })
+    assert reached(open).is_empty() && reached(off).is_empty() && reached(gone).is_empty()
+}
+
+test "a snippet with the clipboard in it does not unfold when nobody knows what was copied" {
+    let s = with_keyword(";c", "<{clipboard}>")
+    send(mut s, .Reach { msg: .Typed { keyword: ";c" } })
+    assert reached(s).is_empty() && s.hud is .Some(n) && !n.ok
+}
+
+test "a missing permission is told once, and not again with every change of a snippet" {
+    let s = with_keyword(";a", "x")
+    s.watch_keywords(false)
+    send(mut s, .Reach { msg: .Watching { status: -1 } })
+    assert s.hud is .Some(n) && !n.ok
+    s.hud = .None
+    send(mut s, .Reach { msg: .Watching { status: -1 } })
+    assert s.hud is .None
+    // The same keywords again start nothing.
+    s.effects = []
+    s.watch_keywords(false)
+    assert reached(s).is_empty()
+}
+
+test "a password of a script is left to the system, and its place stays in order" {
+    let s = sample()
+    let ask: Vec<Argument> = [Argument { placeholder: "User" }, Argument { kind: "password", placeholder: "Password" }, Argument { placeholder: "Host" }]
+    s.scripts = [Script { path: "/s/a.sh", title: "Sign In", arguments: ask, hash: "h" }]
+    s.prefs.trusted = [script_trust_key(s.scripts[0])]
+    let c = ui.Cmds.new<Msg>()
+    s.start("/s/a.sh", mut c)
+    assert s.page == .Arguments && s.fields.len() == 2 && s.fields[1].placeholder == "Host"
+    s.values = ["me", "example.org"]
+    s.effects = []
+    send(mut s, .Run)
+    let sent: Vec<str> = for e in s.effects { if e is .RunScript { values, .. } { break values.clone() } } else { [] }
+    assert sent.len() == 3 && sent[0] == "me" && sent[1].is_empty() && sent[2] == "example.org"
+    // One that only asks for a password begins at once, because the system asks.
+    s.scripts = [Script { path: "/s/b.sh", title: "Unlock", arguments: [Argument { kind: "password" }], hash: "h" }]
+    s.prefs.trusted = [script_trust_key(s.scripts[0])]
+    s.effects = []
+    s.start("/s/b.sh", mut c)
+    let alone: Vec<str> = for e in s.effects { if e is .RunScript { values, .. } { break values.clone() } } else { ["none"] }
+    assert alone == [""]
+}
+
+test "a line leaves the window only when it is pulled far enough, once, and only when it is something" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.results = [Item { kind: .File, title: "a.pdf", detail: "", target: "/u/a.pdf" }, Item { kind: .Command, title: "New Script", detail: "", target: "new-script" }]
+    s.effects = []
+    send(mut s, .Reach { msg: .Pulled { at: 0, dx: 4.0, dy: 4.0 } })
+    assert reached(s).is_empty()
+    for _ in 0..3u64 { send(mut s, .Reach { msg: .Pulled { at: 0, dx: 12.0, dy: 2.0 } }) }
+    assert reached(s) == [ReachEffect.DragOut { kind: 1, data: "/u/a.pdf" }]
+    send(mut s, .Reach { msg: .LetGo }); s.effects = []
+    send(mut s, .Reach { msg: .Pulled { at: 1, dx: 40.0, dy: 0.0 } }); send(mut s, .Reach { msg: .LetGo })
+    send(mut s, .Reach { msg: .Pulled { at: 9, dx: 40.0, dy: 0.0 } })
+    assert reached(s).is_empty()
+}
+
+test "dictation shows its words, and what comes after Escape or too late is dropped" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.effects = []
+    s.begin_reach("reach:dictate")
+    let run = s.reach.runs
+    assert s.takes_dictation() && reached(s) == [ReachEffect.Dictate { how: 1, run }]
+    send(mut s, .Reach { msg: .Heard { run, state: "on", words: "good morning" } })
+    assert s.output == "good morning" && s.takes_dictation()
+    s.effects = []
+    send(mut s, .Run)
+    assert reached(s) == [ReachEffect.Dictate { how: 0, run }] && s.takes_dictation()
+    send(mut s, .Reach { msg: .Heard { run, state: "done", words: "Good morning." } })
+    assert !s.takes_dictation() && s.output == "Good morning." && (for e in s.effects { if e is .CopyText { text, .. } { break text == "Good morning." } } else { false })
+    s.begin_reach("reach:dictate")
+    s.effects = []
+    send(mut s, .Escape)
+    assert reached(s) == [ReachEffect.Dictate { how: 2, run: run + 1 }] && s.page == .List
+    send(mut s, .Reach { msg: .Heard { run: run + 1, state: "done", words: "late" } })
+    assert s.output != "late" && s.page == .List
+}
+
+test "dictation that cannot begin says why and goes back to the list" {
+    for status in [0i32, -1, -2, -3] {
+        let s = sample()
+        send(mut s, .Shown)
+        s.begin_reach("reach:dictate")
+        send(mut s, .Reach { msg: .Listening { run: s.reach.runs, status } })
+        assert s.page == .List && s.note is .Some(n) && !n.ok && !n.text.is_empty()
+    }
+}
+
+test "saved tabs become the websites of a workspace, and a browser that tells none is named" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.capture_space("Reading", true)
+    let apps: Vec<SpaceApp> = [SpaceApp { name: "Browser", path: "/a/Browser" }]
+    let many: Vec<str> = ["https://example.org/$i" for i in 0..40u64]
+    send(mut s, .Spaces { msg: .Captured { run: s.run, name: "Reading", apps: apps.clone(), windows: [], sites: .Some(many) } })
+    assert s.space_at("Reading") is .Some(w) && w.sites.len() == 32 && s.note is .Some(n) && n.text.contains("32 of its 40")
+    // Without the wish for tabs, what is there stays.
+    s.capture_space("Reading", false)
+    send(mut s, .Spaces { msg: .Captured { run: s.run, name: "Reading", apps: apps.clone(), windows: [] } })
+    assert s.space_at("Reading") is .Some(same) && same.sites.len() == 32
+    s.capture_space("Reading", true)
+    send(mut s, .Spaces { msg: .Captured { run: s.run, name: "Reading", apps: apps.clone(), windows: [], sites: .Some([]), silent: ["Browser"] } })
+    assert s.space_at("Reading") is .Some(still) && still.sites.len() == 32
+    assert s.note is .Some(told) && !told.ok && told.text.contains("Browser")
+}
+
+test "the keys for the desktop of Linux are written as it wants them" {
+    assert desk_keys(57, [.Alt, .Shift]) == "ALT+SHIFT+space" && desk_keys(37, [.Main]) == "CTRL+k" && desk_keys(63, []) == "F5"
+}
+
+test "a picture is known by its app or its emoji, and one that is missing leaves the sign" {
+    let s = sample()
+    send(mut s, .Shown)
+    let app = Item { kind: .App, title: "Camera", detail: "", target: "shell:AppsFolder\\camera" }
+    assert (picture_key(app) is .Some(_)) == pictures_by_vein(true) && picture_key(Item { symbol: "star", ..app.clone() }) is .None
+    let party = Item { kind: .Tool, title: "Party", detail: "", target: "tool:emoji:x", emoji: "🎉", symbol: "star" }
+    assert picture_key(party) == if emoji_by_vein() { .Some("emoji:🎉") } else { .None }
+    send(mut s, .Reach { msg: .Picture { target: app.target.clone(), image: ui.ImageId.none() } })
+    assert s.own_picture(app) is .None && s.reach.pictures.contains(app.target)
+}
+
+test "a wider skin puts the open panel back into the middle, and a hidden one stays where it is" {
+    let s = sample()
+    s.panel_dx = 30.0
+    s.dress(Skin { name: "Wide", width: 900.0 })
+    assert s.effects.is_empty()
+    send(mut s, .Shown); s.effects = []
+    s.dress(Skin { name: "Small", width: 500.0 })
+    assert s.effects.contains(.MovePanel { dx: 30.0, dy: 0.0, stay: true })
+    s.effects = []
+    s.dress(Skin { name: "Same", width: 500.0, radius: 3.0 })
+    assert !(for e in s.effects { if e is .MovePanel { .. } { break true } } else { false })
+}
+
+test "the window is as high as the panel only where the glass fills all of it" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.dress(Skin { name: "Glass", glass: "regular" })
+    assert s.hugs_panel() == glass_fills_window() && s.frame_h() == if glass_fills_window() { s.panel_h() } else { s.window_h() }
+    s.dress(Skin { name: "Solid", glass: "none" })
+    assert !s.hugs_panel() && s.frame_h() == s.window_h() && glass_corner(0.0) == 0.0 && glass_corner(30.0) == 8.0
+}
+
+test "dictation is offered only where something can write the words down" {
+    let s = sample()
+    assert !(for i in s.reach_items() { if i.target == "reach:dictate" { break true } } else { false })
+    s.media.can = .Some(CAN_DICTATE)
+    assert (for i in s.reach_items() { if i.target == "reach:dictate" { break true } } else { false })
+}
+
+test "saving what is open works from its form, with and without the tabs of browsers" {
+    for want in ["none", "tabs"] {
+        let s = sample()
+        send(mut s, .Shown)
+        let c = ui.Cmds.new<Msg>()
+        s.begin_space("space:save", mut c)
+        send(mut s, .Value { at: 0, text: "Reading" })
+        if reads_tabs() { assert s.values[1] == "none"; s.values[1] = want.clone() }
+        s.effects = []
+        send(mut s, .Run)
+        assert s.effects.contains(.Spaces { work: .Capture { run: s.run, name: "Reading", tabs: reads_tabs() && want == "tabs" } })
+    }
+}
+
+test "a desktop that gives no shortcut is not asked for the same keys again" {
+    let s = sample()
+    s.reach.desk_keys = "ALT+SHIFT+space"
+    send(mut s, .Reach { msg: .DeskSaid { ok: true, declined: false } })
+    assert s.prefs.desk_declined.is_empty()
+    // A desktop that is not ready yet is asked again at the next start, and can still say yes.
+    send(mut s, .Reach { msg: .DeskSaid { ok: false, declined: false } })
+    assert s.prefs.desk_declined.is_empty() && s.own_keys_refused && !s.reach.desk_keys.is_empty()
+    send(mut s, .Reach { msg: .DeskSaid { ok: true, declined: false } })
+    assert !s.own_keys_refused && s.key_problem.is_empty()
+    send(mut s, .Reach { msg: .DeskSaid { ok: false, declined: true } })
+    assert s.prefs.desk_declined == "ALT+SHIFT+space" && s.reach.desk_keys.is_empty() && s.own_keys_refused && s.effects.contains(.SavePrefs)
+    // Something that was never asked for changes nothing.
+    s.prefs.desk_declined = ""
+    send(mut s, .Reach { msg: .DeskSaid { ok: false, declined: true } })
+    assert s.prefs.desk_declined.is_empty()
+}

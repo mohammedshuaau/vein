@@ -1,0 +1,296 @@
+/// The file tools for any file: names, places, copies, archives and checksums. Nothing here replaces a file.
+namespace vein
+
+/// Stands behind the name of a file that waits while others swap theirs. Should Vein end in that moment, its name still says what it is.
+const SPARE_NAME: str = "vein-swap"
+/// A folder with more files than this is not sorted at once.
+const SORT_MAX: u64 = 5000
+
+/// The day of a file as `2026-12-29`, where the user is.
+fn file_day(f: MediaFile) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(f.path)
+    let .Some(st) = found else { return "" }
+    let offset: i64 = std.sys.Clock.zone_offset(st.modified) ?? 0
+    let local = st.modified.ns / SECOND + offset
+    format_iso_date(civil_from_days(if local >= 0 { local / 86_400 } else { (local - 86_399) / 86_400 }))
+}
+
+fn plan_rename(room: MediaRoom, run: u64, files: Vec<MediaFile>, rule: RenameRule) -> MediaMsg needs { std.sys.Clock, std.sys.Fs } {
+    let _ = room
+    let moves: Vec<FileMove> = []
+    for i in 0..files.len() {
+        let f = files[i].clone()
+        match rule.apply(f.path, f.folder, file_day(f), i, files.len()) {
+            .Ok(name) => moves.push(FileMove { from: f.path.clone(), to: inside(folder_of(f.path), name) })
+            .Err(why) => return failed(run, why)
+        }
+    }
+    checked_moves(run, moves, "")
+}
+
+fn plan_move(room: MediaRoom, run: u64, files: Vec<MediaFile>, to: str) -> MediaMsg needs { std.sys.Fs } {
+    let .Some(folder) = whole_path(room, to) else { return failed(run, "Write the full path of a folder") }
+    if std.sys.Fs.exists(folder) ?? false { if !is_folder(folder) { return failed(run, "“${shorten(visible(file_name(folder)), 40)}” is a file, not a folder") } }
+    let moves: Vec<FileMove> = []
+    for f in files {
+        if f.folder && is_inside(folder, f.path) { return failed(run, "“${shorten(visible(file_name(f.path)), 40)}” cannot go into itself") }
+        moves.push(FileMove { from: f.path.clone(), to: inside(folder, file_name(f.path)) })
+    }
+    checked_moves(run, moves, "")
+}
+
+fn checked_moves(run: u64, all: Vec<FileMove>, base: str) -> MediaMsg needs { std.sys.Fs } {
+    let moves = [m.clone() for m in all if m.from != m.to]
+    if moves_clash(all) is .Some(why) { return failed(run, why) }
+    let leaving: Map<str, bool> = Map.new()
+    for m in moves { leaving.insert(std.text.lower(m.from), true) }
+    for m in moves {
+        // Its path would not be right any more once the folder has another name.
+        let (path, above) = (m.from.clone(), folder_of(m.from))
+        while !above.is_empty() && above != path {
+            if leaving.get_view(std.text.lower(above)) is .Some(_) {
+                return failed(run, "“${shorten(visible(file_name(m.from)), 40)}” is in “${shorten(visible(file_name(above)), 40)}”, which is chosen too. Do one after the other")
+            }
+            path = above
+            above = folder_of(path)
+        }
+    }
+    for m in moves {
+        if leaving.get_view(std.text.lower(m.to)) is .None && (std.sys.Fs.exists(m.to) ?? true) { return failed(run, "“${shorten(visible(file_name(m.to)), 40)}” is there already, so nothing was changed") }
+    }
+    .Planned { run, moves, base: base.clone(), skipped: 0 }
+}
+
+/// Only files directly in the folder. Folders, apps and hidden files stay.
+fn plan_organize(room: MediaRoom, run: u64, folder: MediaFile, by: str) -> MediaMsg needs { std.sys.Clock, std.sys.Fs } {
+    if folder.path == room.home || folder_of(folder.path) == folder.path { return failed(run, "Choose a folder in your home folder, not the whole of it") }
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder.path)
+    let .Some(list) = entries else { return failed(run, "Vein may not read that folder") }
+    let moves: Vec<FileMove> = []
+    let skipped: u64 = 0
+    for e in list {
+        if e.kind != .File || e.name.starts_with(".") || file_manager_litter().contains(e.name) { continue }
+        let f = MediaFile { path: inside(folder.path, e.name) }
+        // One name that cannot be moved would stop all the others.
+        if whole_path(room, f.path) is .None { skipped += 1; continue }
+        let day = if by == "month" { file_day(f) } else { "" }
+        let group = sorted_folder(by, f, if day.len() >= 7 { day[0..7].clone() } else { "Other" })
+        let to = inside(inside(folder.path, group), e.name)
+        if std.sys.Fs.exists(to) ?? true { skipped += 1; continue }
+        moves.push(FileMove { from: f.path, to })
+        if moves.len() > SORT_MAX { return failed(run, "That folder has more than $SORT_MAX files. Choose a smaller one") }
+    }
+    .Planned { run, moves, base: folder.path.clone(), skipped }
+}
+
+/// All of them or none: when one cannot be moved, those before it go back.
+fn apply_moves(room: MediaRoom, moves: Vec<FileMove>, folders: Vec<str>, back: bool) -> MediaEnd needs { std.sys.Fs, Native } {
+    let end = MediaEnd {}
+    let (pid, nonce) = std.sys.Fs.temp_seed("vein-swap")
+    let steps = order_moves(moves, "$SPARE_NAME-$pid-$nonce")
+    let done: Vec<FileMove> = []
+    let trouble = ""
+    for m in steps {
+        if whole_path(room, m.from) is .None || whole_path(room, m.to) is .None { trouble = NOT_HERE; break }
+        let folder = folder_of(m.to)
+        if !(std.sys.Fs.exists(folder) ?? false) {
+            if !make_folders(folder, mut end.folders) { trouble = "The folder “${shorten(visible(file_name(folder)), 40)}” could not be made"; break }
+        }
+        let code = if stopped() { -9 } else { Native.move_new(std.bytes.of_str(m.from), std.bytes.of_str(m.to)) }
+        if code == 1 { done.push(m.clone()); continue }
+        let name = shorten(visible(file_name(m.from)), 40)
+        trouble = match code { 0 => "“${shorten(visible(file_name(m.to)), 40)}” is there already", -2 => "“$name” is on another disk. Copy it there instead", -9 => "Stopped", _ => "“$name” could not be moved" }
+        break
+    }
+    if !trouble.is_empty() {
+        let stuck: Vec<str> = []
+        for m in undo_moves(done) { if Native.move_new(std.bytes.of_str(m.from), std.bytes.of_str(m.to)) != 1 { stuck.push(m.from.clone()) } }
+        drop_empty(end.folders)
+        end.folders = []
+        end.problems.push(if stuck.is_empty() { "$trouble. Nothing was changed" } else { trouble })
+        for s in stuck { end.problems.push("This could not be put back: ${visible(s)}") }
+        return end
+    }
+    for m in moves { if look_at(room, m.to) is .Some(f) { end.made.push(f) } }
+    if back { drop_empty(folders); end.folders = []; end.said = "Put ${how_many(moves.len(), "file", "files")} back"; return end }
+    end.moves = moves.clone()
+    end.said = "Moved ${how_many(moves.len(), "file", "files")}"
+    end
+}
+
+/// Makes a folder and those above it that are missing, and notes each, so that all can be taken away again.
+fn make_folders(path: str, mut noted: Vec<str>) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) ?? false { return is_folder(path) }
+    let above = folder_of(path)
+    if above == path || above.is_empty() || !make_folders(above, mut noted) { return false }
+    if (try std.sys.Fs.create_dir(path)) is .Err { return false }
+    noted.push(path.clone())
+    true
+}
+
+/// Removes folders that were made for a move, when nothing is in them.
+fn drop_empty(folders: Vec<str>) needs { std.sys.Fs } {
+    for i in 0..folders.len() {
+        let dir = folders[folders.len() - 1 - i].clone()
+        let left: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+        if left is .Some(entries) && entries.is_empty() { if (try std.sys.Fs.remove(dir)) is .Err {} }
+    }
+}
+
+fn copy_files(room: MediaRoom, files: Vec<MediaFile>, to: str, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let .Some(folder) = whole_path(room, to) else { end.problems.push("Write the full path of a folder"); return }
+    for f in files { if f.folder && is_inside(folder, f.path) { end.problems.push("“${shorten(visible(file_name(f.path)), 60)}” cannot be copied into itself"); return } }
+    let noted: Vec<str> = []
+    if !make_folders(folder, mut noted) { drop_empty(noted); end.problems.push("The folder could not be made"); return }
+    copy_into(room, files, folder, t, answers, mut end)
+    if end.made.is_empty() { drop_empty(noted) }
+}
+
+fn copy_into(room: MediaRoom, files: Vec<MediaFile>, folder: str, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let work = match work_folder(folder) { .Ok(dir) => dir, .Err(why) => { end.problems.push(why); return } }
+    defer clear_work(work)
+    let part = t
+    for i in 0..files.len() {
+        if stopped() { return }
+        part.at = i
+        part.send(0, answers)
+        let f = files[i].clone()
+        let name = shorten(visible(file_name(f.path)), 60)
+        // Its own folder, so that the copy can keep its name.
+        let own = inside(work, "$i")
+        if (try std.sys.Fs.create_dir_mode(own, ONLY_OWNER)) is .Err { end.problems.push("“$name” could not be copied"); continue }
+        let made = inside(own, file_name(f.path))
+        // A copied link would point to nothing in its new place, so what it leads to is copied.
+        let real: Option<str> = try std.sys.Fs.resolve(f.path)
+        let (program, args, extra) = copy_command(real ?? f.path, made)
+        let (ok, said) = run_program(room, MediaRunner { program, args, extra, folder: work.clone() }, part, answers)
+        if !ok { end.problems.push("“$name” could not be copied. ${shorten(visible(last_line(said)), 100)}"); continue }
+        if land(made, NewName { folder: folder.clone(), stem: if f.folder { file_name(f.path) } else { file_stem(f.path) } }, mut end.made) is .Some(why) { end.problems.push("“$name”: $why") }
+    }
+    if !end.made.is_empty() { end.said = "Copied ${how_many(end.made.len(), "file", "files")}" }
+}
+
+fn pack_files(room: MediaRoom, files: Vec<MediaFile>, name: str, kind: str, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let names: Vec<FileMove> = [FileMove { from: f.path.clone(), to: inside("/", file_name(f.path)) } for f in files]
+    if moves_clash(names) is .Some(why) { end.problems.push(why); return }
+    // Beside the file with the shortest path, which can never be inside one of the folders that go in.
+    let first = files[0].path.clone()
+    for f in files { if f.path.len() < first.len() { first = f.path.clone() } }
+    let folder = folder_of(first)
+    let work = match work_folder(folder) { .Ok(dir) => dir, .Err(why) => { end.problems.push(why); return } }
+    defer clear_work(work)
+    let made = inside(work, "out.$kind")
+    let args = archive_flags()
+    // What was chosen goes in, also when it is a link. Links inside a folder stay links.
+    for a in ["-H", "-a", "-cf", made.clone()] { args.push(a.clone()) }
+    for f in files {
+        let own = file_name(f.path)
+        // To this program a dash begins an option, and an @ means another archive.
+        for a in ["-C", folder_of(f.path), if own.starts_with("-") || own.starts_with("@") { "./$own" } else { own.clone() }] { args.push(a.clone()) }
+    }
+    let (ok, said) = run_program(room, MediaRunner { program: archive_program(), args, folder: work.clone(), extra: archive_words() }, t, answers)
+    if !ok { end.problems.push("The archive could not be made. ${if said.trim().is_empty() { archive_silence() } else { shorten(visible(last_line(said)), 140) }}"); return }
+    if land(made, NewName { folder, stem: name.clone() }, mut end.made) is .Some(why) { end.problems.push(why) }
+}
+
+/// Everything comes out in a hidden folder first. One thing inside is put there as it is, and several get a folder of their own.
+fn unpack_file(room: MediaRoom, f: MediaFile, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let folder = folder_of(f.path)
+    let work = match work_folder(folder) { .Ok(dir) => dir, .Err(why) => return .Some(why) }
+    defer clear_work(work)
+    let out = inside(work, "out")
+    if (try std.sys.Fs.create_dir(out)) is .Err { return .Some("Its folder could not be made") }
+    // This program itself refuses paths that lead out of the folder, and does not write through links.
+    let args: Vec<str> = ["-xf", f.path.clone(), "-C", out.clone()]
+    let (ok, said) = run_program(room, MediaRunner { program: archive_program(), args, folder: work.clone(), extra: archive_words() }, t, answers)
+    if !ok {
+        let low = lower(said)
+        return .Some(if low.contains("passphrase") || low.contains("encrypt") { "It needs a password, which Vein cannot ask for yet" }
+            else if low.contains("unrecognized archive") { "It is not an archive that Vein knows" } else { "It could not be opened. ${shorten(visible(last_line(said)), 120)}" })
+    }
+    if Native.carry_origin(std.bytes.of_str(f.path), std.bytes.of_str(out)) != 1 { return .Some("What is in it could not be marked as coming from the internet, so nothing was taken out") }
+    let shut = "A closed folder in it could hide links that lead out of it, so nothing was taken out"
+    let .Some(outside) = drop_outside_links(out) else { return .Some(shut) }
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(out)
+    let entries = listed ?? []
+    let told = "in ${shorten(visible(file_name(f.path)), 40)} led out of it or to nothing, and stayed out"
+    if entries.is_empty() { return .Some(if outside > 0 { "The ${how_many(outside, "link", "links")} $told" } else { "There is nothing in it" }) }
+    // A link that is alone has nothing in the archive to lead to.
+    if entries.len() == 1 && entries[0].kind == .Symlink { return .Some("The ${how_many(outside + 1, "link", "links")} $told") }
+    let before = end.made.len()
+    let name = entries[0].name.clone()
+    let alone = entries.len() == 1 && !name.starts_with(".")
+    let why = if alone { land(inside(out, name), NewName { folder, stem: if entries[0].kind == .Dir { name.clone() } else { file_stem(name) } }, mut end.made) }
+        else { land(out, NewName { folder, stem: file_stem(f.path) }, mut end.made) }
+    // Without the folder around it, or under another name, a link can lead to something else than before.
+    if why is .None && end.made.len() > before && end.made[before].folder {
+        let .Some(more) = drop_outside_links(end.made[before].path) else { return .Some("It was opened, but its links could not be checked. Look at them before you share it") }
+        outside += more
+    }
+    if outside > 0 { end.problems.push("${how_many(outside, "link", "links")} $told") }
+    why
+}
+
+/// A link that leads out of its archive could make someone share or change another file than they think, and one that leads to nothing yet can lead
+/// there tomorrow. Takes both away and counts them. The maker of an archive can close its folders, so they are opened first. Nothing when one could not be
+/// looked through or a link stayed.
+fn drop_outside_links(root: str) -> Option<u64> needs { std.sys.Fs, Native } {
+    let _ = Native.loosen(std.bytes.of_str(root))
+    let n: u64 = 0
+    let folders: Vec<str> = [root.clone()]
+    let at: u64 = 0
+    while at < folders.len() {
+        let dir = folders[at].clone()
+        at += 1
+        let .Ok(entries) = try std.sys.Fs.list(dir) else { return .None }
+        for e in entries {
+            let path = inside(dir, e.name)
+            if e.kind == .Dir { folders.push(path); continue }
+            if e.kind != .Symlink { continue }
+            let there: Option<str> = try std.sys.Fs.resolve(path)
+            if there is .Some(real) && is_inside(real, root) { continue }
+            if (try std.sys.Fs.remove(path)) is .Err { return .None }
+            n += 1
+        }
+    }
+    .Some(n)
+}
+
+/// The standard library reads a file for MD5 only as a whole, so there is a limit to what fits in memory.
+const MD5_MAX: u64 = 536_870_912
+
+fn sum_file(f: MediaFile, kind: str, expect: str, mut end: MediaEnd) -> Option<str> needs { std.sys.Fs, Native } {
+    if kind == "md5" {
+        if f.size > MD5_MAX { return .Some("MD5 works for files up to 512 MB here. Use SHA-256") }
+        let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(f.path, MD5_MAX)
+        let .Some(all) = raw else { return .Some("It could not be read") }
+        note_sum(f, "MD5", std.enc.hex_str(std.crypto.md5(all.view_of())), expect, mut end)
+        return .None
+    }
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open_os(std.path.OsPath.from_str(f.path), .Read)
+    let .Some(fd) = move opened else { return .Some("It could not be read") }
+    let (a, b, c) = (std.crypto.Sha256.new(), std.crypto.Sha512.new(), std.crypto.Sha1.new())
+    let at: u64 = 0
+    let good = loop {
+        if stopped() { break false }
+        let buf = std.bytes.Bytes.new()
+        let got: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, at, 1_048_576, mut buf)
+        let .Ok(n) = got else { break false }
+        if n == 0 { break true }
+        at += n
+        match kind { "sha512" => b.update(buf.view_of()), "sha1" => c.update(buf.view_of()), _ => a.update(buf.view_of()) }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !good { return .Some("It could not be read to the end") }
+    let (label, sum) = match kind { "sha512" => ("SHA-512", std.enc.hex_str(b.finish())), "sha1" => ("SHA-1", std.enc.hex_str(c.finish())), _ => ("SHA-256", std.enc.hex_str(a.finish())) }
+    note_sum(f, label, sum, expect, mut end)
+    .None
+}
+
+fn note_sum(f: MediaFile, label: str, sum: str, expect: str, mut end: MediaEnd) {
+    let name = visible(file_name(f.path))
+    let line = if expect.is_empty() { "$name\n$label  $sum" }
+        else if sum == expect { "$name\nIt matches. This is the file that the checksum describes.\n\n$label  $sum" }
+        else { "$name\nIt does NOT match. This is not the file that the checksum describes.\n\nThis file  $sum\nExpected   $expect" }
+    end.page = if end.page.is_empty() { line } else { "${end.page}\n\n$line" }
+}

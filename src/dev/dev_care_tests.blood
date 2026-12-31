@@ -1,0 +1,112 @@
+/// Developer tools give the same answers as the tools people compare them with, and say what they cannot do.
+namespace vein
+
+fn regex_count(pattern: str, text: str) -> str { dev_regex_test(pattern, text, "").text.split(" ")[0].clone() }
+
+test "word edges, lazy signs and letters of several bytes mean what they mean elsewhere" {
+    assert regex_count("\\bcat\\b", "a cat, concat") == "1" && regex_count("\\Bcat", "a cat, concat") == "1"
+    assert regex_count("<.+?>", "<a><b>") == "2" && regex_count("<.+>", "<a><b>") == "1"
+    assert regex_count("^.$$", "é") == "1" && regex_count("[é]", "éa") == "1" && regex_count("[^a]", "aé") == "1"
+    assert dev_regex_test("a|ab", "ab", "").copy == "a" && dev_regex_test("a{1,3}?", "aaa", "").text.starts_with("3 ")
+    assert dev_regex_test("ÄPFEL", "äpfel", "i").text.starts_with("1 ") && regex_count("\\x41\\u00e9", "Aé") == "1"
+}
+
+test "what the regex tester cannot do is said, not read as something else" {
+    for p in ["(a)\\1", "\\q", "(?=a)", "(?<n>a)", "[z-a]", "\\x4"] { assert !dev_regex_test(p, "aa", "").ok }
+}
+
+test "searching files by a pattern finds whole words, also beside other letters" {
+    let .Some(re) = compile_regex("\\bfoo\\b", "i") else { assert false; return }
+    assert re.matches_bytes(std.bytes.of_str("ö foo é")) && !re.matches_bytes(std.bytes.of_str("food"))
+    assert compile_regex(".", "") is .Some(any) && any.matches_bytes([255, 254])
+}
+
+test "a pattern with many places gives up instead of holding the window" {
+    assert dev_regex_test("(\\w{60}){30}x", "a".repeat(60_000), "").text.contains("too long to finish")
+}
+
+test "formatting SQL keeps its meaning" {
+    for part in [
+        "a::int", "data->>'x'", "@id", ":name", "E'\\n'", "tags[1]", "t.*", "count(*)", "x = -1", "$$1"
+        "x > 1e-5", "x > 2.5E+3", "id = %s", "id = %(name)s", "a <=> b", "@x += 1"
+        "E'it\\'s and more'", "[order from]", "$$$$a from b$$$$", "$$tag$$where x$$tag$$", "x % 2 = 0"
+    ] {
+        assert lower(dev_sql_format("select 1 from t where y > 2 and $part").text).ends_with(lower(part))
+    }
+    assert dev_sql_format("select a from t where a<=2").text.contains("a <= 2") && dev_sql_format("select a=:name").text.contains(":name")
+}
+
+test "a function keeps its bracket, and a comment keeps only its own line" {
+    for f in ["MIN(a)", "BIT_OR(a)", "MAX(a)"] { assert dev_sql_format("SELECT $f FROM t").text.contains(f) }
+    assert dev_sql_format("select a from t where a in(1,2)").text.contains("IN (1") && dev_sql_format("select 1 # one\n, 2").text.contains("# one\n")
+}
+
+test "wrong XML is not called right, and right XML not wrong" {
+    for wrong in ["<p>&nbsp;</p>", "<a x=\"1\"y=\"2\"/>", "< a/>", "<a><!-- a -- b --></a>", "<a>x ]]> y</a>", "<a/><!DOCTYPE a>", "<a><!-- a ---></a>"] { assert !dev_xml_format(wrong, true).ok }
+    for right in ["<!DOCTYPE a [ <!-- it's --> ]><a/>", "<a x=\"1\" y='2'/>", "<a>&amp;&#233;&#xE9;</a>", "<!DOCTYPE a [<!ENTITY nbsp \"x\">]><a>&nbsp;</a>"] { assert dev_xml_format(right, true).ok }
+}
+
+test "cron says when it runs, and also when it never does" {
+    let now: u64 = 1_798_675_200
+    // Every second day of the month that is also a Monday.
+    let both = dev_cron_explain("0 0 */2 * 1", now, 0).text
+    for l in both.lines() { if l.contains(" at ") && l.starts_with("  ") { assert l.contains("Monday") } }
+    assert dev_cron_explain("0\t0\t1\t1\t*", now, 0).text.contains("Next 5 runs") && dev_cron_explain("0 0 29 2 *", now, 0).text.contains("Next 5 runs")
+    assert dev_cron_explain("0 0 30 2 *", now, 0).text.contains("never runs")
+}
+
+test "a list that stops says so" {
+    assert dev_regex_test("a", "a".repeat(201), "").text.starts_with("The first 200 matches") && dev_regex_test("a", "a".repeat(200), "").text.starts_with("200 matches")
+    let long = "[${std.text.join(["$i" for i in 1..=201u64], ",")}]"
+    assert dev_json_compare("[]", long).text.starts_with("The first 200 differences") && dev_json_compare("[]", "[1]").text.starts_with("1 difference")
+}
+
+test "the first value of a host counts, and what follows Match belongs to none" {
+    let t = parse_ssh_config("Host a\n  Port 2200\n  Port 22\nMatch host b\n  User root\n  HostName evil\n").text
+    assert t.contains(":2200") && !t.contains("root") && !t.contains("evil")
+}
+
+test "a moment is told with the offset that it had" {
+    let zone = LocalZone { turns: [(0, 3_600), (1_000_000, 7_200)] }
+    assert dev_timestamp("999999", 5, zone).text.contains("2:46 PM") && dev_timestamp("1000000", 5, zone).text.contains("3:46 PM")
+}
+
+test "comparing long texts finds the one new line" {
+    let lines = ["line $i" for i in 0..900u64]
+    let more: Vec<str> = ["new"]
+    for l in lines { more.push(l.clone()) }
+    let d = dev_diff_texts(std.text.join(lines, "\n"), std.text.join(more, "\n"))
+    assert d.text.starts_with("+1 added, -0 removed, 900 unchanged") && d.text.contains("+ new")
+    let mid = [l.clone() for l in lines]
+    mid[450] = "changed"
+    let m = dev_diff_texts(std.text.join(lines, "\n"), std.text.join(mid, "\n"))
+    assert m.text.starts_with("+1 added, -1 removed, 899") && m.text.contains("lines without a change")
+}
+
+test "XML that is wrong is refused, and XML that is right is not" {
+    for bad in ["<a>1 & 2</a>", "<a x=\"1\" x=\"2\"/>", "<a x=\"<\"/>", "<a x=\"&\"/>", "<a>&;</a>"] { assert !dev_xml_format(bad, true).ok }
+    for good in ["<straße/>", "<!DOCTYPE a [<!ENTITY b \"c\">]><a>&b;</a>", "<a>&amp; &#233; &#xE9;</a>", "<a x=\"&quot;\"/>"] { assert dev_xml_format(good, true).ok }
+}
+
+test "a header keeps its semicolon, and two headers stay two" {
+    let got = validate_http_request("GET", "https://a.example", "Content-Type: application/json; charset=utf-8; X-Id: 7")
+    assert got is .Some((_, _, h)) && h == ["Content-Type: application/json; charset=utf-8", "X-Id: 7"]
+}
+
+test "ports, addresses and programs are read in any language" {
+    assert parse_open_ports("  TCP    0.0.0.0:135    0.0.0.0:0    ABHÖREN    968\n  TCP    10.0.0.2:5000    10.0.0.9:443    HERGESTELLT    12", "netstat").text.starts_with("Listening TCP ports (1)")
+    assert parse_local_ips("Ethernet-Adapter Ethernet:\n\n   IPv4-Adresse  . . . . . . : 10.0.0.2(Bevorzugt)", "ipconfig").text.contains("10.0.0.2")
+    assert parse_processes("  1 0.1 0.2 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "ps").text.contains("%   Google Chrome")
+    let win = parse_processes("\"small.exe\",\"1\",\"Console\",\"1\",\"900 K\"\n\"big.exe\",\"2\",\"Console\",\"1\",\"1.200.000 K\"", "tasklist").text
+    assert (try win.find("big.exe")) is .Ok(a) && (try win.find("small.exe")) is .Ok(b) && a < b
+}
+
+test "a comma is only taken between thousands" {
+    assert calculate("1,5 * 2") is .None && calculate("1,500 * 2") == .Some(3000.0) && calculate("1,234,567 + 1") == .Some(1234568.0)
+    assert calculate("1.5,000 + 1") is .None && calculate("12,34 + 1") is .None
+}
+
+test "numbers of signs that XML does not know, and a space behind the mark of an end, are no valid XML" {
+    for bad in ["<a>&#0;</a>", "<a p=\"&#23;\"/>", "<a>&#xD800;</a>", "<a>&#x110000;</a>", "<a></ a>"] { assert !dev_xml_format(bad, true).ok }
+    for good in ["<a>&#9;&#xE9;&#128512;</a>", "<a></a >"] { assert dev_xml_format(good, true).ok }
+}

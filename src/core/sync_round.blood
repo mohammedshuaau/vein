@@ -1,0 +1,235 @@
+/// Rounds of syncing: when one begins, what it carries, and how its answer becomes what this computer has.
+namespace vein
+
+/// Seconds between rounds that begin by themselves. A server is asked less often than a folder.
+const SYNC_GAP: u64 = 30
+const SYNC_GAP_SERVER: u64 = 300
+/// Changes wait this long in milliseconds, so that typing a note is one round and not twenty.
+const SYNC_CHANGE_WAIT: i64 = 20_000
+
+/// What takes part now. A file that could not be opened, or was not yet, says nothing, so its kind waits. So do notes while a line is being typed.
+fn State.goods(s: State) -> Goods {
+    let y = s.sync.setup.clone()
+    let kinds: Vec<str> = []
+    for g in GOODS {
+        if g.key == CLIPS_KIND || !y.kinds.contains(g.key) || (g.sealed && !y.sealed) { continue }
+        let file = for (kind, name) in GOODS_FILES { if kind == g.key { break name.clone() } } else { "" }
+        if s.locked.contains(file) || (g.key == "note" && s.tools.note_edit_line is .Some(_)) { continue }
+        kinds.push(g.key.clone())
+    }
+    let has = Goods { kinds: kinds.clone(), unread: s.sync.unread.clone() }
+    if kinds.contains("set") { has.prefs = s.prefs.clone() }
+    if kinds.contains("link") { has.links = s.links.clone() }
+    if kinds.contains("snip") { has.snippets = s.snippets.clone() }
+    if kinds.contains("aicmd") { has.commands = s.ai.commands.clone() }
+    if kinds.contains("note") { has.notes = s.tools.notes.clone() }
+    if kinds.contains("event") { has.events = s.tools.events.clone() }
+    if kinds.contains("contact") { has.contacts = s.tools.contacts.clone() }
+    has
+}
+
+fn State.start_sync(mut s: State, losses: LossAnswer) {
+    if !s.sync.setup.on || s.deleting { return }
+    if s.sync.run != 0 || !s.awaited.is_empty() { s.sync.again = true; return }
+    s.sync.runs += 1
+    s.sync.run = s.sync.runs
+    s.sync.again = false
+    s.sync.tried = s.now
+    s.sync.answer = losses
+    s.name_imports()
+    s.send_round(losses)
+    s.renew_sync()
+}
+
+/// A file of this kind is there and cannot be read, so what is missing from it was not deleted.
+fn State.could_not_read(mut s: State, kind: str) {
+    if !s.sync.unread.contains(kind) { s.sync.unread.push(kind.clone()) }
+    s.keep_unread()
+}
+
+/// Something of the user is not where they left it, so that is said.
+fn State.tell_broken(mut s: State, files: Vec<str>) {
+    // Some are read again and again, and once is enough until they are right again.
+    if for f in files { if !s.broken.contains(f) { break false } } else { true } { return }
+    // Files are read on several threads, and one message must not hide the other. The newest is named.
+    for f in files { if !s.broken.contains(f) { s.broken.insert(0, f.clone()) ?? () } }
+    s.broken_told = false
+    if s.tell_unopened(s.broken_words()) { s.broken_told = s.shown }
+}
+
+/// Short enough for the brief message, which has one line.
+fn State.broken_words(s: State) -> str {
+    let all = s.broken.len()
+    if all == 0 { "" } else if all == 1 { "${s.broken[0]} is damaged and not used. A copy is kept as .broken" } else { "${s.broken[0]} and ${all - 1} more are damaged and not used. Copies end in .broken" }
+}
+
+/// The brief message about it may have come while nobody looked.
+fn State.tell_broken_again(mut s: State) {
+    // What opens next would take its place.
+    if s.broken.is_empty() || s.broken_told || s.pending is .Some(_) || !s.held_link.is_empty() { return }
+    // A bar alone has no line for it.
+    if !s.open() { s.broken_told = s.tell_unopened(s.broken_words()); return }
+    s.broken_told = true
+    s.note = .Some(Note { text: s.broken_words(), ok: false })
+}
+
+/// What the user can do something about goes before what is only news. The news waits until Vein is opened. False when it has to wait.
+fn State.tell_unopened(mut s: State, why: str) -> bool {
+    if (match s.hud { .Some(n) => n.text == LOCKED, .None => false }) { return false }
+    s.hud = .Some(Note { text: why.clone(), ok: false, long: true })
+    true
+}
+
+const LOCKED: str = "Saved items are locked. Allow the keychain and reopen Vein"
+
+/// The kind of shared things that a file holds.
+fn kind_in(file: str) -> Option<str> {
+    for (kind, name) in GOODS_FILES { if name == file && kind != "set" { return .Some(kind.clone()) } }
+    .None
+}
+
+/// Quicklinks or snippets were read for the first time, or could not be.
+fn State.was_read(mut s: State, kind: str) {
+    if !s.awaited.contains(kind) { return }
+    s.awaited.retain({ k => k != kind })
+    if s.awaited.is_empty() && s.sync.again { s.sync.again = false; s.start_sync(.Ask) }
+}
+
+/// Written down, because the next start reads the file that was saved instead and would find nothing wrong.
+fn State.keep_unread(mut s: State) {
+    if !s.sync.loaded || !s.sync.setup.on || s.sync.setup.unread == s.sync.unread { return }
+    s.sync.setup.unread = s.sync.unread.clone()
+    s.effects.push(.Sync { work: .Save })
+}
+
+/// Gives imported things names of their own before they first travel.
+fn State.name_imports(mut s: State) {
+    let (events, contacts) = ([event_with_own_id(e) for e in s.tools.events], [contact_with_own_id(c) for c in s.tools.contacts])
+    if events != s.tools.events && !s.locked.contains("calendar.json") { s.tools.events = events; s.effects.push(.Tools { work: .SaveCalendar }) }
+    if contacts != s.tools.contacts && !s.locked.contains("contacts.json") { s.tools.contacts = contacts; s.effects.push(.Tools { work: .SaveContacts }) }
+}
+
+fn State.send_round(mut s: State, losses: LossAnswer) {
+    let goods = s.goods()
+    s.sync.sent = .Some(goods.clone())
+    s.effects.push(.Sync { work: .Round { run: s.sync.run, setup: s.sync.setup.clone(), goods, losses, encrypt: s.prefs.encrypt_storage, clips: s.shares_clips() } })
+}
+
+/// Opening Vein reads the clock, and that is a good moment to see what the others have.
+fn State.sync_with_clock(mut s: State) {
+    let gap = if s.sync.setup.kind == "server" { SYNC_GAP_SERVER } else { SYNC_GAP }
+    if !s.sync.setup.on || !s.sync.losses.is_empty() || (s.sync.tried != 0 && s.now >= s.sync.tried && s.now - s.sync.tried < gap) { return }
+    s.start_sync(.Ask)
+}
+
+/// New facts in the list. What was chosen stays chosen.
+fn State.renew_sync(mut s: State) { if s.place == .Sync && s.page == .List { s.refresh_monitor() } }
+
+fn State.sync_changed(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !s.sync.setup.on || s.sync.waiting { return }
+    s.sync.waiting = true
+    s.sync.gen += 1
+    cmds.after(std.time.millis(SYNC_CHANGE_WAIT), .Sync { msg: .Due { gen: s.sync.gen } })
+}
+
+/// Whether things changed since the round was sent. Its answer does not count then, and it is sent once more.
+fn State.sent_again(mut s: State) -> bool {
+    if (match s.sync.sent.clone() { .Some(sent) => sent == s.goods(), .None => false }) { return false }
+    s.sync.tries += 1
+    if s.sync.tries < 4 { s.send_round(s.sync.answer) } else { s.sync_ended("You kept changing things, so Vein tries again later") }
+    true
+}
+
+fn State.sync_met(mut s: State, run: u64, next: Goods, news: Vec<str>, copies: Vec<str>, others: Vec<SyncOther>) {
+    if run != s.sync.run || run == 0 { return }
+    // Something was typed meanwhile. The answer is for what was here before, so it would undo that.
+    if s.sent_again() { return }
+    s.sync.others = others.clone()
+    s.sync.losses = []
+    let parts = s.take_goods(next)
+    s.sync.just = news.len()
+    if !news.is_empty() || !copies.is_empty() {
+        s.sync.came = news.len()
+        let lines: Vec<str> = [n.clone() for n in news]
+        if !copies.is_empty() {
+            if !lines.is_empty() { lines.push("") }
+            lines.push("Changed in two places at once, so both versions are here:")
+            for c in copies { lines.push(c.clone()) }
+        }
+        s.sync.report = std.text.join(lines, "\n")
+    }
+    s.effects.push(.Sync { work: .Install { run, parts } })
+}
+
+/// Puts everything in its place, and answers with what has to be saved.
+fn State.take_goods(mut s: State, next: Goods) -> Vec<GoodsPart> {
+    let parts: Vec<GoodsPart> = []
+    if next.kinds.contains("set") && next.prefs != s.prefs {
+        let keys = next.prefs.shortcuts != s.prefs.shortcuts
+        let icon = next.prefs.menu_icon != s.prefs.menu_icon
+        s.prefs = next.prefs.clone()
+        if !s.prefs.files { s.files.clear() }
+        if s.preview_skin is .None { s.wear() }
+        // Whoever is recording keys has let go of all of them, and takes them again at the end.
+        if keys && !s.recording && s.page != .Keys { s.effects.push(.BindKey) }
+        if icon { s.effects.push(.ShowIcon) }
+        parts.push(.Settings)
+    }
+    if next.kinds.contains("link") && next.links != s.links { s.links = next.links.clone(); parts.push(.Links) }
+    if next.kinds.contains("snip") && next.snippets != s.snippets { s.snippets = next.snippets.clone(); s.watch_keywords(false); parts.push(.Snippets) }
+    if next.kinds.contains("aicmd") && next.commands != s.ai.commands { s.ai.commands = next.commands.clone(); parts.push(.Commands) }
+    if next.kinds.contains("note") && next.notes != s.tools.notes { s.tools.replace_notes(next.notes); parts.push(.Notes) }
+    if next.kinds.contains("event") && next.events != s.tools.events { s.tools.events = next.events.clone(); parts.push(.Calendar) }
+    if next.kinds.contains("contact") && next.contacts != s.tools.contacts { s.tools.contacts = next.contacts.clone(); parts.push(.Contacts) }
+    if !parts.is_empty() { s.reindex(); if s.page == .List { s.refresh_monitor() } }
+    parts
+}
+
+/// The end of a round that did not get through. Nothing is lost by it: the next one begins from the same place.
+fn State.sync_ended(mut s: State, why: str) {
+    s.sync.run = 0
+    s.sync.sent = .None
+    s.sync.tries = 0
+    s.sync.trouble = why.clone()
+    if s.sync.asked { s.sync.asked = false; s.say(why, false) }
+    s.give_icon_keys()
+    s.renew_sync()
+}
+
+fn State.sync_kept(mut s: State, run: u64, device: str, at: u64) {
+    if run != s.sync.run || run == 0 { return }
+    s.sync.setup.device = device.clone()
+    s.sync.setup.last = at
+    // Only what took part in this round is known to the others now.
+    let sent = match s.sync.sent.clone() { .Some(g) => g.kinds.clone(), .None => [] }
+    s.sync.unread.retain({ kind => !sent.contains(kind) })
+    s.sync.setup.unread = s.sync.unread.clone()
+    s.sync_ended_well()
+    s.effects.push(.Sync { work: .Save })
+    s.renew_sync()
+    if s.sync.again { s.start_sync(.Ask) }
+}
+
+fn State.sync_ended_well(mut s: State) {
+    s.sync.run = 0
+    s.sync.sent = .None
+    s.sync.tries = 0
+    s.sync.trouble = ""
+    s.give_icon_keys()
+    let left_out = for o in s.sync.others { if !o.trouble.is_empty() { break true } } else { false }
+    if !s.sync.asked { return }
+    s.sync.asked = false
+    let with = if s.sync.others.is_empty() { "No other computer shares here yet" } else { "In step with ${how_many(s.sync.others.len(), "computer", "computers")}" }
+    let came = if s.sync.just == 0 { "" } else { ". ${how_many(s.sync.just, "change", "changes")} came in" }
+    if left_out { s.say("One of the files could not be used. See the list of computers", false) } else { s.say("$with$came", true) }
+}
+
+/// Too much is missing to go on without a question.
+fn State.sync_asks(mut s: State, run: u64, losses: Vec<Loss>) {
+    if run != s.sync.run || run == 0 || s.sent_again() { return }
+    let asked = s.sync.asked
+    s.sync.losses = losses.clone()
+    s.sync.asked = false
+    s.sync_ended("Waiting for your answer")
+    s.say(if asked && s.place == .Sync { "Much is gone here. Choose above what should happen" } else { "Much is gone here, so sync waits. See Sync & Teams" }, false)
+}

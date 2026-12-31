@@ -1,0 +1,38 @@
+/// Where the user's own folders are. Most systems call them the same in every language on the disk, but Linux translates them.
+namespace vein
+
+@derive(Copy, Eq) pub enum OwnFolder { Desktop, Documents, Downloads, Pictures, Videos }
+
+fn OwnFolder.plain_name(f: OwnFolder) -> str { match f { .Desktop => "Desktop", .Documents => "Documents", .Downloads => "Downloads", .Pictures => "Pictures", .Videos => "Videos" } }
+
+/// The folder as the desktop wrote it down in `user-dirs.dirs`: `XDG_DOWNLOAD_DIR="$HOME/Téléchargements"`. Nothing when it names none, or the home folder
+/// itself, which stands for a folder that somebody took away.
+pub fn named_folder(home: str, told: str, f: OwnFolder) -> Option<str> {
+    let key = match f { .Desktop => "XDG_DESKTOP_DIR=", .Documents => "XDG_DOCUMENTS_DIR=", .Downloads => "XDG_DOWNLOAD_DIR=", .Pictures => "XDG_PICTURES_DIR=", .Videos => "XDG_VIDEOS_DIR=" }
+    for line in told.lines() {
+        if !line.trim().starts_with(key) { continue }
+        let value = line.trim()[key.len()..line.trim().len()].trim().replace("\"", "").replace("$$HOME", home)
+        while value.len() > 1 && value.ends_with("/") { value = value[0..value.len() - 1].clone() }
+        if value.starts_with("/") && value != home && !has_control_chars(value) { return .Some(value) }
+    }
+    .None
+}
+
+pub fn own_folder(home: str, f: OwnFolder) -> str needs { std.sys.Fs } {
+    let plain = "$home/${f.plain_name()}"
+    if std.os.target() is .MacOs || std.os.target() is .Windows { return plain }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("$home/.config/user-dirs.dirs", 65_536)
+    let .Some(b) = raw else { return plain }
+    named_folder(home, std.text.from_utf8_lossy(b.view_of()), f) ?? plain
+}
+
+/// Folders where the system saves screenshots (`TOOLS-08`).
+pub fn screenshot_dirs(home: str) -> Vec<str> needs { std.sys.Fs } {
+    if home.is_empty() { return [] }
+    let pictures = own_folder(home, .Pictures)
+    match std.os.target() {
+        .MacOs => ["$home/Desktop", "$pictures/Screenshots"]
+        .Windows => { let dirs: Vec<str> = ["$pictures/Screenshots"]; for d in win_cloud_folders(home) { dirs.push("$home/$d/Pictures/Screenshots") }; dirs }
+        _ => ["$pictures/Screenshots", pictures]
+    }
+}

@@ -1,0 +1,9 @@
+/// Reproducible screenshots of the opt-in prompt and empty search.
+namespace vein
+
+fn preview_suffix(mut s: State, name: str) {
+    if name.starts_with("none") { s.query = "zzqqxx"; s.prefs.web = false }
+    if !name.starts_with("suffix") { return }
+    s.prefs.find_index = !name.contains("-off")
+    s.query = "*.dmg firefox"
+}

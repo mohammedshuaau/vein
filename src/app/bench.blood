@@ -1,0 +1,220 @@
+/// `vein --bench`: how long one key press takes, from new text to finished results.
+namespace vein
+
+fn bench() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, Native } {
+    let home = user_home(std.sys.Env.var("HOME") ?? "", std.sys.Env.var("USERPROFILE") ?? "")
+    let t0 = std.sys.Clock.now()
+    let apps = all_apps(home, std.sys.Env.vars(), mut StoreApps {})
+    let t1 = std.sys.Clock.now()
+    let s = State.new(Prefs {}, [])
+    s.apps = apps
+    // With every file tool, as on a computer that has all the programs.
+    s.media.can = .Some(2047)
+    s.shots.can = .Some(1023)
+    s.reindex()
+    let times: Vec<u64> = []
+    for _ in 0..200u64 {
+        for query in ["s", "sa", "saf", "vsc", "blue", "12*4", "zzz"] {
+            s.query = query.clone()
+            let from = std.sys.Clock.now()
+            s.refresh()
+            times.push(std.sys.Clock.now() - from)
+        }
+    }
+    times.sort()
+    std.sys.Stdio.eprintln("finding ${s.apps.len()} apps: ${(t1 - t0) / 1000} µs")
+    std.sys.Stdio.eprintln("one key press over ${s.index.len()} items: median ${times[times.len() / 2] / 1000} µs, slowest 1% ${times[times.len() * 99 / 100] / 1000} µs")
+    s.query = "sa"
+    s.refresh()
+    s.shown = true
+    let s0 = std.sys.Clock.now()
+    let heard: u64 = 0
+    for i in 0..1000u64 { s.sel = i % s.results.len(); heard += s.spoken().choice.words.len() }
+    std.sys.Stdio.eprintln("what a screen reader is told, after each message: ${(std.sys.Clock.now() - s0) / 1000} ns${if heard == 0 { " (nothing)" } else { "" }}")
+    bench_find_index()
+    bench_pictures()
+    bench_clips()
+    bench_monitor()
+    bench_apps()
+    bench_shots()
+    bench_remote()
+    bench_day()
+    bench_indexes()
+    bench_offers()
+    0
+}
+
+/// Benchmarks Vein's flat-arena file index over 100,000 synthetic files (build, zstd disk size, and query speed).
+fn bench_find_index() needs { std.sys.Clock, std.sys.Stdio } {
+    let tb0 = std.sys.Clock.now()
+    let idx = FindIndex.new()
+    let words: [str; 10] = ["invoice", "report", "engine", "shader", "config", "budget", "photo", "backup", "design", "readme"]
+    let exts: [str; 5] = [".blood", ".pdf", ".png", ".json", ".zip"]
+    for d in 0..1000u64 {
+        let dir_id = idx.add_dir("/work/project-$d/src", 1766750000 + d.to_i64())
+        for f in 0..100u64 {
+            let name = "${words[(d + f) % 10]}_${d}_${f}${exts[(d * 3 + f) % 5]}"
+            let _ = idx.add_entry(dir_id, name, (f + 1) * 4096, 1766700000 + (f * 60).to_i64(), 0)
+        }
+    }
+    let tb1 = std.sys.Clock.now()
+    let encoded = encode_find_index(idx)
+    let tb2 = std.sys.Clock.now()
+    let qtimes: Vec<u64> = []
+    for _ in 0..40u64 {
+        for raw in ["invoice_42", "shader .blood", "report_99", ">300kb", "readme_777"] {
+            let q = parse_find_query(raw, 1766750400)
+            let q0 = std.sys.Clock.now()
+            let hits = idx.search(q, 20)
+            let _ = hits.len()
+            qtimes.push(std.sys.Clock.now() - q0)
+        }
+    }
+    let filters: Vec<u64> = []
+    for _ in 0..40u64 {
+        for raw in ["*.zip", "ext:pdf report", "invoice *.blood", "ext:json missing"] {
+            let start = std.sys.Clock.now()
+            let hits = idx.search(parse_find_query(raw, 1766750400), 24)
+            let _ = hits.len()
+            filters.push(std.sys.Clock.now() - start)
+        }
+    }
+    filters.sort()
+    std.sys.Stdio.eprintln("suffix parse + search over 100,000 files: median ${filters[filters.len() / 2] / 1000} µs, p99 ${filters[filters.len() * 99 / 100] / 1000} µs")
+    qtimes.sort()
+    std.sys.Stdio.eprintln("find index 100k files: build ${(tb1 - tb0) / 1_000_000} ms, zstd ${(tb2 - tb1) / 1_000_000} ms (${format_bytes(encoded.len())} on disk)")
+    std.sys.Stdio.eprintln("find query over 100,000 files: median ${qtimes[qtimes.len() / 2] / 1000} µs, slowest 1% ${qtimes[qtimes.len() * 99 / 100] / 1000} µs")
+    bench_semantic_index()
+}
+
+/// Benchmarks `FIND-14` SIMD `f32x4` cosine search over 1,000 × 384-dim embeddings + zstd persistence.
+fn bench_semantic_index() needs { std.sys.Clock, std.sys.Stdio } {
+    let idx = SemanticIndex { model: "nomic-embed-text" }
+    for i in 0..1000u64 {
+        let vec: Vec<f32> = [(((i * 7 + j * 13) % 97).to_f32() - 48.0) / 48.0 for j in 0..384u64]
+        let _ = idx.add(SemanticDoc { path: "/work/doc_$i.md", title: "doc_$i.md", snippet: "sample", mtime: 1766750000 }, vec)
+    }
+    let q: Vec<f32> = [(((j * 11 + 5) % 89).to_f32() - 44.0) / 44.0 for j in 0..384u64]
+    let times: Vec<u64> = []
+    for _ in 0..100u64 {
+        let t0 = std.sys.Clock.now()
+        let hits = idx.search(q, 16)
+        let _ = hits.len()
+        times.push(std.sys.Clock.now() - t0)
+    }
+    times.sort()
+    let encoded = encode_semantic_index(idx)
+    std.sys.Stdio.eprintln("semantic SIMD (1,000 × 384d): median ${times[times.len() / 2] / 1000} µs, p99 ${times[times.len() * 99 / 100] / 1000} µs, zstd ${format_bytes(encoded.len())}")
+}
+
+/// Typing in the captures with a full history, each picture with as many words as are kept. And painting a large drawing.
+fn bench_shots() needs { std.sys.Clock, std.sys.Stdio } {
+    let s = State.new(Prefs {}, [])
+    let line = ""
+    while line.len() < SHOT_WORDS_MAX - 40 { line.push("Orchid invoice ${line.len()} due on Friday\n") }
+    s.shots.can = .Some(1023)
+    s.shots.list = [Shot { path: "/s/Screenshot $i.png", at: i, w: 2880, h: 1800, words: line.clone(), read: true } for i in 0..SHOTS_MAX]
+    s.shots.keys = [shot_key(o) for o in s.shots.list]
+    s.place = .Shots
+    let typed: Vec<u64> = []
+    for _ in 0..20u64 {
+        for query in ["o", "friday", "orchid 299", "invoice due", "zzzz"] {
+            s.query = query.clone()
+            let from = std.sys.Clock.now()
+            s.refresh()
+            typed.push(std.sys.Clock.now() - from)
+        }
+    }
+    typed.sort()
+    let p = Pixels { w: 2880, h: 1800, rgba: Vec.filled<u8>(2880 * 1800 * 4, 200) }
+    let from = std.sys.Clock.now()
+    let box = Mark { tool: .Box, ink: 0xff3b30, wide: 26.0, spots: [Spot { x: 200.0, y: 200.0 }, Spot { x: 2600.0, y: 1600.0 }] }
+    p.paint([box, Mark { tool: .Blur, ink: 0, wide: 1.0, spots: [Spot { x: 900.0, y: 500.0 }, Spot { x: 1900.0, y: 900.0 }] }], 1.0)
+    let painted = std.sys.Clock.now()
+    let png = png_of(p) ?? []
+    let size = png.len()
+    let saved = std.sys.Clock.now()
+    let small: u64 = match pixels_of_png(png.view_of()) { .Some(q) => q.boxed(THUMB_SIDE).len(), .None => 0 }
+    let read = std.sys.Clock.now()
+    std.sys.Stdio.eprintln("one key press in ${s.shots.list.len()} captures full of words: median ${typed[50] / 1000} µs, slowest 1% ${typed[98] / 1000} µs")
+    std.sys.Stdio.eprintln("a drawing of 2880 × 1800: painting ${(painted - from) / 1_000_000} ms, writing it as PNG ${(saved - painted) / 1_000_000} ms (${format_bytes(size)})")
+    std.sys.Stdio.eprintln("reading it with Vein's own code and making it small: ${(read - saved) / 1_000_000} ms (${format_bytes(small)})")
+}
+
+/// What the monitor costs each time it looks, and each minute while alerts are on.
+fn bench_monitor() needs { std.sys.Clock, std.sys.Stdio, Native } {
+    let meters = Meters {}
+    let (full, checks): (Vec<u64>, Vec<u64>) = ([], [])
+    let count: u64 = 0
+    for _ in 0..40u64 {
+        let from = std.sys.Clock.now()
+        if read_monitor(.Read, mut meters) is .Monitor { msg: .Read { now } } { count = now.processes.len() }
+        let middle = std.sys.Clock.now()
+        let _ = read_monitor(.Check { parts: PART_ALL }, mut meters)
+        full.push(middle - from)
+        checks.push(std.sys.Clock.now() - middle)
+    }
+    full.sort()
+    checks.sort()
+    let s = State.new(Prefs {}, [])
+    s.place = .Monitor
+    if read_monitor(.Read, mut meters) is .Monitor { msg: .Read { now } } { s.monitor.now = .Some(now) }
+    let typed: Vec<u64> = []
+    for _ in 0..40u64 {
+        for query in ["n", "no", "node", "/usr/bin", "42", "zzzz"] {
+            s.query = query.clone()
+            let from = std.sys.Clock.now()
+            s.refresh()
+            typed.push(std.sys.Clock.now() - from)
+        }
+    }
+    typed.sort()
+    std.sys.Stdio.eprintln("one key press in the monitor: median ${typed[120] / 1000} µs, slowest 1% ${typed[237] / 1000} µs")
+    std.sys.Stdio.eprintln("one monitor reading with $count processes: median ${full[20] / 1000} µs, one look for alerts: ${checks[20] / 1000} µs")
+}
+
+/// Typing in Skins with as many indexes, as full, as Vein takes.
+fn bench_offers() needs { std.sys.Clock, std.sys.Stdio } {
+    let s = State.new(Prefs {}, [])
+    let words: [str; 6] = ["Lagoon", "Ember", "Night Train", "Paper", "Moss", "Neon"]
+    for i in 0..INDEXES_MAX {
+        s.shelf.indexes.push(ExtIndex { slug: "i$i", name: "Index $i", skins: [SkinOffer { name: "${words[j % 6]} $i $j", author: "Someone ${j % 90}", path: "a.json", preview: .Some(Skin { width: 700.0 }) }
+            for j in 0..OFFERS_MAX] })
+    }
+    s.shown = true
+    s.place = .Skins
+    s.renew_shelf()
+    let times: Vec<u64> = []
+    for _ in 0..40u64 { for query in ["l", "emb", "night tr", "499", "zzzz"] {
+        s.query = query.clone()
+        let from = std.sys.Clock.now()
+        s.refresh()
+        s.sel = 0
+        s.preview_selected_skin()
+        times.push(std.sys.Clock.now() - from)
+    } }
+    times.sort()
+    std.sys.Stdio.eprintln("typing in Skins over ${s.shelf.skin_names.len()} of indexes, and wearing the first: median ${times[times.len() / 2] / 1000} µs, slowest 1% ${times[times.len() * 99 / 100] / 1000} µs")
+}
+
+/// Typing in Extensions with as many indexes, as full, as Vein takes.
+fn bench_indexes() needs { std.sys.Clock, std.sys.Stdio } {
+    let s = State.new(Prefs {}, [])
+    let words: [str; 6] = ["Tickets", "Charts", "Weather", "Music Control", "Docker Tools", "Notes"]
+    for i in 0..INDEXES_MAX {
+        s.shelf.indexes.push(ExtIndex { slug: "i$i", name: "Index $i", entries: [IndexEntry { name: "ext-$i-$j", title: "${words[j % 6]} $j", author: "Someone ${j % 90}", keywords: ["work",
+            "tool"] } for j in 0..INDEX_ENTRIES_MAX] })
+    }
+    s.shown = true
+    s.place = .Extensions
+    s.renew_shelf()
+    let times: Vec<u64> = []
+    for _ in 0..40u64 { for query in ["t", "tic", "music con", "1999", "zzzz"] {
+        s.query = query.clone()
+        let from = std.sys.Clock.now()
+        s.refresh()
+        times.push(std.sys.Clock.now() - from)
+    } }
+    times.sort()
+    std.sys.Stdio.eprintln("typing in Extensions over ${s.shelf.names.len()} entries of indexes: median ${times[times.len() / 2] / 1000} µs, slowest 1% ${times[times.len() * 99 / 100] / 1000} µs")
+}

@@ -1,0 +1,95 @@
+/// Tunnels as they open and close, and AI work that waits for one.
+namespace vein
+
+fn State.tunnel_now(mut s: State, name: str, run: u64, on: bool, why: str, mut cmds: ui.Cmds<Msg>) {
+    // A tunnel that was closed and opened again has another number, so the end of the first says nothing about the second.
+    if s.remote.gates.get_cloned(name) != .Some(run) { return }
+    s.remote.opening.retain({ n => n != name })
+    if on {
+        s.remote.open.push(name.clone())
+        let held = s.remote.held.clone()
+        s.remote.held.retain({ h => h.0 != name })
+        for h in held { if h.0 == name { s.effects.push(.Ai { work: h.1.clone() }) } }
+        // The answer of the AI says enough by itself.
+        if s.page != .Busy && !s.ai.chat_busy && s.tunnel_named(name) is .Some(t) { s.say("${t.name} is open at ${t.address()}", true) }
+    } else {
+        s.remote.open.retain({ n => n != name })
+        s.remote.gates.remove(name)
+        s.tunnel_failed(name, why, mut cmds)
+        s.say(why, false)
+    }
+    s.reindex_remote()
+}
+
+/// Which run a piece of AI work belongs to, or 0 when nobody waits for it on a page.
+fn held_run(work: AiEffect) -> u64 {
+    match work {
+        .Chat { run, .. } | .RunApprovedTool { run, .. } | .SummarizeUrl { run, .. } | .GenerateImage { run, .. } | .GenerateComfy { run, .. } | .CodingAgent { run, .. } => run
+        _ => 0
+    }
+}
+
+/// The user no longer wants this answer, so it is not asked for when the tunnel stands.
+fn State.drop_held(mut s: State, run: u64) { s.remote.held.retain({ h => held_run(h.1) != run }) }
+
+/// Work that waited for this tunnel is answered with the reason, so that nothing waits forever.
+fn State.tunnel_failed(mut s: State, name: str, why: str, mut cmds: ui.Cmds<Msg>) {
+    let held = s.remote.held.clone()
+    s.remote.held.retain({ h => h.0 != name })
+    for h in held {
+        if h.0 != name { continue }
+        match h.1 {
+            .Chat { run, chat_id, in_window, provider, .. } | .RunApprovedTool { run, chat_id, in_window, provider, .. } => s.refuse_ai(run, AiPlace { chat_id: chat_id.clone(), in_window }, provider, why, mut cmds)
+            .SummarizeUrl { run, provider, .. } | .GenerateImage { run, provider, .. } => s.refuse_ai(run, AiPlace {}, provider, why, mut cmds)
+            .BuildSemantic { .. } => { s.ai.semantic.building = false; s.say(why, false) }
+            _ => {}
+        }
+    }
+}
+
+struct AiPlace { chat_id: str = "", in_window: bool = false }
+
+fn State.refuse_ai(mut s: State, run: u64, at: AiPlace, provider: AiProvider, why: str, mut cmds: ui.Cmds<Msg>) {
+    s.update_ai(.Replied { run, chat_id: at.chat_id.clone(), in_window: at.in_window, text: why.clone(), usage: AiTokenUsage {}, ok: false, provider: provider.clone() }, mut cmds)
+}
+
+/// Everything of Vein's is being deleted. The machines that the settings of `ssh` name are not Vein's. What still runs is stopped, and
+/// numbers go on, so that a late answer never fits something new.
+fn State.forget_machines(mut s: State) {
+    for t in s.remote.book.tunnels.clone() { s.close_tunnel(t.name) }
+    if s.remote.doing is .Some(j) { s.effects.push(.Remote { work: .StopRun { run: j.run } }) }
+    if s.remote.copying is .Some(j) { s.effects.push(.Remote { work: .StopCopy { run: j.run } }) }
+    s.remote = Remote { found: s.remote.found.clone(), loaded: true, runs: s.remote.runs }
+}
+
+/// The question, one line of advice, and what it is about.
+fn State.remote_question(s: State, op: RemoteForm) -> (str, str, str) {
+    match op {
+        .AskRun { name } => { let .Some(c) = s.command_named(name) else { return ("", "", "") }; ("Run “${visible(name)}” on ${c.machine}?", "It runs there with your rights.", visible(c.run)) }
+        .Change { service, name, verb } => ("${if verb == "stop" { "Stop" } else { "Restart" }} “${visible(shorten(name, 50))}” on ${s.remote.at}?", "Whoever uses it is interrupted.",
+            if service { "Service: ${visible(name)}" } else { "Container: ${visible(name)}" })
+        .DropSecret { name } => ("Forget the secret for $name?", "It is removed from the keychain. You can save it again.", "")
+        .DeleteMachine { name } => {
+            let left: Vec<str> = []
+            for t in s.remote.book.tunnels { if t.machine == name { left.push("the tunnel “${visible(t.name)}”") } }
+            for c in s.remote.book.commands { if c.machine == name { left.push("the command “${visible(c.name)}”") } }
+            let place = match s.machine_named(name) { .Some(m) => m.place(), .None => "" }
+            ("Delete $name from Vein?", "The machine itself stays as it is. A saved password goes too.", if left.is_empty() { place } else { "$place\n\nWill not work any more: ${std.text.join(left, ", ")}" })
+        }
+        .DeleteCommand { name } => ("Delete the command “${visible(name)}”?", "This cannot be undone.", match s.command_named(name) { .Some(c) => "On ${c.machine}: ${visible(c.run)}", .None => "" })
+        .DeleteTunnel { name } => ("Delete the tunnel “${visible(name)}”?", "It is closed first.", match s.tunnel_named(name) { .Some(t) => "Port ${t.port} here, port ${t.to} there", .None => "" })
+        _ => ("", "", "")
+    }
+}
+
+pub fn remote_form_verb(op: RemoteForm) -> str {
+    match op {
+        .Run { .. } | .AskRun { .. } => "Run"
+        .SendHere { .. } | .SendFile { .. } => "Copy"
+        .Models { .. } => "Set Up"
+        .Change { verb, .. } => if verb == "stop" { "Stop" } else { "Restart" }
+        .DropSecret { .. } => "Forget"
+        .DeleteMachine { .. } | .DeleteCommand { .. } | .DeleteTunnel { .. } => "Delete"
+        _ => "Save"
+    }
+}

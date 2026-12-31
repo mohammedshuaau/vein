@@ -1,0 +1,275 @@
+/// What can travel between computers: which kinds there are, how each thing becomes a record, and how records become things again.
+/// Nothing that is allowed, protected or secret on one computer is among them.
+namespace vein
+
+/// A kind of thing. `sealed` kinds are personal and travel only encrypted.
+pub struct GoodsKind { key: str, title: str, sealed: bool }
+
+pub const GOODS: [GoodsKind; 8] = [
+    GoodsKind { key: "set", title: "Settings", sealed: false }, GoodsKind { key: "link", title: "Quicklinks", sealed: false }, GoodsKind { key: "snip", title: "Snippets", sealed: false }
+    GoodsKind { key: "aicmd", title: "AI commands", sealed: false }, GoodsKind { key: "note", title: "Notes", sealed: true }, GoodsKind { key: "event", title: "Calendar", sealed: true }
+    GoodsKind { key: "contact", title: "Contacts", sealed: true }, GoodsKind { key: CLIPS_KIND, title: "Clipboard history", sealed: true }
+]
+
+/// The file that holds a kind. The history of copies has many.
+pub const GOODS_FILES: [(str, str); 7] = [
+    ("set", "settings.json"), ("link", "links.json"), ("snip", "snippets.json"), ("aicmd", "ai-commands.json"), ("note", "notes.json"), ("event", "calendar.json"), ("contact", "contacts.json")
+]
+
+/// Settings that mean the same on every computer. Everything else stays where it is: what may run, what protects, folders, providers and permissions.
+const SETTINGS_SHARED: [str; 36] = [
+    "look", "skin", "skin_dark", "skin_light", "ui_scale", "search_sensitivity", "rank_mode", "key_mode", "screen_mode", "panel_pos_rule", "reset_delay_s", "resume_panel", "keep_open"
+    "show_home_tiles", "show_recents", "show_moment", "home_tiles", "quick_order", "quick_hidden", "panel_widgets", "search_icon", "menu_icon", "apps", "panes", "files", "calculator", "web"
+    "window_gap", "win_positions", "win_layouts", "dark_schedule", "dark_start_hm", "dark_end_hm", "favourites", "aliases", "hidden_targets"
+]
+
+/// Keys are named by their place on the keyboard, which each system counts in its own way.
+const SETTINGS_BY_SYSTEM: [str; 2] = ["shortcuts", "icon_keys_given"]
+
+/// Quicklinks and snippets have no limit of their own.
+const GOODS_MOST: u64 = 5_000
+
+const GOODS_VALUE_MAX: u64 = 262_144
+
+/// The things of this computer that take part.
+@derive(Eq) pub struct Goods {
+    kinds: Vec<str> = []
+    /// Kinds whose file could not be read. What is missing from them was not deleted.
+    unread: Vec<str> = []
+    prefs: Prefs = Prefs {}
+    links: Vec<Link> = []
+    snippets: Vec<Snippet> = []
+    commands: Vec<AiCommand> = []
+    notes: Vec<NoteDoc> = []
+    events: Vec<CalEvent> = []
+    contacts: Vec<Contact> = []
+}
+
+pub fn goods_title(kind: str) -> str {
+    for g in GOODS { if g.key == kind { return g.title.clone() } }
+    kind.clone()
+}
+
+/// A field of a JSON object, or nothing.
+fn json_field(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } { for i in 0..keys.len() { if keys[i] == name { return .Some(values[i].clone()) } } }
+    .None
+}
+
+fn as_json(text: str) -> Option<std.json.Value> { let v: Option<std.json.Value> = try std.json.Value.parse(text); v }
+
+/// The name of a setting on the way, or nothing for one that stays here.
+fn setting_key(name: str) -> Option<str> {
+    for f in SETTINGS_SHARED { if f == name { return .Some("set:$name") } }
+    for f in SETTINGS_BY_SYSTEM { if f == name { return .Some("set:$name@${os_name()}") } }
+    .None
+}
+
+/// The settings that differ from how Vein comes. One that is put back to its default counts as deleted.
+pub fn setting_pieces(p: Prefs) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let (Option.Some(mine), Option.Some(plain)) = (as_json(std.json.encode(p)), as_json(std.json.encode(Prefs {}))) else { return out }
+    if mine is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let .Some(key) = setting_key(keys[i]) else { continue }
+            if json_field(plain, keys[i]) == .Some(values[i].clone()) { continue }
+            out.push(Piece { key, value: std.json.encode(values[i]) })
+        }
+    }
+    out
+}
+
+/// Of two things with one name only the first travels. The other stays as it is.
+fn add_piece(mut out: Vec<Piece>, mut used: Map<str, u64>, key: str, value: str) {
+    if used.get_cloned(key) is .Some(_) { return }
+    used.insert(key.clone(), 1)
+    out.push(Piece { key: key.clone(), value: value.clone() })
+}
+
+pub fn Goods.pieces(g: Goods) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let used: Map<str, u64> = Map.new()
+    if g.kinds.contains("set") { for p in setting_pieces(g.prefs) { out.push(p.clone()) } }
+    if g.kinds.contains("link") { for x in g.links { add_piece(mut out, mut used, "link:${x.name}", std.json.encode(x)) } }
+    if g.kinds.contains("snip") { for x in g.snippets { add_piece(mut out, mut used, "snip:${x.name}", std.json.encode(x)) } }
+    if g.kinds.contains("aicmd") { for x in g.commands { if !x.builtin { add_piece(mut out, mut used, "aicmd:${x.id}", std.json.encode(x)) } } }
+    if g.kinds.contains("note") { for x in g.notes { add_piece(mut out, mut used, "note:${x.id}", std.json.encode(x)) } }
+    if g.kinds.contains("event") { for x in g.events { add_piece(mut out, mut used, "event:${x.id}", std.json.encode(x)) } }
+    if g.kinds.contains("contact") { for x in g.contacts { add_piece(mut out, mut used, "contact:${x.id}", std.json.encode(x)) } }
+    out
+}
+
+fn as_known<T: std.Json>(value: str) -> str { match read_value<T>(.Some(value.clone())) { .Some(x) => std.json.encode(x), .None => value.clone() } }
+
+/// Whether two texts are the same thing to this version of Vein. Another version may know more fields.
+pub fn same_meaning(key: str, a: str, b: str) -> bool {
+    match kind_of(key) {
+        "link" => as_known<Link>(a) == as_known<Link>(b), "snip" => as_known<Snippet>(a) == as_known<Snippet>(b), "aicmd" => as_known<AiCommand>(a) == as_known<AiCommand>(b)
+        "note" => as_known<NoteDoc>(a) == as_known<NoteDoc>(b), "event" => as_known<CalEvent>(a) == as_known<CalEvent>(b), "contact" => as_known<Contact>(a) == as_known<Contact>(b)
+        _ => a == b
+    }
+}
+
+/// What a new Vein comes with.
+fn starter_pieces() -> Vec<Piece> { Goods { kinds: ["link", "snip"], links: starter_links(), snippets: starter_snippets() }.pieces() }
+
+/// A change from elsewhere to one thing here. Without a value it is deleted.
+@derive(Eq) pub struct Arrival { key: str, value: Option<str> }
+
+/// Puts one value into settings, and refuses what could not have been chosen here.
+fn with_settings(own: Prefs, changes: Vec<Arrival>) -> Prefs {
+    let (Option.Some(now), Option.Some(plain)) = (as_json(std.json.encode(own)), as_json(std.json.encode(Prefs {}))) else { return own.clone() }
+    let .Object { keys, values } = now else { return own.clone() }
+    let next: Vec<std.json.Value> = [values[i].clone() for i in 0..values.len()]
+    for i in 0..keys.len() {
+        let .Some(key) = setting_key(keys[i]) else { continue }
+        for c in changes {
+            if c.key != key { continue }
+            let want = match c.value.clone() { .Some(text) => as_json(text), .None => json_field(plain, keys[i]) }
+            if want is .Some(v) {
+                // One at a time, so that a value nobody can read does not take the others with it.
+                let was = next[i].clone()
+                next[i] = v
+                // What Vein would put in order could not have been chosen here either.
+                let text = json_object(keys.view_of(), next)
+                let fits = match tidy_settings(own, text) { .Some(p) => (keys[i] != "shortcuts" || good_shortcuts(p.shortcuts)) && setting_text(p, keys[i]) == setting_as_read(text, keys[i]), .None => false }
+                if !fits { next[i] = was }
+            }
+        }
+    }
+    tidy_settings(own, json_object(keys.view_of(), next)) ?? own.clone()
+}
+
+/// One setting as this version writes it.
+fn setting_text(p: Prefs, name: str) -> str { let .Some(all) = as_json(std.json.encode(p)) else { return "" }; match json_field(all, name) { .Some(v) => v.encode(), .None => "" } }
+
+/// The same setting before anything was put in order. Fields that only another version knows are left out, so that they do not count as a difference.
+fn setting_as_read(text: str, name: str) -> str { let p: Option<Prefs> = try std.json.decode<Prefs>(text); match p { .Some(x) => setting_text(x, name), .None => "" } }
+
+/// A plain letter would be taken away from every other program.
+fn good_shortcuts(list: Vec<Shortcut>) -> bool { list.len() <= SHORTCUTS_MAX && !(for k in list { if !k.cmd && !k.ctrl && !k.opt && !stands_alone(k.key) { break true } } else { false }) }
+
+fn json_object(keys: [str], values: Vec<std.json.Value>) -> str { "{${std.text.join(["${std.json.encode(keys[i])}:${std.json.encode(values[i])}" for i in 0..keys.len()], ",")}}" }
+
+/// Reads settings the careful way, and puts back everything that never travels.
+fn tidy_settings(own: Prefs, text: str) -> Option<Prefs> {
+    let .Some(clean) = parse_settings_json(text) else { return .None }
+    clean.daily = own.daily.clone()
+    clean.trusted = own.trusted.clone()
+    clean.trusted_extensions = own.trusted_extensions.clone()
+    clean.trusted_themes = own.trusted_themes.clone()
+    clean.ai_trusted_mcp = own.ai_trusted_mcp.clone()
+    clean.trusted_projects = own.trusted_projects.clone()
+    clean.limits = own.limits
+    clean.day = own.day.clone()
+    .Some(clean)
+}
+
+fn read_value<T: std.Json>(text: Option<str>) -> Option<T> {
+    let .Some(t) = text else { return .None }
+    if t.len() > GOODS_VALUE_MAX { return .None }
+    let v: Option<T> = try std.json.decode<T>(t)
+    v
+}
+
+/// Goes through a list once: what is deleted leaves, what changed is replaced in its place, and what is new comes last. `good` refuses what could not be made here,
+/// and something under another name than its own would come again with every round.
+fn renew<T: std.Json + std.Clone>(list: Vec<T>, kind: str, most: u64, changes: Vec<Arrival>, name: |T| -> str, good: |T| -> Option<T>) -> Vec<T> {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..changes.len() { if kind_of(changes[i].key) == kind { at.insert(changes[i].key.clone(), i) } }
+    if at.is_empty() { return list.clone() }
+    let out: Vec<T> = []
+    let (used, done): (Map<str, u64>, Map<str, u64>) = (Map.new(), Map.new())
+    for x in list {
+        let n = (used.get_cloned(name(x)) ?? 0) + 1
+        used.insert(name(x), n)
+        if n > 1 { out.push(x.clone()); continue }
+        let key = "$kind:${name(x)}"
+        let .Some(i) = at.get_cloned(key) else { out.push(x.clone()); continue }
+        done.insert(key.clone(), 1)
+        if changes[i].value is .None { continue }
+        let next: Option<T> = match read_value<T>(changes[i].value) { .Some(v) => good(v), .None => .None }
+        out.push(if next is .Some(ok) && "$kind:${name(ok)}" == key { ok.clone() } else { x.clone() })
+    }
+    for c in changes {
+        if kind_of(c.key) != kind || done.get_cloned(c.key) is .Some(_) { continue }
+        // No room is not a deletion: what does not fit stays on the others.
+        if out.len() < most && read_value<T>(c.value) is .Some(v) && good(v) is .Some(ok) && "$kind:${name(ok)}" == c.key { out.push(ok) }
+    }
+    out
+}
+
+fn only_one<T: std.Clone>(list: Option<Vec<T>>) -> Option<T> { match list { .Some(l) => if l.len() == 1 { .Some(l[0].clone()) } else { .None }, .None => .None } }
+
+fn good_id(id: str) -> bool { !id.is_empty() && id.len() <= 200 && !has_control_chars(id) }
+
+/// The things after the changes. Each kind goes through the checks that an import has to pass.
+pub fn Goods.with(g: Goods, changes: Vec<Arrival>) -> Goods {
+    let own = g.clone()
+    if g.kinds.contains("set") && (for c in changes { if kind_of(c.key) == "set" { break true } } else { false }) { own.prefs = with_settings(g.prefs, changes) }
+    if g.kinds.contains("link") { own.links = renew<Link>(g.links, "link", GOODS_MOST, changes, { x => x.name.clone() }, { x => only_one<Link>(parse_links_json("[${std.json.encode(x)}]")) }) }
+    if g.kinds.contains("snip") { own.snippets = renew<Snippet>(g.snippets, "snip", GOODS_MOST, changes, { x => x.name.clone() }, { x => only_one<Snippet>(parse_snippets_json("[${std.json.encode(x)}]")) }) }
+    if g.kinds.contains("aicmd") { own.commands = renew<AiCommand>(g.commands, "aicmd", AI_COMMANDS_MAX + builtin_ai_commands().len(), changes, { x => x.id.clone() },
+        { x => if good_id(x.id) && !x.builtin && !x.title.trim().is_empty() { .Some(x.clone()) } else { .None } }) }
+    if g.kinds.contains("note") { own.notes = renew<NoteDoc>(g.notes, "note", NOTES_MAX, changes, { x => x.id.clone() }, { x => if good_id(x.id) && x.body.len() <= NOTE_BODY_MAX { .Some(x.clone()) } else { .None } }) }
+    if g.kinds.contains("event") { own.events = renew<CalEvent>(g.events, "event", CAL_EVENTS_MAX, changes, { x => x.id.clone() }, { x => good_event(x) }) }
+    if g.kinds.contains("contact") { own.contacts = renew<Contact>(g.contacts, "contact", CONTACTS_MAX, changes, { x => x.id.clone() },
+        { x => if good_id(x.id) && is_safe_email(x.email) { .Some(x.clone()) } else { .None } }) }
+    // In the order that the rest of Vein expects.
+    if own.notes != g.notes { own.notes.sort_by { a, b => if a.pinned != b.pinned { if a.pinned { .Less } else { .Greater } } else { b.updated_at.cmp(a.updated_at) } } }
+    if own.events != g.events { own.events.sort_by { a, b => "${a.date} ${a.start_hm} ${a.title}".cmp("${b.date} ${b.start_hm} ${b.title}") } }
+    if own.contacts != g.contacts { own.contacts.sort_by { a, b => lower(a.name).cmp(lower(b.name)) } }
+    own
+}
+
+fn good_event(x: CalEvent) -> Option<CalEvent> {
+    if !good_id(x.id) || !is_valid_iso_date(x.date) { return .None }
+    if !x.meeting_url.is_empty() && !lower(x.meeting_url).starts_with("https://") { return .Some(CalEvent { meeting_url: "", ..x.clone() }) }
+    .Some(x.clone())
+}
+
+/// The version that lost, as a thing of its own beside the winner. The same on every computer, so there is only ever one copy.
+/// Settings have no copies, and neither has what Vein itself came with.
+pub fn copy_of_lost(r: Record) -> Option<Record> {
+    let mark = mark_of(r.value)
+    let says = "(other version ${mark[0..4]})"
+    let id = "${kind_rest(r.key)}-${mark[0..8]}"
+    let made: Option<(str, str)> = match kind_of(r.key) {
+        "link" => match read_value<Link>(.Some(r.value.clone())) {
+            .Some(x) => if starter_links().contains(x) { .None } else { let name = "${x.name} $says"; .Some(("link:$name", std.json.encode(Link { name, keyword: "", fallback: false, ..x }))) }
+            .None => .None
+        }
+        "snip" => match read_value<Snippet>(.Some(r.value.clone())) {
+            .Some(x) => if starter_snippets().contains(x) { .None } else { let name = "${x.name} $says"; .Some(("snip:$name", std.json.encode(Snippet { name, keyword: "", ..x }))) }
+            .None => .None
+        }
+        "aicmd" => match read_value<AiCommand>(.Some(r.value.clone())) { .Some(x) => .Some(("aicmd:$id", std.json.encode(AiCommand { id: id.clone(), title: "${x.title} $says", ..x }))), .None => .None }
+        "note" => match read_value<NoteDoc>(.Some(r.value.clone())) { .Some(x) => .Some(("note:$id", std.json.encode(NoteDoc { id: id.clone(), title: "${x.title} $says", ..x }))), .None => .None }
+        "event" => match read_value<CalEvent>(.Some(r.value.clone())) { .Some(x) => .Some(("event:$id", std.json.encode(CalEvent { id: id.clone(), title: "${x.title} $says", ..x }))), .None => .None }
+        "contact" => match read_value<Contact>(.Some(r.value.clone())) { .Some(x) => .Some(("contact:$id", std.json.encode(Contact { id: id.clone(), name: "${x.name} $says", ..x }))), .None => .None }
+        _ => .None
+    }
+    let .Some((key, value)) = made else { return .None }
+    .Some(Record { key, value, at: r.at, by: r.by.clone(), n: 1, seen: [Tick { by: r.by.clone(), n: 1 }] })
+}
+
+/// The part of a key after its first colon.
+pub fn kind_rest(key: str) -> str { let k = kind_of(key); if key.len() > k.len() { key[k.len() + 1..key.len()].clone() } else { "" } }
+
+/// What a record is about, for people.
+pub fn record_title(key: str, value: str) -> str {
+    let name = match kind_of(key) {
+        "note" => match read_value<NoteDoc>(.Some(value.clone())) { .Some(x) => x.title, .None => "a note" }
+        "event" => match read_value<CalEvent>(.Some(value.clone())) { .Some(x) => x.title, .None => "an event" }
+        "contact" => match read_value<Contact>(.Some(value.clone())) { .Some(x) => x.name, .None => "a contact" }
+        "aicmd" => match read_value<AiCommand>(.Some(value.clone())) { .Some(x) => x.title, .None => "an AI command" }
+        "set" => kind_rest(key).split("@")[0].replace("_", " ")
+        _ => kind_rest(key)
+    }
+    one_line(shorten(name, 60))
+}
+
+/// Imported events and contacts were only numbered, so two computers used one name for two things. They get names made from what they hold.
+pub fn event_with_own_id(e: CalEvent) -> CalEvent { if e.id.starts_with("ics_") { CalEvent { id: "ics-${mark_of(std.json.encode(CalEvent { id: "", ..e.clone() }))}", ..e.clone() } } else { e.clone() } }
+
+pub fn contact_with_own_id(c: Contact) -> Contact { if c.id.starts_with("vcf_") { Contact { id: "vcf-${mark_of(std.json.encode(Contact { id: "", ..c.clone() }))}", ..c.clone() } } else { c.clone() } }

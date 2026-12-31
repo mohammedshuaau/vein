@@ -1,0 +1,138 @@
+/// Updating from the launcher: what is asked, late answers, and approval of new code.
+namespace vein
+
+fn from_folder(ext: ExtManifest) -> ExtManifest { ExtManifest { source: "/src/guide", ..ext.clone() } }
+
+fn sent_updates(s: State) -> Vec<ExtUpdate> {
+    for e in s.effects { if e is .Ext { work: .Update { updates, .. } } { return updates.clone() } }
+    []
+}
+
+fn choose_deed(mut s: State, deed: Deed) {
+    let cmds = ui.Cmds.new<Msg>()
+    s.quick(deed, mut cmds)
+}
+
+fn finish_update(mut s: State, run: u64, end: ExtUpdateEnd) {
+    send(mut s, .Ext { msg: .Updated { run, results: [ExtUpdated { update: ext_update_of(s.extensions[0]), end: end.clone() }] } })
+}
+
+test "an extension updates from where it came from, one at a time, after its process is stopped" {
+    let s = with_ext(from_folder(demo_ext()))
+    s.effects = []
+    choose_deed(mut s, .UpdateExt)
+    assert s.page == .Busy && s.ext_working && s.effects[0] == .Ext { work: .Stop { name: "guide" } }
+    let asked = sent_updates(s)
+    assert asked.len() == 1 && asked[0].source == "/src/guide" && !asked[0].replace
+    send(mut s, .Escape)
+    s.effects = []
+    choose_deed(mut s, .UpdateExt)
+    assert sent_updates(s).is_empty() && s.note is .Some(n) && !n.ok
+    finish_update(mut s, s.run, .Current)
+    assert !s.ext_working
+}
+
+test "without a known source it asks for one, and a bad address stays on the form" {
+    let s = with_ext(demo_ext())
+    s.effects = []
+    let item = s.results[0].clone()
+    assert !([a.deed for a in s.actions_for(item)].contains(.UpdateExt))
+    choose_deed(mut s, .UpdateExtFrom)
+    assert s.page == .Arguments && s.values == [""]
+    for bad in ["guide", "http://a.b/c", "https://me:pw@github.com/a/b"] {
+        send(mut s, .Value { at: 0, text: bad.clone() })
+        send(mut s, .Run)
+        assert s.page == .Arguments && s.values[0] == bad && s.note is .Some(n) && !n.ok
+    }
+    assert sent_updates(s).is_empty()
+    send(mut s, .Value { at: 0, text: " ~/code/guide " })
+    send(mut s, .Run)
+    assert s.page == .Busy && sent_updates(s)[0].source == "~/code/guide"
+}
+
+test "updated code loses its approval and asks again, and a failed update keeps it" {
+    let ext = from_folder(demo_ext())
+    let s = with_ext(ext)
+    s.prefs.trusted_extensions = [trust_key(ext), "guide-two|other"]
+    choose_deed(mut s, .UpdateExt)
+    finish_update(mut s, s.run, .Failed { why: "That folder was not found." })
+    assert s.page == .Output && s.output.starts_with("That folder was not found.") && s.prefs.trusted_extensions.len() == 2
+    send(mut s, .Run)
+    assert s.page == .List
+    choose_deed(mut s, .UpdateExt)
+    s.effects = []
+    finish_update(mut s, s.run, .Updated { version: "1.1.0" })
+    assert s.page == .List && s.prefs.trusted_extensions == ["guide-two|other"]
+    assert s.effects.contains(.Ext { work: .Stop { name: "guide" } }) && s.effects.contains(.Ext { work: .Scan }) && s.effects.contains(.SavePrefs)
+    send(mut s, .Run)
+    assert s.page == .Ask && s.ask_ext is .Some(_)
+}
+
+test "changed files are replaced only after a yes, and Escape keeps them" {
+    let s = with_ext(from_folder(demo_ext()))
+    choose_deed(mut s, .UpdateExt)
+    finish_update(mut s, s.run, .Edited)
+    assert s.page == .Ask && !s.ext_working
+    s.effects = []
+    send(mut s, .Escape)
+    assert s.page == .List && sent_updates(s).is_empty()
+    choose_deed(mut s, .UpdateExt)
+    finish_update(mut s, s.run, .Edited)
+    s.effects = []
+    send(mut s, .Run)
+    assert s.page == .Busy && sent_updates(s).len() == 1 && sent_updates(s)[0].replace
+}
+
+test "a late answer never takes over the page, and still says what happened" {
+    let s = with_ext(from_folder(demo_ext()))
+    choose_deed(mut s, .UpdateExt)
+    let run = s.run
+    send(mut s, .Escape)
+    send(mut s, .Typed { text: "guide" })
+    finish_update(mut s, run, .Edited)
+    assert s.page == .List && s.query == "guide" && s.hud is .Some(h) && !h.ok
+    choose_deed(mut s, .UpdateExt)
+    send(mut s, .Hide)
+    s.hud = .None
+    finish_update(mut s, s.run, .Updated { version: "2" })
+    assert !s.shown && s.hud is .Some(h2) && h2.ok && s.prefs.trusted_extensions.is_empty()
+}
+
+test "Update Extensions takes all with a source, and says when there is none" {
+    let s = with_ext(demo_ext())
+    s.effects = []
+    s.update_all_exts()
+    assert s.page == .List && sent_updates(s).is_empty() && s.note is .Some(_)
+    let other = ExtManifest { name: "other", title: "Other", source: "https://github.com/a/b", ..demo_ext() }
+    let third = ExtManifest { name: "third", title: "Third", ..demo_ext() }
+    s.extensions = [from_folder(demo_ext()), other, third]
+    s.update_all_exts()
+    let asked = sent_updates(s)
+    assert asked.len() == 2
+    send(mut s, .Ext { msg: .Updated { run: s.run, results: [ExtUpdated { update: asked[0].clone(), end: .Current }, ExtUpdated { update: asked[1].clone(), end: .Failed { why: "No." } }] } })
+    assert s.page == .Output && s.output.contains("Other was not updated. No.") && s.output.contains("• Third")
+}
+
+test "installing and updating never happen together" {
+    let s = with_ext(from_folder(demo_ext()))
+    let cmds = ui.Cmds.new<Msg>()
+    assert s.begin_ext_polish("pol:ext-install", mut cmds)
+    s.values = ["/src/new"]
+    send(mut s, .Run)
+    assert s.ext_working && s.effects.contains(.Ext { work: .Install { run: s.run, sources: ["/src/new"] } })
+    s.effects = []
+    choose_deed(mut s, .UpdateExt)
+    assert sent_updates(s).is_empty()
+    send(mut s, .Polish { msg: .ExtInstalled { run: s.run, ok: false, detail: "No" } })
+    assert !s.ext_working && s.page == .Output && s.output == "No"
+}
+
+test "an extension that serves AI has to be allowed there again when its command changes" {
+    let ext = ExtManifest { mcp: true, digest: "d1", ..demo_ext() }
+    let s = with_ext(ext)
+    s.ai.mcp_servers = ext_mcp_servers([ext.clone()])
+    s.effects = []
+    send(mut s, .Ext { msg: .Found { exts: [ExtManifest { run: ["python3", "server.py"], ..ext.clone() }] } })
+    assert s.ai.mcp_servers[0].run == ["python3", "server.py"] && s.ai.mcp_servers[0].digest.is_empty()
+    assert s.effects.contains(.Ai { work: .SaveMcp })
+}

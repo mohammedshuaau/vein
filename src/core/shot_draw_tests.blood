@@ -1,0 +1,111 @@
+/// The drawing window: marks, saving, late answers and leaving.
+namespace vein
+
+fn drawing_on(mut s: State) {
+    s.open_drawing("/s/a.png")
+    send(mut s, to_drawing(.Painted { run: s.shots.runs, image: ui.ImageId.none(), w: 1000.0, h: 500.0, count: 0 }))
+    s.effects = []
+}
+
+fn drag_line(mut s: State) {
+    for (step, x) in [(DragStep.Start, 0.1f32), (DragStep.Move, 0.3), (DragStep.End, 0.5)] { send(mut s, to_drawing(.Drag { step, x, y: 0.5 })) }
+}
+
+test "a mark is drawn, taken back, saved as a new file, and leaving unsaved asks once" {
+    let s = with_shots()
+    drawing_on(mut s)
+    send(mut s, to_drawing(.Save))
+    assert s.effects.is_empty() && s.shots.drawing is .Some(d0) && d0.note == .Some(Note { text: "Draw something first", ok: false })
+    drag_line(mut s)
+    assert s.shots.drawing is .Some(d) && d.marks.len() == 1 && d.live is .None && d.marks[0].spots[1] == Spot { x: 500.0, y: 250.0 }
+    send(mut s, to_drawing(.Escape))
+    assert s.shots.drawing is .Some(d2) && d2.leaving
+    drag_line(mut s)
+    assert s.shots.drawing is .Some(d3) && !d3.leaving && d3.marks.len() == 2
+    send(mut s, to_drawing(.Undo))
+    send(mut s, to_drawing(.Save))
+    send(mut s, to_drawing(.Save))
+    let saves: u64 = 0
+    for e in s.effects { if e is .Shots { work: .Draw { work: .Save { marks, .. } } } { saves += 1; assert marks.len() == 1 } }
+    assert saves == 1
+    send(mut s, to_drawing(.Saved { run: s.shots.runs, made: png("/s/a-drawn.png") }))
+    assert s.shots.list[0].path == "/s/a-drawn.png"
+    send(mut s, to_drawing(.Escape))
+    assert s.shots.drawing is .None
+}
+
+test "drawing works from the keyboard, and answers for another picture are dropped" {
+    let s = with_shots()
+    drawing_on(mut s)
+    send(mut s, to_drawing(.Tool { tool: .Cover }))
+    send(mut s, to_drawing(.Nudge { dx: 1.0, dy: 0.0, end: false }))
+    send(mut s, to_drawing(.Add))
+    send(mut s, to_drawing(.Nudge { dx: 5.0, dy: 0.0, end: false }))
+    send(mut s, to_drawing(.Nudge { dx: 0.0, dy: 5.0, end: true }))
+    assert s.shots.drawing is .Some(d) && d.marks == [Mark { tool: .Cover, ink: 0xff3b30, wide: d.marks[0].wide, spots: [Spot { x: 450.0, y: 200.0 }, Spot { x: 650.0, y: 350.0 }] }]
+    send(mut s, to_drawing(.Trouble { run: s.shots.runs + 1, why: "other", saving: false }))
+    assert s.shots.drawing is .Some(d2) && d2.note is .None
+    // Unsaved marks are not lost to another picture.
+    s.open_drawing("/s/b.png")
+    assert s.shots.drawing is .Some(d3) && d3.path == "/s/a.png"
+    let marks: Vec<Mark> = []
+    for _ in 0..MARKS_MAX + 10 { send(mut s, to_drawing(.Add)) }
+    assert s.shots.drawing is .Some(d4) && d4.marks.len() == MARKS_MAX && marks.is_empty()
+}
+
+test "marks made while saving are not called saved" {
+    let s = with_shots()
+    drawing_on(mut s)
+    drag_line(mut s)
+    send(mut s, to_drawing(.Save))
+    send(mut s, to_drawing(.Tool { tool: .Cover }))
+    drag_line(mut s)
+    send(mut s, to_drawing(.Saved { run: s.shots.runs, made: png("/s/a-drawn.png") }))
+    assert s.shots.drawing is .Some(d) && d.changed && d.note is .Some(n) && !n.ok && n.text.contains("without your last changes")
+    send(mut s, to_drawing(.Escape))
+    assert s.shots.drawing is .Some(_)
+    // In the middle of a drag nothing is copied, because the mark would be missing.
+    s.effects = []
+    send(mut s, to_drawing(.Drag { step: .Start, x: 0.1, y: 0.1 }))
+    send(mut s, to_drawing(.Copy))
+    assert s.effects.is_empty()
+}
+
+test "a save that ends after its window closed is kept, and a failed one is told" {
+    let s = with_shots()
+    drawing_on(mut s)
+    let run = s.shots.runs
+    send(mut s, to_drawing(.Close))
+    send(mut s, to_drawing(.Saved { run, made: png("/s/late.png") }))
+    assert s.shots.drawing is .None && s.shots.list[0].path == "/s/late.png" && said_shot(s) == "Saved late.png"
+    send(mut s, to_drawing(.Trouble { run, why: "The disk is full", saving: true }))
+    assert said_shot(s).contains("not saved") && said_shot(s).contains("disk is full")
+}
+
+fn paints(list: Vec<Effect>) -> u64 { let n: u64 = 0; for e in list { if e is .Shots { work: .Draw { work: .Paint { .. } } } { n += 1 } }; n }
+
+test "one image is painted at a time, and the newest marks always come" {
+    let s = with_shots()
+    drawing_on(mut s)
+    let run = s.shots.runs
+    for _ in 0..5u64 { send(mut s, to_drawing(.Add)) }
+    assert paints(s.effects) == 1
+    s.effects = []
+    send(mut s, to_drawing(.Painted { run, image: ui.ImageId.none(), w: 1000.0, h: 500.0, count: 1 }))
+    assert paints(s.effects) == 1 && s.effects[0] is .Shots { work: .Draw { work: .Paint { marks, .. } } } && marks.len() == 5
+    s.effects = []
+    send(mut s, to_drawing(.Undo))
+    send(mut s, to_drawing(.Skipped { run }))
+    assert paints(s.effects) == 1
+    send(mut s, to_drawing(.Painted { run, image: ui.ImageId.none(), w: 1000.0, h: 500.0, count: 4 }))
+    assert paints(s.effects) == 1 && s.shots.drawing is .Some(d) && !d.painting && d.painted == 4
+}
+
+test "quitting asks once when a drawing is not saved" {
+    let s = with_shots()
+    assert !s.keeps_drawing()
+    drawing_on(mut s)
+    assert !s.keeps_drawing()
+    drag_line(mut s)
+    assert s.keeps_drawing() && !s.keeps_drawing()
+}

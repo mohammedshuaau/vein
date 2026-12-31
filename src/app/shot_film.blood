@@ -1,0 +1,117 @@
+/// Recording the screen, on a thread that does nothing else.
+namespace vein
+
+/// How often it is looked up whether the system or the time limit ended a recording, in nanoseconds. Only while one goes on.
+const FILM_LOOK_NS: u64 = 500_000_000
+
+fn run_films(room: ShotRoom, films: std.sync.Channel<ShotJob>, cut: std.sync.Channel<u64>, answers: std.sync.Channel<Answer>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    loop {
+        let next: Option<ShotJob> = try films.recv()
+        let .Some(job) = move next else { return }
+        // A stop that came too late for the last one.
+        while cut.try_recv() is .Ok(_) {}
+        let end = record_film(room, job, cut, answers)
+        if answers.send(.Shots { msg: .Taken { run: job.run, end } }) is .Err { return }
+        Native.post(EV_WORK)
+    }
+}
+
+fn record_film(room: ShotRoom, job: ShotJob, cut: std.sync.Channel<u64>, answers: std.sync.Channel<Answer>) -> ShotEnd needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if !may_capture(room) { return ShotEnd { refused: true } }
+    let app = front_name()
+    let folder = match shot_folder(room.media, job.prefs) { .Ok(f) => f, .Err(why) => return ShotEnd { problem: why } }
+    let work = match work_folder(folder) { .Ok(dir) => dir, .Err(why) => return ShotEnd { problem: why } }
+    defer clear_work(work)
+    // Stopped, or Vein quits, before it began.
+    if !(cut.recv_timeout(PANEL_GONE_MS.to_u64() * 1_000_000) is .Err(.Timeout)) { return ShotEnd {} }
+    let to = inside(work, "film.mp4")
+    let end = ShotEnd {}
+    if film_into(room, job, to, cut, answers, mut end.problem) is .Some(bad) { return bad }
+    let facts = ShotFacts { app, words: "", film: true }
+    if job.kind == .Gif && !cut.is_closed() && end.problem.is_empty() {
+        let gif = inside(work, "film.gif")
+        let (ok, _) = run_program(room.media, MediaRunner { program: "ffmpeg", args: gif_command(to, gif), folder: work.clone() }, MediaTell { run: 0, count: 1 }, answers)
+        if ok { if land_shot(gif, folder, job.prefs, facts, mut end) is .Some(why) { end.problem = why }; return end }
+        end.problem = "It could not be made into a GIF, so the video was saved"
+    }
+    if land_shot(to, folder, job.prefs, facts, mut end) is .Some(why) { end.problem = why }
+    end
+}
+
+const CUT_SHORT: str = "The recording ended early and may not play. What there is was saved"
+/// A slow disk can take a while to take in the rest.
+const FILM_END_NS: u64 = 60_000_000_000
+
+/// Records into `to` until it is stopped, or until the limit. Gives back an end only when there is no recording. `trouble` says when there
+/// is a file that may not be whole.
+fn film_into(room: ShotRoom, job: ShotJob, to: str, cut: std.sync.Channel<u64>, answers: std.sync.Channel<Answer>, mut trouble: str) -> Option<ShotEnd>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let bad = ShotEnd { problem: "The screen could not be recorded" }
+    let limit = std.num.min<u64>(std.num.max<u64>(1, job.limit), FILM_LIMIT)
+    if !room.media.only_in.is_empty() && room.area.is_empty() {
+        if (try std.sys.Fs.copy_file("${room.media.only_in}/screen.mp4", to)) is .Err { return .Some(bad) }
+        rolling(job, answers)
+        let _ = cut.recv_timeout(limit * 1_000_000_000)
+        return .None
+    }
+    let area = if !room.area.is_empty() { room.area.replace(",", " ") } else if job.front { front_area() } else { "" }
+    // An empty area would be the whole display, which is not what was chosen.
+    if job.front && area.is_empty() { return .Some(ShotEnd { problem: "There is no window in front to record" }) }
+    match Native.film_start(std.bytes.of_str(to), std.bytes.of_str(area)) {
+        1 => {}
+        -1 => return .Some(ShotEnd { refused: true })
+        -2 => return film_with_program(room, job, to, limit, cut, answers, mut trouble)
+        _ => return .Some(bad)
+    }
+    rolling(job, answers)
+    let began = std.sys.Clock.now()
+    while Native.film_on() == 1 && std.sys.Clock.now() - began < limit * 1_000_000_000 {
+        if cut.recv_timeout(FILM_LOOK_NS) is .Err(.Timeout) { continue }
+        break
+    }
+    if Native.film_stop() == 1 { return .None }
+    if !(std.sys.Fs.exists(to) ?? false) { return .Some(bad) }
+    trouble = CUT_SHORT
+    .None
+}
+
+fn rolling(job: ShotJob, answers: std.sync.Channel<Answer>) needs { Native } { if answers.send(.Shots { msg: .Rolling { run: job.run } }) is .Ok(_) { Native.post(EV_WORK) } }
+
+fn front_area() -> str needs { Native } {
+    let buf: Vec<u8> = [0u8 for _ in 0..128u64]
+    let got = Native.shot_front(mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { "" } else { std.text.from_utf8_lossy(buf.view_of()[0..got]) }
+}
+
+/// A program that records ends by itself after the limit, also when Vein is gone by then.
+fn film_with_program(room: ShotRoom, job: ShotJob, to: str, limit: u64, cut: std.sync.Channel<u64>, answers: std.sync.Channel<Answer>, mut trouble: str) -> Option<ShotEnd> needs { std.sys.Fs, std.sys.Process, Native } {
+    let .Some((program, args)) = film_program(to, limit, on_wayland(room.media), env_value(room.media.env_vars, "DISPLAY")) else { return .Some(ShotEnd { problem: NOT_HERE }) }
+    film_by(room, job, to, program, args, cut, answers, mut trouble)
+}
+
+fn film_by(room: ShotRoom, job: ShotJob, to: str, program: str, args: Vec<str>, cut: std.sync.Channel<u64>, answers: std.sync.Channel<Answer>, mut trouble: str) -> Option<ShotEnd>
+    needs { std.sys.Fs, std.sys.Process, Native } {
+    let cmd = std.sys.command(resolve_program(program, room.media.paths))
+    cmd.args = args.clone()
+    cmd.cwd = folder_of(to)
+    cmd.env = .Some(safe_child_env(room.media.paths, room.media.env_vars, []))
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false, detached: false }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else { return .Some(ShotEnd { problem: "It could not be started" }) }
+    rolling(job, answers)
+    loop {
+        let ended: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.try_wait()
+        if !(ended is .Ok(.None)) { break }
+        if cut.recv_timeout(FILM_LOOK_NS) is .Err(.Timeout) { continue }
+        // It can have ended by itself this very moment, with everything saved. What is there is looked at below.
+        if (try child.write_all(std.bytes.of_str("q"))) is .Err { child.close_stdin() }
+        break
+    }
+    let ended: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(FILM_END_NS)
+    child.abort()
+    let there = (try std.sys.Fs.lstat(to)) is .Ok(st) && st.len > 0
+    if !there { return .Some(ShotEnd { problem: "The screen could not be recorded" }) }
+    if !(ended is .Ok(.Some(.Code { code: 0 }))) { trouble = CUT_SHORT }
+    .None
+}

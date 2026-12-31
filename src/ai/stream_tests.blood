@@ -1,0 +1,112 @@
+/// Framing and completion rules for launcher streams.
+namespace vein
+
+test "SSE handles split Unicode CRLF usage and truncated replies" {
+    let s = AiStream { proto: .OpenAi }
+    let wire = std.text.join([r#"data: {"choices":[{"delta":{"content":"café"}}]}"#, "\r\n\r\n", r#"data: {"choices":[],"usage":{"completion_tokens":4}}"#, "\n\ndata: [DONE]\n\n"], "")
+    let bytes = std.bytes.of_str(wire)
+    for i in 0..bytes.len() { assert s.consume(bytes[0..i]) }
+    assert s.consume(bytes)
+    let r = s.result()
+    assert r.text == "café" && r.usage.output_tokens == 4 && r.error.is_empty()
+    let cut = AiStream { proto: .OpenAi }
+    assert cut.consume(bytes[0..bytes.len() - 6])
+    assert !cut.result().error.is_empty()
+    assert !cut.consume(std.bytes.of_str("${wire}data: bad\n"))
+}
+
+test "Anthropic and Gemini keep incremental answer text" {
+    let a = AiStream { proto: .Anthropic }
+    let wire = std.text.join([r#"data: {"type":"content_block_delta","delta":{"text":"first"}}"#, "\n\n", r#"data: {"type":"message_stop"}"#, "\n\n"], "")
+    assert a.consume(std.bytes.of_str(wire)) && a.result().text == "first"
+    let g = AiStream { proto: .Gemini }
+    let gem = std.text.join([r#"data: {"candidates":[{"content":{"parts":[{"text":"second"}]},"finishReason":"STOP"}]}"#, "\n\n"], "")
+    assert g.consume(std.bytes.of_str(gem)) && g.result().text == "second"
+    let t = AiStream { proto: .Gemini }
+    let call = std.text.join([r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"calc","args":{"q":"1"}}}]},"finishReason":"STOP"}]}"#, "\n\n"], "")
+    assert t.consume(std.bytes.of_str(call)) && t.result().tool_calls.len() == 1 && t.result().tool_calls[0].name == "calc"
+}
+
+test "fragmented tool arguments require completion and a valid JSON value" {
+    let s = AiStream { proto: .OpenAi }
+    let wire = std.text.join([r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"demo","arguments":"{"}}]}}]}"#, "\n\n"], "")
+    assert s.consume(std.bytes.of_str(wire)) && s.result().tool_calls.is_empty()
+    let rest = std.text.join([r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}"#, "\n\n"], "")
+    assert s.consume(std.bytes.of_str("${wire}${rest}"))
+    assert s.result().tool_calls[0].args_json == "{}"
+}
+
+test "an error in the middle keeps its reason, and an answer that was ended keeps its words" {
+    let s = AiStream { proto: .OpenAi }
+    assert s.consume(std.bytes.of_str("data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"so \"}}]}\ndata: {\"error\":{\"message\":\"Overloaded\"}}\n"))
+    assert s.result().error == "Overloaded"
+    let long = AiStream { proto: .Anthropic }
+    assert long.consume(std.bytes.of_str("data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"half\"}}\ndata: {\"delta\":{\"stop_reason\":\"max_tokens\"}}\ndata: {\"type\":\"message_stop\"}\n"))
+    assert long.result().text == "half" && long.result().error.is_empty() && !long.result().cut.is_empty()
+    let slow = AiStream { proto: .OpenAi }
+    assert slow.consume(std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n"))
+    slow.reply.cut = "it took too long"
+    assert slow.result().text == "first" && slow.result().error.is_empty()
+}
+
+test "every ordinary end of an answer keeps its words, and one that was held back says so" {
+    for why in ["stop", "eos", "function_call", "end_turn"] {
+        let s = AiStream { proto: .OpenAi }
+        assert s.consume(std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"all of it\"},\"finish_reason\":\"\"}]}\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"$why\"}]}\n"))
+        assert s.result().text == "all of it" && s.result().error.is_empty() && s.result().cut.is_empty()
+    }
+    for (why, cut) in [("model_length", true), ("aborted", false), ("abort", false), ("insufficient_system_resource", false)] {
+        let s = AiStream { proto: .OpenAi }
+        assert s.consume(std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"$why\"}]}\n"))
+        assert !s.result().cut.is_empty() == cut && s.result().error.is_empty() == cut
+    }
+    // An empty reason is no end.
+    let half = AiStream { proto: .OpenAi }
+    assert half.consume(std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"\"}]}\n")) && !half.result().error.is_empty()
+    let held = "{\"choices\":[{\"message\":{\"content\":\"no\"},\"delta\":{\"content\":\"no\"},\"finish_reason\":\"content_filter\"}],\"usage\":{\"prompt_tokens\":7}}"
+    let s = AiStream { proto: .OpenAi }
+    assert s.consume(std.bytes.of_str("data: $held\n")) && s.result().error.contains("held") && s.result().usage.input_tokens == 7
+    assert parse_chat_reply(.OpenAi, held).error == s.result().error
+}
+
+test "a second tool that is asked for at once is left out" {
+    let lines = [
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"1","name":"first"}}"#
+        r#"{"type":"content_block_delta","index":0,"delta":{"partial_json":"{\"a\":1}"}}"#
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"2","name":"second"}}"#
+        r#"{"type":"content_block_delta","index":1,"delta":{"partial_json":"{\"b\":2}"}}"#
+        r#"{"type":"message_stop"}"#
+    ]
+    let wire = std.text.join(["data: $l\n\n" for l in lines], "")
+    let t = AiStream { proto: .Anthropic }
+    assert t.consume(std.bytes.of_str(wire))
+    let r = t.result()
+    assert r.error.is_empty() && r.tool_calls.len() == 1 && r.tool_calls[0].name == "first" && r.tool_calls[0].args_json == r#"{"a":1}"#
+}
+
+test "a long stream needs only what was not read yet" {
+    let s = AiStream { proto: .OpenAi }
+    let wire = std.text.join(["data: {\"choices\":[{\"delta\":{\"content\":\"é$i \"}}]}\n\n" for i in 0..3_000u64], "")
+    let all = std.bytes.of_str(wire)
+    let buf = std.bytes.Bytes.new()
+    // In pieces that end anywhere, also in the middle of a letter.
+    for from in 0..all.len() / 7 + 1 {
+        for b in all[from * 7..std.num.min<u64>(all.len(), from * 7 + 7)] { buf.push_byte(b) }
+        assert s.consume(buf.view_of())
+        buf.consume(s.used_up())
+        assert buf.len() < 60
+    }
+    assert s.parts.len() == 3_000 && s.parts[2_999] == "é2999 "
+}
+
+test "a server that sends the name of a tool again, but empty, does not lose the call" {
+    let t = AiStream { proto: .OpenAi }
+    let all = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"calc","arguments":"{"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":null,"arguments":"}"}}]}}]}
+
+data: [DONE]
+
+"#
+    assert t.consume(std.bytes.of_str(all)) && t.result().tool_calls.len() == 1 && t.result().tool_calls[0].name == "calc" && t.result().tool_calls[0].id == "c1"
+}

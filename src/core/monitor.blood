@@ -1,0 +1,289 @@
+/// The system monitor in the launcher: when it measures, what it lists, and the pages behind the lines.
+namespace vein
+
+/// Work for the app side. `Read` is for the screen, `ReadApps` also tells which programs are apps, `Check` for the alerts.
+@derive(Copy, Eq) pub enum MonitorEffect { Read, ReadApps, Check { parts: u32 } }
+
+pub enum MonitorMsg {
+    /// Time for the next reading.
+    Tick
+    Read { now: Readings }
+    CheckLimits
+    Checked { now: Readings, at: u64, offset: i64 }
+}
+
+/// What an action does to a running app or process.
+@derive(Copy, Eq) pub enum MonitorDeed { CopyNumber, CopyPlace, Reveal }
+
+/// The last values of one dial, oldest first.
+pub struct Trail { dial: Dial, values: Vec<u64> }
+
+/// A limit that was reached, and the wall clock then.
+pub struct Alert { id: u64, kind: LimitKind, text: str, at: u64, offset: i64 }
+
+pub struct Monitor {
+    now: Option<Readings> = .None
+    trails: Vec<Trail> = []
+    /// A reading is on its way, so a slow one is not asked for twice.
+    waiting: bool = false
+    /// An alert look is on its way, and the next answer is the first with these limits.
+    checking: bool = false
+    new_limits: bool = false
+    /// What the look on its way measures.
+    checked_parts: u32 = 0
+    /// The chosen line that is missing from the list for a moment, and where the selection went meanwhile.
+    missing: str = ""
+    missing_at: u64 = 0
+    /// The target of the page that is showing, which stays up to date.
+    showing: str = ""
+    /// What the fields of the alerts form are about.
+    asked: Vec<LimitKind> = []
+    reached: Vec<LimitKind> = []
+    alerts: Vec<Alert> = []
+    alert_count: u64 = 0
+}
+
+/// Speeds need two readings, so the second follows soon.
+const FIRST_WAIT: i64 = 500
+const NEXT_WAIT: i64 = 2000
+pub const TRAIL_MAX: u64 = 24
+const TOP_APPS: u64 = 6
+const FOUND_APPS: u64 = 20
+const FOUND_PROCESSES: u64 = 60
+const ALERTS_MAX: u64 = 5
+const ENDED: str = "It has ended. These are its last numbers"
+
+/// Nothing is measured unless someone is looking at it.
+pub fn State.watches_monitor(s: State) -> bool {
+    (s.shown && s.place == .Manager && s.page == .List) || s.shown && s.place == .Monitor && (s.page == .List || (s.page == .Output && !s.monitor.showing.is_empty()))
+}
+
+pub fn State.monitor_wait(s: State) -> i64 {
+    match s.monitor.now { .Some(r) => if r.processor is .None { FIRST_WAIT } else { NEXT_WAIT }, .None => FIRST_WAIT }
+}
+
+fn State.ask_readings(mut s: State) {
+    if !s.watches_monitor() || s.monitor.waiting { return }
+    s.monitor.waiting = true
+    s.effects.push(.Monitor { work: if s.place == .Manager { .ReadApps } else { .Read } })
+}
+
+/// Old numbers would look like new ones the next time.
+fn State.forget_readings(mut s: State) { s.monitor.now = .None; s.monitor.trails = [] }
+
+fn State.update_monitor(mut s: State, move msg: MonitorMsg) {
+    match move msg {
+        .Tick => s.ask_readings()
+        .Read { now } => {
+            s.monitor.waiting = false
+            if !s.watches_monitor() { return }
+            let first = s.place == .Manager && s.monitor.now is .None && s.sel == 0
+            s.follow_dials(now)
+            s.monitor.now = .Some(now)
+            if s.page == .Output { s.renew_monitor_page() } else if first { s.refresh(); s.top() } else { s.refresh_monitor() }
+        }
+        .CheckLimits => s.ask_check()
+        .Checked { now, at, offset } => s.check_limits(now, at, offset)
+    }
+}
+
+fn State.follow_dials(mut s: State, r: Readings) {
+    for dial in DIALS {
+        let value: Option<u64> = if dial == .Network { match r.links { .Some(l) => { let (received, sent) = speeds(l); .Some(received + sent) }, .None => .None } } else { dial_level(dial, r) }
+        let .Some(v) = value else { continue }
+        let found = false
+        for t in mut s.monitor.trails {
+            if t.dial != dial { continue }
+            found = true
+            t.values.push(v)
+            if t.values.len() > TRAIL_MAX { t.values = [t.values[i] for i in 1..t.values.len()] }
+        }
+        if !found { s.monitor.trails.push(Trail { dial, values: [v] }) }
+    }
+}
+
+pub fn State.trail(s: State, dial: Dial) -> Vec<u64> {
+    for t in s.monitor.trails { if t.dial == dial { return t.values.clone() } }
+    []
+}
+
+/// New numbers can change the order. The chosen line stays chosen, wherever it goes.
+fn State.refresh_monitor(mut s: State) {
+    let waited = !s.monitor.missing.is_empty() && s.sel == s.monitor.missing_at
+    let chosen = if waited { s.monitor.missing.clone() } else if s.sel < s.results.len() { s.results[s.sel].target.clone() } else { "" }
+    s.refresh()
+    s.monitor.missing = ""
+    let there = s.choose_again(chosen)
+    // The first reading after a pause has no shares, so apps can be back in the list with the second.
+    if !there && s.monitor_wait() == FIRST_WAIT { s.monitor.missing = chosen; s.monitor.missing_at = s.sel }
+    if s.wheel { s.offset = s.bound(s.offset) } else { s.follow() }
+}
+
+struct MonitorLook { target: str, symbol: str, words: str = "" }
+
+fn monitor_item(title: str, detail: str, look: MonitorLook) -> Item {
+    Item { kind: .Command, title: title.clone(), detail: detail.clone(), target: look.target.clone(), symbol: look.symbol.clone(), words: look.words.clone() }
+}
+
+fn dial_target(d: Dial) -> str { "mon:dial:${d.sign().key}" }
+
+fn dial_of(target: str) -> Option<Dial> { if target.starts_with("mon:dial:") { dial_of_key(target[9..target.len()].clone()) } else { .None } }
+
+/// The path or name of an app in either list.
+pub fn monitor_app(target: str) -> Option<str> {
+    if target.starts_with("mon:app:") || target.starts_with("mon:mem:") { .Some(target[8..target.len()].clone()) } else { .None }
+}
+
+/// The number and path of a process. The path guards against a number that was given to another program since.
+pub fn monitor_process(target: str) -> Option<(u64, str)> {
+    if !target.starts_with("mon:pid:") { return .None }
+    let rest = target[8..target.len()].clone()
+    let cut: Option<u64> = try rest.find(":")
+    let .Some(at) = cut else { return .None }
+    let .Some(pid) = amount(rest[0..at].clone()) else { return .None }
+    .Some((pid, rest[at + 1..rest.len()].clone()))
+}
+
+/// What is only there while it runs cannot be a favourite or have a shortcut.
+pub fn is_running_thing(target: str) -> bool { monitor_app(target) is .Some(_) || monitor_process(target) is .Some(_) || target.starts_with("mon:alert:") }
+
+/// What can be found from Home.
+fn State.monitor_items(s: State) -> Vec<Item> {
+    let out: Vec<Item> = [monitor_item("System Monitor", "What the computer is doing now", MonitorLook { target: "mon:home", symbol: "gauge.with.dots.needle.50percent", words: "monitor activity usage performance" })]
+    for d in DIALS { let sign = d.sign(); out.push(monitor_item(sign.title, sign.about, MonitorLook { target: dial_target(d), symbol: sign.symbol, words: sign.words })) }
+    out.push(monitor_item("Find a Process", "By name, number or place", MonitorLook { target: "mon:find", symbol: "magnifyingglass", words: "process find pid task running" }))
+    out.push(s.limits_item())
+    out
+}
+
+fn State.limits_item(s: State) -> Item { monitor_item("Monitor Alerts", limits_summary(s.prefs.limits), MonitorLook { target: "mon:limits", symbol: "bell.fill", words: "alerts limits warn notify monitor" }) }
+
+fn app_item(a: AppUse, start: str) -> Item { monitor_item(visible(shorten(a.name, 60)), app_line(a), MonitorLook { target: "$start${a.path}", symbol: "gearshape.2.fill" }) }
+
+fn process_item(p: ProcessUse) -> Item { monitor_item(visible(shorten(p.name, 60)), process_line(p), MonitorLook { target: "mon:pid:${p.pid}:${p.path}", symbol: "gearshape.fill" }) }
+
+fn State.dial_items(s: State) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for d in DIALS {
+        let sign = d.sign()
+        // Before the first reading nobody knows yet what this computer can tell.
+        let line: Option<str> = match s.monitor.now { .Some(r) => dial_line(d, r), .None => .Some(sign.about) }
+        if line is .Some(text) { out.push(monitor_item(sign.title, text, MonitorLook { target: dial_target(d), symbol: sign.symbol, words: sign.words })) }
+    }
+    out
+}
+
+fn State.browse_monitor(mut s: State) {
+    let told: Vec<Item> = []
+    for a in s.monitor.alerts {
+        told.push(monitor_item(a.text, clock_words(a.at, a.offset), MonitorLook { target: "mon:alert:${a.id}", symbol: "exclamationmark.triangle.fill" }))
+    }
+    s.section("Alerts", told)
+    s.section("Now", s.dial_items())
+    let r = s.monitor.now.clone()
+    if r is .Some(now) {
+        let apps = now.apps.clone()
+        apps.sort_by { a, b => (b.share ?? 0).cmp(a.share ?? 0) }
+        if now.processor is .Some(_) { s.section("Using the processor", [app_item(a, "mon:app:") for a in first_apps(apps) if (a.share ?? 0) > 0]) }
+        apps.sort_by { a, b => b.memory.cmp(a.memory) }
+        s.section("Using memory", [app_item(a, "mon:mem:") for a in first_apps(apps)])
+    }
+    s.section("Manage", [s.limits_item()])
+}
+
+fn first_apps(all: Vec<AppUse>) -> Vec<AppUse> { [all[i].clone() for i in 0..std.num.min<u64>(all.len(), TOP_APPS)] }
+
+fn clock_words(at: u64, offset: i64) -> str {
+    let minutes = (at.to_i64() + offset) / 60
+    "at ${format_time_12h(minutes / 60 % 24, minutes % 60)}"
+}
+
+fn State.search_monitor(mut s: State, query: str) {
+    let q = lower(query)
+    let packed = q.replace(" ", "")
+    let known: Vec<Item> = s.dial_items()
+    known.push(s.limits_item())
+    s.section("Readings", [i.clone() for i in known if fits_level(q, packed, lower(i.title), 0) || fits_words(q, i.words)])
+    let r = s.monitor.now.clone()
+    let .Some(now) = r else { return }
+    let apps: Vec<AppUse> = [a.clone() for a in now.apps if fits_level(q, packed, lower(a.name), 0)]
+    apps.sort_by { a, b => b.memory.cmp(a.memory) }
+    s.section("Apps", [app_item(apps[i], "mon:app:") for i in 0..std.num.min<u64>(apps.len(), FOUND_APPS)])
+    let numbered = amount(q) is .Some(_)
+    let found: Vec<ProcessUse> = []
+    for p in now.processes {
+        if (numbered && "${p.pid}".starts_with(q)) || fits_level(q, packed, lower(p.name), 0) || (q.len() >= 3 && lower(p.path).contains(q)) { found.push(p.clone()) }
+    }
+    // An exact number first, then what holds the most memory.
+    found.sort_by { a, b =>
+        let (x, y) = (numbered && "${a.pid}" == q, numbered && "${b.pid}" == q)
+        if x != y { if x { .Less } else { .Greater } } else { (b.memory ?? 0).cmp(a.memory ?? 0) }
+    }
+    s.section("Processes", [process_item(found[i]) for i in 0..std.num.min<u64>(found.len(), FOUND_PROCESSES)])
+}
+
+fn State.monitor_actions(s: State, target: str) -> Vec<Action> {
+    let out: Vec<Action> = []
+    let path = monitor_app(target) ?? ""
+    if monitor_process(target) is .Some((_, place)) { out.push(action(.Monitor { deed: .CopyNumber }, "Copy Process Number", "number", [])); path = place }
+    if is_abs_path(path) {
+        out.push(action(.Monitor { deed: .Reveal }, show_in_files(), "folder.fill", []))
+        out.push(action(.Monitor { deed: .CopyPlace }, "Copy Path", "doc.on.doc.fill", []))
+    }
+    out
+}
+
+fn State.perform_monitor(mut s: State, deed: MonitorDeed, target: str) {
+    let (pid, place) = monitor_process(target) ?? (0, monitor_app(target) ?? "")
+    match deed {
+        .CopyNumber => { s.effects.push(.CopyText { text: "$pid", how: .Plain }); s.note = .Some(.{ text: "Process number copied" }) }
+        .CopyPlace => s.put_on_clipboard(place, "Path")
+        .Reveal => { s.effects.push(.Reveal { target: place }); s.hide() }
+    }
+}
+
+fn State.begin_monitor(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) {
+    if s.place != .Monitor { s.go(.Monitor); cmds.focus(field_id()) }
+    if target == "mon:home" || target == "mon:find" { return }
+    if target == "mon:limits" { s.ask_limits(mut cmds); return }
+    if target.starts_with("mon:alert:") {
+        for a in s.monitor.alerts.clone() { if target == "mon:alert:${a.id}" { s.show_monitor_page(dial_target(dial_of_limit(a.kind))) } }
+        return
+    }
+    s.show_monitor_page(target)
+}
+
+/// The heading and text of a page, or nothing when what it is about is gone.
+fn State.monitor_page(s: State, target: str) -> Option<(str, str)> {
+    if dial_of(target) is .Some(d) { return .Some((d.sign().title, match s.monitor.now { .Some(r) => visible_lines(dial_page(d, r)), .None => "Measuring…" })) }
+    let .Some(r) = s.monitor.now else { return .None }
+    if monitor_app(target) is .Some(path) {
+        for a in r.apps { if a.path == path {
+            let own: Vec<ProcessUse> = [p.clone() for p in r.processes if p.memory is .Some(_) && (if p.path.is_empty() { p.name == path } else { owner_app(p.path) == path })]
+            return .Some((visible(a.name), visible_lines(app_page(a, own))))
+        } }
+    }
+    if monitor_process(target) is .Some((pid, path)) {
+        for p in r.processes { if p.pid == pid && p.path == path { return .Some((visible(p.name), visible_lines(process_page(p, if path.is_empty() { "" } else { program_name(owner_app(path)) })))) } }
+    }
+    .None
+}
+
+/// Programs and disks can have any name, so nothing hidden in it may change how the page reads.
+fn visible_lines(text: str) -> str { std.text.join([visible(l) for l in text.lines()], "\n") }
+
+fn State.show_monitor_page(mut s: State, target: str) {
+    let .Some((heading, text)) = s.monitor_page(target) else { s.note = .Some(Note { text: "It has ended", ok: false }); return }
+    s.show_dev_output(heading, DevOut { ok: true, text: text.clone(), copy: text })
+    s.monitor.showing = target.clone()
+    s.ask_readings()
+}
+
+fn State.renew_monitor_page(mut s: State) {
+    let .Some((_, text)) = s.monitor_page(s.monitor.showing) else { s.note = .Some(Note { text: ENDED, ok: false }); return }
+    // A program that starts often is back under its name.
+    if s.note is .Some(n) && n.text == ENDED { s.note = .None }
+    s.output = text.clone()
+    s.lines = wrap(text, ((s.skin.width - 48.0) / 7.6).to_u64())
+    s.offset = s.bound(s.offset)
+}

@@ -1,0 +1,73 @@
+/// Review triggers never run the script or steal focus, including when registration races a write.
+namespace vein
+
+fn watching_sample() -> State {
+    let s = recipe_sample()
+    let commands = ui.Cmds.new<Msg>()
+    s.begin_recipe("auto:watch", mut commands)
+    send(mut s, .Value { at: 1, text: "relative" })
+    send(mut s, .Run)
+    assert s.page == .Arguments && s.note is .Some(n) && !n.ok && s.effects.is_empty()
+    send(mut s, .Value { at: 1, text: file_review_example() })
+    send(mut s, .Run)
+    assert s.page == .Busy && s.effects.len() == 1
+    s.effects = []
+    s
+}
+
+test "a write before registration returns still requests just one review" {
+    let s = watching_sample()
+    let id = s.automations.watch_id
+    send(mut s, .Recipes { msg: .FileChanged { id } })
+    send(mut s, .Recipes { msg: .WatchReady { id, ok: true } })
+    assert s.page == .List && s.recipe_items()[0].title.starts_with("Review due")
+    s.effects = []
+    send(mut s, .Recipes { msg: .FileChanged { id } })
+    assert s.effects.is_empty()
+    send(mut s, .Run)
+    assert s.page == .Ask && s.automations.watch is .None && s.effects.is_empty()
+}
+
+test "failed watches keep the form editable and cancellation ignores late events" {
+    let s = watching_sample()
+    let id = s.automations.watch_id
+    send(mut s, .Recipes { msg: .WatchReady { id, ok: false } })
+    assert s.page == .Arguments && s.note is .Some(n) && !n.ok && s.automations.watch is .None
+    send(mut s, .Run)
+    send(mut s, .Escape)
+    send(mut s, .Recipes { msg: .WatchReady { id: id + 1, ok: true } })
+    send(mut s, .Recipes { msg: .FileChanged { id } })
+    assert s.automations.watch is .None && s.page == .List
+}
+
+test "a hidden file change cannot execute or transfer to a different recipe" {
+    let s = watching_sample()
+    let id = s.automations.watch_id
+    send(mut s, .Recipes { msg: .WatchReady { id, ok: true } })
+    send(mut s, .Hide)
+    s.effects = []
+    send(mut s, .Recipes { msg: .FileChanged { id } })
+    assert !s.shown && s.automations.running is .None && s.effects == [.WatchFile { id, path: "" }]
+    let changed = s.automations.list.clone()
+    changed[0].steps[0].inputs = ["different"]
+    send(mut s, .Recipes { msg: .Loaded { request: s.automations.request, found: changed, skipped: 0 } })
+    assert s.automations.watch is .None
+}
+
+test "a failed file watch returns the keyboard to the path and a stale reply cannot take it" {
+    let s = watching_sample()
+    let id = s.automations.watch_id
+    let commands = ui.Cmds.new<Msg>()
+    update(mut s, .Recipes { msg: .WatchReady { id, ok: false } }, mut commands)
+    assert commands.len() > 0 && s.value_at == 1
+    let stale = ui.Cmds.new<Msg>()
+    update(mut s, .Recipes { msg: .WatchReady { id, ok: false } }, mut stale)
+    assert stale.len() == 0
+}
+
+test "after watch setup the remounted search field gets a second focus request" {
+    let s = watching_sample()
+    let commands = ui.Cmds.new<Msg>()
+    update(mut s, .Recipes { msg: .WatchReady { id: s.automations.watch_id, ok: true } }, mut commands)
+    assert s.page == .List && commands.len() >= 2
+}

@@ -1,0 +1,131 @@
+/// Compact `zstd`-compressed binary serializer for `FindIndex` (`FIND-01`, Rule F5).
+/// Stores only raw paths and metadata; SIMD rebuilds lowercased pools and Bloom masks on load so disk size stays tiny.
+namespace vein
+
+const FIND_MAGIC: u32 = 0x4E494656 // "VFIN" LE
+const FIND_FMT_VER: u32 = 1
+pub const FIND_DISK_MAX: u64 = 33_554_432
+pub const FIND_RAW_MAX: u64 = 134_217_728
+
+/// Encodes `idx` into a compact `zstd`-compressed byte vector ready for `0600` atomic write.
+pub fn encode_find_index(idx: FindIndex) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(idx.dir_pool.len() + idx.name_pool.len() + idx.len() * 24 + 64)
+    buf.push_u32_le(FIND_MAGIC)
+    buf.push_u32_le(FIND_FMT_VER)
+    buf.push_u64_le(idx.updated_at)
+    buf.push_u64_le(idx.dir_off.len())
+    buf.push_u64_le(idx.name_off.len())
+    buf.push_u64_le(idx.dir_pool.len())
+    buf.push_u64_le(idx.name_pool.len())
+    buf.push_bytes(idx.dir_pool.view_of())
+    for i in 0..idx.dir_off.len() {
+        buf.push_u32_le(idx.dir_off[i])
+        buf.push_u32_le(idx.dir_len[i])
+        buf.push_u64_le(idx.dir_mtime[i].to_u64())
+    }
+    buf.push_bytes(idx.name_pool.view_of())
+    for i in 0..idx.name_off.len() {
+        buf.push_u32_le(idx.name_off[i])
+        buf.push_u16_le(idx.name_len[i])
+        buf.push_byte(idx.flags[i])
+        buf.push_u32_le(idx.dir_id[i])
+        buf.push_u64_le(idx.size[i])
+        buf.push_u64_le(idx.mtime[i].to_u64())
+    }
+    std.compress.zstd.compress(buf.view_of())
+}
+
+/// Decodes a `zstd`-compressed binary index and rebuilds SIMD lowercase + char/trigram Bloom masks.
+pub fn decode_find_index(compressed: [u8]) -> Option<FindIndex> {
+    if compressed.is_empty() || compressed.len() > FIND_DISK_MAX { return .None }
+    let raw = match try std.compress.zstd.decompress(compressed, FIND_RAW_MAX) {
+        .Ok(b) => b
+        .Err(_) => return .None
+    }
+    let n = raw.len()
+    if n < 48 { return .None }
+    let pos: u64 = 0
+    if read_u32_le(raw, mut pos) != FIND_MAGIC { return .None }
+    if read_u32_le(raw, mut pos) != FIND_FMT_VER { return .None }
+    let updated_at = read_u64_le(raw, mut pos)
+    let d_cnt = read_u64_le(raw, mut pos)
+    let e_cnt = read_u64_le(raw, mut pos)
+    let d_bytes = read_u64_le(raw, mut pos)
+    let n_bytes = read_u64_le(raw, mut pos)
+    // The sum below must not overflow, whatever a damaged file says.
+    if e_cnt > FIND_MAX_ENTRIES || d_cnt > n / 16 || d_bytes > FIND_MAX_POOL_BYTES || n_bytes > FIND_MAX_POOL_BYTES { return .None }
+    let need = 48 + d_bytes + d_cnt * 16 + n_bytes + e_cnt * 27
+    if need != n { return .None }
+    let idx = FindIndex.new()
+    idx.updated_at = updated_at
+    idx.disk_bytes = compressed.len()
+    idx.dir_pool = raw.slice(pos, pos + d_bytes)
+    pos += d_bytes
+    idx.dir_off.reserve(d_cnt)
+    idx.dir_len.reserve(d_cnt)
+    idx.dir_mtime.reserve(d_cnt)
+    for _ in 0..d_cnt {
+        let off = read_u32_le(raw, mut pos)
+        let len = read_u32_le(raw, mut pos)
+        let mt = read_u64_le(raw, mut pos).to_i64()
+        if off.to_u64() + len.to_u64() > d_bytes { return .None }
+        idx.dir_off.push(off)
+        idx.dir_len.push(len)
+        idx.dir_mtime.push(mt)
+    }
+    idx.name_pool = raw.slice(pos, pos + n_bytes)
+    pos += n_bytes
+    let names = idx.name_pool.clone()
+    idx.lower_pool = Vec.with_capacity(n_bytes)
+    idx.name_off.reserve(e_cnt)
+    idx.name_len.reserve(e_cnt)
+    idx.flags.reserve(e_cnt)
+    idx.dir_id.reserve(e_cnt)
+    idx.size.reserve(e_cnt)
+    idx.mtime.reserve(e_cnt)
+    idx.char_mask.reserve(e_cnt)
+    idx.tri_mask.reserve(e_cnt)
+    for _ in 0..e_cnt {
+        let off = read_u32_le(raw, mut pos)
+        let len = read_u16_le(raw, mut pos)
+        let fl = raw[pos]; pos += 1
+        let did = read_u32_le(raw, mut pos)
+        let sz = read_u64_le(raw, mut pos)
+        let mt = read_u64_le(raw, mut pos).to_i64()
+        if off.to_u64() + len.to_u64() > n_bytes || did.to_u64() >= d_cnt { return .None }
+        idx.name_off.push(off)
+        idx.name_len.push(len)
+        idx.flags.push(fl)
+        idx.dir_id.push(did)
+        idx.size.push(sz)
+        idx.mtime.push(mt)
+        idx.add_folded(names[off.to_u64()..off.to_u64() + len.to_u64()])
+    }
+    .Some(idx)
+}
+
+/// Human-readable byte size (`1.4 MB`, `320 KB`, `840 B`).
+pub fn format_bytes(b: u64) -> str {
+    if b >= 1_073_741_824 { "${fixed(b.to_f64() / 1_073_741_824.0, 1)} GB" }
+    else if b >= 1_048_576 { "${fixed(b.to_f64() / 1_048_576.0, 1)} MB" }
+    else if b >= 1024 { "${b / 1024} KB" }
+    else { "$b B" }
+}
+
+fn read_u16_le(b: [u8], mut pos: u64) -> u16 {
+    let v = b[pos].to_u16() | (b[pos + 1].to_u16() << 8)
+    pos += 2
+    v
+}
+
+fn read_u32_le(b: [u8], mut pos: u64) -> u32 {
+    let v = b[pos].to_u32() | (b[pos + 1].to_u32() << 8) | (b[pos + 2].to_u32() << 16) | (b[pos + 3].to_u32() << 24)
+    pos += 4
+    v
+}
+
+fn read_u64_le(b: [u8], mut pos: u64) -> u64 {
+    let lo = read_u32_le(b, mut pos).to_u64()
+    let hi = read_u32_le(b, mut pos).to_u64()
+    lo | (hi << 32)
+}

@@ -1,0 +1,134 @@
+/// `--selftest-apps`: lists what runs, measures an app of its own, uninstalls it with its files and puts everything back, all in its own folder.
+namespace vein
+
+const APPS_STEP: u64 = 2010
+/// First in every list, so that it is measured first.
+const TEST_APP: str = "Aa Orchid"
+
+fn seed_apps_test(home: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = ensure_private_dir(data_folder(home))
+    let _ = save(home, "settings.json", Prefs { asked_permissions: true, files: false })
+    seed_test_app(home, TEST_APP, "com.orchidtest.Orchid")
+    seed_test_app(home, "Aa Orchid Beta", "com.orchidtest.Orchid.beta")
+    for path in test_app_files(home, TEST_APP) {
+        if (try std.sys.Fs.make_dir_all(folder_of(path))) is .Ok { let _ = write_private_atomic(path, std.bytes.of_str("0123456789")) }
+    }
+}
+
+fn seed_test_app(home: str, name: str, id: str) needs { std.sys.Fs } {
+    let inner = "${test_app_place(home, name)}/Contents"
+    if (try std.sys.Fs.make_dir_all(inner)) is .Err { return }
+    let facts = "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>$id</string><key>CFBundleShortVersionString</key><string>1.0</string><key>NSCameraUsageDescription</key><string>x</string>"
+    let _ = write_private_atomic("$inner/Info.plist", std.bytes.of_str("$facts</dict></plist>"))
+}
+
+fn choose_action(words: str, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    tell(mut r, mut s, .Menu)
+    tell(mut r, mut s, .MenuTyped { text: words.clone() })
+    tell(mut r, mut s, .Run)
+}
+
+fn self_test_apps(home: str, mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, Native } {
+    let ok = true
+    let note = match s.note.clone() { .Some(n) => n.text, .None => "" }
+    let files = test_app_files(home, TEST_APP)
+    let app = test_app_place(home, TEST_APP)
+    match step - APPS_STEP {
+        1 => tell(mut r, mut s, .Summon)
+        6 => tell(mut r, mut s, .Typed { text: "manage:" })
+        26 => {
+            ok = check("manage: opens the app manager with what runs", s.place == .Manager && (!s.running_apps().is_empty() || !s.plain_running_items().is_empty()))
+            if app_powers() & APPS_REMOVE == 0 { step = LAST_STEP + 1; return 0 }
+            find_tool("installed apps", mut r, mut s)
+        }
+        36 => {
+            let mine = s.managed(app)
+            ok = check("the test's own app was read and measured", s.manager.view == .Installed && mine.facts.version == "1.0" && (mine.size ?? 0) > 100)
+            tell(mut r, mut s, .Typed { text: lower(TEST_APP) })
+            tell(mut r, mut s, .Run)
+        }
+        40 => { ok = check("its page says what it may ask for", s.page == .Output && s.output.contains("Not running") && s.output.contains("The camera")); tell(mut r, mut s, .Escape) }
+        42 => { s.sel = 0; for i in 0..s.results.len() { if managed_path(s.results[i].target) == .Some(app.clone()) { s.sel = i } }; choose_action("Uninstall", mut r, mut s) }
+        46 => {
+            let text = parts_text(match s.manager.plan { .Some(p) => p.parts, .None => [] })
+            ok = check("the question names the app and its files", s.page == .Ask && text.contains("$TEST_APP.app") && text.contains("com.orchidtest.Orchid.plist")
+                && text.contains("Caches/com.orchidtest.Orchid"))
+            ok = ok && check("files of other apps are not in it", !text.contains("beta") && !text.contains("Orchids") && s.manager.plan is .Some(p) && p.parts.len() == 3 && !text.contains("Logs"))
+            tell(mut r, mut s, .Escape)
+        }
+        48 => { ok = check("Escape leaves everything where it is", s.page == .List && is_there(app)); choose_action("Uninstall", mut r, mut s) }
+        52 => tell(mut r, mut s, .Run)
+        57 => {
+            ok = check("the app and its files are in the trash", !is_there(app) && is_there("$home/Gone/1 $TEST_APP.app") && !is_there(files[0]) && note.contains("is in the"))
+            ok = ok && check("the files of the other app are untouched", is_there(files[1]) && is_there(test_app_place(home, "Aa Orchid Beta")))
+            tell(mut r, mut s, .Escape)
+        }
+        59 => tell(mut r, mut s, .Escape)
+        61 => { ok = check("Escape goes back to the overview", s.place == .Manager && s.manager.view == .Overview); find_tool("put back", mut r, mut s) }
+        66 => {
+            ok = check("everything is back", is_there(app) && is_there(files[4]) && is_there(files[3]) && note.ends_with("is back"))
+            tell(mut r, mut s, .Typed { text: "" })
+            find_tool("what starts", mut r, mut s)
+        }
+        70 => {
+            ok = check("what starts by itself has its own list", s.manager.view == .Starters && !s.results.is_empty())
+            step = LAST_STEP + 1
+        }
+        _ => {}
+    }
+    if ok { 0 } else { 9 }
+}
+
+fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+const SHOT_NOW: u64 = 1_798_500_000
+
+fn shot_app(title: str, size: u64, days: u64) -> ManagedApp {
+    ManagedApp { path: "/A/$title.app", name: title.clone(), size: if size == 0 { .None } else { .Some(size) }
+        facts: AppFacts { id: "com.example.$title", version: "4.2.1", build: "421", feed: "https://example.org/feed.xml", used: .Some(SHOT_NOW - days * 86_400)
+            asks: ["NSCameraUsageDescription", "NSMicrophoneUsageDescription"], rights: ["com.apple.security.network.client"] } }
+}
+
+fn shot_use(title: str, share: u64, memory: u64, count: u64) -> AppUse { AppUse { path: "/A/$title.app", name: title.clone(), share: .Some(share), memory, count } }
+
+/// Pictures of the app manager for `--shot polish-apps*`.
+fn seed_apps_shot(name: str, mut s: State) {
+    let long = "An App with a Name That Goes On for Much Longer Than Anyone Would Ever Like to Read Aloud"
+    s.now = SHOT_NOW
+    s.place = .Manager
+    s.shown = true
+    s.manager.looked = true
+    s.manager.apps = [shot_app("Orchid", 1_840_000_000, 0), shot_app("Harbor", 412_000_000, 3), shot_app(if name.contains("long") { long } else { "Pebble" }, 96_400_000, 140), shot_app("Lantern", 0, 200),
+        ManagedApp { system: true, ..shot_app("Clock", 0, 1) }]
+    if !name.contains("wait") {
+        s.monitor.now = .Some(Readings { processor: .Some(230), core_count: 8, apps: [shot_use("Orchid", 84, 1_900_000_000, 9), shot_use("Harbor", 12, 420_000_000, 3), shot_use("Pebble", 0, 61_000_000, 1)]
+            running: [RunningApp { pid: 10, shows: .Open, path: "/A/Orchid.app", name: "Orchid" }, RunningApp { pid: 11, shows: .Open, path: "/A/Harbor.app",
+                name: if name.contains("long") { long.clone() } else { "Harbor" } }, RunningApp { pid: 12, shows: .Menu, path: "/A/Pebble.app", name: "Pebble" }] })
+    }
+    s.manager.remains = [Remains { id: "com.example.oldtool", parts: [AppPart { path: "/L/Caches/com.example.oldtool", size: .Some(84_000_000) }, AppPart { path: "/L/Preferences/com.example.oldtool.plist",
+        size: .Some(4200) }] }]
+    s.manager.newer = [AppUpdate { name: "Orchid", path: "/A/Orchid.app", have: "4.2.1", new: "4.3", from: .Maker }, AppUpdate { name: "Harbor", path: "/A/Harbor.app", have: "1.9", new: "1.10",
+        from: .Store }, AppUpdate { name: "pebble-cask", path: "", have: "2.0", new: "2.1", from: .Packages }]
+    s.manager.silent = ["Lantern"]
+    s.manager.starters = [Starter { who: .User, when: .Login, name: "com.example.orchid.agent", program: "/A/Orchid.app/Contents/MacOS/agent", file: "/L/a.plist" }, Starter { who: .System, when: .Needed,
+        name: "com.example.helper", program: "/usr/bin/helper", file: "/L/b.plist" }, Starter { who: .Everyone, when: .Off, name: "com.example.updater", program: "", file: "/L/c.plist" }]
+    for (key, view) in [("installed", ManagerView.Installed), ("unused", .Unused), ("starters", .Starters), ("left", .Leftovers), ("newer", .Updates), ("none",
+        .Updates)] { if name.contains(key) { s.manager.view = view } }
+    if name.contains("none") { s.manager.newer = []; s.manager.silent = [] }
+    s.manager.seen_newer = true
+    s.refresh()
+    let parts: Vec<AppPart> = [AppPart { path: "/A/Orchid.app", size: .Some(1_840_000_000) }, AppPart { path: "/L/Application Support/Orchid", size: .Some(210_000_000) },
+        AppPart { path: "/L/Preferences/com.example.Orchid.plist", size: .Some(4200) }, AppPart { path: "/L/Containers/com.example.Orchid" }]
+    if name.contains("ask") { s.ask_removal(Removal { name: if name.contains("long") { long.clone() } else { "Orchid" }, app: "/A/Orchid.app", parts, running: true }) }
+    else if name.contains("force") { s.ask_about(.Manage { op: .Force { path: "/A/Orchid.app", name: "Orchid" } }, "Orchid") }
+    else if name.contains("lookup") { s.manager.apps[1].facts.store = true; s.ask_about(.Manage { op: .LookUp }, "Look for App Updates") }
+    else if name.contains("menu") { s.open_menu() }
+    else if name.contains("page") { let t = managed_page(s.manager.apps[0], s.now, AppNow { running: true, use: "8.4% · 1.8 GB · 9 processes" }); s.show_dev_output("Orchid", DevOut { ok: true,
+        text: t.clone(), copy: t }) }
+    else if name.contains("trouble") {
+        let cmds = ui.Cmds.new<Msg>()
+        s.wait_for_apps("Moving…")
+        s.after_removal(s.run, "Orchid", [FileMove { from: "/A/Orchid.app", to: "/T/Orchid.app" }], ["/L/Containers/com.example.Orchid: ${removal_advice()}"], mut cmds)
+    }
+    else if name.contains("undo") { s.manager.gone = [GoneThing { id: 1, name: "Orchid", moves: [FileMove { from: "/a", to: "/b" }] }]; s.query = "put"; s.refresh() }
+}

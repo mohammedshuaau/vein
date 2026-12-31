@@ -1,0 +1,109 @@
+/// Hiding the launcher to look something up must not discard a form or submit it.
+namespace vein
+
+fn reopen_panel(mut s: State) {
+    send(mut s, .Summon)
+    send(mut s, .Shown)
+}
+
+test "clicking away during provider setup preserves all fields and the active field" {
+    let s = sample()
+    let cmds = ui.Cmds.new<Msg>()
+    send(mut s, .Shown)
+    s.go(.Ai)
+    s.begin_ai_manage("ai:add-provider", mut cmds)
+    send(mut s, .Value { at: 1, text: "My provider" })
+    send(mut s, .Value { at: 2, text: "https://example.invalid/v1" })
+    send(mut s, .Move { by: 1 })
+    let saved = s.values.clone()
+    send(mut s, .Focused { on: true })
+    send(mut s, .Focused { on: false })
+    assert !s.shown
+    s.now += 7200
+    reopen_panel(mut s)
+    assert s.place == .Ai && s.page == .Arguments && s.value_at == 3
+    assert s.values == saved && s.prefs.ai_providers.is_empty()
+    send(mut s, .Value { at: 3, text: "example" })
+    send(mut s, .Summon)
+    reopen_panel(mut s)
+    assert s.values[1] == "My provider" && s.values[3] == "example"
+}
+
+test "hiding a quicklink draft keeps its query and Escape discards one level at a time" {
+    let s = sample()
+    let cmds = ui.Cmds.new<Msg>()
+    send(mut s, .Shown)
+    s.go(.Links)
+    send(mut s, .Typed { text: "new" })
+    s.edit_link(Link {}, "", mut cmds)
+    send(mut s, .Value { at: 0, text: "Research" })
+    send(mut s, .Hide)
+    reopen_panel(mut s)
+    assert s.page == .Arguments && s.values[0] == "Research" && s.query == "new"
+    send(mut s, .Escape)
+    assert s.page == .List && s.values.is_empty() && s.place == .Links && s.query == "new"
+    send(mut s, .Summon)
+    reopen_panel(mut s)
+    assert s.query == "new" && s.place == .Links && s.page == .List
+    send(mut s, .Escape)
+    assert s.place == .Links && s.query.is_empty()
+    send(mut s, .Escape)
+    assert s.at_home() && s.shown
+    send(mut s, .Escape)
+    assert !s.shown
+    reopen_panel(mut s)
+    assert s.at_home() && s.values.is_empty()
+}
+
+test "an idle extension form resumes without running the extension again" {
+    let s = with_ext(demo_ext())
+    s.shown = true
+    s.page = .Ext
+    let form = ExtView.Form { title: "Example", submit_title: "Save", fields: [ExtField { name: "topic" }, ExtField { name: "text" }] }
+    s.ext = .Some(ExtSession { ext: demo_ext(), command: "browse", loading: false, stack: [ExtFrame { view: form, form_vals: ["First", ""] }] })
+    send(mut s, .Ext { msg: .FormValue { at: 1, text: "Second" } })
+    s.effects = []
+    send(mut s, .Hide)
+    reopen_panel(mut s)
+    assert s.page == .Ext
+    assert s.ext is .Some(session) && session.stack[0].form_vals == ["First", "Second"] && session.stack[0].form_at == 1
+    for effect in s.effects { assert !(effect is .Ext { work: .Call { .. } }) }
+}
+
+test "repeated hide keeps a draft and never restores an approval or a busy page" {
+    let s = sample()
+    send(mut s, .Shown)
+    let cmds = ui.Cmds.new<Msg>()
+    s.edit_link(Link {}, "", mut cmds)
+    send(mut s, .Value { at: 0, text: "Draft" })
+    send(mut s, .Hide)
+    send(mut s, .Hide)
+    reopen_panel(mut s)
+    assert s.page == .Arguments && s.values[0] == "Draft"
+    for page in [Page.Ask, Page.Busy] {
+        s.purpose = .DeleteLink { name: "Example" }
+        s.page = page
+        send(mut s, .Hide)
+        reopen_panel(mut s)
+        assert s.page == .List && s.values.is_empty() && s.purpose == .Script
+    }
+}
+
+test "hiding preserves a selected result and a finished answer but an ordinary launch starts fresh" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.go(.Apps)
+    s.sel = 1
+    send(mut s, .Summon)
+    reopen_panel(mut s)
+    assert s.place == .Apps && s.sel == 1
+    s.show_dev_output("Example", DevOut { ok: true, text: "Result", copy: "Result" })
+    send(mut s, .Hide)
+    reopen_panel(mut s)
+    assert s.page == .Output && s.output == "Result"
+    send(mut s, .Escape)
+    send(mut s, .Run)
+    assert !s.shown
+    reopen_panel(mut s)
+    assert s.at_home() && s.output.is_empty()
+}

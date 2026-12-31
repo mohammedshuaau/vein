@@ -1,0 +1,106 @@
+/// Message, form, and effect enum definitions for personalization, vault, window, system, and extension polish.
+namespace vein
+
+@derive(Eq) pub enum PolishForm {
+    ClearCalcHistory
+    /// A quicklink that something outside Vein asked for.
+    FollowLink { name: str, values: Vec<str> }
+    LightDarkSkins
+    UiScale
+    SearchIcon
+    SearchTuning
+    PanelBehaviour
+    PrivateClip
+    ImportSettings
+    ConfirmImport
+    ExportSettings
+    ConfirmExportSettings { path: str }
+    ExportAll
+    ConfirmExportAll { path: str }
+    DeleteEverything
+    UnhideCommand
+    EditClip { id: u64, paste: bool }
+    TagClip { id: u64 }
+    ClipSensitiveTtl
+    WinNewPos
+    WinNewLayout
+    WinGap
+    SnipIgnored
+    DarkSchedule
+    AutoQuitIdle
+    ScriptFolders
+    ExtInstall
+    ExtPickPrefs
+    ExtEditPrefs { name: str }
+    ExtUpdateFrom { name: str }
+    ExtReplace { update: ExtUpdate }
+}
+
+@derive(Eq) pub enum PolishEffect {
+    LoadCalcHistory
+    SaveCalcHistory
+    OpenWithApp { target: str, app: str }
+    FetchFavicon { name: str, url: str }
+    LoadSiteIcons
+    PreviewFile { run: u64, path: str }
+    OpenSettingsFile
+    CheckExport { path: str, bundle: bool }
+    ExportSettings { path: str }
+    ImportSettings { path: str }
+    /// Puts a copy of the settings beside them before something else takes their place.
+    ExportAll { path: str }
+    EnsureVaultKey
+    EncryptClips
+    CheckAuth
+    DeleteEverything { require_auth: bool, provider_ids: Vec<str> }
+    UseClipTransformed { clip: Clip, mode: str, paste: bool }
+    CopyQueuedClips { clips: Vec<Clip> }
+    LoadClipForEdit { clip: Clip }
+    PlaceWindowRect { x_bp: u32, y_bp: u32, w_bp: u32, h_bp: u32, gap_px: u32 }
+    ApplyLayout { layout: CustomWinLayout, gap_px: u32 }
+    LoadWindows
+    LoadMenus
+    FocusWindow { id: str }
+    ClickMenu { path: str, app: str }
+    PasteSnippetSafe { text: str, cursor_back: u32, ignored: Vec<str> }
+    CheckIdleApps
+    QuitNamedApp { name: str }
+    LoadExtPrefs { name: str }
+    SaveExtPrefs { name: str, values: Vec<ExtKv> }
+    SaveExtStorage { name: str, ops: ExtStorageOps }
+    QuerySourceExts { turn: u64, query: str, exts: Vec<ExtManifest>, dark: bool }
+    ReadExtDevLogs { dev_on: bool }
+}
+
+pub enum PolishMsg {
+    CalcHistoryLoaded { list: Vec<CalcEntry> }
+    /// These files were looked at, and some could not be opened.
+    FilesOpened { names: Vec<str>, unopened: Unopened }
+    NotSaved { end: SaveEnd }
+    QueueCopied { ids: Vec<u64> }
+    /// A link that opened Vein. It waits until the panel stands.
+    HoldLink { url: str }
+    FaviconFetched { name: str, host: str, ok: bool, detail: str }
+    SiteIcon { host: str, image: ui.ImageId }
+    FilePreviewReady { run: u64, title: str, out: DevOut }
+    FilePictureReady { run: u64, title: str, image: ui.ImageId, w: f32, h: f32, path: str }
+    ExportExists { path: str, bundle: bool, exists: bool }
+    SettingsImported { prefs: Option<Prefs>, large: bool = false }
+    ExportDone { ok: bool, path: str, what: str }
+    VaultKeyReady { ok: bool }
+    EverythingDeleted { ok: bool, reason: str }
+    EditClipReady { id: u64, text: str }
+    WindowsLoaded { list: Vec<OpenWin> }
+    MenusLoaded { list: Vec<MenuBarItem>, app: str }
+    MenuGone
+    ClipsEncrypted { failed: u64 }
+    AuthChecked { ok: bool }
+    FrontAppSampled { front: str }
+    ExtInstalled { run: u64, ok: bool, detail: str }
+    SourceExtsReplied { turn: u64, items: Vec<Item> }
+    ExtPrefsLoaded { name: str, values: Vec<ExtKv> }
+    ExtDevLogsLoaded { dev_on: bool, tail: str }
+    DeepLink { url: str }
+    JumpSection { by: i64 }
+    PageBy { by: i64 }
+}

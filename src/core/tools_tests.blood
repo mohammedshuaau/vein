@@ -1,0 +1,240 @@
+/// Pure State transition & security tests for Everyday Tools (`src/core/tools.blood`).
+namespace vein
+
+test "active Focus Session blocks distracting apps, then allows them after stopping" {
+    let s = State.new(Prefs {}, [])
+    s.now = 1_000_000
+    let cmds = ui.Cmds.new<Msg>()
+    s.start_focus_session("Write code", 25, mut cmds)
+    assert(s.tools.focus.active)
+    assert(s.check_focus_app_block("Discord"))
+    assert(!s.check_focus_app_block("Xcode"))
+    assert(s.tools.focus_cfg.blocked_hits == 1)
+    s.stop_focus_session(false)
+    assert(!s.tools.focus.active)
+    assert(!s.check_focus_app_block("Discord"))
+}
+
+test "creating calendar events with meeting link surfaces Join Meeting in Tools place" {
+    let s = State.new(Prefs {}, [])
+    s.now = 1_766_750_400
+    s.values = ["Standup", "2026-12-27", "09:30", "https://meet.google.com/abc-defg-hij"]
+    let cmds = ui.Cmds.new<Msg>()
+    assert(s.submit_tools_form(.CalNew, mut cmds))
+    assert(s.tools.events.len() == 1 && s.tools.events[0].meeting_url == "https://meet.google.com/abc-defg-hij")
+    let items = s.tools_items()
+    assert(!items.is_empty() && items[0].target.starts_with("tool:join:"))
+}
+
+test "late async tools output with stale run id is dropped cleanly" {
+    let s = State.new(Prefs {}, [])
+    s.shown = true
+    s.page = .Busy
+    s.run = 10
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Tools { msg: .OutputReady { run: 9, title: "Flight EK653", out: DevOut { ok: true, text: "stale", copy: "" } } }, mut cmds)
+    assert(s.page == .Busy && s.output.is_empty())
+}
+
+test "panel widgets toggle updates panel height cleanly and respects hidden state" {
+    let s = State.new(Prefs { panel_widgets: true }, [])
+    assert(s.widgets_h() == WIDGETS_H)
+    let h_on = s.panel_h()
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Tools { msg: .TogglePanelWidgets }, mut cmds)
+    assert(!s.prefs.panel_widgets && s.widgets_h() == 0.0)
+    assert(s.panel_h() <= h_on)
+}
+
+test "exporting ICS or VCF checks existence and asks confirmation before overwriting" {
+    let s = State.new(Prefs {}, [])
+    let cmds = ui.Cmds.new<Msg>()
+    send(mut s, .Shown)
+    update(mut s, .Tools { msg: .ExportExists { path: "/tmp/out.ics", is_vcf: false, exists: true } }, mut cmds)
+    assert(s.page == .Ask && s.purpose == .Tools { op: .ConfirmExportIcs { path: "/tmp/out.ics" } })
+    assert(s.confirm_tools_ask(.ConfirmExportIcs { path: "/tmp/out.ics" }))
+    assert(s.effects.contains(.Tools { work: .ExportIcs { path: "/tmp/out.ics" } }))
+}
+
+test "Focus app blocklist supports adding and removing apps, and Floating Notes uses 2-step delete confirmation" {
+    let s = State.new(Prefs {}, [])
+    let cmds = ui.Cmds.new<Msg>()
+    s.values = ["add-app", "Telegram"]
+    assert(s.submit_tools_form(.FocusAddBlock, mut cmds))
+    assert(s.tools.focus_cfg.blocked_apps.contains("Telegram"))
+    s.values = ["rm-app", "Discord"]
+    assert(s.submit_tools_form(.FocusAddBlock, mut cmds))
+    assert(!s.tools.focus_cfg.blocked_apps.contains("Discord"))
+
+    s.tools.notes = [NoteDoc { id: "n1", title: "Temp", body: "Keep" }]
+    s.tools.active_note_id = "n1"
+    update(mut s, .Tools { msg: .AskDeleteNote }, mut cmds)
+    assert(s.tools.confirm_delete_note && s.tools.notes.len() == 1)
+    update(mut s, .Tools { msg: .CancelDeleteNote }, mut cmds)
+    assert(!s.tools.confirm_delete_note && s.tools.notes.len() == 1)
+    update(mut s, .Tools { msg: .DeleteActiveNote }, mut cmds)
+    assert(s.tools.notes.is_empty())
+}
+
+test "deleting calendar events and contacts requires confirmation via Page.Ask" {
+    let s = State.new(Prefs {}, [])
+    s.tools.events = [CalEvent { id: "e1", title: "Sync", date: "2026-12-28", start_hm: "10:00" }]
+    s.tools.contacts = [Contact { id: "c1", name: "Maya", email: "maya@example.com" }]
+    let cmds = ui.Cmds.new<Msg>()
+    s.perform(action(.DeleteEvent, "Delete Event", "trash.fill", []), Item { kind: .Tool, title: "Sync", detail: "", target: "tool:event:e1" }, mut cmds)
+    assert(s.page == .Ask && s.tools.events.len() == 1)
+    assert(s.confirm_tools_ask(.DeleteEvent { id: "e1" }) && s.tools.events.is_empty())
+
+    s.perform(action(.DeleteContact, "Delete Contact", "trash.fill", []), Item { kind: .Tool, title: "Maya", detail: "", target: "tool:contact:c1" }, mut cmds)
+    assert(s.page == .Ask && s.tools.contacts.len() == 1)
+    assert(s.confirm_tools_ask(.DeleteContact { id: "c1" }) && s.tools.contacts.is_empty())
+}
+
+test "Home Panel Widgets support full keyboard navigation and direct Calendar/Focus/Notes actions" {
+    let s = State.new(Prefs { panel_widgets: true }, [Use { target: own_app("Safari"), count: 1, last: 1 }])
+    s.apps = [Item { kind: .App, title: "Safari", detail: "App", target: own_app("Safari") }]
+    s.shown = true
+    s.now = 1_766_750_400
+    s.reindex()
+    s.tile = .None
+    s.widget = .None
+    s.refresh()
+    let cmds = ui.Cmds.new<Msg>()
+    // From first recent item, Up moves into Panel Widgets, Left/Right step across 0..2, Up again enters Home tiles.
+    assert(s.tile is .None && s.widget is .None && s.sel == 0)
+    update(mut s, .Move { by: -1 }, mut cmds)
+    assert(s.widget == .Some(0))
+    update(mut s, .Step { by: 1 }, mut cmds)
+    assert(s.widget == .Some(1))
+    update(mut s, .Step { by: 1 }, mut cmds)
+    assert(s.widget == .Some(2))
+    update(mut s, .Move { by: -1 }, mut cmds)
+    assert(s.widget is .None && s.tile is .Some(_))
+    update(mut s, .Move { by: 1 }, mut cmds)
+    assert(s.tile is .None && s.widget is .Some(_))
+
+    // Pressing Cmd-K while focused on a Home widget must NOT open the Recent item's Action menu.
+    s.widget = .Some(0)
+    s.open_menu()
+    assert(s.page == .List)
+
+    // Pressing Return on Calendar widget with no events opens Create Calendar Event form directly (not generic Tools).
+    update(mut s, .Run, mut cmds)
+    assert(s.page == .Arguments && s.purpose == .Tools { op: .CalNew })
+    s.leave_page()
+
+    // Pressing Return on Focus widget starts Focus with clear feedback note and live UI tick.
+    s.widget = .Some(1)
+    update(mut s, .Run, mut cmds)
+    assert(s.tools.focus.active && s.note is .Some(_))
+    if s.note is .Some(n) { assert(n.text.contains("hiding") == hides_apps() && n.text.contains("apps")) }
+    let prev_now = s.now
+    update(mut s, .Tools { msg: .FocusUiTick { gen: s.tools.focus_ui_gen } }, mut cmds)
+    assert(s.now == prev_now + 1)
+}
+
+test "Floating Notes composer appends lines, edits lines, toggles checklists, and removes lines" {
+    let s = State.new(Prefs {}, [])
+    s.tools.notes = [NoteDoc { id: "n1", title: "Draft", body: "" }]
+    s.tools.active_note_id = "n1"
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Tools { msg: .NotePrefix { prefix: "- [ ] " } }, mut cmds)
+    update(mut s, .Tools { msg: .NoteDraftTyped { text: "${s.tools.note_draft}Verify keyboard nav" } }, mut cmds)
+    update(mut s, .Tools { msg: .NoteSubmitLine }, mut cmds)
+    assert(s.tools.notes[0].body == "- [ ] Verify keyboard nav")
+    update(mut s, .Tools { msg: .NoteToggleTodo { line: 0 } }, mut cmds)
+    assert(s.tools.notes[0].body == "- [x] Verify keyboard nav")
+    update(mut s, .Tools { msg: .NoteEditLine { line: 0 } }, mut cmds)
+    assert(s.tools.note_edit_line == .Some(0) && s.tools.note_draft == "- [x] Verify keyboard nav")
+    update(mut s, .Tools { msg: .NoteDeleteLine { line: 0 } }, mut cmds)
+    assert(s.tools.notes[0].body == "")
+}
+
+test "Tools stays clean without emoji clutter; :query and Place.Emoji search ONLY emojis" {
+    let s = State.new(Prefs {}, [])
+    s.apps = [Item { kind: .App, title: "FireApp", detail: "App", target: own_app("FireApp") }]
+    s.reindex()
+    // Tools place has zero emoji rows (just the clean Emoji & Symbols launcher item).
+    s.go(.Tools)
+    let tools_has_emoji = for it in s.results { if it.target.starts_with("tool:emoji:") { break true } } else { false }
+    let tools_has_launcher = for it in s.results { if it.target == "tool:open-emoji" { break true } } else { false }
+    assert(!tools_has_emoji && tools_has_launcher)
+
+    // Normal Home search for "fire" returns FireApp without emoji noise.
+    s.go(.Home)
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Typed { text: "fire" }, mut cmds)
+    let normal_has_emoji = for it in s.results { if it.target.starts_with("tool:emoji:") { break true } } else { false }
+    assert(!normal_has_emoji)
+
+    // Scoped :laugh and emoji: fire return ONLY emojis (zero apps, files, or web fallbacks).
+    update(mut s, .Typed { text: ":laugh" }, mut cmds)
+    assert(!s.results.is_empty())
+    for it in s.results { assert(it.target.starts_with("tool:emoji:")) }
+    assert(s.results[0].target == "tool:emoji:😂")
+
+    update(mut s, .Typed { text: "emoji: fire" }, mut cmds)
+    assert(!s.results.is_empty())
+    for it in s.results { assert(it.target.starts_with("tool:emoji:")) }
+    assert(s.results[0].target == "tool:emoji:🔥")
+
+    // Dedicated Place.Emoji browses and searches all 115+ emojis cleanly.
+    s.go(.Emoji)
+    assert(s.results.len() >= 100)
+}
+
+test "Focus Mode wires OS app hiding lifecycle, live sync, and blocked-app HUD" {
+    let s = State.new(Prefs {}, [])
+    s.now = 2_000_000
+    let cmds = ui.Cmds.new<Msg>()
+    s.start_focus_session("Deep work", 25, mut cmds)
+    assert(s.effects.contains(.Tools { work: .SetFocusApps { apps: s.tools.focus_cfg.blocked_apps.clone() } }))
+    // OS app-hiding notification increments blocked hits and flashes calm HUD.
+    update(mut s, .Tools { msg: .AppBlockedByFocus { app: "Discord" } }, mut cmds)
+    assert(s.tools.focus_cfg.blocked_hits == 1 && s.hud is .Some(_))
+    // Adding an app while Focus is active live-syncs SetFocusApps immediately.
+    s.effects.clear()
+    s.values = ["add-app", "Telegram"]
+    assert(s.submit_tools_form(.FocusAddBlock, mut cmds))
+    assert(s.effects.contains(.Tools { work: .SetFocusApps { apps: s.tools.focus_cfg.blocked_apps.clone() } }))
+    // Stopping Focus clears OS app hiding cleanly (0.00 s idle).
+    s.effects.clear()
+    s.stop_focus_session(false)
+    assert(s.effects.contains(.Tools { work: .SetFocusApps { apps: [] } }))
+}
+
+test "draggable launcher snaps magnetically to home and center axis and clamps inside display bounds" {
+    let s = State.new(Prefs {}, [])
+    let cmds = ui.Cmds.new<Msg>()
+    // Dragging away moves freely.
+    update(mut s, .Panel { msg: .Drag { dx: 120.0, dy: 80.0 } }, mut cmds)
+    assert(s.panel_dx == 120.0 && s.panel_dy == 80.0 && !s.panel_snapped)
+    // Dragging near the vertical center line (within 16px) snaps horizontally to 0.
+    update(mut s, .Panel { msg: .Drag { dx: -110.0, dy: 10.0 } }, mut cmds)
+    assert(s.panel_dx == 0.0 && s.panel_dy == 90.0 && !s.panel_snapped)
+    // Dragging back within 26px of home snaps straight to (0, 0).
+    update(mut s, .Panel { msg: .Drag { dx: 8.0, dy: -75.0 } }, mut cmds)
+    assert(s.panel_dx == 0.0 && s.panel_dy == 0.0 && s.panel_snapped)
+    update(mut s, .Panel { msg: .End }, mut cmds)
+    assert(!s.panel_dragging)
+    // Display clamping keeps panel strictly on screen.
+    let (cx, cy) = clamp_panel_origin(-500.0, 2000.0, 680.0, 460.0, 0.0, 0.0, 1440.0, 900.0)
+    assert(cx == 12.0 && cy == 428.0)
+    // Cmd-0 reset returns to (0, 0).
+    update(mut s, .Panel { msg: .Drag { dx: 150.0, dy: 60.0 } }, mut cmds)
+    update(mut s, .Panel { msg: .Reset }, mut cmds)
+    assert(s.panel_dx == 0.0 && s.panel_dy == 0.0)
+}
+
+test "Translate goes to one's own AI like any other question, and only without one to a service" {
+    let s = State.new(Prefs { ai_providers: [ai_provider_presets()[0].clone()] }, [])
+    let cmds = ui.Cmds.new<Msg>()
+    s.values = ["fr", "Good morning"]
+    assert s.submit_tools_form(.Translate, mut cmds)
+    assert (for e in s.effects { if e is .Ai { work: .Chat { turns, tools, system_prompt, .. } } { break turns[0].text == "Good morning" && tools.is_empty() && system_prompt.contains("French") } } else { false })
+    assert !(for e in s.effects { if e is .Tools { work: .Translate { .. } } { break true } } else { false })
+    let t = State.new(Prefs {}, [])
+    t.values = ["fr", "Good morning"]
+    assert t.submit_tools_form(.Translate, mut cmds)
+    assert (for e in t.effects { if e is .Tools { work: .Translate { text, .. } } { break text == "Good morning" } } else { false })
+}

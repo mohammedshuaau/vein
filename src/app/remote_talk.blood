@@ -1,0 +1,124 @@
+/// Talking to another machine through the system's `ssh` and `sftp`, and answering `ssh` when it asks for a saved secret.
+namespace vein
+
+/// More than this is not kept. What a program said last is what counts.
+const TALK_MAX: u64 = 2_000_000
+const TALK_KEEP: u64 = 262_144
+/// A greeting of the other machine can come before the first line of an answer.
+const HEAD_KEPT: u64 = 16_384
+
+/// `command` runs there, or `files` starts `sftp`. `said` goes to standard input. `patience_ns` is 0 for as long as it takes. `grows` is a file
+/// here whose size is looked at meanwhile. `lists` is for an answer whose beginning is enough.
+struct Talk { machine: Machine, command: str = "", files: bool = false, lists: bool = false, said: str = "", patience_ns: u64 = 0, grows: str = ""
+    /// Cleans up after itself, so it also runs when Vein quits. Give it patience.
+    last: bool = false
+    /// Where the machine is, when that is known already.
+    at: Option<Reach> = .None }
+
+/// `why` says what kept it from coming to an end. Otherwise `code` is what the program ended with.
+@derive(Eq) struct TalkEnd { ok: bool = false, code: u64 = 0, text: str = "", why: str = "", stopped: bool = false, cut: bool = false }
+
+/// `ssh` finds the user's own settings and keys by itself, wherever `HOME` points. So a test has to name others, or it would use real ones.
+fn own_settings(room: MediaRoom) -> Vec<str> {
+    if room.only_in.is_empty() { return [] }
+    ["-F", "${room.only_in}/.ssh/config", "-o", "IdentityFile=none", "-o", "IdentityAgent=none", "-o", "UserKnownHostsFile=${room.only_in}/.ssh/known_hosts"]
+}
+
+fn remote_env(room: MediaRoom, more: Vec<str>) -> Vec<str> {
+    // Names are asked for in letters and dates in English, whatever this computer speaks.
+    let out = [e.clone() for e in safe_child_env(room.paths, room.env_vars, more) if !e.starts_with("LC_") && !e.starts_with("LANG=")]
+    out.push(letters_setting())
+    // The agent holds the keys that the user has opened. Only `ssh` is told where it is.
+    if room.only_in.is_empty() { for pair in room.env_vars { if pair.0 == "SSH_AUTH_SOCK" { out.push("SSH_AUTH_SOCK=${pair.1}") } } }
+    out
+}
+
+fn own_program() -> str needs { Native } {
+    let buf: Vec<u8> = [0u8 for _ in 0..4096u64]
+    let got = Native.own_program(mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { "" } else { std.text.from_utf8_lossy(buf.view_of()[0..got]) }
+}
+
+/// What lets `ssh` ask Vein for the saved secret: words for its environment, and the file to wipe afterwards.
+struct Answering { env: Vec<str> = [], file: str = "", why: str = "" }
+
+/// The secret waits in a file that only the user can read, and only while `ssh` signs in. Reading the keychain from the small helper
+/// instead would let every program get the secret by starting it.
+fn ready_to_answer(room: MediaRoom, m: Machine, known: Option<Reach>) -> Answering needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if m.secret.is_empty() { return Answering {} }
+    let at = match known { .Some(r) => r.clone(), .None => reach_of(room, m) }
+    // The settings of `ssh` can change, and then the same name is another machine.
+    if m.secret_for != at.place() { return Answering { why: "${m.name} is at another address than when its ${m.secret} was saved. Save it again if that is right" } }
+    let program = own_program()
+    let buf: Vec<u8> = [0u8 for _ in 0..8192u64]
+    let got = Native.secret_get(std.bytes.of_str(machine_account(m.name)), mut buf.view_of_mut())
+    let secret = if got == 0 || got > buf.len() { "" } else { std.text.from_utf8_lossy(buf.view_of()[0..got]) }
+    wipe(mut buf)
+    if secret.is_empty() || program.is_empty() { return Answering { why: "The keychain did not give the ${m.secret} of ${m.name}" } }
+    let .Some(file) = write_ephemeral_curl_cfg(room.home, secret) else { return Answering { why: "The saved ${m.secret} could not be handed on" } }
+    Answering { file: file.clone(), env: ["SSH_ASKPASS=$program", "SSH_ASKPASS_REQUIRE=force", "VEIN_ASK_FILE=$file", "VEIN_ASK_KIND=${m.secret}", "VEIN_ASK_WHO=${at.asked_as()}"] }
+}
+
+/// Vein was started by `ssh` or Git to answer one question. It answers only the one that the secret is for.
+fn answer_ssh(file: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if !args.is_empty() && std.sys.Env.var("VEIN_ASK_KIND") == .Some("git") {
+        let who = (std.sys.Env.var("VEIN_ASK_WHO") ?? "").split("@")
+        let asked: Option<bool> = if who.len() == 2 { answers_git(args[0], who[0], who[1]) } else { .None }
+        let .Some(secret) = asked else { return 1 }
+        if !secret { return if (try std.sys.Stdio.write_out(std.bytes.of_str("${who[0]}\n"))) is .Err { 1 } else { 0 } }
+    } else if args.is_empty() || !answers_prompt(args[0], std.sys.Env.var("VEIN_ASK_KIND") ?? "", std.sys.Env.var("VEIN_ASK_WHO") ?? "") { return 1 }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(file, 8192)
+    let .Some(b) = raw else { return 1 }
+    let secret: Option<str> = try b.to_str()
+    let .Some(text) = secret else { return 1 }
+    if (try std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))) is .Err { 1 } else { 0 }
+}
+
+fn reach_of(room: MediaRoom, m: Machine) -> Reach needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    match read_program(room, "ssh", ssh_settings(m, own_settings(room)), [], 10) { .Some(said) => read_reach(said), .None => Reach {} }
+}
+
+/// Runs one conversation to its end. `leave` is asked a few times a second, only while it goes on, and ends it. It is told how
+/// large the growing file is.
+fn talk(room: MediaRoom, t: Talk, leave: |u64| -> bool) -> TalkEnd needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let answering = ready_to_answer(room, t.machine, t.at)
+    if !answering.why.is_empty() { return TalkEnd { why: answering.why.clone() } }
+    defer wipe_ephemeral_file(answering.file)
+    let cmd = std.sys.command(resolve_program(if t.files { "sftp" } else { "ssh" }, room.paths))
+    cmd.args = if t.files { sftp_run(t.machine, own_settings(room)) } else { ssh_run(t.machine, own_settings(room), t.command) }
+    cmd.cwd = room.home.clone()
+    cmd.env = .Some(remote_env(room, answering.env))
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false, detached: false }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else { return TalkEnd { why: "The system's ssh could not be started" } }
+    // It can have ended already, which its answer tells.
+    if !t.said.is_empty() { let _ = (try child.write_all(std.bytes.of_str(t.said))) is .Ok }
+    child.close_stdin()
+    let buf = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + t.patience_ns
+    let size: u64 = 0
+    let headless = false
+    loop {
+        let grown = if t.grows.is_empty() { 0 } else { size_now(t.grows) }
+        if grown != size { size = grown; Native.post(EV_WORK) }
+        if (stopped() && !t.last) || leave(grown) { child.abort(); return TalkEnd { why: "Stopped", stopped: true } }
+        if t.patience_ns > 0 && std.sys.Clock.now() >= until { child.abort(); return TalkEnd { why: "${t.machine.name} takes too long to answer" } }
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, 200_000_000)
+        match got { .Ok(0) => break, .Ok(_) => {}, .Err(e) => if e.kind != .TimedOut { break } }
+        // A list says where it is first, so the rest of a long one is left out. Of a copy or a program the end counts, and it goes on.
+        if t.lists && buf.len() > TALK_MAX { child.abort(); return TalkEnd { ok: true, cut: true, text: whole_lines(std.text.from_utf8_lossy(buf.view_of())) } }
+        if buf.len() > TALK_MAX {
+            // Without its first line nobody would know any more that Vein's own script answered.
+            if has_mark(std.text.from_utf8_lossy(buf.view_of()[0..HEAD_KEPT]), "vein") { headless = true }
+            let kept = std.bytes.Bytes.new()
+            for b in buf.view_of()[buf.len() - TALK_KEEP..buf.len()] { kept.push_byte(b) }
+            buf = move kept
+        }
+    }
+    let ended: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(5_000_000_000)
+    child.abort()
+    let code = match ended { .Ok(.Some(.Code { code: n })) => n.to_u64(), _ => 254 }
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    TalkEnd { ok: code == 0, code, cut: headless, text: if headless { "==vein\n… the beginning is left out\n$text" } else { text } }
+}

@@ -1,0 +1,7 @@
+/// Which held key makes letters into commands, for the set of keys that Vim users know.
+namespace vein
+
+/// On the Mac the Option key types other letters, such as ∆ for J, so a search field takes them. Elsewhere Control already is the main key.
+pub fn letter_mods() -> ui.Mods { if std.os.target() is .MacOs { ui.Mods { ctrl: true } } else { ui.Mods { opt: true } } }
+
+pub fn letter_mods_name() -> str { if std.os.target() is .MacOs { "Ctrl" } else { "Alt" } }

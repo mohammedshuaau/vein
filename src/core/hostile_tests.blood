@@ -1,0 +1,38 @@
+/// Anything can be typed or pasted into search. None of it may stop the app.
+namespace vein
+
+test "extreme numbers, dates and letters never stop search" {
+    let s = sample()
+    for text in [
+        "unix -9223372036854775808", "unix 9223372036854775807", "unix 999999999999999999-1-1", "unix 2026-12-28 9:9:é"
+        "9223372036854775807 days from now", "99999999999999999999 days ago", "today + 9223372036854775807 days", "monday in 9223372036854775807 weeks"
+        "9223372036854775807 usd to eur", "1e999 cm to in", "-1e308 c to f", "0x7fffffffffffffff to bin", "ffffffffffffffffff hex to dec"
+        "2^99999", "9223372036854775807 * 9223372036854775807", "1/0", "sqrt(-1)", "99999!", "5 % 0", "é + 1", "#ééé", "rgb(9999999999999999999,1,1)", "oklch(1e99 1e99 1e99)"
+        "time in é", "9223372036854775807:00 utc in tokyo", "25:61 pst to gmt", "days until 9999999999-12-31", "days between 1-1-1 and 999999999999-1-1"
+        ":é", "~/é", "/é日", "*.é", "é.日", "日本 g", "g 日本", "\u{301}", "🇲🇻🇲🇻"
+    ] {
+        send(mut s, .Typed { text: text.clone() })
+        assert s.query == text
+    }
+}
+
+test "a snippet date offset can be any text" {
+    let ctx = ExpandCtx { now_s: 1_766_750_400 }
+    for off in ["+9223372036854775807y", "-9223372036854775808d", "+3é", "é", "+", ""] {
+        assert !expand_template("{date offset=\"$off\"} {day offset=\"$off\"}", ctx).text.contains("offset")
+    }
+}
+
+test "an expiry date in a token can be any number" {
+    for n in ["-9223372036854775808", "9223372036854775807", "0"] {
+        let body = std.enc.base64_str(std.bytes.of_str("{\"exp\":$n,\"iat\":$n}"), .Url)
+        assert !dev_jwt_read("eyJhbGciOiJub25lIn0.$body.x", 1_766_750_400).text.is_empty()
+    }
+}
+
+test "a long note keeps whole letters" {
+    let long = "xx${"日".repeat(NOTE_BODY_MAX / 3 + 9)}"
+    let notes: Vec<NoteDoc> = []
+    upsert_note(mut notes, NoteDoc { id: "a", title: "t", body: long })
+    assert notes[0].body.len() <= NOTE_BODY_MAX && notes[0].body.ends_with("日")
+}

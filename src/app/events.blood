@@ -1,0 +1,304 @@
+/// What reaches the loop from outside: the system, the other threads, and what follows from them for the windows.
+namespace vein
+
+/// How long the brief message stays, in milliseconds.
+const HUD_TIME: i64 = 2600
+const HUD_LONG: i64 = 9000
+
+/// Everything that happened since the last turn becomes messages.
+fn hear(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, mut r: ui.app.Runner<Win, Msg>, mut s: State)
+    needs { std.sys.Clock, ui.WindowHost, Native } {
+    loop {
+        let event = Native.next()
+        if event > WATCH_ID_LIMIT {
+            tell(mut r, mut s, .Recipes { msg: .FileChanged { id: event & WATCH_ID_LIMIT } })
+            continue
+        }
+        if event >= LAUNCH_EVENT {
+            tell(mut r, mut s, .Recipes { msg: .Launched { id: event & LAUNCH_ID_LIMIT } })
+            continue
+        }
+        if event >= DEVICE_EVENT {
+            tell(mut r, mut s, .Recipes { msg: .DeviceChanged { id: event & (DEVICE_EVENT - 1) } })
+            continue
+        }
+        match event {
+            0 => return
+            EV_TOGGLE => tell(mut r, mut s, .Summon)
+            // A second copy was started: it has stepped aside, and this one answers.
+            EV_OPEN => if !s.shown { tell(mut r, mut s, .Summon) }
+            EV_COLOUR => { let c = Native.picked_colour(); tell(mut r, mut s, .Shots { msg: .Colour { rgb: if c >> 24 & 1 == 1 { .Some(c & 0xFFFFFF) } else { .None } } }) }
+            EV_FRONT => hear_front(mut r, mut s), EV_EXPAND => hear_keyword(mut r, mut s), EV_SPOKEN => hear_spoken(mut r, mut s)
+            EV_MENU => tell(mut r, mut s, .Shelf { msg: .MenuPicked { tag: Native.menu_picked() } })
+            // The computer woke up, or its clock or time zone was changed.
+            EV_CLOCK => tell(mut r, mut s, .Spaces { msg: .ClockMoved })
+            EV_CLIP => if s.prefs.clipboard { hear_copy(jobs, mut r, mut s) }
+            EV_FOCUS => {
+                let empty: [u8; 0] = []
+                let need = Native.focus_blocked_name(mut empty)
+                let label = if need > 0 && need <= 256 {
+                    let buf: Vec<u8> = [0u8 for _ in 0..need]
+                    let got = Native.focus_blocked_name(mut buf.view_of_mut())
+                    let s_opt: Option<str> = try std.text.from_utf8_slice(buf.view_of()[0..std.num.min<u64>(got, buf.len())])
+                    s_opt ?? "App"
+                } else { "App" }
+                tell(mut r, mut s, .Tools { msg: .AppBlockedByFocus { app: label } })
+            }
+            EV_OPEN_URL => {
+                let empty: [u8; 0] = []
+                let need = Native.open_url_get(mut empty)
+                if need > 0 && need <= 1024 {
+                    let buf: Vec<u8> = [0u8 for _ in 0..need]
+                    let got = Native.open_url_get(mut buf.view_of_mut())
+                    if (try std.text.from_utf8_slice(buf.view_of()[0..std.num.min<u64>(got, buf.len())])) is .Ok(url) {
+                        if s.shown { tell(mut r, mut s, .Polish { msg: .DeepLink { url } }) } else { tell(mut r, mut s, .Summon); tell(mut r, mut s, .Polish { msg: .HoldLink { url } }) }
+                    }
+                }
+            }
+            EV_SETTINGS => tell(mut r, mut s, .OpenSettings)
+            EV_QUIT => tell(mut r, mut s, .Quit)
+            EV_LOOK => tell(mut r, mut s, .SystemDark { on: Native.is_dark() == 1 })
+            EV_RECORDED => { let (mods, key) = halves(Native.recorded()); tell(mut r, mut s, .Recorded { key, mods }) }
+            _ => {
+                while answers.try_recv() is .Ok(answer) { hear_answer(move answer, mut r, mut s) }
+                // The desktop answers when it wants, and only says that there is something to ask for.
+                if !s.reach.desk_keys.is_empty() {
+                    let said = Native.desk_shortcut(std.bytes.of_str(s.reach.desk_keys))
+                    if said < 0 || (said == 1) == s.own_keys_refused { tell(mut r, mut s, .Reach { msg: .DeskSaid { ok: said == 1, declined: said == -1 } }) }
+                }
+            }
+        }
+    }
+}
+
+/// Two numbers of 16 bits in one of 32: the held keys, and the key.
+fn halves(x: u32) -> (u32, u32) { (x >> 16, x & 65535) }
+
+fn hear_copy(jobs: std.sync.Channel<Job>, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { std.sys.Clock, ui.WindowHost, Native } {
+    // Entries from other computers can carry any number, so the newest is not always the highest.
+    let last: u64 = 0
+    for h in s.clips { if h.clip.id > last { last = h.clip.id } }
+    let kind = Native.clip_take()
+    if kind == COPY_UNKEPT { tell(mut r, mut s, .CopyNotKept); return }
+    let .Some(cap) = take_clip(kind, last) else {
+        // On Linux the connection can end for good. The history then stops, and is not offered any more.
+        if s.prefs.clipboard && Native.clip_access() == CLIPS_NOT_HERE && s.clip_access != CLIPS_NOT_HERE {
+            tell(mut r, mut s, .PasteAllowed { yes: s.can_paste, access: CLIPS_NOT_HERE })
+            say_trouble("This desktop no longer shows its clipboard, so new copies are not kept", mut r, mut s)
+        }
+        return
+    }
+    if !s.keeps_copies_from(cap.clip.app_id, cap.prev_app_id) {
+        // The picture is already waiting to be saved. Left there, it would be saved under the next copy.
+        if cap.clip.kind == "image" { drop_waiting_image() }
+        tell(mut r, mut s, .CopyNotKept)
+        return
+    }
+    if cap.clip.kind != "image" {
+        tell(mut r, mut s, .Copied { clip: cap.clip, full_text: cap.full_text, prev_app_id: cap.prev_app_id })
+    } else {
+        // It takes a while until it is kept, and what was copied before is not meant any more.
+        tell(mut r, mut s, .CopyNotKept)
+        let _ = jobs.send(.KeepImage { clip: cap.clip })
+    }
+}
+
+fn hear_answer(move answer: Answer, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { std.sys.Clock, ui.WindowHost, Native } {
+    match move answer {
+        .RecipeFolder { folder } => if !folder.is_empty() { s.effects.push(.Open { target: folder }) } else {
+            tell(mut r, mut s, .Noted { note: Note { text: "The folder could not be made. Check its permissions", ok: false } })
+        }
+        .Recipes { msg } => tell(mut r, mut s, .Recipes { msg })
+        .Monitor { msg } => tell(mut r, mut s, .Monitor { msg })
+        .Spaces { msg } => tell(mut r, mut s, .Spaces { msg })
+        .Media { msg } => tell(mut r, mut s, .Media { msg })
+        .Shots { msg } => tell(mut r, mut s, .Shots { msg })
+        .Manage { msg } => tell(mut r, mut s, .Manage { msg })
+        .Remote { msg } => tell(mut r, mut s, .Remote { msg })
+        .Moment { msg } => tell(mut r, mut s, .Moment { msg })
+        .Sync { msg } => tell(mut r, mut s, .Sync { msg })
+        .Shelf { msg } => tell(mut r, mut s, .Shelf { msg })
+        .RemoteLoaded { book, found, unopened } => {
+            tell(mut r, mut s, .Remote { msg: .Loaded { book, found } })
+            tell(mut r, mut s, .Polish { msg: .FilesOpened { names: ["remote.json"], unopened } })
+        }
+        .ShotPixels { run, w, h, rgba, full_w, full_h, count } => show_drawing(run, Pixels { w, h, rgba }, (full_w, full_h), count, mut r, mut s)
+        .DayLoaded { book, use, unopened } => {
+            tell(mut r, mut s, .Day { msg: .Loaded { book, use } })
+            tell(mut r, mut s, .Polish { msg: .FilesOpened { names: ["day.json", "app-use.json"], unopened } })
+        }
+        .ShotsLoaded { list, unopened } => {
+            tell(mut r, mut s, .Shots { msg: .Loaded { list } })
+            tell(mut r, mut s, .Polish { msg: .FilesOpened { names: ["shots.json"], unopened } })
+        }
+        .SpacesLoaded { list, unopened, changed } => {
+            tell(mut r, mut s, .Spaces { msg: .Loaded { list } })
+            tell(mut r, mut s, .Polish { msg: .FilesOpened { names: ["workspaces.json"], unopened } })
+            // What could not be used is kept beside the file, so the file itself can be put in order.
+            if changed { s.effects.push(.Spaces { work: .Save }) }
+        }
+        .Apps { found } => tell(mut r, mut s, .Apps { found })
+        .Files { turn, found } => tell(mut r, mut s, .Files { turn, found })
+        // An answer from before a change says nothing about now.
+        .Clips { found, whole, turn } => if turn == s.clip_turn { tell(mut r, mut s, .Clips { found, whole }) }
+        .ClipsLeft { left, stuck } => say_trouble(clips_left_words(left, stuck), mut r, mut s)
+        .ClipTexts { texts, clips, then, turn, asked } => use_texts(texts, ClipAnswer { clips, then, turn, asked }, mut r, mut s)
+        .NotSaved { end } => tell(mut r, mut s, .Polish { msg: .NotSaved { end } })
+        .LinksRead { found, unread, after } => {
+            if after == s.links_saved {
+                if found is .Some(list) { s.broken.retain({ f => f != "links.json" }); tell(mut r, mut s, .Links { found: list }) } else if unread { tell_damaged("links.json", mut r, mut s) }
+            }
+            s.was_read("link")
+        }
+        .SnippetsRead { found, unread, after } => {
+            if after == s.snippets_saved {
+                if found is .Some(list) { s.broken.retain({ f => f != "snippets.json" }); tell(mut r, mut s, .Snip { msg: .Loaded { found: list } }) } else if unread { tell_damaged("snippets.json", mut r, mut s) }
+            }
+            s.was_read("snip")
+        }
+        .Pictures { msg } => tell(mut r, mut s, .Find { msg: .Pictures { msg: move msg } }), .ClipWords { id, words } => tell(mut r, mut s, .ClipWords { id, words })
+        .Told { msg } => tell(mut r, mut s, move msg)
+        .Kept { clip } => if clip is .Some(c) { tell(mut r, mut s, .Copied { clip: c }) } else {
+            say_trouble("A copied picture could not be read or saved", mut r, mut s)
+        }
+        .Pixels { id, w, h, rgba } => show_pixels(id, w, h, rgba, mut r, mut s), .AppPictures { list } => show_app_pictures(list, mut r, mut s)
+        .Scripts { found } => tell(mut r, mut s, .Scripts { found })
+        .Exts { found } => tell(mut r, mut s, .Ext { msg: .Found { exts: found } })
+        .Skins { found } => tell(mut r, mut s, .Skin { msg: .Entries { found } })
+        .ExtReplied { req, name, line, push, ms, memory, ended } => { tell_ended(ended, mut r, mut s); tell(mut r, mut s, .Ext { msg: .Replied { req, name, line, push, ms, memory } }) }
+        .ExtFailed { req, name, reason, ended } => { tell_ended(ended, mut r, mut s); tell(mut r, mut s, .Ext { msg: .Failed { req, name, reason } }) }
+        .ThemeReady { name, skin } => tell(mut r, mut s, .Skin { msg: .DynamicReady { name, skin } })
+        .ThemeFailed { name, reason } => tell(mut r, mut s, .Skin { msg: .DynamicFailed { name, reason } })
+        .Rates { table } => if table.live || table.coins_live { tell(mut r, mut s, .Rates { table }) }
+        .Ran { run, path, text, ok } => tell(mut r, mut s, .Ran { run, path, text, ok })
+        .DevDone { run, title, out } => tell(mut r, mut s, .Dev { msg: .Done { run, title, out } })
+        .DevQr { run, title, w, h, rgba, copy } => show_qr_pixels(run, title, w, h, rgba, copy, mut r, mut s)
+        .FindStats { stats } => tell(mut r, mut s, .Find { msg: .Stats { stats } })
+        .FindDeleted { ok } => tell(mut r, mut s, .Find { msg: .Deleted { ok } })
+        .FindDuplicates { run, out } => tell(mut r, mut s, .Find { msg: .DuplicatesDone { run, out } })
+        .AiLoaded { chats, profile, memories, commands, usage, approvals, mcp_servers, semantic, unopened } => {
+            tell(mut r, mut s, .Ai { msg: .Loaded { chats, profile, memories, commands, usage, approvals, mcp_servers, semantic } })
+            tell(mut r, mut s, .Polish { msg: .FilesOpened { names: ["ai-chats.json", "ai-profile.json", "ai-memory.json", "ai-commands.json", "ai-approvals.json", "ai-mcp.json", "ai-usage.json"], unopened } })
+        }
+        .SnippetCopied { text, turn } => { s.snippet_copied(text, turn); say_aside(Note { text: "Copied. Nothing is pasted into this app" }, mut r, mut s) }
+        .AiEvent { event } => tell(mut r, mut s, .Tools { msg: .EventAdded { event } })
+        .AiKeyStatus { has_key } => tell(mut r, mut s, .Ai { msg: .KeyStatus { has_key } })
+        .AiKeySaved { provider_id, ok, detail } => tell(mut r, mut s, .Ai { msg: .KeySaved { provider_id, ok, detail } })
+        .AiKeyDeleted { provider_id, ok } => tell(mut r, mut s, .Ai { msg: .KeyDeleted { provider_id, ok } })
+        .AiModelsFetched { provider, models } => tell(mut r, mut s, .Ai { msg: .ModelsFetched { provider, models } })
+        .AiProgress { run, chat_id, text } => tell(mut r, mut s, .Ai { msg: .Progress { run, chat_id, text } })
+        .AiReplied { run, chat_id, in_window, text, usage, ok, provider } =>
+            tell(mut r, mut s, .Ai { msg: .Replied { run, chat_id, in_window, text, usage, ok, provider } })
+        .AiToolNeedsApproval { run, chat_id, in_window, call, summary, provider, so_far, system_prompt, used } =>
+            tell(mut r, mut s, .Ai { msg: .ToolNeedsApproval { run, chat_id, in_window, call, summary, provider, so_far, system_prompt, used } })
+        .AiMcpPinned { server, digest } => tell(mut r, mut s, .Ai { msg: .McpPinned { server, digest } })
+        .AiImage { run, title, w, h, rgba, path, provider } => { tell(mut r, mut s, .Ai { msg: .Used { provider, usage: AiTokenUsage {} } }); show_ai_image_pixels(run, title, w, h, rgba, path, mut r, mut s) }
+        .AiCodingDone { run, ok, text } => tell(mut r, mut s, .Ai { msg: .CodingDone { run, ok, text } })
+        .AiMcpTools { server, tools, ok, error } => tell(mut r, mut s, .Ai { msg: .McpTools { server, tools, ok, error } })
+        .AiSemanticStats { stats, note, ok } => tell(mut r, mut s, .Ai { msg: .SemanticStats { stats, note, ok } })
+        .ToolsLoaded { notes, focus, events, contacts, unopened } => {
+            tell(mut r, mut s, .Tools { msg: .Loaded { notes, focus, events, contacts } })
+            tell(mut r, mut s, .Polish { msg: .FilesOpened { names: ["notes.json", "calendar.json", "contacts.json"], unopened } })
+        }
+        .ToolsScreenshots { run, items } => tell(mut r, mut s, .Tools { msg: .ScreenshotsFound { run, items } })
+        .ToolsScreenshotImg { run, title, w, h, rgba, path } => show_screenshot_pixels(run, title, w, h, rgba, path, mut r, mut s)
+        .ToolsIcsImported { why, events, left } => tell(mut r, mut s, .Tools { msg: .IcsImported { why, events, left } })
+        .ToolsIcsExported { ok, path } => tell(mut r, mut s, .Tools { msg: .IcsExported { ok, path } })
+        .ToolsVcfImported { why, contacts } => tell(mut r, mut s, .Tools { msg: .VcfImported { why, contacts } })
+        .ToolsOutput { run, title, out } => tell(mut r, mut s, .Tools { msg: .OutputReady { run, title, out } })
+        .CalcHistoryLoaded { list, unopened } => {
+            tell(mut r, mut s, .Polish { msg: .CalcHistoryLoaded { list } })
+            tell(mut r, mut s, .Polish { msg: .FilesOpened { names: ["calc-history.json"], unopened } })
+        }
+        .FaviconFetched { name, host, ok, detail } => tell(mut r, mut s, .Polish { msg: .FaviconFetched { name, host, ok, detail } })
+        .FilePreviewReady { run, title, out } => tell(mut r, mut s, .Polish { msg: .FilePreviewReady { run, title, out } })
+        .FilePictureReady { run, title, w, h, rgba, path } => show_file_pixels(run, title, w, h, rgba, path, mut r, mut s)
+        .SettingsImported { prefs, large } => tell(mut r, mut s, .Polish { msg: .SettingsImported { prefs, large } })
+        .OpenedWith { app, ok } => if !ok { say_trouble("$app did not open. Check its name in the quicklink", mut r, mut s) }
+        .PolishExportDone { ok, path, what } => tell(mut r, mut s, .Polish { msg: .ExportDone { ok, path, what } })
+        .SystemDone { code, status } => if status != 1 { tell(mut r, mut s, .SystemRan { status, code }) }
+        .Placed { status } => tell(mut r, mut s, .WindowPlaced { status })
+        .Desk { msg } => tell(mut r, mut s, .Polish { msg })
+        .Said { note } => say_aside(note, mut r, mut s)
+        .ClipsEncrypted { failed } => tell(mut r, mut s, .Polish { msg: .ClipsEncrypted { failed } })
+        .AuthChecked { ok } => tell(mut r, mut s, .Polish { msg: .AuthChecked { ok } })
+        .VaultKeyReady { ok } => tell(mut r, mut s, .Polish { msg: .VaultKeyReady { ok } })
+        .EverythingDeleted { ok, reason } => tell(mut r, mut s, .Polish { msg: .EverythingDeleted { ok, reason } })
+        .ExtInstalled { run, ok, detail } => tell(mut r, mut s, .Polish { msg: .ExtInstalled { run, ok, detail } })
+        .ExtsUpdated { run, results } => tell(mut r, mut s, .Ext { msg: .Updated { run, results } })
+        .SourceExtsReplied { turn, items } => tell(mut r, mut s, .Polish { msg: .SourceExtsReplied { turn, items } })
+        .ExtPrefsLoaded { name, values } => tell(mut r, mut s, .Polish { msg: .ExtPrefsLoaded { name, values } })
+        .ExtDevLogsLoaded { dev_on, tail } => tell(mut r, mut s, .Polish { msg: .ExtDevLogsLoaded { dev_on, tail } })
+    }
+}
+
+/// Gives a picture to the graphics card if somebody still waits for it. Otherwise the one that is shown would be let go, and the new one never.
+fn upload_awaited(run: u64, w: u64, h: u64, rgba: Vec<u8>, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> Option<ui.ImageId> needs { ui.WindowHost } {
+    if !s.awaits(run) { return .None }
+    if w == 0 || h == 0 { tell(mut r, mut s, .NoPicture); return .None }
+    let image = ui.ImageId.none()
+    r.with_window(.Panel) { mut win =>
+        if s.picture is .Some(old) { win.release_image(old) }
+        image = win.upload_image(rgba.view_of()[0..w * h * 4], w, h)
+    }
+    if image.is_none() { tell(mut r, mut s, .NoPicture); .None } else { .Some(image) }
+}
+
+fn show_file_pixels(run: u64, title: str, w: u64, h: u64, rgba: Vec<u8>, path: str, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    let .Some(image) = upload_awaited(run, w, h, rgba, mut r, mut s) else { return }
+    tell(mut r, mut s, .Polish { msg: .FilePictureReady { run, title: title.clone(), image, w: w.to_f32(), h: h.to_f32(), path: path.clone() } })
+}
+
+fn show_ai_image_pixels(run: u64, title: str, w: u64, h: u64, rgba: Vec<u8>, path: str, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    let .Some(image) = upload_awaited(run, w, h, rgba, mut r, mut s) else { return }
+    tell(mut r, mut s, .Ai { msg: .ImageReady { run, title: title.clone(), image, w: w.to_f32(), h: h.to_f32(), path: path.clone() } })
+}
+
+fn show_screenshot_pixels(run: u64, title: str, w: u64, h: u64, rgba: Vec<u8>, path: str, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    let .Some(image) = upload_awaited(run, w, h, rgba, mut r, mut s) else { return }
+    tell(mut r, mut s, .Tools { msg: .ScreenshotImage { run, title: title.clone(), image, w: w.to_f32(), h: h.to_f32(), path: path.clone() } })
+}
+
+fn show_qr_pixels(run: u64, title: str, w: u64, h: u64, rgba: Vec<u8>, copy: str, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    let .Some(image) = upload_awaited(run, w, h, rgba, mut r, mut s) else { return }
+    tell(mut r, mut s, .Dev { msg: .QrReady { run, title: title.clone(), image, w: w.to_f32(), h: h.to_f32(), copy: copy.clone() } })
+}
+
+/// The message window opens hidden, is put in its place, and only then shows.
+fn show_hud(mut placed: bool, mut r: ui.app.Runner<Win, Msg>, s: State) needs { ui.WindowHost } {
+    if s.hud is .None { placed = false; return }
+    if placed || !r.is_open(.Hud) { return }
+    r.with_window(.Hud) { mut w => place_hud(mut w) }
+    placed = true
+    r.wake_now()
+}
+
+/// Keeps the system's glass the size and look of the panel. `drawn` says whether the system draws any.
+fn fit_glass(mut shape: Option<Shape>, mut drawn: bool, mut r: ui.app.Runner<Win, Msg>, s: State) needs { ui.WindowHost, Native } {
+    let win_w: u32 = 0
+    let win_h: u32 = 0
+    r.with_window(.Panel) { mut w => let sz = w.pixel_size(); win_w = sz.w; win_h = sz.h }
+    let want = Shape { kind: glass_kind(s.skin.glass), dark: s.dark(), height: s.panel_h(), width: s.skin.width, win_w, win_h, radius: s.skin.radius }
+    if shape == .Some(want) { return }
+    let resized = match shape { .Some(prev) => prev.win_w != win_w || prev.win_h != win_h || prev.width != want.width, .None => true }
+    shape = .Some(want)
+    let now = Native.glass(want.kind, if want.dark { 1 } else { 0 }, want.height, want.radius, if resized { 0 } else { 1 }) == 1
+    if now == drawn { return }
+    drawn = now
+    r.invalidate_all()
+    r.wake_now()
+}
+
+/// Every window has fonts of its own, so each is given the one with symbols when it opens.
+fn give_symbols(mut w: ui.Window) needs { ui.WindowHost, Native } {
+    for name in symbol_fonts(Native.symbol_font()) { if w.font(SYMBOL_FACE, name, 0) { return } }
+}
+
+fn tell_ended(accounts: Vec<str>, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    for account in accounts { tell(mut r, mut s, .Shelf { msg: .SignInEnded { account: account.clone() } }) }
+}
+
+/// A file that is read again and again has a mistake in it. What was read before stays in use.
+fn tell_damaged(file: str, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    tell(mut r, mut s, .Polish { msg: .FilesOpened { names: [], unopened: Unopened { broken: [file.clone()] } } })
+}

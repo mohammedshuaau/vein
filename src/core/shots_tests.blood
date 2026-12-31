@@ -1,0 +1,326 @@
+/// Captures from the launcher: what is offered, late answers, the history, reading words, recording and drawing.
+namespace vein
+
+const ALL_SHOTS: u32 = 1023
+
+fn with_shots() -> State {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Shots { msg: .Can { can: ALL_SHOTS, gone: [] } })
+    send(mut s, .Shots { msg: .Loaded { list: [] } })
+    send(mut s, .Go { place: .Shots })
+    s.effects = []
+    s
+}
+
+fn choose_shot(mut s: State, target: str) {
+    for i in 0..s.results.len() { if s.results[i].target == target { s.sel = i } }
+    assert s.results[s.sel].target == target
+    send(mut s, .Run)
+}
+
+fn asked_shot(s: State) -> Option<ShotJob> { for e in s.effects { if e is .Shots { work: .Take { job } } { return .Some(job.clone()) } }; .None }
+
+fn said_shot(s: State) -> str { match s.note.clone() { .Some(n) => n.text, .None => match s.hud.clone() { .Some(n) => n.text, .None => "" } } }
+
+fn png(path: str) -> Shot { Shot { path: path.clone(), w: 100, h: 50, size: 10 } }
+
+fn taken(s: State, made: Vec<Shot>) -> Msg { .Shots { msg: .Taken { run: s.shots.runs, end: ShotEnd { made: made.clone() } } } }
+
+test "only captures that work here are offered, from Home and in their place" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Shots })
+    assert !titles(s).contains("Capture a Region") && titles(s).contains("Screenshot Settings")
+    send(mut s, .Shots { msg: .Can { can: SHOT_SCREEN, gone: [] } })
+    assert titles(s).contains("Capture the Whole Screen") && !titles(s).contains("Capture a Region") && !titles(s).contains("Record a GIF")
+    send(mut s, .Shots { msg: .Can { can: ALL_SHOTS, gone: [] } })
+    send(mut s, .Go { place: .Home })
+    send(mut s, .Typed { text: "ocr" })
+    assert titles(s).contains("Copy Text from the Screen")
+    send(mut s, .Typed { text: "shot: colour" })
+    assert s.place == .Shots && titles(s)[0] == "Pick a Colour from the Screen" && s.verb(s.results[0]) == "Pick"
+}
+
+test "a capture hides Vein, comes back selected, and an old answer changes nothing" {
+    let s = with_shots()
+    choose_shot(mut s, shot_target(.Region))
+    assert !s.shown && asked_shot(s) is .Some(job) && job.kind == .Region && job.prefs == ShotPrefs {}
+    send(mut s, .Shots { msg: .Taken { run: s.shots.runs + 7, end: ShotEnd { made: [png("/s/old.png")] } } })
+    assert s.shots.list.is_empty() && s.shots.taking is .Some(_)
+    s.effects = []
+    send(mut s, taken(s, [png("/s/new.png")]))
+    assert s.effects.contains(.Place) && s.effects.contains(.Shots { work: .Save }) && s.place == .Shots
+    send(mut s, .Shown)
+    assert s.results[s.sel].target == "/s/new.png" && said_shot(s) == "Saved new.png"
+    send(mut s, taken(s, [png("/s/twice.png")]))
+    assert s.shots.list.len() == 1
+}
+
+test "Escape in a capture leaves no trace, and a refusal says what to do" {
+    let s = with_shots()
+    choose_shot(mut s, shot_target(.Window))
+    s.effects = []
+    send(mut s, taken(s, []))
+    assert !s.shown && s.effects.is_empty() && s.hud is .None && s.shots.taking is .None
+    send(mut s, .Shown)
+    choose_shot(mut s, shot_target(.Window))
+    send(mut s, .Shots { msg: .Taken { run: s.shots.runs, end: ShotEnd { refused: true } } })
+    assert s.hud == .Some(Note { text: capture_request(), ok: false })
+}
+
+test "someone who is busy in Vein is not pulled away by a capture" {
+    let s = with_shots()
+    choose_shot(mut s, shot_target(.Screen))
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Home })
+    send(mut s, .Typed { text: "saf" })
+    send(mut s, taken(s, [png("/s/a.png"), png("/s/b.png")]))
+    assert s.place == .Home && s.query == "saf" && said_shot(s) == "Saved 2 pictures" && s.shots.list[0].path == "/s/a.png"
+}
+
+test "only one capture waits at a time" {
+    let s = with_shots()
+    choose_shot(mut s, shot_target(.Region))
+    s.effects = []
+    send(mut s, .Shown)
+    choose_shot(mut s, shot_target(.Region))
+    assert asked_shot(s) is .None && !s.note.clone().unwrap_or(Note { text: "" }).ok
+}
+
+test "what the user chose afterwards is what happens" {
+    let s = with_shots()
+    s.prefs.shots = ShotPrefs { after: "quiet", copy: true }
+    choose_shot(mut s, shot_target(.Region))
+    s.effects = []
+    send(mut s, taken(s, [png("/s/a.png")]))
+    assert !s.shown && !s.effects.contains(.Place) && s.effects.contains(.Shots { work: .CopyPicture { path: "/s/a.png" } }) && said_shot(s) == "Saved a.png"
+    s.prefs.shots.after = "draw"
+    send(mut s, .Shown)
+    choose_shot(mut s, shot_target(.Region))
+    send(mut s, taken(s, [png("/s/b.png")]))
+    assert s.shots.drawing is .Some(d) && d.path == "/s/b.png"
+}
+
+test "words and codes from the screen are copied, never opened and never kept" {
+    let words = with_shots()
+    choose_shot(mut words, shot_target(.Words))
+    words.effects = []
+    send(mut words, .Shots { msg: .Taken { run: words.shots.runs, end: ShotEnd { text: "Orchid\nInvoice" } } })
+    assert words.effects == [Effect.CopyText { text: "Orchid\nInvoice" }] && words.shots.list.is_empty() && said_shot(words).contains("Orchid")
+    let s = with_shots()
+    choose_shot(mut s, shot_target(.Codes))
+    s.effects = []
+    send(mut s, .Shots { msg: .Reading { run: s.shots.runs + 1 } })
+    assert s.hud is .None
+    send(mut s, .Shots { msg: .Reading { run: s.shots.runs } })
+    assert said_shot(s) == "Reading…"
+    send(mut s, .Shots { msg: .Taken { run: s.shots.runs, end: ShotEnd { text: "https://example.org/x" } } })
+    assert s.effects == [Effect.CopyText { text: "https://example.org/x" }] && s.shots.list.is_empty() && said_shot(s).contains("https://example.org/x")
+}
+
+test "a recording asks first, can be ended in three ways, and keeps its place in the menu bar" {
+    let s = with_shots()
+    choose_shot(mut s, shot_target(.Gif))
+    assert s.page == .Arguments && s.values[0] == "front" && asked_shot(s) is .None
+    send(mut s, .Run)
+    assert asked_shot(s) is .Some(job) && job.kind == .Gif && job.front && job.limit == 10
+    let run = s.shots.runs
+    send(mut s, .Shots { msg: .Rolling { run } })
+    assert s.shots.rolling && s.effects.contains(.Shots { work: .Mark { on: true } })
+    s.effects = []
+    send(mut s, .Summon)
+    send(mut s, .Shown)
+    assert s.place == .Shots && s.results[s.sel].target == "shot:stop" && s.verb(s.results[s.sel]) == "Stop"
+    send(mut s, .Run)
+    assert s.effects.contains(.Shots { work: .EndFilm }) && !s.shown
+    // The shortcut of the command ends it too, without opening Vein.
+    s.effects = []
+    assert !comes_up(runs(s, shot_target(.Film)))
+    s.prefs.shortcuts = [Shortcut { target: shot_target(.Film), key: 1, cmd: true }]
+    send(mut s, .Hot { at: 0 })
+    assert s.effects.contains(.Shots { work: .EndFilm }) && !s.effects.contains(.Place)
+    s.effects = []
+    send(mut s, .Shots { msg: .Taken { run, end: ShotEnd { made: [png("/s/a.gif")] } } })
+    assert s.effects.contains(.Shots { work: .Mark { on: false } }) && !s.records() && comes_up(runs(s, shot_target(.Film)))
+    assert !titles(s).contains("Stop Recording")
+}
+
+test "a recording never runs longer than its limit, whatever a form says" {
+    let s = with_shots()
+    choose_shot(mut s, shot_target(.Film))
+    s.values[1] = "99999999"
+    send(mut s, .Run)
+    assert asked_shot(s) is .Some(job) && job.limit == FILM_LIMIT && !job.front
+}
+
+test "an unsaved search survives a recording" {
+    let s = with_shots()
+    s.shots.taking = .Some(ShotJob { run: 1, kind: .Film, prefs: ShotPrefs {} })
+    send(mut s, .Go { place: .Home })
+    send(mut s, .Typed { text: "saf" })
+    send(mut s, .Hide)
+    send(mut s, .Summon)
+    assert s.query == "saf" && s.place == .Home
+}
+
+test "words are read only when the user wants it, one picture after the other, and go when it is switched off" {
+    let s = with_shots()
+    s.shots.list = [png("/s/a.png"), Shot { path: "/s/b.mp4" }, png("/s/c.png")]
+    s.keep_shots()
+    s.effects = []
+    s.learn_next()
+    assert s.effects.is_empty()
+    s.prefs.shots.words = true
+    s.learn_next()
+    s.learn_next()
+    assert s.effects == [Effect.Shots { work: .Learn { path: "/s/a.png" } }]
+    s.effects = []
+    send(mut s, .Shots { msg: .Learned { path: "/s/a.png", words: .Some("Orchid Invoice") } })
+    assert s.effects == [Effect.Shots { work: .Learn { path: "/s/c.png" } }]
+    send(mut s, .Shots { msg: .Learned { path: "/s/c.png", words: .Some("") } })
+    assert s.effects.contains(.Shots { work: .Save }) && s.shots.learning.is_empty()
+    send(mut s, .Typed { text: "INVOICE" })
+    assert s.results.len() == 1 && s.results[0].target == "/s/a.png" && s.results[0].detail == "“Orchid Invoice”"
+    send(mut s, .Typed { text: "" })
+    choose_shot(mut s, "shot:settings")
+    assert s.values[6] == "yes"
+    s.values[6] = "no"
+    send(mut s, .Run)
+    assert !s.prefs.shots.words && s.shots.list[0].words.is_empty() && !s.shots.list[0].read
+    send(mut s, .Shots { msg: .Learned { path: "/s/a.png", words: .Some("late") } })
+    assert s.shots.list[0].words.is_empty()
+}
+
+test "what was read is saved also when the last file is gone" {
+    let s = with_shots()
+    s.shots.list = [png("/s/a.png"), png("/s/c.png")]
+    s.keep_shots()
+    s.prefs.shots.words = true
+    s.learn_next()
+    send(mut s, .Shots { msg: .Learned { path: "/s/a.png", words: .Some("Orchid") } })
+    s.effects = []
+    send(mut s, .Shots { msg: .Learned { path: "/s/c.png", words: .None } })
+    assert s.effects.contains(.Shots { work: .Save }) && s.shots.gone.contains("/s/c.png")
+}
+
+test "settings refuse a folder that is none, and say so at the field" {
+    let s = with_shots()
+    choose_shot(mut s, "shot:settings")
+    for bad in ["Pictures", "~/a/../../b", ""] {
+        s.values[0] = bad.clone()
+        send(mut s, .Run)
+        assert s.page == .Arguments && s.prefs.shots == ShotPrefs {}
+    }
+    s.values[0] = "~/Shots"
+    s.values[2] = "jpg"
+    send(mut s, .Run)
+    assert s.page == .List && s.prefs.shots == (ShotPrefs { folder: "~/Shots", end: "jpg" }) && s.effects.contains(.SavePrefs)
+}
+
+test "a file that is gone is hidden, not forgotten, and forgetting asks first" {
+    let s = with_shots()
+    s.shots.list = [png("/s/a.png"), png("/disk/b.png")]
+    s.keep_shots()
+    send(mut s, .Go { place: .Shots })
+    assert s.effects.contains(.Shots { work: .Look { paths: ["/s/a.png", "/disk/b.png"] } })
+    send(mut s, .Shots { msg: .Can { can: ALL_SHOTS, gone: ["/disk/b.png"] } })
+    assert titles(s).contains("a.png") && !titles(s).contains("b.png") && s.shots.list.len() == 2
+    choose_shot(mut s, "shot:forget")
+    assert s.page == .Ask && s.forget_question().0 == "Forget 2 captures?"
+    send(mut s, .Escape)
+    assert s.shots.list.len() == 2
+    choose_shot(mut s, "shot:forget")
+    send(mut s, .Run)
+    assert s.shots.list.is_empty() && s.page == .List
+}
+
+test "captures made before the history was read are kept with it" {
+    let s = sample()
+    s.shots.can = .Some(ALL_SHOTS)
+    s.take_shot(ShotJob { run: 0, kind: .Region, prefs: ShotPrefs {} })
+    send(mut s, taken(s, [png("/s/new.png")]))
+    send(mut s, .Shots { msg: .Loaded { list: [png("/s/old.png"), png("relative")] } })
+    assert [o.path.clone() for o in s.shots.list] == ["/s/new.png", "/s/old.png"] && s.shots.keys.len() == 2
+}
+
+fn offered(s: State, path: str) -> Vec<str> { [a.title.clone() for a in s.shot_actions(Item { kind: .File, title: "x", detail: "", target: path.clone() })] }
+
+test "pictures anywhere can be drawn on and read, but not a moving one or another file" {
+    let s = with_shots()
+    assert offered(s, "/a/x.png") == ["Draw on It", "Copy Picture", "Copy Its Text", "Read QR Codes in It"]
+    assert offered(s, "/a/x.gif").is_empty() && offered(s, "/a/x.txt").is_empty()
+}
+
+test "a colour is copied as people write it" {
+    assert hex_of(0x38bdf8) == "#38BDF8" && hex_of(0) == "#000000"
+    let s = with_shots()
+    choose_shot(mut s, shot_target(.Colour))
+    assert !s.shown && s.effects.contains(.Shots { work: .PickColour })
+    s.effects = []
+    send(mut s, .Shots { msg: .Colour { rgb: .None } })
+    assert s.effects.is_empty()
+    send(mut s, .Shots { msg: .Colour { rgb: .Some(0xff) } })
+    assert s.effects == [Effect.CopyText { text: "#0000FF" }]
+}
+
+test "a shortcut for a capture leaves a half-written form as it was" {
+    let s = with_shots()
+    s.prefs.shortcuts = [Shortcut { target: shot_target(.Region), key: 1, cmd: true }]
+    send(mut s, .Go { place: .Home })
+    s.edit_with_name()
+    send(mut s, .Hide)
+    s.hud = .Some(Note { text: "Saved x" })
+    send(mut s, .Hot { at: 0 })
+    assert asked_shot(s) is .Some(_) && s.hud is .None && s.page == .Arguments && s.values[0] == "Half" && s.paused_panel
+    send(mut s, taken(s, [png("/s/a.png")]))
+    assert !s.effects.contains(.Place) && s.page == .Arguments && s.values[0] == "Half" && said_shot(s) == "Saved a.png"
+}
+
+fn State.edit_with_name(mut s: State) {
+    let c = ui.Cmds.new<Msg>()
+    s.edit_link(Link {}, "", mut c)
+    send(mut s, .Value { at: 0, text: "Half" })
+}
+
+test "a code with more than one line says so, because the others could be commands" {
+    let s = with_shots()
+    choose_shot(mut s, shot_target(.Codes))
+    send(mut s, .Shots { msg: .Taken { run: s.shots.runs, end: ShotEnd { text: "https://good.example\nrm -rf x" } } })
+    assert s.hud is .Some(n) && !n.ok && n.text.contains("2 lines")
+}
+
+test "a picture whose disk is away is not taken for read, and is not asked for again and again" {
+    let s = with_shots()
+    s.prefs.shots.words = true
+    s.shots.list = [png("/disk/a.png")]
+    s.keep_shots()
+    s.learn_next()
+    s.effects = []
+    send(mut s, .Shots { msg: .Learned { path: "/disk/a.png", words: .None } })
+    assert !s.shots.list[0].read && s.shots.learning.is_empty() && s.effects.is_empty()
+    send(mut s, .Shots { msg: .Can { can: ALL_SHOTS, gone: [] } })
+    s.learn_next()
+    assert s.effects.contains(.Shots { work: .Learn { path: "/disk/a.png" } })
+}
+
+test "a recording stopped before it began says that there is none" {
+    let s = with_shots()
+    choose_shot(mut s, shot_target(.Film))
+    send(mut s, .Run)
+    send(mut s, taken(s, []))
+    assert said_shot(s) == "Nothing was recorded"
+}
+
+test "copying a new picture does not wait until its words are read" {
+    let s = with_shots()
+    s.prefs.shots.words = true
+    s.prefs.shots.copy = true
+    s.shots.loaded = true
+    choose_shot(mut s, shot_target(.Screen))
+    s.effects = []
+    send(mut s, taken(s, [png("/s/a.png")]))
+    let order: Vec<str> = []
+    for e in s.effects { if e is .Shots { work } { match work { .CopyPicture { .. } => order.push("copy"), .Learn { .. } => order.push("learn"), _ => {} } } }
+    assert order == ["copy", "learn"]
+}

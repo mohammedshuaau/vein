@@ -1,0 +1,82 @@
+/// End-to-end live panel walkthrough for `--selftest-find` (never takes the keyboard).
+namespace vein
+
+/// Seeds a realistic isolated folder tree inside the selftest home for testing `FIND` end-to-end.
+fn seed_find_test(home: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.make_dir_all("$home/Projects/vein-demo/.git")) is .Err { std.sys.Stdio.eprintln("vein: could not seed find test"); return }
+    if (try std.sys.Fs.make_dir_all("$home/Downloads")) is .Err { std.sys.Stdio.eprintln("vein: could not create Downloads"); return }
+    let files: [(str, str); 6] = [
+        ("$home/Downloads/VS Code.DMG", "installer fixture")
+        ("$home/Downloads/VS Code.dmg.zip", "archive fixture")
+        ("$home/.gitignore", "*.secretlog\n")
+        ("$home/hidden.secretlog", "must be ignored")
+        ("$home/Projects/vein-demo/engine.blood", "fn fast_engine() { // blazing_find_needle\n}\n")
+        ("$home/Downloads/dup_one.txt", "duplicate test payload for vein")
+    ]
+    for (p, body) in files {
+        if (try std.sys.write_text(p, body)) is .Err { std.sys.Stdio.eprintln("vein: could not write $p") }
+    }
+    if (try std.sys.write_text("$home/Downloads/dup_two.txt", "duplicate test payload for vein")) is .Err {
+        std.sys.Stdio.eprintln("vein: could not write dup_two.txt")
+    }
+}
+
+/// Drives the live panel through enabling Fast File Index, instant search, content grep, Git repos, duplicates, and Delete Index.
+fn self_test_find(mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Stdio, ui.WindowHost, Native } {
+    let ok = true
+    match step {
+        831 => tell(mut r, mut s, .Summon)
+        836 => { ok = check("panel opens for find index test", s.shown && !s.prefs.find_index); test_key(mut r, '2', 1) }
+        842 => {
+            ok = check("Cmd-2 opens Files place with opt-in Turn On Fast File Index", s.place == .Files && !s.results.is_empty())
+            tell(mut r, mut s, .Find { msg: .Flip })
+        }
+        860 => {
+            ok = check("parallel index builds and persists zstd file on disk", s.prefs.find_index && s.find_stats.entries >= 3 && s.find_stats.disk_bytes > 0)
+            tell(mut r, mut s, .Typed { text: "engine" })
+        }
+        868 => {
+            ok = check("instant zero-debounce arena search finds engine.blood", !s.files.is_empty() && s.files[0].title == "engine.blood")
+            tell(mut r, mut s, .Typed { text: "secretlog" })
+        }
+        874 => {
+            ok = check("gitignore excludes hidden.secretlog from index", s.files.is_empty())
+            tell(mut r, mut s, .Typed { text: "in:blazing_find_needle" })
+        }
+        904 => {
+            ok = check("streaming content search finds line inside engine.blood", !s.files.is_empty() && s.files[0].title == "engine.blood" && s.files[0].detail.contains("Line 1"))
+            tell(mut r, mut s, .Typed { text: "git repos" })
+        }
+        912 => {
+            ok = check("Git Repositories filter finds vein-demo", !s.files.is_empty() && s.files[0].title == "vein-demo")
+            tell(mut r, mut s, .Typed { text: "find duplicate files" })
+        }
+        915 => test_key(mut r, 13, 0)
+        928 => {
+            ok = check("duplicate detector reports dup_one.txt and dup_two.txt", s.page == .Output && s.worked && s.output.contains("dup_one.txt") && s.output.contains("dup_two.txt"))
+            test_key(mut r, 27, 0)
+        }
+        932 => tell(mut r, mut s, .Go { place: .Home })
+        934 => { test_key(mut r, 'e', 0); test_key(mut r, 'x', 0); test_key(mut r, 't', 0); test_key(mut r, ':', 0) }
+        936 => {
+            ok = check("indexed Home opens Extensions at the colon", s.place == .Extensions && s.query.is_empty())
+            tell(mut r, mut s, .Go { place: .Home })
+            tell(mut r, mut s, .Typed { text: "*.dmg" })
+        }
+        941 => {
+            ok = check("Home wildcard returns only the installer", s.results.len() == 1 && s.results[0].title == "VS Code.DMG")
+            tell(mut r, mut s, .Typed { text: "files: code *.dmg" })
+        }
+        946 => {
+            ok = check("pasted Files query matches a literal keyword and suffix", s.place == .Files && s.results.len() == 1 && s.results[0].title == "VS Code.DMG")
+            tell(mut r, mut s, .Find { msg: .ConfirmDelete })
+        }
+        954 => {
+            ok = check("Delete Index disables index, clears memory and removes zstd file", !s.prefs.find_index && s.find_stats.entries == 0 && s.find_stats.disk_bytes == 0)
+            tell(mut r, mut s, .Hide)
+        }
+        958 => { step = LAST_STEP + 1 }
+        _ => {}
+    }
+    if ok { 0 } else { 9 }
+}

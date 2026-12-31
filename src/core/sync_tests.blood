@@ -1,0 +1,274 @@
+/// Sync and teams from the launcher: setting up, rounds, late answers, questions, and what a team brings.
+namespace vein
+
+fn sharing() -> State {
+    let s = sample()
+    s.locked = []
+    send(mut s, .Sync { msg: .Loaded { setup: SyncSetup { on: true, place: "/home/me/Dropbox", device: "aaaaaaaaaaaaaaaa", name: "Desk", kinds: ["set", "link", "snip", "note"] }, teams: [] } })
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Sync })
+    s.effects = []
+    s
+}
+
+fn sync_asked(s: State) -> Vec<SyncEffect> { let out: Vec<SyncEffect> = []; for e in s.effects { if e is .Sync { work } { out.push(work.clone()) } }; out }
+
+fn rounds(s: State) -> u64 { let n: u64 = 0; for w in sync_asked(s) { if w is .Round { .. } { n += 1 } }; n }
+
+fn sync_line(mut s: State, target: str) { let c = ui.Cmds.new<Msg>(); s.begin_sync(target, mut c) }
+
+fn other_desk() -> Vec<SyncOther> { [SyncOther { device: "bbbbbbbbbbbbbbbb", name: "Attic", saved: 5 }] }
+
+test "sync is off until it is set up, and nothing is asked before" {
+    let s = sample()
+    send(mut s, .Sync { msg: .Loaded { setup: SyncSetup {}, teams: [] } })
+    send(mut s, .Clock { now: 1_000 })
+    send(mut s, .Sync { msg: .Changed })
+    assert rounds(s) == 0
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Sync })
+    assert titles(s).contains("Sync Through a Folder") && !titles(s).contains("Sync Now")
+}
+
+test "a form for a folder refuses what cannot be one, and keeps what was typed when the place is wrong" {
+    let s = sample()
+    send(mut s, .Shown)
+    sync_line(mut s, "sync:folder")
+    fill_in(mut s, ["Dropbox", "Desk"])
+    assert s.page == .Arguments && sync_asked(s).is_empty()
+    fill_in(mut s, ["~/Dropbox", ""])
+    assert s.page == .Arguments && sync_asked(s).is_empty()
+    fill_in(mut s, ["~/Dropbox", "Desk"])
+    assert sync_asked(s) == [.Begin { setup: SyncSetup { on: true, place: "~/Dropbox", name: "Desk", kinds: ["set", "link", "snip", "aicmd"] }, key: .New }]
+    send(mut s, .Sync { msg: .Began { setup: SyncSetup {}, why: "It is not there" } })
+    assert s.page == .Arguments && s.values[0] == "~/Dropbox" && told(s) == "It is not there" && !s.sync.setup.on
+}
+
+test "personal kinds are off until they are chosen, and not offered without encryption" {
+    let s = sharing()
+    s.sync.setup.sealed = false
+    sync_line(mut s, "sync:kinds")
+    assert [f.placeholder.clone() for f in s.fields] == ["Settings", "Quicklinks", "Snippets", "AI commands"]
+    assert !s.goods().kinds.contains("note")
+}
+
+test "a server asks for its password before it asks for protection" {
+    let s = sample()
+    send(mut s, .Shown)
+    sync_line(mut s, "sync:server")
+    fill_in(mut s, ["http://example.org/dav", "me", "Desk"])
+    assert sync_asked(s).is_empty() && told(s).contains("https")
+    fill_in(mut s, ["https://example.org/dav", "me", "Desk"])
+    assert sync_asked(s).len() == 1 && sync_asked(s)[0] is .KeepPassword { .. }
+    s.effects = []
+    send(mut s, .Sync { msg: .PasswordKept { why: "" } })
+    assert s.purpose == .Sync { op: .Protect } && s.page == .Arguments
+    send(mut s, .Run)
+    if sync_asked(s)[0] is .Begin { setup, key } { assert setup.kind == "server" && setup.user == "me" && key == .New } else { assert false }
+}
+
+test "opening Vein syncs, but not again and again" {
+    let s = sharing()
+    send(mut s, .Clock { now: 1_000 })
+    assert rounds(s) == 1
+    send(mut s, .Sync { msg: .Failed { run: s.sync.run, why: "Not there" } })
+    send(mut s, .Clock { now: 1_010 })
+    assert rounds(s) == 1 && s.sync.trouble == "Not there" && s.note is .None
+    send(mut s, .Clock { now: 1_040 })
+    assert rounds(s) == 2
+}
+
+test "what comes in is taken over and saved before it is passed on" {
+    let s = sharing()
+    s.start_sync(.Ask)
+    let next = s.goods()
+    next.links.push(Link { name: "Docs", link: "https://example.org" })
+    next.notes.push(NoteDoc { id: "n", title: "Milk" })
+    s.effects = []
+    send(mut s, .Sync { msg: .Met { run: s.sync.run, next, news: ["Quicklinks: Docs", "Notes: Milk"], copies: [], others: other_desk() } })
+    assert s.link_at("Docs") is .Some(_) && s.tools.notes.len() == 1
+    assert sync_asked(s) == [.Install { run: s.sync.run, parts: [.Links, .Notes] }]
+    s.effects = []
+    send(mut s, .Sync { msg: .Kept { run: s.sync.run, device: "cccccccccccccccc", at: 77, why: "" } })
+    assert s.sync.run == 0 && s.sync.setup.last == 77 && s.sync.setup.device == "cccccccccccccccc" && sync_asked(s) == [.Save]
+    assert titles(s).contains("Attic") && titles(s).contains("What Sync Changed")
+}
+
+test "a change made during a round is not undone by its answer" {
+    let s = sharing()
+    s.start_sync(.Ask)
+    let next = s.goods()
+    next.links = []
+    s.links.push(Link { name: "New", link: "https://new.example" })
+    send(mut s, .Sync { msg: .Met { run: s.sync.run, next, news: [], copies: [], others: [] } })
+    assert s.link_at("New") is .Some(_) && rounds(s) == 2 && s.sync.run != 0
+}
+
+test "an answer for an older round, or after sync was turned off, changes nothing" {
+    let s = sharing()
+    s.start_sync(.Ask)
+    let run = s.sync.run
+    let next = s.goods()
+    next.links = []
+    sync_line(mut s, "sync:off")
+    assert s.page == .Ask
+    send(mut s, .Run)
+    let links = s.links.clone()
+    send(mut s, .Sync { msg: .Met { run, next, news: [], copies: [], others: other_desk() } })
+    send(mut s, .Sync { msg: .Kept { run, device: "cccccccccccccccc", at: 77, why: "" } })
+    assert s.links == links && !s.sync.setup.on && s.sync.setup.device.is_empty()
+}
+
+test "a file that is locked, or a note being edited, keeps its kind out" {
+    let s = sharing()
+    assert s.goods().kinds.contains("note")
+    s.locked = ["notes.json"]
+    assert !s.goods().kinds.contains("note") && s.goods().notes.is_empty()
+    s.locked = []
+    s.tools.note_edit_line = .Some(0)
+    assert !s.goods().kinds.contains("note")
+}
+
+test "much that is gone is asked about, and never deleted by itself" {
+    let s = sharing()
+    s.start_sync(.Ask)
+    send(mut s, .Sync { msg: .Asks { run: s.sync.run, losses: [Loss { kind: "note", lost: 9, had: 10 }] } })
+    assert s.sync.run == 0 && titles(s)[0] == "Bring Back What Is Gone"
+    s.effects = []
+    send(mut s, .Clock { now: 90_000 })
+    assert rounds(s) == 0
+    sync_line(mut s, "sync:wipe")
+    assert s.page == .Ask && s.asks_with_details()
+    send(mut s, .Escape)
+    assert rounds(s) == 0
+    sync_line(mut s, "sync:restore")
+    if sync_asked(s)[0] is .Round { losses, .. } { assert losses == .BringBack } else { assert false }
+}
+
+test "typing a lot is one round some time later" {
+    let s = sharing()
+    for _ in 0..5u64 { send(mut s, .Sync { msg: .Changed }) }
+    assert rounds(s) == 0 && s.sync.waiting
+    send(mut s, .Sync { msg: .Due { gen: s.sync.gen } })
+    assert rounds(s) == 1 && !s.sync.waiting
+    send(mut s, .Sync { msg: .Due { gen: s.sync.gen + 1 } })
+    assert rounds(s) == 1
+}
+
+fn acme() -> TeamFile { TeamFile { name: "Acme", links: [Link { name: "Wiki", link: "https://wiki.example" }] } }
+
+test "a team is taken over only after a yes, and leaves with its things" {
+    let s = sharing()
+    sync_line(mut s, "sync:join")
+    fill_in(mut s, ["~/Shared Things"])
+    let run = s.sync.reading
+    assert run != 0 && s.page == .List
+    let exts: Vec<TeamExt> = [TeamExt { name: "helper", title: "Helper", version: "1.0" }]
+    send(mut s, .Sync { msg: .TeamRead { run, source: "~/Shared Things", file: acme(), extensions: exts, why: "" } })
+    assert s.page == .Ask && s.link_at("Wiki") is .None
+    let (_, _, details) = s.sync_question(.TakeTeam)
+    assert details.contains("Wiki → https://wiki.example")
+    send(mut s, .Run)
+    assert s.link_at("Wiki") is .None
+    send(mut s, .Sync { msg: .TeamKept { run, why: "" } })
+    assert s.link_at("Wiki") is .Some(_) && s.sync.teams.len() == 1 && titles(s).contains("Helper")
+    s.effects = []
+    sync_line(mut s, "sync:ext:acme/helper")
+    assert (for e in s.effects { if e is .Ext { work: .Install { sources, .. } } && sources == ["team:acme/helper"] { break true } } else { false })
+    send(mut s, .Escape)
+    let c = ui.Cmds.new<Msg>()
+    s.perform_sync(.Leave, team_item(s.sync.teams[0]), mut c)
+    assert s.page == .Ask
+    send(mut s, .Run)
+    assert s.link_at("Wiki") is .None && s.sync.teams.is_empty()
+}
+
+test "a team that is refused changes nothing, and its late answer neither" {
+    let s = sharing()
+    s.read_team("~/Shared")
+    let run = s.sync.reading
+    send(mut s, .Sync { msg: .TeamRead { run: run + 1, source: "~/Shared", file: acme(), extensions: [], why: "" } })
+    assert s.page == .List
+    send(mut s, .Sync { msg: .TeamRead { run, source: "~/Shared", file: acme(), extensions: [], why: "" } })
+    send(mut s, .Escape)
+    assert s.page == .List && s.sync.teams.is_empty() && s.link_at("Wiki") is .None
+}
+
+test "sharing with a team shows everything first" {
+    let s = sharing()
+    s.links.push(Link { name: "Docs", link: "https://docs.example" })
+    sync_line(mut s, "sync:make")
+    fill_in(mut s, ["~/Shared", "Acme"])
+    let .LookForTeam { folder, text } = sync_asked(s)[0].clone() else { assert false; return }
+    send(mut s, .Sync { msg: .TeamLooked { folder: folder.replace("~", "/home/me"), text, there: true, why: "" } })
+    let (question, _, details) = s.sync_question(match s.purpose.clone() { .Sync { op } => op, _ => .Off })
+    assert s.page == .Ask && question.starts_with("Replace") && details.contains("Docs → https://docs.example") && !details.contains("Wikipedia")
+}
+
+test "a round that went well takes the question away" {
+    let s = sharing()
+    s.sync.losses = [Loss { kind: "note", lost: 9, had: 10 }]
+    s.start_sync(.Ask)
+    let next = s.goods()
+    send(mut s, .Sync { msg: .Met { run: s.sync.run, next, news: [], copies: [], others: [] } })
+    assert s.sync.losses.is_empty()
+}
+
+test "Escape while sync is being set up leaves it off" {
+    let s = sample()
+    send(mut s, .Shown)
+    sync_line(mut s, "sync:folder")
+    fill_in(mut s, ["~/Dropbox", "Desk"])
+    send(mut s, .Escape)
+    s.effects = []
+    let setup = SyncSetup { on: true, place: "/x", device: "aaaaaaaaaaaaaaaa", name: "Desk" }
+    send(mut s, .Sync { msg: .Began { setup: setup.clone(), why: "" } })
+    assert !s.sync.setup.on && sync_asked(s) == [.Stop { setup }]
+}
+
+test "a server that was not set up to the end is forgotten with its password" {
+    let s = sample()
+    send(mut s, .Shown)
+    sync_line(mut s, "sync:server")
+    fill_in(mut s, ["https://example.org/dav", "me", "Desk"])
+    send(mut s, .Sync { msg: .PasswordKept { why: "" } })
+    s.effects = []
+    send(mut s, .Escape)
+    assert s.sync.draft is .None && sync_asked(s).len() == 1 && sync_asked(s)[0] is .Stop { .. }
+}
+
+test "a late team waits in the list, and never takes over another page" {
+    let s = sharing()
+    s.read_team("~/Shared")
+    send(mut s, .Go { place: .Home })
+    send(mut s, .Sync { msg: .TeamRead { run: s.sync.reading, source: "~/Shared", file: acme(), extensions: [], why: "" } })
+    assert s.page == .List && s.place == .Home
+    send(mut s, .Sync { msg: .TeamLooked { folder: "/x", text: "", there: true, why: "" } })
+    assert s.page == .List
+    send(mut s, .Go { place: .Sync })
+    assert titles(s).contains("See What Acme Has for You")
+    sync_line(mut s, "sync:offer")
+    // Meanwhile the user makes a link of the same name.
+    s.links.push(Link { name: "Wiki", link: "https://mine.example" })
+    send(mut s, .Run)
+    assert !(for w in sync_asked(s) { if w is .KeepTeam { .. } { break true } } else { false })
+    if s.link_at("Wiki") is .Some(l) { assert l.link == "https://mine.example" } else { assert false }
+}
+
+test "settings that could not be read are not sent as defaults" {
+    let s = sharing()
+    s.could_not_read("set")
+    assert s.goods().unread == ["set"]
+    s.start_sync(.Ask)
+    let next = s.goods()
+    send(mut s, .Sync { msg: .Met { run: s.sync.run, next, news: [], copies: [], others: [] } })
+    send(mut s, .Sync { msg: .Kept { run: s.sync.run, device: "aaaaaaaaaaaaaaaa", at: 5, why: "" } })
+    assert s.sync.unread.is_empty()
+}
+
+test "a full notebook refuses a new note and keeps the old ones" {
+    let s = sharing()
+    s.tools.notes = [NoteDoc { id: "$i", title: "N" } for i in 0..NOTES_MAX]
+    send(mut s, .Tools { msg: .NewBlankNote })
+    assert s.tools.notes.len() == NOTES_MAX && s.hud is .Some(_)
+}

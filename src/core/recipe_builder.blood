@@ -1,0 +1,68 @@
+/// Compose a workflow with ordinary Vein forms. Copies never modify their source.
+namespace vein
+
+fn choices(label: str, options: Vec<Choice>) -> Argument {
+    Argument { kind: "dropdown", placeholder: label.clone(), data: options.clone() }
+}
+
+fn State.choose_recipe_script(mut s: State, draft: Recipe, mut cmds: ui.Cmds<Msg>) {
+    let options: Vec<Choice> = []
+    if !draft.steps.is_empty() { options.push(Choice { title: "Save these steps", value: "save" }) }
+    for script in s.scripts {
+        if !recipe_label(script.title) || script.hash.is_empty() { continue }
+        if for arg in script.arguments { if arg.kind != "text" && arg.kind != "dropdown" { break true } } else { false } { continue }
+        options.push(Choice { title: script.title.clone(), value: "use:${script.title}" })
+    }
+    if options.is_empty() { s.recipe_error("Add a script in Scripts, then reload automations."); return }
+    let fields: Vec<Argument> = [Argument { placeholder: "Automation name" }, choices("Next step", options)]
+    s.show_form(.ChooseRecipe { draft: draft.clone() }, "Build an Automation", fields, [draft.name.clone(), options[0].value.clone()], mut cmds)
+}
+
+fn State.copy_recipe(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.automations.list.is_empty() { return }
+    let options = [Choice { title: r.name.clone(), value: r.name.clone() } for r in s.automations.list]
+    s.show_form(.CopyRecipe, "Use as Template", [choices("Automation", options)], [options[0].value.clone()], mut cmds)
+}
+
+fn State.save_recipe(mut s: State, draft: Recipe) {
+    if !valid_recipe(draft) { s.recipe_error("Check the name, inputs and limit of 16 runs."); return }
+    if s.automations.list.len() >= RECIPE_LIMIT { s.recipe_error("The automations folder is full."); return }
+    for recipe in s.automations.list {
+        if lower(recipe.name) == lower(draft.name) { s.recipe_error("Choose a name that has not been used."); return }
+    }
+    s.purpose = .SaveRecipe { draft: draft.clone() }
+    s.page = .Busy
+    s.load_recipes(.Some(draft.clone()))
+}
+
+fn State.submit_recipe(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    match s.purpose.clone() {
+        .CopyRecipe => for r in s.automations.list.clone() {
+            if r.name == s.values[0] { s.choose_recipe_script(Recipe { name: "", steps: r.steps.clone() }, mut cmds); return }
+        }
+        .ChooseRecipe { draft } => {
+            draft.name = s.values[0].trim()
+            if !recipe_label(draft.name) { s.recipe_error("Use a short name without control characters."); return }
+            if s.values[1] == "save" { s.save_recipe(draft); return }
+            let title = s.values[1].clone()
+            if !title.starts_with("use:") { return }
+            let .Some(script) = recipe_script(s.scripts, title[4..title.len()]) else { s.recipe_error("Choose a unique script without password fields."); return }
+            let fields = script.arguments.clone()
+            fields.push(choices("After this step", [
+                Choice { title: "Save automation", value: "save" }
+                Choice { title: "Add another step", value: "add" }
+            ]))
+            let values = [first_value(a) for a in fields]
+            s.show_form(.AddRecipeStep { draft, title: script.title.clone() }, "Inputs · ${script.title}", fields, values, mut cmds)
+        }
+        .AddRecipeStep { draft, title } => {
+            let last = s.values.len() - 1
+            let inputs = [s.values[i].clone() for i in 0..last]
+            draft.steps.push(RecipeStep { script: title, inputs })
+            if !valid_recipe(draft) { s.recipe_error("Check your inputs. Automations allow up to 16 runs."); return }
+            if s.values[last] == "add" { s.choose_recipe_script(draft, mut cmds) } else { s.save_recipe(draft) }
+        }
+        .SaveRecipe { draft } => s.choose_recipe_script(draft, mut cmds)
+        _ => {}
+    }
+}

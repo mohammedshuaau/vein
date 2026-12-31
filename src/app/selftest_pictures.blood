@@ -1,0 +1,75 @@
+/// `--selftest-pictures`: finding a file and something copied by the words in a picture. The picture is one of the panel itself.
+namespace vein
+
+const PICTURES_STEP: u64 = 2750
+
+fn seed_pictures_test(home: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = ensure_private_dir(data_folder(home))
+    let _ = save(home, "settings.json", Prefs { asked_permissions: true, find_index: true, clipboard: true })
+    let made = (try std.sys.Fs.make_dir_all("$home/Downloads")) is .Ok
+    if !made || (try std.sys.write_text("$home/Downloads/Orchid Garden.dmg", "a file to see")) is .Err { std.sys.Stdio.eprintln("vein: could not seed the picture test") }
+}
+
+/// The panel as it is now, as a picture in a folder and as something that was copied.
+fn seed_picture_words(home: str, mut r: ui.app.Runner<Win, Msg>, s: State) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ui.WindowHost, Native } {
+    let path = "$home/Pictures/note.png"
+    if (try std.sys.Fs.make_dir_all("$home/Pictures")) is .Err || !ready_clips(home) { return false }
+    let saved = false
+    r.with_window(.Panel) { mut w => saved = w.screenshot(path) }
+    if !saved && !draw_apart(.Panel, s, path) { return false }
+    let id = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    if (try std.sys.Fs.copy_file(path, "${clips_dir(home)}/$id.png")) is .Err { return false }
+    save_clip(home, Clip { id, at: id / 1000, kind: "image", width: 100, height: 50 }) == .Saved
+}
+
+fn self_test_pictures(home: str, mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ui.WindowHost, Native } {
+    let ok = true
+    let words_kept = std.sys.Fs.exists(picture_words_path(home)) ?? false
+    match step - PICTURES_STEP {
+        1 => tell(mut r, mut s, .Summon)
+        6 => {
+            if !s.can_read_pictures() {
+                ok = check("without a program that reads pictures nothing is offered", s.picture_commands().is_empty() && s.clip_words_commands().is_empty())
+                step = LAST_STEP + 1
+                return if ok { 0 } else { 9 }
+            }
+            tell(mut r, mut s, .Typed { text: "files: *.dmg" })
+        }
+        11 => {
+            ok = check("the panel shows a file, and a picture of it is saved and copied", s.results.len() == 1 && seed_picture_words(home, mut r, s))
+            tell(mut r, mut s, .Typed { text: "image: orchid" })
+        }
+        14 => {
+            ok = check("searching in pictures offers to turn it on, and nothing was read", s.results.len() == 1 && s.results[0].target == "find-pictures" && s.pictures.known == 0 && !words_kept)
+            tell(mut r, mut s, .Find { msg: .Reindex })
+        }
+        19 => tell(mut r, mut s, .Run)
+        25 => {
+            ok = check("Return turns it on, and the picture is read", s.prefs.find_pictures && s.pictures.known == 1 && s.pictures.left == 0 && words_kept)
+            tell(mut r, mut s, .Typed { text: "image: garden orchid" })
+        }
+        31 => {
+            ok = check("a picture is found by the words in it, with their line", s.results.len() == 1 && s.results[0].title == "note.png" && s.results[0].detail.contains("Orchid Garden"))
+            tell(mut r, mut s, .Typed { text: "image: zebra" })
+        }
+        35 => {
+            ok = check("words that are in no picture find none", s.results.len() == 1 && s.results[0].target == "find-settings")
+            s.effects.push(.ReadClips)
+            tell(mut r, mut s, .Go { place: .Clipboard })
+        }
+        39 => { ok = check("the copied picture is there, unread", s.clips.len() == 1 && !s.clips[0].clip.read); tell(mut r, mut s, .FlipClipWords) }
+        44 => tell(mut r, mut s, .Typed { text: "garden orchid" })
+        47 => {
+            ok = check("a copied picture is found by the words in it", s.results.len() == 1 && s.results[0].kind == .Clip && s.results[0].detail.contains("Orchid Garden"))
+            tell(mut r, mut s, .FlipClipWords)
+        }
+        50 => {
+            let left = read_clips(home)
+            ok = check("turning it off forgets the words, also on disk", s.results.is_empty() && left.len() == 1 && left[0].words.is_empty() && !left[0].read)
+            tell(mut r, mut s, .Find { msg: .ConfirmDelete })
+        }
+        56 => { ok = check("the words of pictures go with the index", !words_kept && s.pictures.known == 0); step = LAST_STEP + 1 }
+        _ => {}
+    }
+    if ok { 0 } else { 9 }
+}

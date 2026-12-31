@@ -1,0 +1,20 @@
+/// Route walkthrough input to the test window only. Never inject desktop-wide events.
+namespace vein
+
+fn test_key(mut r: ui.app.Runner<Win, Msg>, letter: u32, mods: u32) needs { ui.WindowHost, std.sys.Stdio, Native } {
+    if native_test_key(letter, mods) { return }
+    let window = if r.is_open(.Settings) { Win.Settings } else { Win.Panel }
+    let _ = r.with_window(window) { mut w =>
+        let text = mods == 0 && letter >= 32 && letter < 127
+        let sent = if text { w.post_event(ui.engine.EV_TEXT, 0, 0, letter.to_i32()) }
+            else { w.post_event(ui.engine.EV_KEY, mods, letter.to_i32(), 0) }
+        if !sent { std.sys.Stdio.eprintln("vein: could not queue test input") }
+    }
+}
+
+/// The number of More at Home. It is not the same everywhere, because a system can lack a place.
+fn more_key(s: State) -> u32 {
+    let tiles = s.tiles()
+    for i in 0..tiles.len() { if tiles[i] == .More { return '1' + i.to_u32() } }
+    '9'
+}

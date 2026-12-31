@@ -1,0 +1,282 @@
+/// The thread of the file tools. It sleeps until it is asked, does one job at a time, and never writes over a file: everything is made
+/// in a hidden folder beside its place, and moves there only when it is finished and the name is free.
+namespace vein
+
+/// What a job needs to know about this computer. In a test `only_in` is the test's own folder, and nothing outside it is touched.
+struct MediaRoom { home: str, paths: str, env_vars: Vec<(str, str)>, only_in: str, can: u32 = 0, run: u64 = 0 }
+
+const TEXT_MAX: u64 = 2_000_000
+const NOT_HERE: str = "Vein cannot do this here"
+
+fn run_media(home: str, path_list: str, env_vars: Vec<(str, str)>, only_in: str, jobs: std.sync.Channel<MediaEffect>, answers: std.sync.Channel<Answer>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, Native } {
+    let room = MediaRoom { home: home.clone(), paths: tool_path(home, path_list), env_vars: env_vars.clone(), only_in: only_in.clone() }
+    // "Stop" in the file tools is meant for this thread, and for no other.
+    let _ = Native.media_stop(3)
+    loop {
+        let next: Option<MediaEffect> = try jobs.recv()
+        let .Some(work) = move next else { return }
+        let msg: MediaMsg = match move work {
+            .Look => { room.can = media_powers(room); .Ready { can: room.can } }
+            .Start { job } => { room.run = job.run; room.can = media_powers(room); do_media(room, job, answers) }
+            .Apply { run, moves, folders, back } => .Done { run, end: apply_moves(room, moves, folders, back) }
+            .Stop | .Choose { .. } | .UseCopied => continue
+        }
+        if answers.send(.Media { msg: move msg }) is .Err { return }
+        Native.post(EV_WORK)
+    }
+}
+
+/// One job at a time. "Stop" goes straight to whatever is working, and is forgotten when the next job is sent.
+fn carry_media(home: str, work: MediaEffect, runs: std.sync.Channel<Chore>, media: std.sync.Channel<MediaEffect>, desk: std.sync.Channel<DeskJob>,
+    mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost, Native } {
+    if work == .Stop { let _ = Native.media_stop(1); return }
+    // The program that copied can take its time with the answer.
+    if work == .UseCopied { let _ = runs.send(.CopiedFiles); return }
+    if work is .Choose { choice, paths, copied } {
+        let only_in = if s.aloof { home.clone() } else { "" }
+        if runs.send(.Files { home: home.clone(), only_in, choice, paths: paths.clone(), copied }) is .Err {
+            tell(mut r, mut s, .Noted { note: Note { text: "Could not look them up. Reopen Vein.", ok: false } })
+        }
+        return
+    }
+    if work is .Start { .. } || work is .Apply { .. } { let _ = Native.media_stop(0) }
+    // The password is read before anything else, because a job before this one can take long.
+    if work is .Start { job } && (job.work == .Decrypt || job.work == .Encrypt { make: false }) { let _ = desk.send(.MediaSecret { job: job.clone() }); return }
+    if media.send(work.clone()) is .Ok(_) { return }
+    let said = "Could not start. Reopen Vein."
+    match work { .Start { job } => tell(mut r, mut s, .Media { msg: failed(job.run, said) }), .Apply { run, .. } => tell(mut r, mut s, .Media { msg: failed(run, said) }), _ => {} }
+}
+
+/// What the system does by itself, and what the user's own programs add.
+fn media_powers(room: MediaRoom) -> u32 needs { std.sys.Fs, Native } {
+    let can = Native.media_can()
+    for p in helpful_programs() { if has_program(room, p.0) { can = can | p.2 } }
+    if system_film_command(.Shrink { level: "" }, "", "") is .Some((program, _)) && has_program(room, program) { can = can | CAN_FILM }
+    let writers = dictation_programs()
+    if writers.is_empty() || (for p in writers { if has_program(room, p) { break true } } else { false }) { can = can | CAN_DICTATE }
+    can
+}
+
+fn has_program(room: MediaRoom, name: str) -> bool needs { std.sys.Fs } { is_executable_file(resolve_program(name, room.paths)) }
+
+fn copied_paths() -> Vec<str> needs { Native } {
+    let none: [u8; 0] = []
+    let need = Native.copied_files(mut none)
+    if need == 0 || need > TEXT_MAX { return [] }
+    let buf: Vec<u8> = [0u8 for _ in 0..need + 4096]
+    let got = Native.copied_files(mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { return [] }
+    let text: Option<str> = try std.text.from_utf8_slice(buf.view_of()[0..got])
+    [l.clone() for l in (text ?? "").lines() if !l.is_empty()]
+}
+
+/// A path as the file tools use it: full, and without a separator at its end.
+fn whole_path(room: MediaRoom, raw: str) -> Option<str> {
+    // Not trimmed: a name can begin or end with a space, and without it another file could be meant. Forms trim what is typed.
+    let path = expand(room.home, raw)
+    while path.len() > 1 && folder_mark(path.byte(path.len() - 1)) {
+        let less = path[0..path.len() - 1].clone()
+        // The top of a disk is written with its mark.
+        if !is_abs_path(less) { break }
+        path = less
+    }
+    if !is_abs_path(path) || has_control_chars(path) || (!room.only_in.is_empty() && !path.starts_with("${room.only_in}/")) { .None } else { .Some(path) }
+}
+
+fn look_at(room: MediaRoom, raw: str) -> Option<MediaFile> needs { std.sys.Fs } {
+    let .Some(path) = whole_path(room, raw) else { return .None }
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    let .Some(st) = found else { return .None }
+    if st.kind == .File { .Some(MediaFile { path, size: st.len }) } else if st.kind == .Dir { .Some(MediaFile { path, folder: true }) } else { .None }
+}
+
+/// On a runner thread, because the thread of the file tools can be busy for an hour.
+fn look_up_files(room: MediaRoom, choice: u64, paths: Vec<str>, copied: bool) -> MediaMsg needs { std.sys.Fs } {
+    let files: Vec<MediaFile> = []
+    let missing: Vec<str> = []
+    for raw in paths {
+        match look_at(room, raw) { .Some(f) => if !files.contains(f) { files.push(f) }, .None => missing.push(raw.clone()) }
+    }
+    .Chosen { choice, files, missing, copied }
+}
+
+fn do_media(room: MediaRoom, job: MediaJob, answers: std.sync.Channel<Answer>) -> MediaMsg needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, Native } {
+    let run = job.run
+    let files: Vec<MediaFile> = []
+    for raw in job.files {
+        let .Some(f) = look_at(room, raw) else { return failed(run, "“${shorten(visible(file_name(raw)), 60)}” was not found") }
+        if !files.contains(f) { files.push(f) }
+    }
+    if job.tool.refuses(files) is .Some(why) { return failed(run, why) }
+    let tell_part = MediaTell { run, count: files.len() }
+    let end = MediaEnd {}
+    match job.work.clone() {
+        .Rename { rule } => return plan_rename(room, run, files, rule)
+        .Organize { by } => return plan_organize(room, run, files[0], by)
+        .Move { to } => return plan_move(room, run, files, to)
+        .Copy { to } => copy_files(room, files, to, tell_part, answers, mut end)
+        .Merge => merge_pdfs(room, files, tell_part, answers, mut end)
+        .Pack { name, end: kind } => pack_files(room, files, name, kind, tell_part, answers, mut end)
+        .Encrypt { make } => encrypt_files(files, make, job.secret, tell_part, answers, mut end)
+        .Decrypt => decrypt_files(files, job.secret, tell_part, answers, mut end)
+        work => {
+            for i in 0..files.len() {
+                if stopped() { break }
+                tell_part.at = i
+                tell_part.send(0, answers)
+                let f = files[i].clone()
+                let trouble: Option<str> = match work {
+                    .Picture { edit } => change_picture(room, f, edit, tell_part, answers, mut end)
+                    .Facts => show_facts(room, f, tell_part, answers, mut end)
+                    .PictureText { save } | .DocText { save } => take_words(room, f, save, tell_part, answers, mut end)
+                    .Split { every } => split_pdf(room, f, every, tell_part, answers, mut end)
+                    .Pages { typed, keep } => take_pages(room, f, typed, keep, tell_part, answers, mut end)
+                    .ShrinkPdf => shrink_pdf(room, f, tell_part, answers, mut end)
+                    .Document { to } => convert_document(room, f, to, tell_part, answers, mut end)
+                    .Film { work: film } => change_film(room, f, film, tell_part, answers, mut end)
+                    .Unpack => unpack_file(room, f, tell_part, answers, mut end)
+                    .Checksum { kind, expect } => sum_file(f, kind, expect, mut end)
+                    _ => .Some(NOT_HERE)
+                }
+                if trouble is .Some(why) && !stopped() { end.problems.push(if files.len() == 1 && work is .Facts { why } else { "${shorten(visible(file_name(f.path)), 60)}: $why" }) }
+            }
+        }
+    }
+    if stopped() { end.problems = ["Stopped"] ; end.page = "" }
+    if end.said.is_empty() && !end.made.is_empty() { end.said = saved_words(end.made) }
+    .Done { run, end }
+}
+
+fn saved_words(made: Vec<MediaFile>) -> str {
+    if made.len() == 1 { "Saved ${shorten(visible(file_name(made[0].path)), 60)}" } else { "Saved ${made.len()} files" }
+}
+
+fn failed(run: u64, why: str) -> MediaMsg { .Done { run, end: MediaEnd { problems: [why.clone()] } } }
+
+fn stopped() -> bool needs { Native } { Native.media_stop(2) == 1 }
+
+/// Tells how far a job is. `at` is the file it is working on.
+@derive(Copy) struct MediaTell { run: u64, count: u64, at: u64 = 0 }
+
+fn MediaTell.send(t: MediaTell, part: u64, answers: std.sync.Channel<Answer>) needs { Native } {
+    let all = std.num.min<u64>(99, (t.at * 100 + part) / std.num.max<u64>(1, t.count))
+    if all == 0 { return }
+    if answers.send(.Media { msg: .Progress { run: t.run, part: all } }) is .Ok(_) { Native.post(EV_WORK) }
+}
+
+/// The hidden folder in which a file is made. It is beside the new file, so that moving it there is one step.
+fn work_folder(beside: str) -> Result<str, str> needs { std.sys.Fs, Native } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("vein-work")
+    let dir = inside(beside, ".vein-work-$pid-$nonce")
+    if (try std.sys.Fs.create_dir_mode(dir, ONLY_OWNER)) is .Err { return .Err("Vein cannot write in the folder ${shorten(visible(file_name(beside)), 40)}") }
+    // What is made in there can be secret, such as a file that is being unlocked.
+    if Native.own_folder(std.bytes.of_str(dir), 1) <= 0 { if (try std.sys.Fs.remove_tree(dir)) is .Err {}; return .Err("Vein cannot make a folder of its own in ${shorten(visible(file_name(beside)), 40)}") }
+    .Ok(dir)
+}
+
+/// For what is only shown, in Vein's own private folder.
+fn own_work_folder(room: MediaRoom) -> Result<str, str> needs { std.sys.Fs, Native } {
+    let _ = ensure_private_dir(data_folder(room.home))
+    work_folder(data_folder(room.home))
+}
+
+/// Copies can be read-only or locked, so that is lifted first.
+fn clear_work(dir: str) needs { std.sys.Fs, Native } {
+    if (try std.sys.Fs.remove_tree(dir)) is .Ok { return }
+    let _ = Native.loosen(std.bytes.of_str(dir))
+    if (try std.sys.Fs.remove_tree(dir)) is .Err { remove_dir_safe(dir) }
+}
+
+/// What a new file should be called, before a number is needed.
+struct NewName { folder: str, stem: str, word: str = "" }
+
+/// Moves something finished to the first free name, and keeps note of it.
+fn land(from: str, name: NewName, mut made: Vec<MediaFile>) -> Option<str> needs { std.sys.Fs, Native } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(from)
+    let .Some(st) = found else { return .Some("It could not be made") }
+    let end = if st.kind == .Dir { "" } else { written_end(from) }
+    for n in 1..1000u64 {
+        let to = inside(name.folder, free_name(name.stem, name.word, end, n))
+        match Native.land_new(std.bytes.of_str(from), std.bytes.of_str(to)) {
+            1 => { made.push(MediaFile { path: to, folder: st.kind == .Dir, size: if st.kind == .Dir { 0 } else { st.len } }); return .None }
+            0 => {}
+            _ => return .Some("It could not be put in its folder")
+        }
+    }
+    .Some("There are too many files with that name")
+}
+
+/// A program to run. `length` is how long its video is, when it tells how far it is. `limit_ns` ends it after that time, when it is not 0.
+struct MediaRunner { program: str, args: Vec<str>, folder: str, extra: Vec<str> = [], length: u64 = 0, limit_ns: u64 = 0 }
+
+/// The end of what a program said is enough to tell what went wrong.
+const SAID_MAX: u64 = 262_144
+
+/// Runs a program without a shell, and gives back whether it ended well and what it said. It can take hours, so it has no time limit.
+/// Whether someone wants it to stop is looked up a few times a second, only while it runs.
+fn run_program(room: MediaRoom, r: MediaRunner, t: MediaTell, answers: std.sync.Channel<Answer>) -> (bool, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let began = std.sys.Clock.now()
+    let found = resolve_program(r.program, room.paths)
+    if found.is_empty() { return (false, "${r.program} was not found") }
+    let cmd = std.sys.command(found)
+    cmd.args = r.args.clone()
+    cmd.cwd = r.folder.clone()
+    cmd.env = .Some(safe_child_env(room.paths, room.env_vars, r.extra))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false, detached: false }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else { return (false, "It could not be started") }
+    let buf = std.bytes.Bytes.new()
+    let told: u64 = 0
+    loop {
+        if stopped() { child.abort(); return (false, "Stopped") }
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, 250_000_000)
+        match got { .Ok(0) => break, .Ok(_) => {}, .Err(e) => if e.kind != .TimedOut { break } }
+        if r.limit_ns > 0 && std.sys.Clock.now() - began >= r.limit_ns { child.abort(); return (false, "It took too long") }
+        if buf.len() > SAID_MAX {
+            let kept = std.bytes.Bytes.new()
+            for b in buf.view_of()[buf.len() - SAID_MAX / 2..buf.len()] { kept.push_byte(b) }
+            buf = move kept
+        }
+        if r.length > 0 {
+            let part = film_progress(std.text.from_utf8_lossy(buf.view_of()), r.length) ?? 0
+            if part > told { told = part; t.send(part, answers) }
+        }
+    }
+    let ended: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(10_000_000_000)
+    child.abort()
+    (ended is .Ok(.Some(.Code { code: 0 })), std.text.from_utf8_lossy(buf.view_of()))
+}
+
+/// Runs one of the user's own programs in a hidden folder where the files are copies with simple names.
+fn call_program(room: MediaRoom, work: str, c: ProgramCall, t: MediaTell, answers: std.sync.Channel<Answer>) -> (bool, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    run_program(room, MediaRunner { program: c.program.clone(), args: c.args.clone(), folder: work.clone() }, t, answers)
+}
+
+/// A copy for such a program, as `name` with the ending of the file.
+fn copy_in(work: str, f: MediaFile, name: str) -> Option<str> needs { std.sys.Fs } {
+    let real: Option<str> = try std.sys.Fs.resolve(f.path)
+    let end = file_end(f.path)
+    // Many pictures have the ending of another kind. The program is told what it really is.
+    if is_one_of(end, ["jpg", "jpeg", "jpe", "png", "gif", "webp", "tif", "tiff", "bmp", "heic", "heif", "avif"]) && open_to_read(real ?? f.path) is .Some(fd) {
+        let head = read_part(fd, 0, 16)
+        if head is .Some(b) && !picture_kind(b.view_of()).is_empty() { end = picture_kind(b.view_of()) }
+        std.sys.Fs.close_quiet(move fd)
+    }
+    let as_name = "$name.$end"
+    let done: Option<u64> = try std.sys.Fs.copy_file(real ?? f.path, inside(work, as_name))
+    if done is .Some(_) { .Some(as_name) } else { .None }
+}
+
+/// What the answers of the native functions mean.
+fn native_trouble(code: i32) -> Option<str> {
+    match code {
+        1 => .None
+        2 => .Some("There is nothing to find in it")
+        0 => .Some("It could not be read")
+        -2 => .Some(NOT_HERE)
+        -3 => .Some("Stopped")
+        -4 => .Some("It is locked with a password")
+        _ => .Some("The new file could not be written")
+    }
+}

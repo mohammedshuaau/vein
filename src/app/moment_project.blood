@@ -1,0 +1,182 @@
+/// Projects behind a window: finding their folder, planning a command, and running it.
+namespace vein
+
+/// What a program said is kept up to here. The end counts, because errors and sums stand there.
+const PLAN_SAID: u64 = 400_000
+const PLAN_LINES: u64 = 3000
+/// Git answers at once, or something is wrong. Tests, builds and games take as long as they need.
+const GIT_NS: u64 = 30_000_000_000
+
+struct HereRun { program: str, args: Vec<str>, folder: str, extra: Vec<str> = [], patience_ns: u64 = 0 }
+
+@derive(Eq) struct HereEnd { ok: bool = false, code: u64 = 0, text: str = "", why: str = "" }
+
+/// Runs a program without a shell and without anything to read. `leave` is asked a few times a second, told how much was said, and ends it with all it started.
+fn run_here(room: MediaRoom, h: HereRun, leave: |u64| -> bool) -> HereEnd needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let cmd = std.sys.command(resolve_program(h.program, room.paths))
+    cmd.args = h.args.clone()
+    cmd.cwd = h.folder.clone()
+    cmd.env = .Some(safe_child_env(room.paths, room.env_vars, h.extra))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false, detached: false }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else { return HereEnd { why: "“${visible(path_name(h.program))}” was not found on this computer" } }
+    let buf = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + h.patience_ns
+    let ended: Option<u64> = .None
+    loop {
+        if stopped() || leave(buf.len()) { child.abort(); return HereEnd { why: "Stopped", text: std.text.from_utf8_lossy(buf.view_of()) } }
+        if h.patience_ns > 0 && std.sys.Clock.now() >= until { child.abort(); return HereEnd { why: "“${visible(path_name(h.program))}” took too long" } }
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, 200_000_000)
+        match got { .Ok(0) => break, .Ok(_) => {}, .Err(e) => {
+            if e.kind != .TimedOut || ended is .Some(_) { break }
+            // Something it started can hold its output open for ever, such as a server.
+            let now: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(1_000_000)
+            if now is .Ok(.Some(end)) { ended = .Some(exit_number(end)) }
+        } }
+        if buf.len() > PLAN_SAID * 2 {
+            let kept = std.bytes.Bytes.new()
+            for b in buf.view_of()[buf.len() - PLAN_SAID..buf.len()] { kept.push_byte(b) }
+            buf = move kept
+        }
+    }
+    let code: u64 = match ended {
+        .Some(n) => n
+        .None => {
+            let last: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(10_000_000_000)
+            match last { .Ok(.Some(end)) => exit_number(end), _ => 254 }
+        }
+    }
+    child.abort()
+    HereEnd { ok: code == 0, code, text: std.text.from_utf8_lossy(buf.view_of()) }
+}
+
+fn exit_number(end: std.sys.Exit) -> u64 { match end { .Code { code: n } => n.to_u64(), _ => 254 } }
+
+/// A small text file, or nothing.
+fn small_file(room: MediaRoom, path: str) -> str needs { std.sys.Fs } {
+    if !may_open(path, room.only_in) { return "" }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, 1_000_000)
+    match raw { .Some(b) => std.text.from_utf8_lossy(b.view_of()), .None => "" }
+}
+
+fn run_plan(room: MediaRoom, run: u64, plan: ProjectPlan, cut: std.sync.Mutex<Vec<u64>>) -> DevOut needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if !may_open(plan.folder, room.only_in) || !is_folder(plan.folder) { return DevOut { ok: false, text: "The folder is not there any more.", copy: "" } }
+    // The project can have changed since it was allowed, and then something else would run.
+    if (plan.work == .Test || plan.work == .Format) && !(plan_in(room, plan.folder, plan.work) is .Some(now) && now.key == plan.key) {
+        return DevOut { ok: false, text: "The project changed its command. Choose it again to see the new one.", copy: "" }
+    }
+    let git = plan.work.is_git()
+    let extra: Vec<str> = if git { ["GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat"] } else { ["CI=1", "NO_COLOR=1"] }
+    let end = run_here(room, HereRun { program: plan.task.program.clone(), args: plan.task.args.clone(), folder: plan.folder.clone(), extra, patience_ns: if git { GIT_NS } else { 0 } }, { _ => was_stopped(cut, run) })
+    plan_answer(plan, end)
+}
+
+/// Of a very long answer only the end, where errors and sums stand.
+fn last_lines(text: str, end_counts: bool) -> str {
+    let lines = text.lines()
+    if !end_counts || lines.len() <= PLAN_LINES { return text.clone() }
+    let from = lines.len() - PLAN_LINES
+    "… ${from} lines before this are left out\n${std.text.join([lines[i].clone() for i in from..lines.len()], "\n")}"
+}
+
+fn plan_answer(plan: ProjectPlan, end: HereEnd) -> DevOut {
+    let said = last_lines(std.text.join([visible(l) for l in plain(end.text).lines()], "\n").trim_end(), !plan.work.is_git())
+    if !end.why.is_empty() { return DevOut { ok: false, text: if said.is_empty() { "${end.why}." } else { "${end.why}.\n\n$said" }, copy: said } }
+    if plan.work.is_git() && !end.ok && said.contains("not a git repository") { return DevOut { ok: false, text: "This folder is not in a Git repository.", copy: "" } }
+    // A repository without a single commit has nothing to compare with.
+    if plan.work == .Diff && !end.ok && said.contains("HEAD") { return DevOut { ok: true, text: "There is no commit yet to compare with.", copy: "" } }
+    if plan.work == .Log && !end.ok && said.contains("does not have any commits") { return DevOut { ok: true, text: "There is no commit yet.", copy: "" } }
+    let quiet = match plan.work { .Diff => "Nothing has changed since the last commit.", .Format => "The code is in order.", .Build => "Built: ${plan.makes}", _ => "It said nothing." }
+    let head = if end.ok { "" } else { "It ended with the number ${end.code}, which means a problem.\n\n" }
+    DevOut { ok: end.ok, text: if said.is_empty() { "$head$quiet" } else { "$head$said" }, copy: said }
+}
+
+/// Goes up from `from` to the nearest folder where a project begins. The home folder and what is above it are no project, whatever lies there.
+fn project_root(room: MediaRoom, from: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = from.clone()
+    for _ in 0..40u64 {
+        if dir.len() <= 3 || dir == room.home || !may_open(dir, room.only_in) { return .None }
+        for m in PROJECT_MARKS { if std.sys.Fs.exists("$dir/$m") ?? false { return .Some(dir) } }
+        let up = folder_of(dir)
+        if up == dir || up.is_empty() { return .None }
+        dir = up
+    }
+    .None
+}
+
+const PLACES_LOOKED: u64 = 20_000
+
+/// Repositories below `dir` that have one of these names. `left` ends at 0 when there was too much to look at.
+fn find_named(dir: str, depth: u64, names: Vec<str>, mut left: u64, mut found: Vec<str>) needs { std.sys.Fs } {
+    if depth > 3 { return }
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for e in entries ?? [] {
+        if left == 0 { return }
+        left -= 1
+        if e.kind != .Dir || e.name.starts_with(".") || is_one_of(e.name, ["node_modules", "target", "build", "vendor"]) { continue }
+        let full = "$dir/${e.name}"
+        if std.sys.Fs.exists("$full/.git") ?? false { if names.contains(e.name) { found.push(full) } } else { find_named(full, depth + 1, names, mut left, mut found) }
+    }
+}
+
+/// Where the document of the window is, or a folder that its title names.
+fn project_folder(room: MediaRoom, seen: MomentRead) -> Option<str> needs { std.sys.Fs } {
+    if is_abs_path(seen.doc) {
+        let start = if is_folder(seen.doc) { seen.doc.clone() } else { folder_of(seen.doc) }
+        if project_root(room, start) is .Some(root) { return .Some(root) }
+    }
+    let parts = title_parts(seen.title)
+    let found: Vec<str> = []
+    // Some systems know one folder under names that differ in their capitals.
+    let seen_ids: Vec<(u64, u64)> = []
+    let left = PLACES_LOOKED
+    for place in project_places(room.home) {
+        let repos: Vec<str> = []
+        find_named(place, 0, parts, mut left, mut repos)
+        // One with the same name could lie where nobody looked.
+        if left == 0 { return .None }
+        for r in repos {
+            let info: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(r))
+            let .Ok(st) = info else { continue }
+            if !seen_ids.any({ id => id.0 == st.dev && id.1 == st.inode }) { seen_ids.push((st.dev, st.inode)); found.push(r.clone()) }
+        }
+    }
+    // Two folders of that name: a guess could run the wrong one.
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+fn plan_project(room: MediaRoom, run: u64, seen: MomentRead, work: ProjectWork) -> MomentMsg needs { std.sys.Fs } {
+    let .Some(folder) = project_folder(room, seen) else { return .Trouble { run, why: "Vein cannot tell which project is open. Open one of its files" } }
+    if work.is_git() { let t = git_task(work); return .Planned { run, plan: ProjectPlan { work, folder: folder.clone(), key: project_key(folder, work, t), task: t } } }
+    match plan_in(room, folder, work) {
+        .Some(plan) => .Planned { run, plan }
+        .None => .Trouble { run, why: "“${visible(shorten(path_name(folder), 40))}” names no command ${if work == .Test { "for its tests" } else { "to format its code" }}" }
+    }
+}
+
+fn plan_in(room: MediaRoom, folder: str, work: ProjectWork) -> Option<ProjectPlan> needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let names = [e.name.clone() for e in entries ?? []]
+    let read: Map<str, str> = Map.new()
+    for f in ["package.json", "pyproject.toml", "Makefile", "justfile"] { if names.contains(f) { read.insert(f.clone(), small_file(room, "$folder/$f")) } }
+    let .Some(t) = project_task(work, names, read) else { return .None }
+    .Some(ProjectPlan { work, folder: folder.clone(), key: project_key(folder, work, t), task: t })
+}
+
+fn godot_projects(room: MediaRoom) -> Vec<GodotProject> needs { std.sys.Fs } {
+    let out: Vec<GodotProject> = []
+    for folder in godot_folders(small_file(room, godot_list_file(room.home))) {
+        // Projects that were moved or deleted stay in the list of Godot.
+        if !(std.sys.Fs.exists("$folder/project.godot") ?? false) { continue }
+        out.push(GodotProject { name: godot_name(small_file(room, "$folder/project.godot")), folder: folder.clone() })
+    }
+    out.sort_by { a, b => lower(a.name).cmp(lower(b.name)) }
+    out
+}
+
+fn plan_godot(room: MediaRoom, run: u64, app: FrontApp, title: str, work: ProjectWork) -> MomentMsg needs { std.sys.Fs } {
+    let list = godot_projects(room)
+    let .Some(p) = godot_in_front(title, list) else { return .Projects { run, work: .Some(work), list } }
+    if work == .Build { return .Presets { run, project: p.clone(), list: godot_presets(small_file(room, "${p.folder}/export_presets.cfg")) } }
+    .Planned { run, plan: godot_plan(app.program, p, work) }
+}

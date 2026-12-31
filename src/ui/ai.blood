@@ -1,0 +1,235 @@
+/// Draws Vein's AI quick-answer page (`Page.Ai`, `AI-01`) and the dedicated AI Chat window (`Win.AiChat`, `AI-02`, `AI-03`, `AI-38`).
+namespace vein
+
+pub const AI_CHAT_W: f32 = 860.0
+pub const AI_CHAT_H: f32 = 620.0
+
+/// Renders Markdown AI quick answers inside the launcher panel (`AI-01`) using a virtualized list.
+pub fn draw_ai_panel_page(s: State, p: Pal, mut v: ui.View<Msg>) {
+    draw_answer(s, p, mut v)
+    if !s.can_follow_up() { return }
+    let ink = if s.ai.panel_draft.is_empty() { p.soft } else { p.text }
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(ink), caret_ink: .Some(p.accent)
+        bg: .Some(p.hover), radius: 10.0, corners: .Squircle, pad: ui.Insets.xy(12.0, 8.0)
+    })
+    v.row("follow", ui.Box { w: .Fill, h: .Fixed(s.composer_h()), pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+        v.field("input", "Ask a follow-up…", s.ai.panel_draft, ui.FieldSpec { h: .Fixed(40.0), style: st }) { move text => .Ai { msg: .PanelTyped { text } } }
+    }
+}
+
+fn draw_answer(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let lines = s.ai.panel_md.clone()
+    let view_h = s.list_h() - s.composer_h()
+    if lines.is_empty() {
+        v.col("ai_empty", ui.Box { h: .Fixed(view_h), align: .Center, justify: .Center }) { mut v =>
+            v.text("b", "No AI response yet.", v.style(type_of(13.0, ui.FACE_REGULAR, p.soft)))
+        }
+        return
+    }
+    let gliding = glide(s, "ai_md", s.offset, ui.motion.SWIFT, mut v)
+    let offset = if s.wheel { s.offset } else { gliding }
+    let ys: Vec<f32> = []
+    let y: f32 = 14.0
+    for i in 0..lines.len() { ys.push(y); y += md_row_height(lines, i) }
+    let first: u64 = 0
+    while first + 1 < lines.len() && ys[first] + md_row_height(lines, first) < offset { first += 1 }
+    let end = first
+    while end < lines.len() && ys[end] < offset + view_h { end += 1 }
+    let at = ui.ListAt { first, end, anchor: first, top: ys[first] - offset, sticky: .None, count: lines.len() }
+    v.stack("ai_panel", ui.Box { w: .Fill, h: .Fixed(view_h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.list("md", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(24.0, 0.0) }, at) { mut v =>
+            for i in first..end { draw_md_line(lines, i, p, mut v) }
+        }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll { by: dy }), _ => .Pass } }
+}
+
+/// Dedicated multi-turn AI Chat window (`Win.AiChat`, `AI-02`, `AI-03`, `AI-04`, `AI-07`, `AI-10`, `AI-38`).
+pub fn draw_ai_chat(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let root_bg = if p.dark { ink(0x18181c, 1.0) } else { ink(0xf3f3f6, 1.0) }
+    let side_bg = if p.dark { ink(0x1f1f25, 1.0) } else { ink(0xe9e9ee, 1.0) }
+    v.row("ai_chat", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(root_bg) }) }) { mut v =>
+        draw_chat_sidebar(s, p, side_bg, mut v)
+        v.rect("div", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.line) }) })
+        draw_chat_main(s, p, mut v)
+    }
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Ai { msg: .CloseChatWindow })
+    v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .Ai { msg: .NewChat })
+    if s.ai.chat_busy { v.key(.Escape, ui.Mods {}, .Ai { msg: .ChatStop }) }
+    v.key(.Enter, ui.Mods {}, .Ai { msg: .ChatSend })
+}
+
+fn draw_chat_sidebar(s: State, p: Pal, side_bg: ui.Color, mut v: ui.View<Msg>) {
+    let hdr = v.style(type_of(13.0, ui.FACE_SEMIBOLD, p.soft))
+    let btn_st = v.style(ui.Style { bg: .Some(p.accent), hover_bg: .Some(p.accent), radius: 8.0, corners: .Squircle })
+    let row_on = v.style(ui.Style { bg: .Some(p.pick), radius: 8.0, corners: .Squircle })
+    let row_off = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), radius: 8.0, corners: .Squircle })
+    v.col("sidebar", ui.Box { w: .Fixed(230.0), h: .Fill, gap: 8.0, pad: ui.Insets { left: 12.0, top: 38.0, right: 12.0, bottom: 14.0 }, style: v.style(ui.Style { bg: .Some(side_bg) }) }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("h", "Chats (${s.ai.chats.len()})", hdr)
+            v.space()
+            v.row("new", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0, 0.0), style: btn_st }) { mut v =>
+                v.on_click(.Ai { msg: .NewChat })
+                v.text("l", "+ New", v.style(type_of(12.0, ui.FACE_SEMIBOLD, p.on_accent())))
+            }
+        }
+        v.scroll("history", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+            if s.ai.chats.is_empty() {
+                v.text("empty", "No saved conversations yet.", v.style(type_of(12.0, ui.FACE_REGULAR, p.faint)))
+            }
+            for i in 0..s.ai.chats.len() {
+                // Read in its place: a chat can hold many long answers, and this runs with every key press.
+                let active = s.ai.chats[i].id == s.ai.active_chat_id
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: if active { row_on } else { row_off } }) { mut v =>
+                    v.on_click(.Ai { msg: .SelectChat { id: s.ai.chats[i].id.clone() } })
+                    if active { v.describe(ui.SELECTED, "") }
+                    v.col("tx", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text_box("t", s.ai.chats[i].title, .Fill, .Fixed(16.0), v.style(type_of(12.5, ui.FACE_MEDIUM, p.text)))
+                        v.text_box("m", "${s.ai.chats[i].turns.len()} msg · ${s.ai.chats[i].model}", .Fill, .Fixed(14.0), v.style(type_of(11.0, ui.FACE_REGULAR, p.soft)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_chat_main(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let prov = s.active_ai_provider()
+    let prov_label = match prov {
+        .Some(pr) => "${pr.name} · ${pr.model}"
+        .None => "No AI provider configured"
+    }
+    let pill = v.style(ui.Style { bg: .Some(p.chip), hover_bg: .Some(p.pick), radius: 8.0, corners: .Squircle })
+    let web_on = v.style(ui.Style { bg: .Some(p.accent), radius: 8.0, corners: .Squircle })
+    let card_user = v.style(ui.Style { bg: .Some(p.pick), radius: 10.0, corners: .Squircle })
+    let card_ai = v.style(ui.Style { bg: .Some(p.card), radius: 10.0, corners: .Squircle, border_w: 1.0, border: .Some(p.line) })
+    v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, h: .Fixed(50.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+            tile(mut v, "ic", "sparkles", 24.0, 0xc084fc, 0x7c3aed)
+            v.text("ttl", "Vein AI Chat", v.style(type_of(15.0, ui.FACE_SEMIBOLD, p.text)))
+            v.space()
+            v.row("mdl", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: pill }) { mut v =>
+                v.on_click(.Ai { msg: .ChatCycleModel })
+                v.text("ml", shorten(prov_label, 38), v.style(type_of(12.0, ui.FACE_MEDIUM, p.text)))
+            }
+            v.row("web", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(10.0, 0.0), style: if s.ai.chat_web { web_on } else { pill } }) { mut v =>
+                v.on_click(.Ai { msg: .ChatToggleWeb })
+                v.text("wl", if s.ai.chat_web { "Web: On" } else { "Web: Off" }, v.style(type_of(12.0, ui.FACE_MEDIUM, if s.ai.chat_web { p.on_accent() } else { p.soft })))
+            }
+        }
+        v.rect("r1", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.line) }) })
+        v.scroll("thread", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(18.0) }) { mut v =>
+            let open_chat = s.current_chat_at()
+            let count = match open_chat { .Some(at) => s.ai.chats[at].turns.len(), .None => 0 }
+            if count == 0 {
+                v.col("welcome", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 24.0), gap: 6.0 }) { mut v =>
+                    v.text("w1", "Start a private conversation", v.style(type_of(16.0, ui.FACE_SEMIBOLD, p.text)))
+                    v.text("w2", "Everything stays local except prompts sent to your chosen provider. Attach a file below or toggle Web search.", v.style(type_of(13.0, ui.FACE_REGULAR, p.soft)))
+                }
+            }
+            for i in 0..count {
+                let t = s.ai.chats[open_chat ?? 0].turns[i].clone()
+                let is_user = t.role == "user"
+                v.col_rev("t$i", drawn_as("$is_user ${t.model} ${t.attachment_name} ${t.text}", p), ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.all(12.0), style: if is_user { card_user } else { card_ai } }) { mut v =>
+                    let who = if is_user { "You" } else if !t.model.is_empty() { "AI · ${t.model}" } else { "AI" }
+                    v.row("h", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("who", who, v.style(type_of(11.5, ui.FACE_SEMIBOLD, if is_user { p.accent } else { p.soft })))
+                        if !t.attachment_name.is_empty() { v.text("att", "📎 ${t.attachment_name}", v.style(type_of(11.0, ui.FACE_REGULAR, p.soft))) }
+                    }
+                    let md = parse_markdown(t.text, 74)
+                    v.col("md", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                        for j in 0..md.len() { draw_md_line(md, j, p, mut v) }
+                    }
+                }
+            }
+        }
+        if s.ai.window_tool is .Some(pt) {
+            v.col("ask", ui.Box { w: .Fill, pad: ui.Insets.xy(18.0, 6.0) }) { mut v => draw_chat_approval_banner(pt, p, mut v) }
+        }
+        if !s.ai.window_partial.is_empty() { draw_live_reply(s.ai.window_partial, p, card_ai, mut v) }
+        if !s.ai.chat_status.is_empty() {
+            v.row("status", ui.Box { w: .Fill, pad: ui.Insets.xy(18.0, 8.0) }) { mut v =>
+                v.col("st", ui.Box { w: .Fill }) { mut v =>
+                    let lines = wrap(s.ai.chat_status, 84)
+                    for i in 0..std.num.min<u64>(lines.len(), 6) { v.text("l$i", lines[i], v.style(type_of(12.5, ui.FACE_MEDIUM, p.accent))) }
+                }
+            }
+        }
+        v.rect("r2", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.line) }) })
+        draw_chat_composer(s, p, mut v)
+    }
+}
+
+fn draw_chat_approval_banner(pt: PendingToolCall, p: Pal, mut v: ui.View<Msg>) {
+    let box_st = v.style(ui.Style { bg: .Some(ink(0xf08a00, 0.14)), radius: 10.0, corners: .Squircle, border_w: 1.0, border: .Some(ink(0xf08a00, 0.45)) })
+    let allow_st = v.style(ui.Style { bg: .Some(p.accent), radius: 7.0, corners: .Squircle })
+    let ghost_st = v.style(ui.Style { bg: .Some(p.chip), hover_bg: .Some(p.pick), radius: 7.0, corners: .Squircle })
+    v.col("approve", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.all(12.0), style: box_st }) { mut v =>
+        v.text("t", "Allow “${visible(pt.call.name)}”?", v.style(type_of(13.0, ui.FACE_SEMIBOLD, p.text)))
+        let mono = v.style(type_of(11.5, ui.FACE_MONO, p.soft))
+        let lines = wrap(pt.summary, 78)
+        let high = std.num.min<f32>(lines.len().to_f32() * 16.0 + 4.0, 140.0)
+        v.scroll("s", ui.Box { w: .Fill, h: .Fixed(high) }) { mut v =>
+            for i in 0..lines.len() { v.text("l$i", if lines[i].is_empty() { " " } else { lines[i] }, mono) }
+        }
+        v.row("btns", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            v.row("once", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: allow_st }) { mut v =>
+                v.on_click(.Ai { msg: .ApproveWindowTool { always: false } })
+                v.text("l", "Allow once", v.style(type_of(12.0, ui.FACE_SEMIBOLD, p.on_accent())))
+            }
+            if !pt.always_ask {
+                v.row("all", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: ghost_st }) { mut v =>
+                    v.on_click(.Ai { msg: .ApproveWindowTool { always: true } })
+                    v.text("l", "Always allow", v.style(type_of(12.0, ui.FACE_MEDIUM, p.text)))
+                }
+            }
+            v.row("deny", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: ghost_st }) { mut v =>
+                v.on_click(.Ai { msg: .DenyWindowTool })
+                v.text("l", "Deny", v.style(type_of(12.0, ui.FACE_MEDIUM, p.soft)))
+            }
+        }
+    }
+}
+
+fn draw_chat_composer(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let field_st = v.style(ui.Style {
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(if s.ai.chat_draft.is_empty() { p.faint } else { p.text })
+        caret_ink: .Some(p.accent), bg: .Some(p.card), radius: 8.0, corners: .Squircle, border_w: 1.0, border: .Some(p.line)
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let att_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(if s.ai.chat_attach.is_empty() { p.faint } else { p.soft })
+        caret_ink: .Some(p.accent), bg: .Some(p.hover), radius: 7.0, corners: .Squircle, pad: ui.Insets.xy(8.0, 4.0), border: .Some(ui.Color.clear())
+    })
+    let send_st = v.style(ui.Style { bg: .Some(p.accent), radius: 8.0, corners: .Squircle })
+    v.col("compose", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        v.field("attach", "Optional local file path to attach (code, text, PDF, PNG/JPG)…", s.ai.chat_attach, ui.FieldSpec { h: .Fixed(26.0), style: att_st }) { move text => .Ai { msg: .ChatAttachTyped { path: text } } }
+        v.row("row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.field("input", "Message AI… (Return to send)", s.ai.chat_draft, ui.FieldSpec { h: .Fixed(36.0), style: field_st }) { move text => .Ai { msg: .ChatTyped { text } } }
+            v.row("send", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: send_st }) { mut v =>
+                if s.ai.chat_busy { v.on_click(.Ai { msg: .ChatStop }) } else { v.on_click(.Ai { msg: .ChatSend }) }
+                v.text("l", if s.ai.chat_busy { "Stop" } else { "Send" }, v.style(type_of(13.0, ui.FACE_SEMIBOLD, p.on_accent())))
+            }
+        }
+    }
+}
+
+/// Keep the newest lines visible above the input even when history is scrolled away.
+fn draw_live_reply(text: str, p: Pal, card: ui.StyleId, mut v: ui.View<Msg>) {
+    let lines = parse_markdown(text, 74)
+    let first = lines.len()
+    let height: f32 = 0.0
+    while first > 0 {
+        let h = md_row_height(lines, first - 1)
+        if height + h > 176.0 && first < lines.len() { break }
+        first -= 1
+        height += h
+    }
+    v.col("live", ui.Box { w: .Fill, pad: ui.Insets.xy(18.0, 8.0) }) { mut v =>
+        v.col("answer", ui.Box { w: .Fill, style: card, pad: ui.Insets.all(12.0) }) { mut v =>
+            v.text("who", "AI · Responding…", v.style(type_of(11.5, ui.FACE_SEMIBOLD, p.accent)))
+            for i in first..lines.len() { draw_md_line(lines, i, p, mut v) }
+        }
+    }
+}

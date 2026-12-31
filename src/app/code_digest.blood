@@ -1,0 +1,108 @@
+/// Fingerprints of code that was allowed to run, so that anything else asks again.
+namespace vein
+
+const DIGEST_FILE_MAX: u64 = 1_048_576
+const DIGEST_TOTAL_MAX: u64 = 16_777_216
+const DIGEST_ENTRIES_MAX: u64 = 20_000
+const DIGEST_DEPTH_MAX: u64 = 40
+
+/// SHA-256 over a manifest, every file in its folder, and every file its command names. A file that is too large to read each time
+/// counts with its size and times instead, so a change still shows.
+pub fn code_digest(folder: str, manifest_src: str, run: Vec<str>) -> str needs { std.sys.Fs } { fingerprint(folder, manifest_src, run, .Contents) }
+
+/// The files of an installed extension and nothing else, so a copy of the same files has the same one.
+fn installed_digest(folder: str, manifest_src: str) -> str needs { std.sys.Fs } { fingerprint(folder, manifest_src, [], .Whole) }
+
+/// What a signature is about: every file but the signature itself.
+fn signed_digest(folder: str, manifest_src: str) -> str needs { std.sys.Fs } { fingerprint(folder, manifest_src, [], .Signed) }
+
+/// What a fingerprint is made of: the files themselves, only what the disk says about them, every file that can be installed, or those without the signature.
+@derive(Copy, Eq) enum Reading { Contents, Stamps, Whole, Signed }
+
+/// Fingerprints from earlier scans. A scan happens each time Vein opens, and reading everything again would hold up the search
+/// that waits behind it. A file cannot change without its stamp changing, and what starts is read in full once more.
+pub struct KnownCode { seen: Map<str, (str, str)> = Map.new(), signed: Map<str, (str, str)> = Map.new() }
+
+/// The key an extension is signed with, looked at again only when its files changed. Call after `digest`.
+fn KnownCode.signer(mut k: KnownCode, folder: str, manifest_src: str, m: ExtManifest) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("$folder/$SIGNATURE_FILE") ?? false) { return "" }
+    let now = match k.seen.get_cloned(folder) { .Some((_, digest)) => digest, .None => "" }
+    if k.signed.get_cloned(folder) is .Some((old, key)) && old == now { return key }
+    let key = match signer_of(folder, manifest_src, m) { .Ok(x) => x, .Err(_) => SIGNER_BROKEN }
+    k.signed.insert(folder.clone(), (now, key.clone()))
+    key
+}
+
+pub fn KnownCode.digest(mut k: KnownCode, folder: str, manifest_src: str, run: Vec<str>) -> str needs { std.sys.Fs } {
+    let stamp = fingerprint(folder, manifest_src, run, .Stamps)
+    if k.seen.get_cloned(folder) is .Some((old, digest)) && old == stamp { return digest }
+    let digest = code_digest(folder, manifest_src, run)
+    k.seen.insert(folder.clone(), (stamp, digest.clone()))
+    digest
+}
+
+fn fingerprint(folder: str, manifest_src: str, run: Vec<str>, how: Reading) -> str needs { std.sys.Fs } {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(manifest_src))
+    let left = if how == .Whole || how == .Signed { EXT_COPY_FILE_MAX * EXT_COPY_FILES_MAX } else { DIGEST_TOTAL_MAX }
+    let seen: u64 = 0
+    // Without a folder of its own the command may be run anywhere, so only the files it names count.
+    let own = !folder.is_empty() && (std.sys.Fs.exists("$folder/vein.json") ?? false) || (std.sys.Fs.exists("$folder/theme.json") ?? false)
+    if own { digest_folder(folder, 0, how, mut seen, mut left, mut h) }
+    for arg in run {
+        let name = arg.trim()
+        if name.is_empty() || is_unc_path(name) { continue }
+        let path = if is_abs_path(name) { name.clone() } else if folder.is_empty() { continue } else { "$folder/$name" }
+        digest_file(path, how, mut left, mut h)
+    }
+    // Files that were not looked at could change without anybody hearing of it.
+    if seen > DIGEST_ENTRIES_MAX { return TOO_MUCH_CODE }
+    let sum = h.finish()
+    hex_text(sum[..])
+}
+
+fn digest_folder(dir: str, depth: u64, how: Reading, mut seen: u64, mut left: u64, mut h: std.crypto.Sha256) needs { std.sys.Fs } {
+    if depth > DIGEST_DEPTH_MAX { seen = DIGEST_ENTRIES_MAX + 1 }
+    if seen > DIGEST_ENTRIES_MAX { return }
+    let litter = any_litter()
+    let entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(dir) { .Ok(list) => list, .Err(_) => return }
+    for e in entries {
+        // Neither what the file manager leaves behind nor Git's own folder is ever run.
+        if e.name == ".git" || litter.contains(e.name) || (how == .Signed && depth == 0 && e.name == SIGNATURE_FILE) { continue }
+        seen += 1
+        if seen > DIGEST_ENTRIES_MAX { return }
+        let path = "$dir/${e.name}"
+        h.update(std.bytes.of_str("\n$depth ${e.name}\n"))
+        // A linked folder is run as if it stood here, so its files count too.
+        let linked = e.kind == .Symlink && (match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(st) => st.kind == .Dir, .Err(_) => false })
+        if e.kind == .Dir || linked { digest_folder(path, depth + 1, how, mut seen, mut left, mut h) } else { digest_file(path, how, mut left, mut h) }
+    }
+}
+
+/// Follows a link, because running it would.
+fn digest_file(path: str, how: Reading, mut left: u64, mut h: std.crypto.Sha256) needs { std.sys.Fs } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    let .Ok(st) = found else { return }
+    if st.kind != .File { return }
+    let most = if how == .Whole || how == .Signed { EXT_COPY_FILE_MAX } else { DIGEST_FILE_MAX }
+    if how != .Stamps && st.len <= most && st.len <= left {
+        let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, most)
+        if raw is .Some(bytes) {
+            left -= std.num.min<u64>(left, bytes.len())
+            h.update(std.bytes.of_str("\n---${bytes.len()}\n"))
+            h.update(bytes.view_of())
+            return
+        }
+    }
+    h.update(std.bytes.of_str("\n+++${st.len} ${st.modified.ns} ${st.changed.ns} ${st.inode}\n"))
+}
+
+/// Whether the code in `folder` is still what was allowed.
+fn unchanged_code(folder: str, manifest: str, run: Vec<str>, digest: str) -> bool needs { std.sys.Fs } {
+    if digest.is_empty() { return true }
+    if digest == TOO_MUCH_CODE { return false }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("$folder/$manifest", MANIFEST_MAX)
+    let .Some(b) = raw else { return false }
+    let text: Option<str> = try b.to_str()
+    match text { .Some(src) => code_digest(folder, src, run) == digest, .None => false }
+}

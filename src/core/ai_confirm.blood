@@ -1,0 +1,113 @@
+/// What happens after a question about AI: a tool, a server, a coding agent, or something to delete.
+namespace vein
+
+/// Where a question to AI was asked.
+@derive(Copy, Eq) pub enum AiSeat { Panel, Window }
+
+fn State.approve_pending_tool(mut s: State, always: bool, seat: AiSeat) {
+    let in_window = seat == .Window
+    let asked = if in_window { s.ai.window_tool.clone() } else { s.ai.pending_tool.clone() }
+    if in_window { s.ai.window_tool = .None } else { s.ai.pending_tool = .None }
+    let .Some(pending) = asked else { if !in_window { s.leave_page() }; return }
+    if always && !pending.always_ask {
+        set_tool_policy(mut s.ai.approvals, pending.call.name, .Allow)
+        s.effects.push(.Ai { work: .SaveApprovals })
+    }
+    let known = for p in s.prefs.ai_providers { if p.id == pending.provider.id && same_destination(p, pending.provider) { break true } } else { false }
+    if !known {
+        if in_window { s.ai.chat_status = "That provider is gone. Ask again." } else { s.settle("That provider is gone. Ask again.") }
+        return
+    }
+    let prov = pending.provider.clone()
+    let run = s.next_ai_run(in_window)
+    if in_window {
+        s.start_window_reply(run, pending.chat_id, "Running ${pending.call.name}…")
+    } else {
+        s.heading = s.ai.panel_title.clone()
+        s.wait_for_ai()
+    }
+    let trusted_scripts = s.trusted_ai_scripts()
+    let tools = builtin_agent_tools(trusted_scripts, s.all_mcp_tools(), s.ai.approvals)
+    let work: AiEffect = .RunApprovedTool {
+        run, chat_id: pending.chat_id, in_window, provider: prov.clone(), system_prompt: pending.system_prompt
+        messages: pending.messages, call: pending.call, tools, approvals: s.ai.approvals.clone(), mcp_servers: s.trusted_mcp_servers()
+        scripts: trusted_scripts, extensions: s.trusted_ai_extensions()
+    }
+    s.push_ai(prov, work)
+}
+
+fn State.deny_pending_tool(mut s: State, in_window: bool) {
+    let asked = if in_window { s.ai.window_tool.clone() } else { s.ai.pending_tool.clone() }
+    let .Some(pending) = asked else { return }
+    if in_window {
+        s.ai.window_tool = .None
+        s.ai.chat_busy = false
+        s.ai.chat_status = "Denied tool “${pending.call.name}”."
+    } else {
+        s.ai.pending_tool = .None
+        s.settle("Denied tool “${pending.call.name}”")
+    }
+}
+
+/// Confirms AI-related `Page.Ask` prompts (screen capture, coding agent, deletions, MCP trust, tool approval).
+fn State.confirm_ai_ask(mut s: State, op: AiForm) -> bool {
+    match op {
+        .ConfirmScreen => {
+            let prompt = s.ai.pending_screen_prompt.clone()
+            s.ai.pending_screen_prompt = ""
+            s.start_quick_ask(prompt, AiAskOpts { screen: true })
+            true
+        }
+        .ConfirmCoding => {
+            let .Some((agent, folder, prompt)) = s.ai.pending_coding.clone() else { s.leave_page(); return true }
+            s.ai.pending_coding = .None
+            s.run += 1; s.heading = "Coding Agent ($agent)"; s.wait_for_ai()
+            s.effects.push(.Ai { work: .CodingAgent { run: s.run, agent, folder, prompt } })
+            true
+        }
+        .ClearChats => {
+            s.stop_window_reply()
+            s.ai.chats = []; s.ai.active_chat_id = ""; s.settle_about()
+            s.effects.push(.Ai { work: .SaveChats })
+            s.settle("AI chat history cleared")
+            true
+        }
+        .DeleteChat { id } => {
+            if id == s.ai.active_chat_id { s.stop_window_reply() }
+            s.ai.chats.retain({ c => c.id != id })
+            if s.ai.active_chat_id == id { s.ai.active_chat_id = if s.ai.chats.is_empty() { "" } else { s.ai.chats[0].id.clone() } }
+            s.settle_about(); s.effects.push(.Ai { work: .SaveChats }); s.settle("Deleted AI chat"); true
+        }
+        .DeleteCommand { id } => {
+            s.ai.commands.retain({ c => c.id != id })
+            s.effects.push(.Ai { work: .SaveCommands }); s.settle("Deleted custom AI command"); true
+        }
+        .DeleteMemory { id } => {
+            s.ai.memories.retain({ m => m.id != id })
+            s.effects.push(.Ai { work: .SaveMemories }); s.settle("Deleted AI memory"); true
+        }
+        .RemoveMcp { name } => {
+            s.ai.mcp_servers.retain({ m => m.name != name })
+            s.prefs.ai_trusted_mcp.retain({ k => !k.starts_with("$name|") })
+            s.ai.mcp_tools.remove(name)
+            s.forget_tool_rules(name)
+            s.effects.push(.Ai { work: .SaveMcp }); s.effects.push(.SavePrefs)
+            s.settle("Removed MCP server “$name”"); true
+        }
+        .TrustMcp { name } => {
+            for srv in s.ai.mcp_servers {
+                if srv.name == name {
+                    s.effects.push(.Ai { work: .PinMcp { server: srv.clone() } })
+                    s.settle("Connected MCP server “$name”")
+                    return true
+                }
+            }
+            s.leave_page(); true
+        }
+        .DropKey { provider_id } => { s.leave_page(); s.effects.push(.Ai { work: .DeleteKey { provider_id: provider_id.clone() } }); true }
+        .SwapKey { provider_id } => { s.leave_page(); s.effects.push(.Ai { work: .SaveKeyFromClipboard { provider_id: provider_id.clone() } }); true }
+        .ConfirmSemantic => { s.leave_page(); s.build_semantic(); true }
+        .ApproveTool => { s.approve_pending_tool(false, .Panel); true }
+        _ => false
+    }
+}

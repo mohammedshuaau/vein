@@ -1,0 +1,70 @@
+/// What tests need to know about the system they run on, so that the same check means something everywhere.
+namespace vein
+
+/// Where an app of this name would be.
+fn own_app(name: str) -> str { match std.os.target() { .MacOs => "/Applications/$name.app", .Windows => "C:/Apps/$name.exe", _ => "/usr/share/applications/$name.desktop" } }
+
+/// Folders with programs, as little of them as an app that was not started from a terminal gets.
+fn few_paths() -> str { if std.os.target() is .Windows { "C:/Windows/System32/WindowsPowerShell/v1.0;C:/Windows/System32;C:/Program Files/nodejs;C:/Program Files/Git/bin" } else { "/usr/bin:/bin" } }
+
+/// The same with the languages that tests use. On Windows those can be anywhere, so the folders of this computer are taken.
+fn language_paths() -> str needs { std.sys.Env } { if std.os.target() is .Windows { std.sys.Env.var("PATH") ?? "" } else { "/usr/bin:/bin" } }
+
+/// Every key that a test holds, as this system writes it.
+fn held_names(keys: Vec<HeldKey>, last: u32) -> Vec<str> { let out = [held(k) for k in keys]; out.push(key_name(last)); out }
+
+/// Links need a right on Windows that not everybody has.
+fn may_link(dir: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.write("$dir/link-target", std.bytes.of_str("x"))) is .Err { return false }
+    let made = (try std.sys.Fs.symlink("$dir/link-target", "$dir/link-try")) is .Ok
+    if made { let _ = (try std.sys.Fs.remove("$dir/link-try")) is .Ok }
+    let _ = (try std.sys.Fs.remove("$dir/link-target")) is .Ok
+    made
+}
+
+test "programs are found by the names that scripts use" {
+    if std.os.target() is .Windows {
+        assert local_program("/usr/bin/python3") == "python" && local_program("/bin/sh") == "bash" && local_program("node") == "node"
+        assert only_stands_in("C:\\Windows\\System32", "bash") && !only_stands_in("C:/Program Files/Git/bin", "bash") && same_env_name("SystemRoot", "SYSTEMROOT")
+    } else { assert local_program("/bin/sh") == "/bin/sh" && !only_stands_in("/usr/bin", "python") && !same_env_name("Path", "PATH") }
+}
+
+test "signs that a font of Linux may lack are drawn as ones that every font has" {
+    let linux = std.os.target() is .Linux
+    assert drawable("5 USD → EUR") == if linux { "5 USD › EUR" } else { "5 USD → EUR" }
+    assert drawable("↩") == if linux { "Enter" } else { "↩" } && drawable("Café, 日本") == "Café, 日本" && drawable("").is_empty()
+    assert (arrow_symbol("←") is .Some(_)) == linux && arrow_symbol("K") is .None
+}
+
+test "only GNOME under Wayland leaves the bar of a window to Vein" {
+    let linux = std.os.target() is .Linux
+    assert bare_windows("wayland-0", "ubuntu:GNOME") == linux && !bare_windows("", "GNOME") && !bare_windows("wayland-0", "KDE") && !bare_windows("wayland-1", "sway")
+}
+
+test "symbols are drawn by name or by a letter of the system's font" {
+    let target = std.os.target()
+    if target is .MacOs { assert symbol_glyph("trash.fill") is .None && symbol_fonts(-1).is_empty(); return }
+    assert symbol_glyph("trash.fill") != symbol_glyph("gear") && symbol_glyph("something.new") is .Some(_)
+    // Windows brings one form of each symbol. Vein's own font, on Linux, has the filled one too.
+    assert (symbol_glyph("trash.fill") == symbol_glyph("trash")) == (target is .Windows)
+    if target is .Windows { assert !symbol_fonts(-1).is_empty() } else { assert symbol_fonts(-1).is_empty() && symbol_fonts(7) == ["/proc/self/fd/7"] }
+}
+
+test "an icon stands in for emoji where they are not drawn" {
+    assert draws_emoji() == !(std.os.target() is .Linux)
+    let (symbol, emoji) = drawn_icon(State.new(Prefs {}, []), "🍊")
+    assert if draws_emoji() { emoji == "🍊" } else { emoji.is_empty() && symbol == "puzzlepiece.extension.fill" }
+    assert drawn_icon(State.new(Prefs {}, []), "star.fill") == ("star.fill", "")
+}
+
+test "every system finds the more exact of two names" {
+    // A name that comes after a shorter one it begins with would never be used.
+    for i in 0..SYMBOLS.len() { for j in 0..i { assert !SYMBOLS[i].0.starts_with(SYMBOLS[j].0) } }
+}
+
+test "apps that the system keeps in no folder are added once" {
+    let has: Vec<Item> = [Item { kind: .App, title: "Paint", detail: "", target: own_app("Paint") }]
+    let all = with_store_apps(has, "a!App\tCalculator\nb!App\tPaint\n!\t\nodd\nc!App\tCalculator\n")
+    assert all.len() == 2 && all[1].target == own_app("Paint") && all[0].title == "Calculator" && all[0].target == "shell:AppsFolder\\a!App"
+    assert is_app(all[0].target) == (std.os.target() is .Windows) && with_store_apps([], "").is_empty()
+}

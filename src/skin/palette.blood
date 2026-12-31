@@ -1,0 +1,49 @@
+/// A skin's colours, ready to draw with.
+namespace vein
+
+/// A skin's colours, ready to draw with.
+pub struct Pal {
+    dark: bool
+    fill: ui.Color, solid: ui.Color, solid_low: ui.Color, rim: ui.Color, line: ui.Color
+    text: ui.Color, soft: ui.Color, faint: ui.Color
+    pick: ui.Color, hover: ui.Color, chip: ui.Color, card: ui.Color, accent: ui.Color
+}
+
+pub fn Pal.of(s: Shades, dark: bool) -> Pal {
+    Pal {
+        dark, fill: colour(s.fill), solid: colour(s.solid), solid_low: colour(s.solid_low), rim: colour(s.rim), line: colour(s.line)
+        text: colour(s.text), soft: colour(s.soft), faint: colour(s.faint)
+        pick: colour(s.pick), hover: colour(s.hover), chip: colour(s.chip)
+        card: if dark { ink(WHITE, 0.012) } else { ink(WHITE, 0.75) }, accent: colour(s.accent)
+    }
+}
+
+/// Text on a button in the accent colour: white, or black where the accent is so light that white could not be read.
+pub fn Pal.on_accent(p: Pal) -> ui.Color {
+    let light = p.accent.r * 0.2126 + p.accent.g * 0.7152 + p.accent.b * 0.0722
+    if light > 0.4 { ink(BLACK, 1.0) } else { ink(WHITE, 1.0) }
+}
+
+/// Words and marks that say something is fine, wants attention, or will delete. Darker in the light look, or nobody could read them there.
+pub fn Pal.good(p: Pal) -> ui.Color { if p.dark { ink(0x5bd98a, 1.0) } else { ink(0x126c34, 1.0) } }
+pub fn Pal.wary(p: Pal) -> ui.Color { if p.dark { ink(0xffb340, 1.0) } else { ink(0x8f4700, 1.0) } }
+pub fn Pal.grave(p: Pal) -> ui.Color { if p.dark { ink(0xffa0a9, 1.0) } else { ink(0xb3202f, 1.0) } }
+
+/// `#RRGGBB` or `#RRGGBBAA`; magenta for anything else, so that a mistake is easy to see.
+pub fn colour(text: str) -> ui.Color {
+    let n = text.len()
+    if (n != 7 && n != 9) || text.byte(0) != '#' { return ui.Color.from_rgb(0xff00ff, 1.0) }
+    let value: u32 = 0
+    for i in 1..n {
+        let c = text.byte(i)
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return ui.Color.from_rgb(0xff00ff, 1.0) }
+        value = value * 16 + digit.to_u32()
+    }
+    if n == 7 { ui.Color.from_rgb(value, 1.0) } else { ui.Color.from_rgb(value / 256, (value % 256).to_f32() / 255.0) }
+}
+
+const WHITE: u32 = 0xffffff
+const BLACK: u32 = 0x000000
+
+/// Blending is in linear light, where white over a dark colour looks far stronger than its alpha.
+fn ink(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, a) }

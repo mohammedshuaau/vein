@@ -1,0 +1,29 @@
+/// Pixels of a picture file on every system: the system's own decoder first, and Vein's own for PNG where there is none.
+namespace vein
+
+const PICTURE_FILE_MAX: u64 = 41_943_040
+
+/// As RGBA in `out`, at most `side` pixels. Width and height in one number, or 0.
+fn picture_pixels(path: str, side: u32, mut out: [u8]) -> u64 needs { std.sys.Fs, Native } {
+    let packed = Native.clip_picture(std.bytes.of_str(path), side, mut out)
+    if packed != 0 { return packed }
+    let read: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, PICTURE_FILE_MAX)
+    let .Some(b) = read else { return 0 }
+    let read_here: Option<Pixels> = match pixels_of_png(b.view_of()) { .Some(p) => .Some(p), .None => pixels_of_icon(b.view_of()) }
+    let .Some(all) = read_here else { return 0 }
+    let p = all.shrunk(side.to_u64())
+    if p.rgba.len() > out.len() { return 0 }
+    for i in 0..p.rgba.len() { out[i] = p.rgba[i] }
+    p.w << 32 | p.h
+}
+
+/// Makes the small picture for the list when the system did not. False when the file is no picture after all.
+fn small_picture(path: str, thumb: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(thumb) ?? false { return true }
+    let read: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, PICTURE_FILE_MAX)
+    let .Some(b) = read else { return false }
+    // It is kept, and shown without a small picture.
+    if png_too_large(b.view_of()) { return true }
+    let .Some(p) = pixels_of_png(b.view_of()) else { return false }
+    write_private_atomic(thumb, p.boxed(THUMB_SIDE).view_of()) is .Ok
+}

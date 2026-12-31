@@ -1,0 +1,340 @@
+/// What a screen reader is told.
+namespace vein
+
+/// Sends a message as the windows do, and lets the pause go by. Answers what was said.
+fn hears(mut s: State, move msg: Msg) -> str {
+    let cmds = ui.Cmds.new<Msg>()
+    act(mut s, move msg, mut cmds)
+    waits(mut s)
+}
+
+fn waits(mut s: State) -> str {
+    let cmds = ui.Cmds.new<Msg>()
+    let from = s.effects.len()
+    act(mut s, .Speak { turn: s.speech.turn }, mut cmds)
+    for i in from..s.effects.len() { if s.effects[i].clone() is .Say { words, .. } { return words } }
+    ""
+}
+
+fn listener() -> State {
+    let s = sample()
+    s.speech.on = true
+    s.shown = true
+    let _ = hears(mut s, .Woke)
+    s
+}
+
+test "moving says the line, its place and how many there are" {
+    let s = listener()
+    let _ = hears(mut s, .Typed { text: "sa" })
+    assert s.results.len() > 1
+    let next = s.results[1].title.clone()
+    let words = hears(mut s, .Move { by: 1 })
+    assert words.starts_with(next) && words.ends_with("2 of ${s.results.len()}")
+}
+
+test "a held arrow key says only where it stopped" {
+    let s = listener()
+    let _ = hears(mut s, .Typed { text: "s" })
+    let cmds = ui.Cmds.new<Msg>()
+    let from = s.effects.len()
+    act(mut s, .Move { by: 1 }, mut cmds)
+    let old = s.speech.turn
+    act(mut s, .Move { by: 1 }, mut cmds)
+    act(mut s, .Speak { turn: old }, mut cmds)
+    for i in from..s.effects.len() { assert !(s.effects[i].clone() is .Say { .. }) }
+    assert waits(mut s).contains("3 of ")
+    assert waits(mut s) == ""
+}
+
+test "without a screen reader nothing is prepared or said" {
+    let s = listener()
+    s.speech.on = false
+    let turn = s.speech.turn
+    assert hears(mut s, .Typed { text: "sa" }) == ""
+    assert hears(mut s, .Move { by: 1 }) == "" && s.speech.turn == turn
+}
+
+test "nothing that fits is said, and so is an empty action menu" {
+    let s = listener()
+    s.go(.Links)
+    assert hears(mut s, .Typed { text: "zzqqy" }).contains("Nothing found")
+    let _ = hears(mut s, .Typed { text: "" })
+    assert hears(mut s, .Menu).starts_with("Actions, ")
+    assert hears(mut s, .MenuTyped { text: "zzqqy" }) == "No action has that name"
+}
+
+test "a question says what it asks, why, and which key answers" {
+    let s = listener()
+    s.heading = "Wiki"
+    s.purpose = .DeleteLink { name: "Wiki" }
+    s.page = .Ask
+    let words = hears(mut s, .Woke)
+    assert words.contains("Delete “Wiki”?") && words.contains("cannot be undone") && words.contains("cannot be undone. Press Return") && words.contains("Escape")
+}
+
+test "a question with details says them too, up to a limit and never through a letter" {
+    let s = listener()
+    s.script = .Some(Script { path: "/s/${"é".repeat(3000)}", title: "Tidy", exec: ["python3"] })
+    s.purpose = .Script
+    s.page = .Ask
+    let words = hears(mut s, .Woke)
+    assert words.contains("Run “Tidy” for the first time?") && words.contains("Script: /s/é") && words.contains("There is more on the page") && words.len() < 4000
+}
+
+test "every page has words, also with nothing on it" {
+    let s = listener()
+    s.heading = "Title"
+    for page in [Page.Ask, Page.Arguments, Page.Keys, Page.Busy, Page.Output, Page.Picture, Page.Ai] {
+        s.page = page
+        assert !s.spoken().page.words.trim().is_empty()
+    }
+    s.fields = []; s.values = []; s.lines = []; s.menu = []; s.results = []; s.rows = []
+    for page in [Page.Actions, Page.Ask, Page.Arguments, Page.Output, Page.Ai] {
+        s.page = page
+        assert !s.spoken().page.words.contains("0 of") && !s.spoken().choice.words.contains("0 of")
+    }
+}
+
+test "a form says the field, its options and where it is" {
+    let s = listener()
+    s.heading = "Translate"
+    s.purpose = .Script
+    s.fields = [Argument { placeholder: "Text", optional: true }, Argument { placeholder: "To", kind: "dropdown", data: [Choice { title: "Dhivehi", value: "dv" }] }]
+    s.values = ["secret words", "dv"]
+    s.value_at = 0
+    s.page = .Arguments
+    let words = hears(mut s, .Woke)
+    assert words == "Translate. Text, optional, 1 of 2"
+    assert hears(mut s, .Move { by: 1 }) == "To, Dhivehi, Left and Right Arrow change it, 2 of 2"
+}
+
+test "typing in a field does not repeat it" {
+    let s = listener()
+    s.fields = [Argument { placeholder: "Text" }]; s.values = [""]; s.value_at = 0; s.page = .Arguments
+    let _ = hears(mut s, .Woke)
+    assert hears(mut s, .Value { at: 0, text: "a" }) == ""
+}
+
+test "an answer is said when it comes, and only then" {
+    let s = listener()
+    s.page = .Ai
+    s.heading = "Ask AI"
+    s.ai.panel_waiting = true
+    assert hears(mut s, .Woke) == "Waiting for the answer"
+    s.output = "Half an ans"
+    assert hears(mut s, .Woke) == ""
+    s.ai.panel_waiting = false
+    s.output = "The whole answer"
+    assert hears(mut s, .Woke) == "Ask AI. The whole answer"
+}
+
+test "opening the Chat window does not read old answers, a new one is read" {
+    let s = listener()
+    s.shown = false
+    let _ = hears(mut s, .Woke)
+    s.ai.chats = [AiChat { id: "c", title: "T", turns: [AiTurn { role: "user", text: "Q" }, AiTurn { role: "assistant", text: "Old" }] }]
+    s.ai.active_chat_id = "c"
+    s.ai.chat_open = true
+    assert hears(mut s, .Woke) == ""
+    s.ai.chat_busy = true
+    assert hears(mut s, .Woke) == "Waiting for the answer"
+    s.ai.chat_busy = false
+    s.ai.chats[0].turns.push(AiTurn { role: "assistant", text: "New" })
+    assert hears(mut s, .Woke) == "New"
+}
+
+test "messages are said, also while Vein is hidden, and nothing else is then" {
+    let s = listener()
+    s.note = .Some(Note { text: "Copied" })
+    assert hears(mut s, .Woke) == "Copied"
+    s.shown = false
+    s.note = .None
+    assert hears(mut s, .Woke) == ""
+    s.hud = .Some(Note { text: "Tea is ready" })
+    assert hears(mut s, .Woke) == "Tea is ready"
+}
+
+test "the same message is said again when it comes again, and not when it only stays" {
+    let s = listener()
+    s.shown = false
+    s.side = .Draw
+    s.shots.drawing = .Some(Drawing { path: "/p.png", run: 1, w: 400.0, h: 300.0 })
+    let _ = hears(mut s, .Woke)
+    assert hears(mut s, to_drawing(.Save)) == "Draw something first" && hears(mut s, to_drawing(.Save)) == "Draw something first"
+    assert hears(mut s, .Woke) == ""
+    s.hud = .Some(Note { text: "Reminder: Tea" })
+    assert hears(mut s, .Woke) == "Reminder: Tea"
+    let p = listener()
+    p.note = .Some(Note { text: "Copied" })
+    let _ = hears(mut p, .Woke)
+    p.lines = ["a"]; p.page = .Output
+    let _ = hears(mut p, .Woke)
+    assert !hears(mut p, .Escape).contains("Copied")
+}
+
+test "a window that only stands open behind others stays quiet when the panel closes" {
+    let s = listener()
+    s.settings = true
+    s.shots.drawing = .Some(Drawing { path: "/p.png", run: 1 })
+    s.shown = false
+    assert hears(mut s, .Woke) == ""
+    assert hears(mut s, .InUse { side: .Settings, on: true }).starts_with("Vein Settings")
+    let _ = hears(mut s, .InUse { side: .Settings, on: false })
+    assert s.side == .None
+}
+
+test "a line that only counts on is not said again and again" {
+    let s = listener()
+    s.go(.Monitor)
+    s.shown = true
+    s.results = [Item { kind: .Command, title: "Processor", detail: "3%", target: "mon:cpu" }]
+    s.sel = 0
+    let _ = waits(mut s)
+    let _ = s.spoken()
+    s.speech.now = s.spoken()
+    let _ = waits(mut s)
+    s.results[0].detail = "4%"
+    let now = s.spoken()
+    assert now.choice.about == s.speech.now.choice.about && news(s.speech.now, now) == ""
+}
+
+test "progress is said once, other words again" {
+    let s = listener()
+    s.page = .Busy
+    s.purpose = .Media { op: .Moves }
+    s.media.working = .Some(MediaRun { run: 1, tool: .Resize, count: 1 })
+    assert hears(mut s, .Woke).contains("Escape lets it work")
+    s.media.working = .Some(MediaRun { run: 1, tool: .Resize, count: 1, part: .Some(12) })
+    assert hears(mut s, .Woke) == ""
+    s.media.working = .Some(MediaRun { run: 1, tool: .Resize, count: 1, part: .Some(13) })
+    assert hears(mut s, .Woke) == ""
+    assert steady("é 12% done").about == "édone" && steady("Asked 3 of 20").about == steady("Asked 14 of 20").about
+}
+
+test "a line whose number moves stays quiet, and one that was switched is said" {
+    let s = listener()
+    s.go(.Media)
+    s.results = [Item { kind: .Command, title: "Video", detail: "Return stops it", target: "media:job" }]
+    s.sel = 0
+    let a = s.spoken().choice
+    s.results[0].detail = "43% · Return stops it"
+    assert s.spoken().choice.about == a.about
+    s.results[0].detail = "Done"
+    assert s.spoken().choice.about != a.about
+}
+
+test "the window for drawing warns before a drawing is lost" {
+    let s = listener()
+    s.shown = false
+    s.side = .Draw
+    s.shots.drawing = .Some(Drawing { path: "/p.png", run: 1, w: 400.0, h: 300.0 })
+    assert hears(mut s, .Woke) == "Draw on Picture. Arrow, Red, Medium, 0 marks"
+    assert hears(mut s, to_drawing(.Tool { tool: .Box })) == "Box, Red, Medium, 0 marks"
+    assert hears(mut s, to_drawing(.Add)) == "Box, Red, Medium, 1 mark, the last one 50 percent across and 50 percent down"
+    assert hears(mut s, to_drawing(.Nudge { dx: 1.0, dy: 0.0, end: false })).contains("51 percent across")
+    assert hears(mut s, to_drawing(.Escape)).contains("not saved. Press Escape again")
+}
+
+test "a picture is said by its title, never by its path or its blocks" {
+    let s = listener()
+    s.heading = "QR Code"
+    s.output = "█▀▄"
+    s.page = .Picture
+    assert hears(mut s, .Woke) == "QR Code, picture"
+}
+
+test "a step of an automation says the program and the file that run" {
+    let s = listener()
+    s.script = .Some(Script { path: "/s/echo.py", title: "Echo", exec: ["python3"] })
+    s.values = ["hello"]
+    s.purpose = .ApproveRecipe
+    s.page = .Ask
+    let words = hears(mut s, .Woke)
+    assert words.contains("Run “Echo” once?") && words.contains("python3") && words.contains("/s/echo.py") && words.contains("hello")
+    assert s.page_text().contains("/s/echo.py")
+}
+
+test "a question that is too long to hear says that there is more" {
+    assert most("short", 10) == "short"
+    assert most("é".repeat(10), 11).contains("There is more on the page")
+}
+
+test "trying again says again why it does not work" {
+    let s = listener()
+    s.fields = [Argument { placeholder: "Text" }]; s.values = [""]; s.value_at = 0; s.purpose = .Script; s.page = .Arguments
+    s.script = .Some(Script { path: "/s", title: "A", arguments: [Argument { placeholder: "Text" }] })
+    let _ = hears(mut s, .Woke)
+    let first = hears(mut s, .Run)
+    assert !first.is_empty() && hears(mut s, .Run) == first
+}
+
+test "a status in the Chat window does not bring the old answer with it" {
+    let s = listener()
+    s.shown = false
+    s.ai.chats = [AiChat { id: "c", title: "T", turns: [AiTurn { role: "user", text: "Q" }, AiTurn { role: "assistant", text: "Old" }] }]
+    s.ai.active_chat_id = "c"
+    s.ai.chat_open = true
+    let _ = hears(mut s, .Woke)
+    s.ai.chat_status = "Add a provider first."
+    assert hears(mut s, .Woke) == "Add a provider first."
+    s.ai.chat_status = ""
+    assert hears(mut s, .Woke) == ""
+}
+
+test "recording the shortcut in Settings is said, and so is what is wrong with it" {
+    let s = listener()
+    s.shown = false
+    s.settings = true
+    s.side = .Settings
+    assert hears(mut s, .Woke).starts_with("Vein Settings, General. Opens with ")
+    s.recording = true
+    assert hears(mut s, .Woke).starts_with("Press the new keys")
+    s.recording = false
+    s.key_problem = "Another app uses them"
+    assert hears(mut s, .Woke) == "Another app uses them"
+    s.tools.notes_open = true
+    s.tools.confirm_delete_note = true
+    assert hears(mut s, .Woke).contains("Delete this note for good?")
+}
+
+test "a month is said by its name and its plans, expenses in full" {
+    let s = listener()
+    s.lines = ["Dec 2026", "", " Mo Tu", "  1  2", "", "Today  Call the bank"]
+    s.heading = "Month Calendar"
+    s.day.month = .Some(20000)
+    s.page = .Output
+    let words = s.spoken().page.words
+    assert words.contains("Dec 2026") && words.contains("Call the bank") && !words.contains("Mo Tu")
+    s.heading = "Expenses"
+    s.lines = ["Dec 2026  12.00", "", "food  12.00  100%", "", "2026-12-01  12.00  Lunch"]
+    assert s.spoken().page.words.contains("food") && s.spoken().page.words.contains("Lunch")
+}
+
+test "a locked tile says so" {
+    let s = listener()
+    s.can_paste = false
+    let tiles = s.tiles()
+    for i in 0..tiles.len() { if tiles[i] == .Windows { s.tile = .Some(i) } }
+    assert s.spoken().choice.words.contains("needs permission")
+}
+
+test "an answer that comes in while somebody types waits, and stopping the reader forgets everything" {
+    let s = listener()
+    let cmds = ui.Cmds.new<Msg>()
+    act(mut s, .Typed { text: "sa" }, mut cmds)
+    s.note = .Some(Note { text: "Ready" })
+    act(mut s, .Woke, mut cmds)
+    assert s.speech.typed
+    act(mut s, .Move { by: 1 }, mut cmds)
+    assert !s.speech.typed
+    s.listens(false)
+    assert !s.speech.on && s.speech.said == Spoken {} && s.speech.now == Spoken {}
+}
+
+test "keys are said by their names" {
+    assert key_words([held(.Main), "K"]).ends_with(" K") && !is_unsayable('K')
+    for k in [HeldKey.Main, HeldKey.Alt, HeldKey.Shift, HeldKey.Other] { for c in key_word(held(k)).chars() { let n: u32 = c; assert n < 128 } }
+    for c in sayable("Use ${held(.Main)} ${held(.Alt)} B").chars() { let n: u32 = c; assert n < 128 }
+    assert key_word("↩") == "Return" && sayable("a ↑ b, c") == "a ↑ b, c"
+}

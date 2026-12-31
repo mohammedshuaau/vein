@@ -1,0 +1,117 @@
+/// Shortcuts from anywhere, links that open Vein, and what is chosen in a list that changes.
+namespace vein
+
+fn runs(s: State, target: str) -> State {
+    let t = s.clone()
+    t.prefs.shortcuts = [Shortcut { target: target.clone(), key: 40, cmd: true }]
+    t.effects.clear()
+    send(mut t, .Hot { at: 0 })
+    t
+}
+
+fn comes_up(s: State) -> bool { for e in s.effects { if e is .Place { break true } } else { false } }
+
+test "a shortcut for any command shows what has to be seen, and nothing stays open that nobody sees" {
+    let s = sample()
+    s.prefs.clipboard = true
+    s.prefs.find_index = true
+    s.add_clip(Clip { id: 1, kind: "text", text: "a" }, "", "")
+    s.reindex()
+    let unseen: Vec<str> = []
+    for e in s.index {
+        if e.item.kind != .Command { continue }
+        let t = runs(s, e.item.target)
+        if !comes_up(t) && (t.page != .List || t.place != .Home) { unseen.push(e.item.target.clone()) }
+    }
+    assert unseen.is_empty()
+    for shown in ["apps:home", "clip-clear", "find-git"] { assert comes_up(runs(s, shown)) }
+}
+
+test "what a shortcut says is heard when Vein is closed" {
+    let s = sample()
+    s.reindex()
+    s.prefs.clipboard = true
+    s.clips = [hold(Clip { id: 1, kind: "text", text: "a" })]
+    s.reindex()
+    // What was said before is not about this.
+    s.note = .Some(Note { text: "Path copied" })
+    s.shown = false
+    let t = runs(s, "clip-copy-queue")
+    assert !comes_up(t) && t.hud is .Some(n) && n.text.contains("Queue")
+}
+
+test "a shortcut for a place works every time" {
+    let s = sample()
+    s.reindex()
+    let t = runs(s, "apps:home")
+    assert comes_up(t)
+    send(mut t, .Shown)
+    t.go(.Manager)
+    t.hide()
+    assert t.place == .Manager && comes_up(runs(t, "apps:home"))
+}
+
+test "leaving an extension for another place ends it, so its late answer closes nothing" {
+    let ext = demo_ext()
+    let s = with_ext(ext)
+    s.prefs.trusted_extensions = [trust_key(ext)]
+    send(mut s, .Run)
+    let asked = s.ext_req
+    send(mut s, .Go { place: .Apps })
+    assert s.ext is .None && s.place == .Apps
+    send(mut s, .Ext { msg: .Replied { req: asked, name: "guide", line: "{\"jsonrpc\":\"2.0\",\"id\":$asked,\"result\":{\"close\":true}}", push: false } })
+    assert s.shown && s.place == .Apps
+}
+
+test "windows that arrive late do not change what is chosen" {
+    let s = sample()
+    if !places_windows() { return }
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Windows })
+    s.sel = 3
+    let chosen = s.results[3].target.clone()
+    send(mut s, .Polish { msg: .WindowsLoaded { list: [OpenWin { id: "1", app: "A", title: "One" }, OpenWin { id: "2", app: "B", title: "Two" }] } })
+    assert s.results[s.sel].target == chosen && s.sel != 3
+}
+
+test "a link that opens Vein waits until the panel stands" {
+    let s = sample()
+    s.prefs.reset_delay_s = 30
+    s.last_hide_at = 10
+    send(mut s, .Summon)
+    send(mut s, .Polish { msg: .HoldLink { url: "vein://search/saf" } })
+    send(mut s, .Clock { now: 1_000 })
+    send(mut s, .Shown)
+    assert s.held_link.is_empty() && s.query.is_empty()
+    send(mut s, .Polish { msg: .DeepLink { url: "vein://search/saf" } })
+    assert s.query == "saf" && !s.results.is_empty()
+}
+
+test "to the end works on what is in front" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "saf" })
+    let before = s.sel
+    send(mut s, .Menu)
+    assert s.page == .Actions
+    send(mut s, .Jump { last: true })
+    assert s.menu_at == s.menu.len() - 1 && s.sel == before
+    send(mut s, .Jump { last: false })
+    assert s.menu_at == 0
+}
+
+test "after everything was deleted nothing is locked, queued or remembered" {
+    let s = sample()
+    s.locked = ["notes.json"]
+    s.clip_queue = [1, 2]
+    s.clip_whole = .Some((3, "long"))
+    send(mut s, .Polish { msg: .EverythingDeleted { ok: true, reason: "" } })
+    assert s.locked.is_empty() && s.clip_queue.is_empty() && s.clip_whole is .None && s.effects.contains(.ShowIcon)
+    // Nobody was looking, so it is said after the panel is gone.
+    assert s.hud is .Some(_)
+}
+
+test "a file with too many shortcuts keeps as many as Vein can let go of" {
+    let p = Prefs { shortcuts: [Shortcut { target: "t$i", key: i.to_u32() } for i in 0..40u64] }
+    assert p.tidy().shortcuts.len() == SHORTCUTS_MAX
+}

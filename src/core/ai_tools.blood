@@ -1,0 +1,42 @@
+/// Which tools an AI may have, and the rules that the user gave for them.
+namespace vein
+
+/// Every tool that a rule can be for, with its present answer. A rule for one that is not here just now can be changed too.
+fn State.tool_choices(s: State) -> Vec<Choice> {
+    let names = [t.name.clone() for t in builtin_agent_tools(s.trusted_ai_scripts(), s.all_mcp_tools(), [])]
+    for r in s.ai.approvals { if !names.contains(r.tool) { names.push(r.tool.clone()) } }
+    [Choice { title: "$n · now: ${policy_label(resolve_tool_policy(s.ai.approvals, n))}", value: n.clone() } for n in names if n != "capture_screen"]
+}
+
+/// Answers given for a server's tools do not pass to another server of the same name.
+fn State.forget_tool_rules(mut s: State, server: str) {
+    let start = "mcp_${mcp_slug(server)}__"
+    s.ai.approvals.retain({ r => !r.tool.starts_with(start) })
+    s.effects.push(.Ai { work: .SaveApprovals })
+}
+
+/// Returns ONLY enabled and SHA-256 trusted MCP servers (never exposes untrusted servers to AI tool execution).
+pub fn State.trusted_mcp_servers(s: State) -> Vec<McpServer> {
+    [srv.clone() for srv in s.ai.mcp_servers if srv.enabled && s.prefs.ai_trusted_mcp.contains(mcp_trust_key(srv))]
+}
+
+/// Returns ONLY SHA-256 trusted AI-tool scripts (never runs untrusted scripts via AI agent calls).
+pub fn State.trusted_ai_scripts(s: State) -> Vec<Script> {
+    [k.clone() for k in s.scripts if script_is_ai_tool(k) && !k.confirm && s.is_script_trusted(k)]
+}
+
+/// Returns ONLY SHA-256 trusted interactive extensions (never runs untrusted extensions via AI agent calls).
+pub fn State.trusted_ai_extensions(s: State) -> Vec<ExtManifest> {
+    [e.clone() for e in s.extensions if s.prefs.trusted_extensions.contains(trust_key(e))]
+}
+
+/// Flattens discovered MCP tools from all enabled & trusted MCP servers.
+pub fn State.all_mcp_tools(s: State) -> Vec<AiToolDef> {
+    let out: Vec<AiToolDef> = []
+    for srv in s.trusted_mcp_servers() {
+        if s.ai.mcp_tools.get_cloned(srv.name) is .Some(list) {
+            for t in list { out.push(t.clone()) }
+        }
+    }
+    out
+}

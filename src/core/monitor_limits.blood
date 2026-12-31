@@ -1,0 +1,81 @@
+/// Alerts of the system monitor: choosing limits, and telling once when one is reached.
+namespace vein
+
+/// Milliseconds between two looks.
+pub const LIMITS_WAIT: i64 = 60_000
+
+pub fn dial_of_limit(kind: LimitKind) -> Dial {
+    match kind { .Processor => .Processor, .Memory => .Memory, .Storage => .Storage, .Battery => .Battery, .Heat => .Heat }
+}
+
+/// One look at a time. A slow one is not asked for again.
+fn State.ask_check(mut s: State) {
+    if !s.prefs.limits.any() || s.monitor.checking { return }
+    s.monitor.checking = true
+    s.monitor.checked_parts = s.prefs.limits.parts()
+    s.effects.push(.Monitor { work: .Check { parts: s.prefs.limits.parts() } })
+}
+
+/// Offers only the limits that this computer can measure, as far as that is known, and those that are on, so that they can be turned off.
+fn State.ask_limits(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.monitor.asked = [k for k in LIMIT_KINDS if match s.monitor.now { .Some(r) => r.knows(k) || s.prefs.limits.of(k) > 0, .None => true }]
+    let fields: Vec<Argument> = [Argument { placeholder: limit_field(k), optional: true } for k in s.monitor.asked]
+    let values: Vec<str> = [if s.prefs.limits.of(k) == 0 { "" } else { "${s.prefs.limits.of(k)}" } for k in s.monitor.asked]
+    s.show_form(.Limits, "Monitor Alerts", move fields, move values, mut cmds)
+}
+
+fn State.save_limits(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let next = s.prefs.limits
+    for i in 0..std.num.min<u64>(s.monitor.asked.len(), s.values.len()) {
+        let kind = s.monitor.asked[i]
+        match read_limit(kind, s.values[i]) {
+            .Ok(v) => next = next.with(kind, v)
+            .Err(why) => { s.value_at = i; s.note = .Some(Note { text: why, ok: false }); cmds.focus(value_id(i)); return }
+        }
+    }
+    // What did not change was already told.
+    s.monitor.reached = [k for k in s.monitor.reached if next.of(k) == s.prefs.limits.of(k)]
+    s.prefs.limits = next
+    s.monitor.new_limits = true
+    s.effects.push(.SavePrefs)
+    s.settle(if next.any() { "Vein looks once a minute while it runs" } else { "Alerts are off" })
+    // The first look is what the next one is compared with.
+    s.ask_check()
+    s.ask_readings()
+}
+
+fn State.check_limits(mut s: State, now: Readings, at: u64, offset: i64) {
+    s.monitor.checking = false
+    // An answer to a look from before says nothing about limits that came later.
+    if s.monitor.new_limits && s.monitor.checked_parts != s.prefs.limits.parts() { s.ask_check() }
+    else if s.monitor.new_limits { s.monitor.new_limits = false; s.drop_unknown_limits(now) }
+    let before = s.monitor.reached.clone()
+    s.monitor.reached = limits_reached(s.prefs.limits, now, before)
+    let news: Vec<str> = []
+    for kind in s.monitor.reached {
+        if before.contains(kind) { continue }
+        let text = visible(limit_news(kind, now))
+        news.push(text.clone())
+        let kept: Vec<Alert> = [Alert { id: s.monitor.alert_count, kind, text, at, offset }]
+        for old in s.monitor.alerts { if kept.len() < ALERTS_MAX { kept.push(old.clone()) } }
+        s.monitor.alerts = kept
+        s.monitor.alert_count += 1
+    }
+    if news.is_empty() { return }
+    s.hud = .Some(Note { text: std.text.join(news, " · "), ok: false })
+    if s.shown && s.place == .Monitor && s.page == .List { s.refresh_monitor() }
+}
+
+/// From Home nobody knows yet what this computer can tell. A limit that can never be reached is turned off and named.
+fn State.drop_unknown_limits(mut s: State, now: Readings) {
+    let names: Vec<str> = []
+    for kind in LIMIT_KINDS {
+        if s.prefs.limits.of(kind) == 0 || now.knows(kind) { continue }
+        s.prefs.limits = s.prefs.limits.with(kind, 0)
+        names.push(lower(dial_of_limit(kind).sign().title))
+    }
+    if names.is_empty() { return }
+    s.effects.push(.SavePrefs)
+    s.reindex()
+    s.hud = .Some(Note { text: "This computer does not tell its ${std.text.join(names, " and ")}, so that alert is off", ok: false })
+}

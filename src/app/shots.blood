@@ -1,0 +1,260 @@
+/// The threads of captures: one takes pictures, reads and draws, and one only records, because that can take hours. Both sleep until they
+/// are asked. New files are made in a hidden folder beside their place, like those of the file tools, and never replace another.
+namespace vein
+
+/// What a capture needs to know about this computer. An aloof copy has `only_in`, its own folder. It never looks at the screen: it takes
+/// `screen.png` or `screen.mp4` from there, or only the part in `area` (`x,y,w,h`) when a check asks for that.
+struct ShotRoom { media: MediaRoom, area: str }
+
+/// Someone can take their time with a region, but a program that hangs must not stay for ever.
+const SHOT_PATIENCE_NS: u64 = 600_000_000_000
+/// The panel needs a moment to be gone from the screen.
+const PANEL_GONE_MS: i64 = 350
+/// The longer side of the picture in the drawing window, in pixels.
+const DRAW_SIDE: u64 = 1800
+
+/// The picture that is open for drawing, small enough for the window. It stays in memory only while that window is open.
+struct Easel { path: str = "", w: u64 = 0, h: u64 = 0, small: Pixels = Pixels { w: 0, h: 0, rgba: [] } }
+
+fn run_shots(room: ShotRoom, jobs: std.sync.Channel<ShotsEffect>, answers: std.sync.Channel<Answer>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let easel = Easel {}
+    loop {
+        let next: Option<ShotsEffect> = try jobs.recv()
+        let .Some(work) = move next else { return }
+        let answer: Answer = match move work {
+            .Load { folder } => {
+                sweep_work(data_folder(room.media.home), 0)
+                if whole_path(room.media, captures_folder(room.media.home, folder)) is .Some(f) { sweep_work(f, SHARED_REST_NS) }
+                let unopened = Unopened {}
+                let list = load_vault<Vec<Shot>>(room.media.home, "shots.json", mut unopened) ?? []
+                .ShotsLoaded { list, unopened }
+            }
+            .Look { paths } => .Shots { msg: .Can { can: shot_powers(room.media), gone: [p.clone() for p in paths if !(std.sys.Fs.exists(p) ?? true)] } }
+            .Take { job } => .Shots { msg: .Taken { run: job.run, end: take_picture(room, job, jobs, answers) } }
+            .Learn { path } => .Shots { msg: .Learned { words: if look_at(room.media, path) is .None { .None } else { .Some(words_of(room.media, path, answers)) }, path } }
+            .Read { run, path, codes } => .Shots { msg: .Read { run, codes, text: if codes { codes_of(room.media, path, answers) } else { words_of(room.media, path, answers) } } }
+            .CopyPicture { path } => .Shots { msg: .Copied { ok: Native.clip_put_image(std.bytes.of_str(path)) == 1 } }
+            .Draw { work: draw } => match draw_work(room.media, draw, mut easel, answers) { .Some(a) => a, .None => continue }
+            _ => continue
+        }
+        if answers.send(move answer) is .Err { return }
+        Native.post(EV_WORK)
+    }
+}
+
+/// Hands work to the thread that suits it. The system's own colour picker and clipboard belong to the loop.
+fn carry_shots(home: str, work: ShotsEffect, shots: std.sync.Channel<ShotsEffect>, films: std.sync.Channel<ShotJob>, cut: std.sync.Channel<u64>, mut r: ui.app.Runner<Win, Msg>, mut s: State)
+    needs { std.sys.Fs, ui.WindowHost, Native } {
+    match work {
+        .Save => s.keep_file("shots.json", std.json.encode(s.shots.list))
+        .EndFilm => { let _ = cut.send(0) }
+        .PickColour => if Native.pick_colour() != 1 { tell(mut r, mut s, .Noted { note: Note { text: "A colour is being picked already", ok: false } }) }
+        .Mark { on } => { let _ = Native.set_menu_icon(std.bytes.of_str(if on { "record.circle.fill" } else { s.prefs.menu_icon })) }
+        .OpenFolder { folder } => {
+            let full = expand(home, captures_folder(home, folder))
+            if (try std.sys.Fs.make_dir_all(full)) is .Err { tell(mut r, mut s, .Noted { note: Note { text: "The screenshots folder could not be made", ok: false } }) } else { s.effects.push(.Open { target: full }) }
+        }
+        .Take { job } => {
+            let sent = if job.kind.moves() { films.send(job.clone()) is .Ok(_) } else { shots.send(work.clone()) is .Ok(_) }
+            if !sent { tell(mut r, mut s, .Shots { msg: .Taken { run: job.run, end: ShotEnd { problem: "Could not start. Reopen Vein." } } }) }
+        }
+        _ => { let _ = shots.send(work.clone()) }
+    }
+}
+
+/// What the system does by itself, and what the user's own programs add.
+fn shot_powers(room: MediaRoom) -> u32 needs { std.sys.Fs, Native } {
+    let can = Native.shot_can()
+    for (k, bit) in [(ShotKind.Screen, SHOT_SCREEN), (ShotKind.Region, SHOT_REGION), (ShotKind.Window, SHOT_WINDOW)] { if can & bit == 0 && !ways_to_shoot(room, k, "", "").is_empty() { can = can | bit } }
+    if film_program("", 1, on_wayland(room), "") is .Some((program, _)) && has_program(room, program) { can = can | SHOT_FILM }
+    if has_program(room, "ffmpeg") { can = can | SHOT_GIF }
+    if can & SHOT_WORDS == 0 && has_program(room, "tesseract") { can = can | SHOT_WORDS }
+    if codes_program("") is .Some((program, _)) && has_program(room, program) { can = can | SHOT_CODES }
+    can
+}
+
+fn env_value(vars: Vec<(str, str)>, name: str) -> str { for v in vars { if v.0 == name { return v.1.clone() } }; "" }
+
+fn on_wayland(room: MediaRoom) -> bool { !env_value(room.env_vars, "WAYLAND_DISPLAY").is_empty() }
+
+/// Every way whose programs are on this computer, the best first.
+fn ways_to_shoot(room: MediaRoom, k: ShotKind, folder: str, area: str) -> Vec<ShotCall> needs { std.sys.Fs } {
+    let all = shot_calls(k, folder, area, env_value(room.env_vars, "XDG_CURRENT_DESKTOP"))
+    [c.clone() for c in all if has_program(room, c.program) && (match c.first { .Some((program, _)) => has_program(room, program), .None => true })]
+}
+
+/// Runs a program that waits for the user, without a shell. Ends it when Vein quits. Gives back whether it ended well and what it said.
+fn wait_for_user(room: MediaRoom, r: MediaRunner, jobs: std.sync.Channel<ShotsEffect>) -> (bool, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command(resolve_program(r.program, room.paths))
+    cmd.args = r.args.clone()
+    cmd.cwd = r.folder.clone()
+    cmd.env = .Some(safe_child_env(room.paths, room.env_vars, r.extra))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false, detached: false }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else { return (false, "It could not be started") }
+    let began = std.sys.Clock.now()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if jobs.is_closed() || std.sys.Clock.now() - began > SHOT_PATIENCE_NS || buf.len() > 65_536 { child.abort(); return (false, "") }
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, 250_000_000)
+        match got { .Ok(0) => break, .Ok(_) => {}, .Err(e) => if e.kind != .TimedOut { break } }
+    }
+    let ended: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(5_000_000_000)
+    child.abort()
+    (ended is .Ok(.Some(.Code { code: 0 })), std.text.from_utf8_lossy(buf.view_of()).trim())
+}
+
+/// Leaves the pictures in `work`, or says what went wrong. None when the user changed their mind, which leaves no picture.
+fn capture_into(room: ShotRoom, k: ShotKind, work: str, jobs: std.sync.Channel<ShotsEffect>) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if !room.media.only_in.is_empty() && room.area.is_empty() {
+        return if (try std.sys.Fs.copy_file("${room.media.only_in}/screen.png", shot_files(work)[0])) is .Err { .Some("The screen could not be captured") } else { .None }
+    }
+    let ways = ways_to_shoot(room.media, k, work, room.area)
+    if ways.is_empty() { return .Some(NOT_HERE) }
+    // A program can be installed and still not work on this desktop. It says so, and then the next one gets its turn.
+    for call in ways {
+        let args = call.args.clone()
+        if call.first is .Some((program, ask)) {
+            let (ok, area) = wait_for_user(room.media, MediaRunner { program: program.clone(), args: ask.clone(), folder: work.clone() }, jobs)
+            if !ok && (area.is_empty() || area.contains("cancelled")) { return .None }
+            if !ok { continue }
+            for a in mut args { if a == "{area}" { a = area.clone() } }
+        }
+        let (_, said) = wait_for_user(room.media, MediaRunner { program: call.program.clone(), args, folder: work.clone(), extra: call.extra.clone() }, jobs)
+        // Somebody who changes their mind leaves no picture and no word. For the whole screen nobody is asked, so there it is a failure.
+        if (std.sys.Fs.exists(shot_files(work)[0]) ?? false) || jobs.is_closed() || (said.is_empty() && k != .Screen) { return .None }
+    }
+    .Some("The screen could not be captured")
+}
+
+/// Whether the screen may be read. The system asks the user once by itself.
+fn may_capture(room: ShotRoom) -> bool needs { Native } { (!room.media.only_in.is_empty() && room.area.is_empty()) || Native.shot_access(1) == 1 }
+
+fn take_picture(room: ShotRoom, job: ShotJob, jobs: std.sync.Channel<ShotsEffect>, answers: std.sync.Channel<Answer>) -> ShotEnd needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if !may_capture(room) { return ShotEnd { refused: true } }
+    let app = front_name()
+    std.sys.Clock.sleep(std.time.millis(PANEL_GONE_MS))
+    // In short steps, so that quitting does not have to wait.
+    for _ in 0..job.prefs.wait * 5 { if jobs.is_closed() { return ShotEnd {} }; std.sys.Clock.sleep(std.time.millis(200)) }
+    let reads = job.kind == .Words || job.kind == .Codes
+    let folder = if reads { "" } else { match shot_folder(room.media, job.prefs) { .Ok(f) => f, .Err(why) => return ShotEnd { problem: why } } }
+    let work = match if reads { own_work_folder(room.media) } else { work_folder(folder) } { .Ok(dir) => dir, .Err(why) => return ShotEnd { problem: why } }
+    defer clear_work(work)
+    if capture_into(room, job.kind, work, jobs) is .Some(why) { return ShotEnd { problem: why } }
+    let files = [f.clone() for f in shot_files(work) if std.sys.Fs.exists(f) ?? false]
+    if files.is_empty() { return ShotEnd {} }
+    if reads {
+        if answers.send(.Shots { msg: .Reading { run: job.run } }) is .Ok(_) { Native.post(EV_WORK) }
+        let text = if job.kind == .Codes { codes_of(room.media, files[0], answers) } else { words_of(room.media, files[0], answers) }
+        return ShotEnd { problem: if !text.is_empty() { "" } else if job.kind == .Codes { "No code was found there" } else { "There are no words there" }, text }
+    }
+    let end = ShotEnd {}
+    for f in files {
+        let words = if job.prefs.name.contains("{words}") { words_of(room.media, f, answers) } else { "" }
+        let done = as_kind(room.media, work, f, job.prefs.end, answers)
+        if land_shot(done, folder, job.prefs, ShotFacts { app: app.clone(), words, film: false }, mut end) is .Some(why) { end.problem = why }
+    }
+    end
+}
+
+/// Where captures go. The usual folder is inside the one for pictures, which some desktops call by another name.
+fn captures_folder(home: str, chosen: str) -> str needs { std.sys.Fs } { if chosen == USUAL_SHOTS { "${own_folder(home, .Pictures)}/Screenshots" } else { chosen.clone() } }
+
+/// The same, made when it is not there.
+fn shot_folder(room: MediaRoom, p: ShotPrefs) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(folder) = whole_path(room, captures_folder(room.home, p.folder)) else { return .Err("The screenshots folder cannot be used. Choose another in Screenshot Settings") }
+    if (try std.sys.Fs.make_dir_all(folder)) is .Err { .Err("Vein cannot write in ${shorten(visible(folder), 60)}. Choose another folder in Screenshot Settings") } else { .Ok(folder) }
+}
+
+/// The same picture as another kind of file, or the one there is when that does not work: a large picture is better than none.
+fn as_kind(room: MediaRoom, work: str, from: str, end: str, answers: std.sync.Channel<Answer>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if file_end(from) == end { return from.clone() }
+    let t = MediaTell { run: 0, count: 1 }
+    let own = Native.media_can() & CAN_PICTURES != 0
+    let name = file_name(from)
+    let made = "${file_stem(from)}.$end"
+    let .Ok(plan) = (PictureEdit { quality: 80 }).plan(read_picture_facts(room, work, if own { from.clone() } else { name.clone() }, t, answers)) else { return from.clone() }
+    let to = inside(work, made)
+    let ok = if own { Native.picture_make(std.bytes.of_str(from), std.bytes.of_str(to), std.bytes.of_str(plan.text())) == 1 }
+        else { let (fine, _) = call_program(room, work, magick_change(plan, name, made), t, answers); fine }
+    if ok { to } else { from.clone() }
+}
+
+/// Gives a finished file its name and place, and notes it for the history.
+fn land_shot(from: str, folder: str, p: ShotPrefs, facts: ShotFacts, mut end: ShotEnd) -> Option<str> needs { std.sys.Clock, std.sys.Fs, Native } {
+    let wall = std.sys.Clock.wall()
+    let offset: i64 = std.sys.Clock.zone_offset(wall) ?? 0
+    let at = (wall.ns / SECOND).to_u64()
+    let made: Vec<MediaFile> = []
+    if land(from, NewName { folder: folder.clone(), stem: shot_name(p.name, ShotFacts { at, offset, ..facts.clone() }) }, mut made) is .Some(why) { return .Some(why) }
+    end.made.push(shot_of(made[0], at))
+    .None
+}
+
+fn shot_of(f: MediaFile, at: u64) -> Shot needs { Native } {
+    let buf: Vec<u8> = [0u8 for _ in 0..65_536u64]
+    let got = if f.kind() == .Picture { Native.picture_facts(std.bytes.of_str(f.path), mut buf.view_of_mut()) } else { 0 }
+    let facts = if got == 0 || got > buf.len() { PictureFacts {} } else { read_facts(std.text.from_utf8_lossy(buf.view_of()[0..got])) }
+    Shot { path: f.path.clone(), at, size: f.size, w: facts.w, h: facts.h }
+}
+
+/// Removes the hidden folders of a Vein that ended in the middle. What the screen showed must not stay in them. Those of a Vein that
+/// still runs are left alone. `rest` is how long nothing was done in them.
+fn sweep_work(folder: str, rest: u64) needs { std.sys.Clock, std.sys.Fs, Native } {
+    let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let names = [e.name.clone() for e in list ?? [] if e.kind == .Dir && e.name.starts_with(".vein-work-")]
+    if names.is_empty() { return }
+    let room: u64 = 262_144
+    let alive = [p.split("\t")[0].clone() for p in read_native(0, mut room).lines()]
+    if alive.len() < 2 { return }
+    for n in names { if work_owner(n) is .Some(pid) && !alive.contains(pid) && rested(inside(folder, n), rest) { clear_work(inside(folder, n)) } }
+}
+
+/// The folder for captures can be shared with another computer, whose processes nobody sees here.
+const SHARED_REST_NS: u64 = 86_400_000_000_000
+
+fn rested(folder: str, rest: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if rest == 0 { return true }
+    let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(folder)
+    match found { .Some(st) => st.modified.ns + rest.to_i64() < std.sys.Clock.wall().ns, .None => false }
+}
+
+/// The number of the process in `.vein-work-NUMBER-NONCE`.
+fn work_owner(name: str) -> Option<str> {
+    let parts = name.split("-")
+    if parts.len() < 4 || whole(parts[2]) is .None { .None } else { .Some(parts[2].clone()) }
+}
+
+/// Recordings and drawings that were saved while Vein was quitting still join the history, and what waited for an answer about deleting everything is
+/// saved when that was a no.
+fn keep_last_words(home: str, answers: std.sync.Channel<Answer>, mut s: State) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
+    let before = s.shots.list.len()
+    let first = if before == 0 { "" } else { s.shots.list[0].path.clone() }
+    while answers.try_recv() is .Ok(answer) {
+        if answer is .EverythingDeleted { ok: true, .. } { return }
+        if answer is .Shots { msg: .Taken { end, .. } } { for m in end.made { add_shot(mut s.shots.list, m) } }
+        else if answer is .Remote { msg: .SecretKept { name, why, .. } } && why.is_empty() && s.secret_is_unknown(name) { let _ = Native.secret_del(std.bytes.of_str(machine_account(name))) }
+        else if answer is .Shots { msg: .Draw { msg: .Saved { made, .. } } } { add_shot(mut s.shots.list, made) }
+    }
+    if s.deleting { save_what_waited(home, mut s) }
+    if s.shots.list.is_empty() || (s.shots.list.len() == before && s.shots.list[0].path == first) || s.locked.contains("shots.json") { return }
+    let _ = save_vault_text(home, "shots.json", std.json.encode(s.shots.list), s.prefs.encrypt_storage)
+}
+
+fn front_name() -> str needs { Native } { let parts = read_front_app().split("\t"); parts[0].clone() }
+
+fn words_of(room: MediaRoom, path: str, answers: std.sync.Channel<Answer>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let .Some(f) = look_at(room, path) else { return "" }
+    let end = MediaEnd {}
+    if take_words(room, f, false, MediaTell { run: 0, count: 1 }, answers, mut end) is .Some(_) { "" } else { end.page }
+}
+
+fn codes_of(room: MediaRoom, path: str, answers: std.sync.Channel<Answer>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if codes_program(path) is .Some((program, args)) {
+        let (ok, said) = run_program(room, MediaRunner { program, args, folder: folder_of(path) }, MediaTell { run: 0, count: 1 }, answers)
+        return if ok { said.trim() } else { "" }
+    }
+    let buf: Vec<u8> = [0u8 for _ in 0..65_536u64]
+    let got = Native.picture_codes(std.bytes.of_str(path), mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { "" } else { std.text.from_utf8_lossy(buf.view_of()[0..got]) }
+}

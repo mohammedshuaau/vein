@@ -1,0 +1,55 @@
+/// Asks the system for readings, on a thread of its own, so that a long search or AI answer does not hold them up. It sleeps until it is
+/// asked, and keeps the earlier moment of each kind of question.
+namespace vein
+
+/// A list of processes can be long. Anything above this is not a list of processes.
+const READING_MAX: u64 = 16_777_216
+/// Alerts look once a minute. Much less than that, or far more, says nothing about "for a minute".
+const CHECK_LEAST: u64 = 50_000_000_000
+const CHECK_APART: u64 = 180_000_000_000
+
+/// `room` is the size of the last list of processes, so that it is made only once.
+struct Meters { screen: Meter = Meter {}, alerts: Meter = Meter {}, room: u64 = 65_536 }
+
+fn watch_computer(looks: std.sync.Channel<MonitorEffect>, answers: std.sync.Channel<Answer>) needs { std.sys.Clock, Native } {
+    let meters = Meters {}
+    loop {
+        let next: Option<MonitorEffect> = try looks.recv()
+        let .Some(work) = next else { return }
+        if answers.send(read_monitor(work, mut meters)) is .Err { return }
+        Native.post(EV_WORK)
+    }
+}
+
+/// The lines for `parts`, or of every process when there are none.
+fn read_native(parts: u32, mut room: u64) -> str needs { Native } {
+    for _ in 0..3u64 {
+        let buf: Vec<u8> = [0u8 for _ in 0..room]
+        let got = if parts == 0 { Native.processes(mut buf.view_of_mut()) } else { Native.monitor(parts, mut buf.view_of_mut()) }
+        if got == 0 || got > READING_MAX { return "" }
+        let fitted = got <= room
+        // It can grow before the next time, so there is room to spare.
+        if got + got / 8 > room { room = got + got / 4 + 4096 }
+        // One odd name must not lose the whole list.
+        if fitted { return std.text.from_utf8_lossy(buf.view_of()[0..got]) }
+    }
+    ""
+}
+
+fn read_monitor(work: MonitorEffect, mut m: Meters) -> Answer needs { std.sys.Clock, Native } {
+    match work {
+        .Read | .ReadApps => {
+            let now = m.screen.take(read_sample(read_native(PART_ALL, mut m.room)), APART_LEAST, APART_MOST)
+            let (at, all) = read_processes(read_native(0, mut m.room))
+            m.screen.take_processes(at, all, now.core_count, { path => owner_app(path) }, mut now)
+            if work == .ReadApps { now.running = still_running(read_running(ask_apps(.Running)), now.processes) }
+            .Monitor { msg: .Read { now } }
+        }
+        .Check { parts } => {
+            let now = m.alerts.take(read_sample(read_native(parts, mut m.room)), CHECK_LEAST, CHECK_APART)
+            let wall = std.sys.Clock.wall()
+            let offset: i64 = std.sys.Clock.zone_offset(wall) ?? 0
+            .Monitor { msg: .Checked { now, at: (wall.ns / SECOND).to_u64(), offset } }
+        }
+    }
+}

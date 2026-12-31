@@ -1,0 +1,194 @@
+/// What people can choose, and what Vein remembers about use. Both are saved as JSON, where a missing
+/// field takes its default, so files from older versions keep working.
+namespace vein
+
+@derive(Copy, Eq) pub enum Source { Apps, Panes, Files, Calculator, Web }
+
+pub const SOURCES: [Source; 5] = [.Apps, .Panes, .Files, .Calculator, .Web]
+
+/// A short word that finds one thing before all others.
+@derive(Eq, std.Json) pub struct Alias { target: str = "", word: str = "" }
+
+/// Keys that run one thing from anywhere.
+@derive(Eq, std.Json) pub struct Shortcut { target: str = "", key: u32 = 0, cmd: bool = false, shift: bool = false, opt: bool = false, ctrl: bool = false }
+
+@derive(Eq, std.Json) pub struct Prefs {
+    daily: Vec<DailyReview> = []
+    apps: bool = true
+    panes: bool = true
+    files: bool = true
+    calculator: bool = true
+    web: bool = true
+    /// The shortcut's key, by its position on the keyboard.
+    key: u32 = space_key()
+    cmd: bool = false
+    shift: bool = true
+    opt: bool = true
+    ctrl: bool = false
+    /// 0 follows the system, 1 is dark, 2 is light.
+    look: u64 = 0
+    skin: str = "Liquid"
+    /// Scripts that were run at least once, and are asked about again only when they change.
+    trusted: Vec<str> = []
+    /// Extensions trusted by name and declared permissions.
+    trusted_extensions: Vec<str> = []
+    /// Scripted dynamic themes trusted by name, folder and command.
+    trusted_themes: Vec<str> = []
+    /// Folders of projects whose commands may run, each with a fingerprint of the command.
+    trusted_projects: Vec<str> = []
+    /// Targets shown first on the home screen, in order.
+    favourites: Vec<str> = []
+    aliases: Vec<Alias> = []
+    shortcuts: Vec<Shortcut> = []
+    /// Clipboard history. Off until the user turns it on.
+    clipboard: bool = false
+    /// 0 keeps entries until they are deleted.
+    clip_days: u64 = 30
+    /// Minutes before auto-clearing detected sensitive PII clips (`CLIP-26`); 0 disables early expiry.
+    clip_sensitive_mins: u64 = 15
+    /// Whether the words in copied pictures are read, so that they can be searched (`CLIP-16`).
+    clip_words: bool = false
+    /// Apps whose copies are never kept: the usual password managers to begin with.
+    clip_ignored: Vec<str> = private_apps()
+    /// Whether Vein has already asked the OS for Accessibility/pasting permission on first launch.
+    asked_permissions: bool = false
+    show_home_tiles: bool = true
+    show_recents: bool = true
+    /// A few commands for the app in front, below the recent ones.
+    show_moment: bool = true
+    /// The places on Home in their order. The others are in More.
+    home_tiles: Vec<str> = default_home_tiles()
+    /// Vein's own fast cross-platform file index. Starts off on every OS.
+    find_index: bool = false
+    /// Whether the one-time prompt was answered on OSes without a built-in fast system indexer.
+    find_asked: bool = false
+    /// Whether Vein's file index respects `.gitignore` files (`FIND-02`).
+    find_gitignore: bool = true
+    /// Whether the words in pictures are read, so that `image:` finds them (`FIND-09`). Needs the index.
+    find_pictures: bool = false
+    /// Optional folders or mounted drives to index (empty = user home folder).
+    find_roots: Vec<str> = []
+    /// Optional folder names or paths excluded from Vein's file index.
+    find_excludes: Vec<str> = []
+    /// Configured AI providers (starts empty/off per Rules V1/V2; API keys live ONLY in the OS keychain, Rule V3).
+    ai_providers: Vec<AiProvider> = []
+    /// Active AI provider id (empty when AI is off).
+    ai_active: str = ""
+    /// Optional ComfyUI server address (`AI-40`) and default checkpoint name.
+    ai_comfy_url: str = "http://127.0.0.1:8188"
+    ai_comfy_checkpoint: str = ""
+    /// Content-pinned trust keys for configured stdio MCP servers (`AI-27`).
+    ai_trusted_mcp: Vec<str> = []
+    /// Temporary panel interruptions never persist the draft itself.
+    resume_panel: bool = true
+    keep_open: bool = false
+    quick_order: Vec<str> = ["events", "focus", "notes"]
+    quick_hidden: Vec<str> = []
+    panel_widgets: bool = true
+    /// Search sensitivity (`LAUNCH-05`): `0` Strict, `1` Balanced (default), `2` Loose.
+    search_sensitivity: u64 = 1
+    /// Display target (`LAUNCH-27`): `"pointer"` or `"primary"`.
+    screen_mode: str = "pointer"
+    /// Delay in seconds before reopening clears the previous query (`LAUNCH-28`, `0` = immediate).
+    reset_delay_s: u64 = 0
+    /// Keyboard navigation set (`LAUNCH-29`): `"default"`, `"emacs"`, or `"vim"`.
+    key_mode: str = "default"
+    /// Optional separate skins for Dark & Light mode (`LOOK-04`); empty falls back to `skin`.
+    skin_dark: str = ""
+    skin_light: str = ""
+    /// Interface size (`LOOK-06`): `"compact"`, `"default"`, or `"large"`.
+    ui_scale: str = "default"
+    /// Optional custom search bar & menu bar icons (SF Symbol name or emoji, `LOOK-08`).
+    search_icon: str = ""
+    menu_icon: str = ""
+    /// Whether that icon shows (`LOOK-20`), which each computer keeps for itself, and whether its command got its first shortcut.
+    show_icon: bool = true
+    icon_keys_given: bool = false
+    /// Hidden command targets (`LOOK-11`) omitted from Home search until unhidden.
+    hidden_targets: Vec<str> = []
+    /// Ranking tuning (`LOOK-13`): `"frecency"`, `"exact"`, or `"alpha"`.
+    rank_mode: str = "frecency"
+    /// Panel position rule (`LOOK-16`): `"remember"`, `"centre"`, `"top"`, or `"bottom"`.
+    panel_pos_rule: str = "remember"
+    /// Authenticated AES-256-GCM storage encryption (`SAFE-05`, `CLIP-25`), key in OS Keychain.
+    encrypt_storage: bool = false
+    /// Require OS Touch ID / user auth before sensitive actions (`SAFE-07`).
+    require_auth: bool = false
+    /// Window gap in pixels (`WIN-14`, 0..48) applied around tiled windows.
+    window_gap: u32 = 0
+    /// Saved custom window positions (`WIN-10`) and multi-window layouts (`WIN-11`).
+    win_positions: Vec<CustomWinPos> = []
+    win_layouts: Vec<CustomWinLayout> = []
+    /// Apps where snippets copy to clipboard instead of auto-pasting (`SNIP-09`).
+    snip_ignored: Vec<str> = default_snip_ignored()
+    /// Whether a keyword typed in another app unfolds. Keys are watched for that, so only the question in Vein turns it on.
+    unfold_snippets: bool = false
+    /// The keys that the desktop did not give when it was asked, so that it is not asked for the same ones again.
+    desk_declined: str = ""
+    /// Scheduled Dark Mode (`SYS-10`, off by default, evaluated on summon/clock with 0.00 s idle CPU).
+    dark_schedule: bool = false
+    dark_start_hm: str = "19:00"
+    dark_end_hm: str = "07:00"
+    /// Opt-in apps to quit automatically after being non-frontmost for `auto_quit_mins` (`SYS-26`).
+    auto_quit_apps: Vec<str> = []
+    auto_quit_mins: u64 = 30
+    /// Extra script folders scanned alongside Vein's primary scripts folder (`EXT-07`).
+    script_folders: Vec<str> = []
+    /// Script paths pinned as Home fallback commands (`EXT-10`).
+    script_fallbacks: Vec<str> = []
+    /// Extension Developer Mode (`EXT-43`): records JSON-RPC protocol traffic & stderr logs.
+    ext_dev_mode: bool = false
+    /// Commands of extensions that the user lets run by themselves (`EXT-20`).
+    background_commands: Vec<str> = []
+    /// Which workspaces are listed: one profile, or all when empty. The terminal they open, or the system's own when empty.
+    space_profile: str = ""
+    space_terminal: str = ""
+    /// Alerts of the system monitor (`MON-10`). All off at first.
+    limits: Limits = Limits {}
+    /// Captures of the screen: where they go, their names, and whether their words are kept.
+    shots: ShotPrefs = ShotPrefs {}
+    /// The personal dashboard: lengths, currency, what is counted and what the menu bar shows.
+    day: DayPrefs = DayPrefs {}
+}
+
+/// A hundred years, in days. Longer than anyone means, and short enough to count with.
+const DAYS_MOST: u64 = 36_500
+
+/// Settings as they can be used, wherever they come from. A file can be edited by hand, imported, or come from another computer, and a number that is too
+/// large to count with would stop Vein at every start.
+pub fn Prefs.tidy(p: Prefs) -> Prefs {
+    let t = p.clone()
+    t.clip_days = std.num.min<u64>(t.clip_days, DAYS_MOST)
+    t.clip_sensitive_mins = std.num.min<u64>(t.clip_sensitive_mins, DAYS_MOST * 1_440)
+    t.reset_delay_s = std.num.min<u64>(t.reset_delay_s, 86_400)
+    t.auto_quit_mins = std.num.clamp<u64>(t.auto_quit_mins, 5, DAYS_MOST)
+    t.window_gap = std.num.min<u32>(t.window_gap, 48)
+    t.win_positions.retain({ w => fits_screen(w.x_pct, w.y_pct, w.w_pct, w.h_pct) })
+    for l in mut t.win_layouts { l.slots.retain({ w => fits_screen(w.x_pct, w.y_pct, w.w_pct, w.h_pct) }) }
+    t.win_layouts.retain({ l => !l.slots.is_empty() })
+    t.limits = tidy_limits(t.limits)
+    // Vein could not let go of more.
+    if t.shortcuts.len() > SHORTCUTS_MAX { t.shortcuts.truncate(SHORTCUTS_MAX) }
+    t.day = t.day.tidy()
+    t
+}
+
+pub fn Prefs.has(p: Prefs, s: Source) -> bool {
+    match s { .Apps => p.apps, .Panes => p.panes, .Files => p.files, .Calculator => p.calculator, .Web => p.web }
+}
+
+pub fn Prefs.flip(mut p: Prefs, s: Source) {
+    match s {
+        .Apps => p.apps = !p.apps
+        .Panes => p.panes = !p.panes
+        .Files => p.files = !p.files
+        .Calculator => p.calculator = !p.calculator
+        .Web => p.web = !p.web
+    }
+}
+
+/// Counting on from here can never overflow.
+const USES_MOST: u64 = 1_000_000_000_000
+
+/// How often something was opened, so that habits rise to the top.
+@derive(Eq, std.Json) pub struct Use { target: str, count: u64, last: u64 }

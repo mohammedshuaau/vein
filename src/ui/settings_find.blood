@@ -1,0 +1,104 @@
+/// Settings -> "Fast File Index" section: opt-in toggle, live status/disk size, .gitignore, Reindex Now, Delete Index.
+namespace vein
+
+pub fn draw_find_settings(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let on = s.prefs.find_index
+    let name = v.style(type_of(14.0, ui.FACE_MEDIUM, p.text))
+    let note = v.style(type_of(12.0, ui.FACE_REGULAR, p.soft))
+    let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover) })
+    let pill = v.style(ui.Style { bg: .Some(p.chip), hover_bg: .Some(p.pick), radius: 8.0, corners: .Squircle })
+    let danger = v.style(ui.Style { bg: .Some(ink(0xe04556, 0.16)), hover_bg: .Some(ink(0xe04556, 0.26)), radius: 8.0, corners: .Squircle })
+    let danger_tx = v.style(type_of(12.5, ui.FACE_SEMIBOLD, p.grave()))
+    let btn_tx = v.style(type_of(12.5, ui.FACE_MEDIUM, p.text))
+    v.col("find_body", ui.Box { w: .Fill }) { mut v =>
+        v.row("switch", ui.Box { h: .Fixed(56.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 0.0), style: row_st }) { mut v =>
+            v.on_click(.Find { msg: .Flip })
+            tile(mut v, "i", "bolt.fill", 28.0, 0x38bdf8, 0x0284c7)
+            v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text("a", "Use Vein's fast file index", name)
+                v.text("b", find_status_line(s), note)
+            }
+            draw_switch(on, p, mut v)
+        }
+        if on {
+            inset_rule(mut v, "r1", p)
+            v.row("gi", ui.Box { h: .Fixed(48.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 0.0), style: row_st }) { mut v =>
+                v.on_click(.Find { msg: .FlipGitignore })
+                draw_symbol(mut v, "i", "eye.slash", 24.0, 15.0, 1, p.soft)
+                v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("a", "Respect .gitignore", name)
+                    v.text("b", "Skips ignored files, node_modules, target, and caches", note)
+                }
+                draw_switch(s.prefs.find_gitignore, p, mut v)
+            }
+        }
+        if on && s.can_read_pictures() {
+            inset_rule(mut v, "r5", p)
+            v.row("pics", ui.Box { h: .Fixed(48.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 0.0), style: row_st }) { mut v =>
+                v.on_click(.Find { msg: .Pictures { msg: .Flip } })
+                draw_symbol(mut v, "i", "text.viewfinder", 24.0, 15.0, 1, p.soft)
+                v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("a", "Search text in pictures", name)
+                    v.text("b", s.picture_status(), note)
+                }
+                draw_switch(s.prefs.find_pictures, p, mut v)
+            }
+        }
+        if on || s.find_stats.disk_bytes > 0 || s.find_stats.entries > 0 {
+            inset_rule(mut v, "r2", p)
+            v.row("acts", ui.Box { h: .Fixed(48.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                if on {
+                    v.row("reindex", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: pill }) { mut v =>
+                        v.on_click(.Find { msg: .Reindex })
+                        draw_symbol(mut v, "i", "arrow.clockwise", 13.0, 11.0, 1, p.soft)
+                        v.text("l", if s.find_stats.indexing { "Indexing…" } else { "Reindex now" }, btn_tx)
+                    }
+                }
+                if s.find_confirm_delete {
+                    v.row("yes_del", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: danger }) { mut v =>
+                        v.on_click(.Find { msg: .ConfirmDelete })
+                        v.text("l", "Confirm delete index", danger_tx)
+                    }
+                    v.row("no_del", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: pill }) { mut v =>
+                        v.on_click(.Find { msg: .CancelDeleteSettings })
+                        v.text("l", "Cancel", btn_tx)
+                    }
+                } else {
+                    v.row("del", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: danger }) { mut v =>
+                        v.on_click(.Find { msg: .AskDeleteSettings })
+                        draw_symbol(mut v, "i", "trash.fill", 13.0, 11.0, 1, p.grave())
+                        v.text("l", "Delete index", danger_tx)
+                    }
+                }
+                v.space()
+            }
+        }
+        if !s.prefs.find_roots.is_empty() {
+            inset_rule(mut v, "r3", p)
+            draw_find_tag_list("Indexed folders", s.prefs.find_roots, false, p, mut v)
+        }
+        if !s.prefs.find_excludes.is_empty() {
+            inset_rule(mut v, "r4", p)
+            draw_find_tag_list("Excluded folders", s.prefs.find_excludes, true, p, mut v)
+        }
+    }
+}
+
+fn draw_find_tag_list(label: str, items: Vec<str>, is_exclude: bool, p: Pal, mut v: ui.View<Msg>) {
+    let lbl_st = v.style(type_of(11.5, ui.FACE_SEMIBOLD, p.faint))
+    let item_st = v.style(type_of(12.0, ui.FACE_MONO, p.text))
+    let rm_st = v.style(ui.Style { bg: .Some(p.chip), hover_bg: .Some(p.pick), radius: 6.0, corners: .Squircle })
+    v.col(if is_exclude { "excl" } else { "roots" }, ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
+        v.text("h", label, lbl_st)
+        for i in 0..items.len() {
+            let path = items[i].clone()
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.text_box("p", path.clone(), .Fill, .Fixed(16.0), item_st)
+                v.row("rm", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: rm_st }) { mut v =>
+                    v.on_click(.Find { msg: if is_exclude { .RemoveExclude { path: path.clone() } } else { .RemoveRoot { path: path.clone() } } })
+                    named_symbol(mut v, "x", "Remove $path", "xmark", 10.0, 9.0, 2, p.soft)
+                }
+            }
+        }
+    }
+}

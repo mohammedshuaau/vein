@@ -1,0 +1,59 @@
+/// Recording the keys that run a command from anywhere, and what already uses them.
+namespace vein
+
+/// Starts waiting for the keys that will run the chosen thing.
+fn State.ask_keys(mut s: State, item: Item) {
+    s.subject = .Some(item.clone())
+    s.heading = item.title.clone()
+    s.key_problem = ""
+    s.page = .Keys
+    s.effects.push(.Record { on: true })
+}
+
+fn State.stop_keys(mut s: State) { s.key_problem = ""; s.effects.push(.Record { on: false }); s.effects.push(.BindKey) }
+
+/// Says why the pressed keys cannot be used, and waits for others.
+fn State.other_keys(mut s: State, problem: str) {
+    s.key_problem = problem.clone()
+    s.effects.push(.Record { on: true })
+}
+
+/// What already uses these keys, other than `target`. Vein itself has the target "".
+fn State.keys_taken(s: State, k: Shortcut, target: str) -> Option<str> {
+    let p = s.prefs
+    let own = Shortcut { target: "", key: p.key, cmd: p.cmd, shift: p.shift, opt: p.opt, ctrl: p.ctrl }
+    if !target.is_empty() && own.names() == k.names() { return .Some("Opening Vein") }
+    for other in p.shortcuts {
+        if other.target != target && other.names() == k.names() {
+            return .Some(match s.item_at(other.target) { .Some(i) => i.title, .None => "Something that is gone" })
+        }
+    }
+    .None
+}
+
+/// Takes the recorded keys for the chosen thing. When they are taken, the page stays and says by what.
+fn State.keys_recorded(mut s: State, key: u32, mods: u32) {
+    let .Some(item) = s.subject.clone() else { return }
+    if key == NO_KEY { s.leave_page(); s.follow(); return }
+    if key == NO_KEYS_AT_ALL {
+        s.prefs.shortcuts.retain({ k => k.target != item.target })
+        s.effects.push(.SavePrefs)
+        s.settle("Shortcut removed")
+        return
+    }
+    let next = Shortcut.of(item.target, key, mods)
+    if s.keys_taken(next, item.target) is .Some(owner) {
+        s.other_keys("$owner already uses ${std.text.join(next.names(), " ")}. Press different keys.")
+        return
+    }
+    let others = [k.clone() for k in s.prefs.shortcuts if k.target != item.target]
+    if others.len() >= SHORTCUTS_MAX { s.other_keys("Vein can hold $SHORTCUTS_MAX shortcuts. Remove one first."); return }
+    others.push(next)
+    s.prefs.shortcuts = others
+    s.effects.push(.SavePrefs)
+    s.settle("${item.title} now has a shortcut")
+}
+
+pub fn Shortcut.of(target: str, key: u32, mods: u32) -> Shortcut {
+    Shortcut { target: target.clone(), key, cmd: mods & 1 != 0, shift: mods & 2 != 0, opt: mods & 4 != 0, ctrl: mods & 8 != 0 }
+}

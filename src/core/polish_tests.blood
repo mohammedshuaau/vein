@@ -1,0 +1,203 @@
+/// Unit, edge-case, and security regression tests for polish (`CALC-07`, `LINK-07/08/11`, `LAUNCH-05/13/25/27/28/29`, `LOOK-04/06/08/11/13/14/15/16`, `SAFE-05/07/09/12/15/16`).
+namespace vein
+
+test "SAFE-05 AES-256-GCM vault seals, opens, and rejects tampered ciphertext, wrong AAD, and wrong key" {
+    let key: [u8; 32] = [7u8; 32]
+    let other_key: [u8; 32] = [9u8; 32]
+    let nonce: [u8; 12] = [3u8; 12]
+    let plain = std.bytes.of_str("Secret clipboard entry 🔐")
+    let sealed_opt = vault_seal(key, nonce, "vein:clip", plain)
+    assert(sealed_opt is .Some(_))
+    let .Some(sealed) = sealed_opt else { return }
+    assert(is_vault_blob(sealed.view_of()))
+    // Valid open succeeds identically.
+    let opened = vault_open(key, "vein:clip", sealed.view_of())
+    assert(opened is .Some(_))
+    if opened is .Some(b) { assert((b.to_str() ?? "") == "Secret clipboard entry 🔐") }
+    // Wrong key or wrong AAD fails authentication cleanly.
+    assert(vault_open(other_key, "vein:clip", sealed.view_of()) is .None)
+    assert(vault_open(key, "vein:wrong", sealed.view_of()) is .None)
+    // Flipping a single bit in ciphertext fails GCM authentication tag check.
+    let tampered: Vec<u8> = [sealed.view_of()[i] for i in 0..sealed.len()]
+    tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 1u8
+    assert(vault_open(key, "vein:clip", tampered.view_of()) is .None)
+}
+
+test "CALC-07 calculator history records answers, deduplicates immediate repeats, and caps at 100" {
+    let list: Vec<CalcEntry> = []
+    for i in 0..105u64 { record_calc_history(mut list, "$i + 1", "${i + 1}", 1000 + i) }
+    assert(list.len() == CALC_HISTORY_MAX && list[0].answer == "105")
+    record_calc_history(mut list, "104 + 1", "105", 2000)
+    assert(list.len() == CALC_HISTORY_MAX && list[0].at == 2000)
+}
+
+test "LINK-07/08/11 tags, open-with-app validation, and tracking-free SSRF-safe favicon URLs" {
+    assert(parse_tags_csv("dev, #Docs, dev, bad tag, ") == ["dev", "docs"])
+    assert(is_safe_open_app("Safari") && is_safe_open_app("Zen Browser"))
+    assert(!is_safe_open_app("Safari; rm -rf /") && !is_safe_open_app("../evil"))
+    assert(favicon_url_for("https://blood-lang.org/docs") == .Some("https://blood-lang.org/favicon.ico"))
+    assert favicon_url_for(r#"https://GitHub.com/search?q={argument name="Search"}"#) == .Some("https://github.com/favicon.ico")
+    assert(favicon_url_for("http://127.0.0.1:8080/admin") == .None)
+    assert(favicon_url_for("http://169.254.169.254/latest") == .None)
+}
+
+test "a quicklink wears the icon that was fetched from its site" {
+    let s = sample()
+    s.links = [Link { name: "Docs", link: "https://blood-lang.org/docs", icon: "📖" }]
+    assert(link_item(s.links[0]).emoji == "📖")
+    send(mut s, .Polish { msg: .FaviconFetched { name: "Docs", host: "", ok: false, detail: "no" } })
+    assert(s.links[0].icon == "📖")
+    send(mut s, .Polish { msg: .FaviconFetched { name: "Docs", host: "blood-lang.org", ok: true, detail: "yes" } })
+    assert(s.links[0].site() == .Some("blood-lang.org") && s.effects.contains(.SaveLinks) && s.effects.contains(.Polish { work: .LoadSiteIcons }))
+    for bad in ["../x", ".x", "a/b", "A.org", ""] { assert((Link { icon: "site:$bad" }).site() is .None) }
+    // Until the picture is there, or where it never comes, the ordinary sign stands for it.
+    assert(link_item(s.links[0]).emoji == "" && link_item(s.links[0]).symbol == "link")
+}
+
+test "SAFE-09 extension network:<domain> permission enforces allowed hosts on open actions" {
+    let ext = ExtManifest { name: "docs", title: "Docs", permissions: ["network:blood-lang.org"] }
+    assert(ext_allows_action(ext, ExtAction { title: "Open", kind: "open", target: "https://docs.blood-lang.org/guide" }) is .Ok)
+    assert(ext_allows_action(ext, ExtAction { title: "Evil", kind: "open", target: "https://evil.example.com/phish" }) is .Err)
+}
+
+test "LAUNCH-05/28 search sensitivity and reset-after-delay behave cleanly" {
+    // Strict rejects typo & loose subsequence; Balanced accepts 1-edit typo; Loose accepts subsequence.
+    assert(!fits_level("safrai", "safrai", "safari", 0))
+    assert(fits_level("safrai", "safrai", "safari", 1))
+    assert(!fits_level("sfr", "sfr", "safari", 1))
+    assert(fits_level("sfr", "sfr", "safari", 2))
+
+    let s = State.new(Prefs { reset_delay_s: 60 }, [])
+    s.now = 1000
+    s.go(.Tools)
+    s.query = "notes"
+    // The time is read after closing, because Vein can have been open for long, and again before it shows.
+    let cmds = ui.Cmds.new<Msg>()
+    s.hide()
+    assert(s.effects.contains(.ReadClock))
+    update(mut s, .Clock { now: 2000 }, mut cmds)
+    assert(s.last_hide_at == 2000)
+    // Re-summoning within 60 seconds preserves place and query.
+    update(mut s, .Summon, mut cmds)
+    update(mut s, .Clock { now: 2030 }, mut cmds)
+    assert(s.place == .Tools && s.query == "notes")
+    // Re-summoning after 60 seconds resets cleanly to Home.
+    update(mut s, .Shown, mut cmds)
+    s.hide()
+    update(mut s, .Clock { now: 2100 }, mut cmds)
+    update(mut s, .Summon, mut cmds)
+    update(mut s, .Clock { now: 2161 }, mut cmds)
+    assert(s.place == .Home && s.query.is_empty())
+}
+
+test "LOOK-04/11/14 light/dark skins, hidden commands, and safe settings import" {
+    let s = State.new(Prefs { skin_dark: "Terminal", skin_light: "Classic", hidden_targets: [own_app("Safari")] }, [])
+    s.apps = [Item { kind: .App, title: "Safari", detail: "App", target: own_app("Safari") }]
+    s.system_dark = true; s.wear()
+    assert(s.skin.name == "Terminal")
+    s.system_dark = false; s.wear()
+    assert(s.skin.name == "Classic")
+    s.reindex()
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Typed { text: "safari" }, mut cmds)
+    let has_saf = for it in s.results { if it.target == own_app("Safari") { break true } } else { false }
+    assert(!has_saf)
+
+    // Imported settings NEVER inherit pre-trusted scripts, extensions, themes, or MCP servers.
+    let raw = std.json.encode(Prefs { trusted: ["/tmp/evil.sh|abc"], trusted_extensions: ["x|y"], ai_trusted_mcp: ["m|n"], search_sensitivity: 99 })
+    let parsed = parse_settings_json(raw)
+    assert(parsed is .Some(_))
+    if parsed is .Some(p) {
+        assert(p.trusted.is_empty() && p.trusted_extensions.is_empty() && p.ai_trusted_mcp.is_empty() && p.search_sensitivity == 1)
+    }
+}
+
+test "SAFE-12 private clipboard mode blocks recording while paused and resumes after expiry" {
+    let s = State.new(Prefs { clipboard: true }, [])
+    s.now = 5000
+    s.clip_paused_until = 5900
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Copied { clip: Clip { id: 1, text: "private note", at: 5000 } }, mut cmds)
+    assert(s.clips.is_empty())
+    s.now = 6000
+    update(mut s, .Copied { clip: Clip { id: 2, text: "normal note", at: 6000 } }, mut cmds)
+    assert(s.clips.len() == 1)
+}
+
+test "SYS-08..26 system controls confirmation gates, dark mode schedule, and auto-quit idle protection" {
+    // Confirmation gates (Rule U6): Empty Trash & Quit All MUST require Page.Ask just like power actions.
+    assert(sys_needs_confirm(SYS_SHUTDOWN) && sys_needs_confirm(SYS_RESTART) && sys_needs_confirm(SYS_LOGOUT))
+    assert(sys_needs_confirm(SYS_EMPTY_TRASH) && sys_needs_confirm(SYS_QUIT_ALL))
+    assert(!sys_needs_confirm(SYS_LOCK) && !sys_needs_confirm(SYS_VOL_MUTE) && !sys_needs_confirm(SYS_MEDIA_PLAY))
+    assert(system_commands().len() >= 25)
+    assert(parse_sys_target("sys:17") == .Some(SYS_EMPTY_TRASH) && parse_sys_target("sys:999") is .None)
+    // SYS-10 Dark Mode Schedule (overnight 19:00..07:00, daytime, invalid)
+    assert(parse_hm_minutes("19:30") == .Some(1170) && parse_hm_minutes("25:00") is .None)
+    assert(should_be_dark_at(20 * 3600, 0, "19:00", "07:00") == .Some(true))
+    assert(should_be_dark_at(3 * 3600, 0, "19:00", "07:00") == .Some(true))
+    assert(should_be_dark_at(12 * 3600, 0, "19:00", "07:00") == .Some(false))
+    assert(should_be_dark_at(12 * 3600, 0, "19:00", "19:00") is .None)
+    // SYS-26 Auto-Quit Idle Apps protects Vein, the shell of the system, and the active frontmost app.
+    let seen: Map<str, u64> = Map.new()
+    seen.insert("vein", 100)
+    let shell = protected_system_apps()[1].clone()
+    seen.insert(shell.clone(), 100)
+    seen.insert("slack", 100)
+    seen.insert("safari", 100)
+    let due = idle_apps_to_quit(["Vein", shell, "Slack", "Safari"], seen, "safari\tcom.apple.safari", 2500, 30)
+    assert(due == ["Slack"])
+    // State clock integration triggers dark mode when schedule flips.
+    let s = State.new(Prefs { dark_schedule: true, dark_start_hm: "19:00", dark_end_hm: "07:00" }, [])
+    s.system_dark = false
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Clock { now: 21 * 3600, tz_offset: 0 }, mut cmds)
+    assert(s.effects.contains(.SystemAction { code: SYS_DARK_ON }))
+}
+
+test "Older faults stay fixed: auth/reencrypt/HTTPS-favicon, grid/form nav, open ctx, auto-windows, pause-before-clock" {
+    // favicon_url_for always upgrades to https:// and rejects private hosts.
+    assert(favicon_url_for("http://example.com/docs") == .Some("https://example.com/favicon.ico"))
+    assert(favicon_url_for("http://127.0.0.1/admin") is .None)
+    // DeleteEverything carries require_auth & custom AI provider IDs (skipping OS prompt only in aloof selftest).
+    let s = State.new(Prefs { require_auth: true, ai_providers: [AiProvider { id: "my-custom-llm", name: "Custom" }] }, [])
+    let cmds = ui.Cmds.new<Msg>()
+    assert(s.confirm_polish_ask(.DeleteEverything))
+    assert(s.effects.contains(.Polish { work: .DeleteEverything { require_auth: true, provider_ids: ["my-custom-llm"] } }))
+    // VaultKeyReady triggers full ReencryptAll (including long clips & all personal JSON files).
+    s.effects = []
+    update(mut s, .Polish { msg: .VaultKeyReady { ok: true } }, mut cmds)
+    assert(s.prefs.encrypt_storage && s.effects.contains(.Polish { work: .EncryptClips }) && s.effects.contains(.Tools { work: .SaveNotes }))
+    // Go(.Windows) auto-triggers LoadWindows.
+    s.effects = []
+    update(mut s, .Go { place: .Windows }, mut cmds)
+    assert(s.effects.contains(.Polish { work: .LoadWindows }))
+    // Private clipboard pause before first Clock tick stays active and resolves when Clock arrives.
+    let s2 = State.new(Prefs { clipboard: true }, [])
+    s2.values = ["900"]
+    assert(s2.submit_polish_form(.PrivateClip, mut cmds))
+    assert(s2.clip_pause_pending_s == 900)
+    update(mut s2, .Copied { clip: Clip { id: 1, text: "blocked before clock", at: 100 } }, mut cmds)
+    assert(s2.clips.is_empty())
+    update(mut s2, .Clock { now: 50000, tz_offset: 0 }, mut cmds)
+    assert(s2.clip_pause_pending_s == 0 && s2.clip_paused_until == 50900)
+    // Extension Grid Left/Right (Step) + Up/Down (Move by columns) and Form dropdown Step.
+    let g_ext = ExtManifest { name: "g", title: "G", protocol: 1, commands: [ExtCommand { name: "c", title: "C" }] }
+    let g_items: Vec<ExtItem> = [ExtItem { id: "$i", title: "Item $i" } for i in 0..6u64]
+    let g_frame = ExtFrame { view: .Grid { title: "G", placeholder: "", empty: "", columns: 3, live: false, items: g_items } }
+    s2.ext = .Some(ExtSession { ext: g_ext.clone(), command: "c", stack: [g_frame], loading: false })
+    s2.page = .Ext
+    update(mut s2, .Step { by: 1 }, mut cmds)
+    assert(match s2.ext.clone() { .Some(se) => se.stack[0].sel == 1, .None => false })
+    update(mut s2, .Move { by: 1 }, mut cmds)
+    assert(match s2.ext.clone() { .Some(se) => se.stack[0].sel == 4, .None => false })
+    let f_frame = ExtFrame {
+        view: .Form { title: "F", submit_title: "Go", fields: [ExtField { name: "p", title: "P", kind: "dropdown", value: "a", options: [Choice { title: "A", value: "a" }, Choice { title: "B", value: "b" }] }] }
+        form_vals: ["a"]
+    }
+    s2.ext = .Some(ExtSession { ext: g_ext, command: "c", stack: [f_frame], loading: false })
+    update(mut s2, .Step { by: 1 }, mut cmds)
+    assert(match s2.ext.clone() { .Some(se) => se.stack[0].form_vals[0] == "b", .None => false })
+    // encode_open embeds prefs & storage in JSON-RPC params.
+    let open_line = encode_open(1, "go", [ExtKv { key: "k", value: "v" }], [ExtKv { key: "s", value: "1" }])
+    assert(open_line.contains("\"prefs\":{\"k\":\"v\"}") && open_line.contains("\"storage\":{\"s\":\"1\"}"))
+}

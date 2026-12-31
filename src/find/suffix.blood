@@ -1,0 +1,22 @@
+/// Explicit filename filters. A leading star means one literal suffix, never a shell glob.
+namespace vein
+
+fn suffix_word(w: str) -> bool {
+    (w.starts_with("*.") && w.len() > 2) || (w.starts_with("ext:") && w.len() > 4 && w != "ext:.")
+}
+
+fn words_have_suffix(words: Vec<str>) -> bool {
+    for word in words { if suffix_word(word) { return true } }
+    false
+}
+
+/// Keep dedicated modes in charge of their own input, including literal search patterns.
+pub fn is_suffix_search(raw: str) -> bool {
+    if !raw.contains("*.") && !raw.contains(":") { return false }
+    let low = lower(raw.trim())
+    if low.starts_with("ask ") || low.starts_with("ai ") || low.starts_with("meaning:") || low.starts_with("semantic:")
+        || low.starts_with("regex:") || low.starts_with("re:") || low.starts_with("in:") || low.starts_with("grep:")
+        || low.starts_with("content:") || low.starts_with("zip:") || low.starts_with("pdf:") || picture_query(low) is .Some(_) { return false }
+    // `3 *.5` is a sum.
+    words_have_suffix(low.replace("\t", " ").split(" ")) && calculate(raw) is .None
+}

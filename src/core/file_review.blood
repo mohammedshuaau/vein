@@ -1,0 +1,90 @@
+/// A single session watch stops at the first event. It carries no file contents or script authority.
+namespace vein
+
+@derive(Copy, Eq) enum WatchPhase { Starting, Listening, Due }
+struct FileReview { name: str, digest: str, phase: WatchPhase }
+
+const WATCH_PATH_LIMIT: u64 = 4095
+const WATCH_ID_LIMIT: u32 = 0x7fffffff
+
+fn State.choose_watch(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.automations.watch is .Some(_) || s.automations.list.is_empty() { return }
+    let options = [Choice { title: recipe.name.clone(), value: recipe.digest() } for recipe in s.automations.list]
+    s.show_form(.WatchRecipe, "Watch Next File Change", [
+        choices("Automation", options), Argument { placeholder: "Full path to a local file" }
+    ], [options[0].value.clone(), ""], mut cmds)
+}
+
+fn State.submit_watch(mut s: State) {
+    if s.automations.watch is .Some(_) { return }
+    let path = s.values[1].clone()
+    if path.len() > WATCH_PATH_LIMIT || has_control_chars(path) || !local_watch_path(path) {
+        s.recipe_error("Enter the full path to a local file.")
+        return
+    }
+    for recipe in s.automations.list {
+        if recipe.digest() != s.values[0] { continue }
+        s.automations.watch_id = s.automations.watch_id % WATCH_ID_LIMIT + 1
+        s.automations.watch = .Some(FileReview { name: recipe.name.clone(), digest: s.values[0].clone(), phase: .Starting })
+        s.page = .Busy
+        s.effects.push(.WatchFile { id: s.automations.watch_id, path })
+        return
+    }
+    s.recipe_error("Automation changed. Reopen the form and choose again.")
+}
+
+fn State.cancel_watch(mut s: State) {
+    let .Some(watch) = s.automations.watch.clone() else { return }
+    s.automations.watch = .None
+    if watch.phase != .Due { s.effects.push(.WatchFile { id: s.automations.watch_id, path: "" }) }
+}
+
+fn State.validate_watch(mut s: State) {
+    let .Some(watch) = s.automations.watch.clone() else { return }
+    for recipe in s.automations.list {
+        if recipe.name == watch.name && recipe.digest() == watch.digest { return }
+    }
+    s.cancel_watch()
+    if s.purpose == .WatchRecipe { s.leave_page() }
+    s.recipe_error("Watch stopped. Check the automation and set the watch again.")
+}
+
+fn State.watch_ready(mut s: State, id: u32, ok: bool, mut cmds: ui.Cmds<Msg>) {
+    let .Some(watch) = s.automations.watch.clone() else { return }
+    if id != s.automations.watch_id || watch.phase != .Starting { return }
+    if !ok {
+        s.automations.watch = .None
+        s.page = .Arguments
+        s.value_at = 1
+        // The field remounts after the busy page. Retry after the first frame.
+        cmds.focus(value_id(1))
+        cmds.after(std.time.millis(40), .Recipes { msg: .WatchFocus { id } })
+        s.recipe_error("Could not watch this file. Check the path and permissions.")
+        return
+    }
+    watch.phase = .Listening
+    s.automations.watch = .Some(watch)
+    s.settle("Watching the next change this session")
+    s.focus_recipes(mut cmds)
+}
+
+fn State.file_changed(mut s: State, id: u32, mut cmds: ui.Cmds<Msg>) {
+    let .Some(watch) = s.automations.watch.clone() else { return }
+    if id != s.automations.watch_id || watch.phase == .Due { return }
+    let starting = watch.phase == .Starting
+    watch.phase = .Due
+    s.automations.watch = .Some(watch)
+    s.effects.push(.WatchFile { id, path: "" })
+    if starting { s.leave_page(); s.focus_recipes(mut cmds) }
+    s.hud = .Some(Note { text: "Open Automations for review" })
+    s.reindex()
+    if s.place == .Automations && s.page == .List { s.refresh() }
+}
+
+fn State.watch_item(s: State) -> Item {
+    if s.automations.watch is .Some(watch) {
+        let title = if watch.phase == .Due { "Dismiss File Review" } else { "Stop Watching File" }
+        return recipe_item(title, watch.name, LineLook { key: "unwatch", symbol: "stop.circle" })
+    }
+    recipe_item("Watch Next File Change", "One review this session", LineLook { key: "watch", symbol: "doc.on.doc" })
+}

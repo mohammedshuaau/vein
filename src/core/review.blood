@@ -1,0 +1,121 @@
+/// What is asked before code runs or something is sent. Everything it depends on is told, however long it is.
+namespace vein
+
+/// What a review says: the question, one line of advice, and the details in full.
+struct Review { question: str, advice: str, details: str }
+
+/// The details stand below the question, and scroll when they are long.
+pub const REVIEW_LINE_H: f32 = 16.0
+const REVIEW_TOP: f32 = 80.0
+
+fn review_lines(details: str, width: f32) -> Vec<str> { wrap(details, ((width - 64.0) / 7.4).to_u64()) }
+
+fn State.review_h(s: State) -> f32 { s.list_h() - REVIEW_TOP }
+
+fn State.scroll_review(mut s: State, by: f32) {
+    let .Some(r) = s.review() else { return }
+    let most = review_lines(r.details, s.skin.width).len().to_f32() * REVIEW_LINE_H - s.review_h()
+    s.review_offset = std.num.max<f32>(0.0, std.num.min<f32>(s.review_offset + by, most))
+}
+
+/// The review for what is being asked, or nothing when an ordinary question will do.
+fn State.review(s: State) -> Option<Review> {
+    match s.purpose.clone() {
+        .ApproveRecipe => {
+            let .Some(k) = s.script.clone() else { return .None }
+            .Some(Review { question: "Run “${visible(k.title)}” once?", advice: "Only approve scripts you trust. They can access your files."
+                details: "Program  ${visible(std.json.encode(k.exec))}\nScript  ${visible(k.path)}\nInputs  ${visible(std.json.encode(s.values))}" })
+        }
+        .RunExt { cmd, .. } => { let .Some(ext) = s.ask_ext.clone() else { return .None }; .Some(ext_review(s, ext, cmd)) }
+        .TrustTheme { .. } => {
+            let .Some(entry) = s.ask_theme.clone() else { return .None }
+            .Some(Review { question: "Allow the theme “${visible(entry.skin.name)}” to run?", advice: "It is a program, stopped after 2 seconds. Run only themes you trust."
+                details: "$UNLIMITED\n\nProgram: ${one_line(command_line(entry.run))}\nFolder: ${one_line(entry.folder)}" })
+        }
+        .Script => {
+            let .Some(k) = s.script.clone() else { return .None }
+            let first = !s.is_script_trusted(k)
+            let lines: Vec<str> = if s.from_link { ["A link opened from outside Vein asks for this."] } else { [] }
+            lines.push("Script: ${one_line(k.path)}")
+            if !k.exec.is_empty() { lines.push("Program: ${one_line(std.text.join(k.exec, " "))}") }
+            for i in 0..s.values.len() { if !s.values[i].is_empty() { lines.push("Input ${i + 1}: ${visible(s.values[i])}") } }
+            .Some(Review { question: if first { "Run “${visible(k.title)}” for the first time?" } else { "Run “${visible(k.title)}”?" }
+                advice: "A script can do anything you can do on this computer. Run only those you trust.", details: std.text.join(lines, "\n") })
+        }
+        .Ai { op } => match op {
+            .ApproveTool => {
+                let .Some(pt) = s.ai.pending_tool.clone() else { return .None }
+                .Some(Review { question: "Allow “${visible(pt.call.name)}” once?", advice: "${pt.provider.name} asks for this. Escape refuses it.", details: pt.summary.clone() })
+            }
+            .ConfirmCoding => {
+                let .Some((agent, folder, prompt)) = s.ai.pending_coding.clone() else { return .None }
+                .Some(Review { question: "Run “$agent” in this folder?", advice: "A coding agent can change and run files there.", details: "Folder: ${visible(folder)}\nTask: ${visible(prompt)}" })
+            }
+            .TrustMcp { name } => {
+                for srv in s.ai.mcp_servers { if srv.name == name {
+                    let place = if srv.folder.is_empty() { "" } else { "\nFolder: ${one_line(srv.folder)}" }
+                    let fetched = if !fetches_code(srv.run) { "" } else { "\n\n“${visible(path_name(srv.run[0]))}” gets its code from the internet when it starts, so what runs can change without a new question." }
+                    return .Some(Review { question: "Allow the MCP server “$name” to run?", advice: "It is a program on this computer. Allow only servers you trust."
+                        details: "Program: ${one_line(command_line(srv.run))}$place$fetched" })
+                } }
+                .None
+            }
+            .ConfirmSemantic => {
+                let .Some(prov) = s.active_ai_provider() else { return .None }
+                .Some(Review { question: "Send parts of your files to ${prov.name}?", advice: "Searching by meaning reads up to 250 indexed files. Choose a local provider to keep them here."
+                    details: "Sent to: ${s.goes_to(prov)}\nWhat: the name and the first 1,200 letters of each text file in the file index\nLeft out: keys, passwords and Vein's own folder" })
+            }
+            _ => .None
+        }
+        .Polish { op: .FollowLink { name, values } } => {
+            let .Some(l) = s.link_at(name) else { return .None }
+            let with = if l.app.is_empty() { "" } else { "\nWith: ${one_line(l.app)}" }
+            .Some(Review { question: "Open “${one_line(name)}”?", advice: "A link opened from outside Vein asks for this."
+                details: "Opens: ${one_line(fill_link(l.link, s.link_ctx(l.link, values)))}$with" })
+        }
+        .Shots { op: .Forget } => { let (question, advice) = s.forget_question(); .Some(Review { question, advice, details: "" }) }
+        .Media { op: .Moves } => { let (question, advice) = s.moves_question(); .Some(Review { question, advice, details: s.media.plan_text.clone() }) }
+        .Manage { op } => { let (question, advice, details) = s.manager_question(op); .Some(Review { question, advice, details }) }
+        .Moment { op } => { let (question, advice, details) = s.moment_question(op); .Some(Review { question, advice, details }) }
+        .Shelf { op } => { let (question, advice, details) = s.shelf_question(op); .Some(Review { question, advice, details }) }
+        .Sync { op } => { let (question, advice, details) = s.sync_question(op); .Some(Review { question, advice, details }) }
+        .Remote { op } => { let (question, advice, details) = s.remote_question(op); .Some(Review { question, advice, details }) }
+        _ => .None
+    }
+}
+
+/// Words of somebody else stand on one line (`one_line`), so that they cannot look like a line of Vein's own.
+fn ext_review(s: State, ext: ExtManifest, cmd: str) -> Review {
+    let lines: Vec<str> = if s.from_link { ["A link opened from outside Vein asks for this.", "Command: ${one_line(ext_cmd_title(ext, cmd))}", ""] } else { [] }
+    let sorted = sorted_permissions_for_display(ext.permissions)
+    if sorted.is_empty() { lines.push("It asks for nothing special.") } else {
+        lines.push("It asks to:")
+        for perm in sorted { lines.push("• ${one_line(describe_permission(perm))}") }
+    }
+    if ext.mode == "source" { lines.push("• See what you type on the home screen, and add results there") }
+    if ext.mcp { lines.push("• Offer its tools to AI") }
+    for x in ext.sign_in { lines.push("• Use your account at ${x.title}, ${if s.shelf.signed_in.contains("${ext.name}/${x.name}") { "where you are signed in" } else { "if you sign in" }}") }
+    for c in ext.commands { if s.runs_alone(ext_target(ext.name, c.name)) { lines.push("• Run “${one_line(c.title)}” by itself ${every_words(read_every(c.every))}, as you chose") } }
+    lines.push("")
+    lines.push(fence_line(ext))
+    lines.push(if ext.signer.is_empty() { "It is not signed." } else if ext.signer == SIGNER_BROKEN { "Its files were changed after they were signed." } else { "Signed with the key ${short_key(ext.signer)}" })
+    if !ext.beside.is_empty() { lines.push("It uses files of: ${visible(std.text.join([x.name.clone() for x in ext.beside], ", "))}") }
+    if !ext.needs.programs.is_empty() { lines.push("It needs: ${visible(std.text.join(ext.needs.programs, ", "))}") }
+    lines.push("")
+    lines.push("Program: ${one_line(command_line(ext.run))}")
+    if !ext.folder.is_empty() { lines.push("Folder: ${one_line(ext.folder)}") }
+    let ver = if ext.version.is_empty() { "" } else { " ${visible(ext.version)}" }
+    Review { question: "Allow “${visible(ext.title)}”$ver to run?",
+        advice: if is_fenced(ext) { "Run only extensions you trust." } else { "Nothing stops it from doing more than it says here. Run only extensions you trust." }, details: std.text.join(lines, "\n") }
+}
+
+const UNLIMITED: str = "No limits: it can do anything you can do on this computer."
+
+/// What the system itself keeps it from, said no stronger than it is.
+fn fence_line(ext: ExtManifest) -> str {
+    if !is_fenced(ext) { return UNLIMITED }
+    let files = files_rules(ext.permissions)
+    let all = for r in files { if opens_all_files(r) { break true } } else { false }
+    let reach = if all { "it can read and change your files, and through them what other programs do" } else { "your files are closed to it${if files.is_empty() { "" } else { ", except those named above" }}" }
+    "Limits: $reach, and ${if has_network_perm(ext.permissions) { "it can reach any address, not only those named above" } else { "it cannot go online itself" }}."
+}

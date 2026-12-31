@@ -1,0 +1,28 @@
+{
+  "name": "Cyber Pulse",
+  "author": "Vein",
+  "version": "1.0.0",
+  "protocol": 1,
+  "description": "Dynamic TypeScript theme (Node 22.18+) rotating neon accents each hour",
+  "run": ["node", "theme.ts"],
+  "preview": {
+    "glass": "none",
+    "layout": "grid",
+    "bar_position": "bottom",
+    "font": "mono",
+    "corners": "sharp",
+    "tile_style": "pills",
+    "border_w": 2.0,
+    "row_gap": 6,
+    "radius": 0,
+    "pick_radius": 0,
+    "prompt": "⚡ ",
+    "dark": {
+      "solid": "#0B0F1A",
+      "solid_low": "#120B24",
+      "accent": "#22D3EE",
+      "pick": "#22D3EE24",
+      "rim": "#22D3EE66"
+    }
+  }
+}

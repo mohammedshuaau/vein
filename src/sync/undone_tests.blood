@@ -1,0 +1,51 @@
+/// Things that go back to what they were, and answers that must not do more than was asked.
+namespace vein
+
+test "a setting that is changed, put back and changed again stays as chosen" {
+    let a = desk(DEV_A)
+    a.goods.prefs.window_gap = 12
+    assert go(mut a, [], 100)
+    a.goods.prefs.window_gap = 0
+    assert go(mut a, [], 200)
+    a.goods.prefs.window_gap = 12
+    assert go(mut a, [], 300) && a.goods.prefs.window_gap == 12
+    assert go(mut a, [], 400) && a.goods.prefs.window_gap == 12
+}
+
+test "a link that is deleted and imported again stays, on both computers" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    let docs = Link { name: "Docs", link: "https://a.example" }
+    a.goods.links.push(docs.clone())
+    assert settle_two(mut a, mut b, 100) && b.goods.links.contains(docs)
+    a.goods.links.retain({ l => l.name != "Docs" })
+    assert settle_two(mut a, mut b, 200) && !b.goods.links.contains(docs)
+    a.goods.links.push(docs.clone())
+    assert settle_two(mut a, mut b, 300) && a.goods.links.contains(docs) && b.goods.links.contains(docs)
+}
+
+test "bringing back notes leaves a link deleted" {
+    let a = desk(DEV_A)
+    a.goods.notes = [shared_note("$i", "n $i") for i in 0..8u64]
+    a.goods.links = [Link { name: "L$i", link: "https://$i.example" } for i in 0..4u64]
+    assert go(mut a, [], 100)
+    a.goods.notes = []
+    a.goods.links = [a.goods.links[i].clone() for i in 1..4u64]
+    let r = Round { goods: a.goods.clone(), me: a.me.clone(), now: 200, alone: true, chosen: [k.clone() for k in ALL_KINDS], losses: .BringBack }
+    match meet(a.book, [], r) {
+        .Asks { .. } => assert false
+        .Done { met } => assert met.next.notes.len() == 8 && met.next.links.len() == 3
+    }
+}
+
+test "a team's short word gives way to any word that is in use here" {
+    let g = Goods { kinds: ["set", "link", "snip"], prefs: Prefs { aliases: [Alias { target: "app:x", word: "W" }] }, snippets: [Snippet { name: "s", text: "t", keyword: "q" }] }
+    let team = TeamFile { name: "T", links: [Link { name: name.clone(), link: "https://$name.example", keyword: word.clone() } for (name, word) in [("A", "w"), ("B", "Q"), ("C", "z"), ("D", "Z")]] }
+    let words: Vec<str> = []
+    for c in plan_team(g, team_pieces(team), []).changes { if c.value.clone() is .Some(v) { let w = word_of(c.key, v); if !w.is_empty() { words.push(lower(w)) } } }
+    assert words == ["z"]
+}
+
+test "the sync code is never kept as something copied" {
+    let code = sync_code([7u8 for _ in 0..32u64])
+    assert looks_sensitive(code) && looks_sensitive("the code: $code") && !looks_sensitive("vein-sync-v1 is a format")
+}

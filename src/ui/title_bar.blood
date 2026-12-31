@@ -1,0 +1,29 @@
+/// A bar with a name and a way to close, for windows on a desktop that leaves both to the program.
+namespace vein
+
+const TITLE_BAR: f32 = 34.0
+
+/// How much of a window its own bar takes.
+pub fn State.title_bar_h(s: State) -> f32 { if s.reach.bare_windows { TITLE_BAR } else { 0.0 } }
+
+/// What is in a window, under a bar where the desktop draws none.
+fn with_title_bar(s: State, title: str, move close: Msg, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    if !s.reach.bare_windows { body(mut v); return }
+    let p = s.pal()
+    let back = v.style(ui.Style { bg: .Some(if p.dark { ink(0x26262b, 1.0) } else { ink(0xe4e4e9, 1.0) }) })
+    let round = v.style(ui.Style { hover_bg: .Some(p.chip), radius: 7.0, corners: .Squircle })
+    let all = v.open_col("window", ui.Box { w: .Fill, h: .Fill })
+    defer v.end(move all)
+    v.row("title_bar", ui.Box { w: .Fill, h: .Fixed(TITLE_BAR), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: back }) { mut v =>
+        // As wide as the button on the other side, so that the name stands in the middle.
+        v.rect("even", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0) })
+        v.text_box("name", title, .Fill, .Fixed(18.0), v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), color: .Some(p.soft) }))
+        v.row("close", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: round }) { mut v =>
+            v.on_click(move close)
+            named_symbol(mut v, "x", "Close", "xmark", 14.0, 12.0, 2, p.text)
+        }
+    }
+    let inside = v.open_col("inside", ui.Box { w: .Fill, h: .Fill })
+    defer v.end(move inside)
+    body(mut v)
+}

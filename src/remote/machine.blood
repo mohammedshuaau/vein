@@ -1,0 +1,177 @@
+/// Other machines: reading the settings of `ssh`, and what Vein remembers beside them.
+namespace vein
+
+pub const MACHINES_MAX: u64 = 200
+pub const TUNNELS_MAX: u64 = 12
+pub const SAVED_COMMANDS_MAX: u64 = 100
+const COMMAND_MAX: u64 = 4000
+
+/// A machine that can be asked. `host` is empty when only the settings of `ssh` know where it is.
+@derive(Eq) pub struct Machine { name: str, host: str = "", user: str = "", port: u64 = 0, configured: bool = false, wake: str = "", secret: str = "", secret_for: str = "" }
+
+/// What Vein keeps about a machine: one of its own, or details beside one from the settings of `ssh`, which then has no `host`.
+/// `secret` says what is in the keychain for it: nothing, `password` or `passphrase`. The secret itself is never here.
+/// `secret_for` is the user, address and port it was saved for, as `ssh` understood them then. It is never sent anywhere else.
+@derive(Eq, std.Json) pub struct OwnMachine { name: str = "", host: str = "", user: str = "", port: u64 = 0, wake: str = "", secret: str = "", secret_for: str = "" }
+
+/// A command to run on a machine again.
+@derive(Eq, std.Json) pub struct RemoteCommand { name: str = "", machine: str = "", run: str = "", ask: bool = false }
+
+/// `port` here leads to `to` on `host`, as the machine sees it.
+@derive(Eq, std.Json) pub struct Tunnel { name: str = "", machine: str = "", port: u64 = 0, host: str = "127.0.0.1", to: u64 = 0 }
+
+@derive(Eq, std.Json) pub struct RemoteBook { machines: Vec<OwnMachine> = [], commands: Vec<RemoteCommand> = [], tunnels: Vec<Tunnel> = [] }
+
+/// Only these can stand in a command without meaning anything else, and none can begin like an option.
+fn plain_word(text: str, more: str) -> bool {
+    if text.is_empty() || text.len() > 200 || text.starts_with("-") { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !plain && (b >= 128 || !more.contains(text[i..i + 1])) { return false }
+    }
+    true
+}
+
+pub fn valid_machine_name(name: str) -> bool { plain_word(name, "") }
+/// A name or an address. A colon is part of the newer kind of address.
+pub fn valid_host(host: str) -> bool { plain_word(host, ":") }
+pub fn valid_user(user: str) -> bool { plain_word(user, "@\\") }
+pub fn valid_port(port: u64) -> bool { port > 0 && port < 65_536 }
+
+fn without_quotes(text: str) -> str { text.replace("\"", "") }
+
+/// One line of the settings of `ssh`, as a word in small letters and the rest. Nothing for a remark or an empty line.
+fn setting_of(line: str) -> Option<(str, str)> {
+    let t = line.trim()
+    if t.is_empty() || t.starts_with("#") { return .None }
+    let (key, value) = split_key_val(t)
+    .Some((lower(key), without_quotes(value).trim()))
+}
+
+/// The other files that these settings name.
+pub fn included_files(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in raw.lines() { if setting_of(line) is .Some((key, value)) && key == "include" { for f in split_ws(value) { out.push(f.clone()) } } }
+    out
+}
+
+/// The machines that the settings name. Patterns are for `ssh` alone. What is said here is only shown: `ssh` reads its settings itself.
+pub fn read_machines(raw: str) -> Vec<Machine> {
+    let out: Vec<Machine> = []
+    // Where the machines of the block being read begin.
+    let from: u64 = 0
+    let in_block = false
+    for line in raw.lines() {
+        let .Some((key, value)) = setting_of(line) else { continue }
+        if key == "host" || key == "match" {
+            from = out.len()
+            in_block = key == "host"
+            if in_block { for name in split_ws(value) {
+                if valid_machine_name(name) && out.len() < MACHINES_MAX { out.push(Machine { name: name.clone(), configured: true }) }
+            } }
+            continue
+        }
+        if !in_block { continue }
+        for i in from..out.len() {
+            // The first value counts, as it does for `ssh`.
+            if key == "hostname" && out[i].host.is_empty() && !value.contains("%") { out[i].host = value.clone() }
+            if key == "user" && out[i].user.is_empty() { out[i].user = value.clone() }
+            if key == "port" && out[i].port == 0 { out[i].port = whole(value) ?? 0 }
+        }
+    }
+    out
+}
+
+/// All machines by name: those of `ssh` with what Vein knows beside them, then Vein's own.
+pub fn all_machines(found: Vec<Machine>, own: Vec<OwnMachine>) -> Vec<Machine> {
+    let out: Vec<Machine> = []
+    let seen: Map<str, bool> = Map.new()
+    for m in found {
+        if seen.get_cloned(m.name) is .Some(_) { continue }
+        seen.insert(m.name.clone(), true)
+        let next = m.clone()
+        for o in own { if o.name == m.name { next.wake = o.wake.clone(); next.secret = o.secret.clone(); next.secret_for = o.secret_for.clone() } }
+        out.push(next)
+    }
+    for o in own {
+        if o.host.is_empty() || seen.get_cloned(o.name) is .Some(_) { continue }
+        seen.insert(o.name.clone(), true)
+        out.push(Machine { name: o.name.clone(), host: o.host.clone(), user: o.user.clone(), port: o.port, wake: o.wake.clone(), secret: o.secret.clone(), secret_for: o.secret_for.clone() })
+    }
+    out.sort_by { a, b => lower(a.name).cmp(lower(b.name)) }
+    out
+}
+
+/// Where a machine is, for people.
+pub fn Machine.place(m: Machine) -> str {
+    if m.host.is_empty() && m.user.is_empty() && m.port == 0 { return "From your SSH settings" }
+    let host = if m.host.is_empty() { m.name.clone() } else { m.host.clone() }
+    let at = if m.user.is_empty() { host } else { "${m.user}@$host" }
+    visible(shorten(if m.port == 0 || m.port == 22 { at } else { "$at, port ${m.port}" }, 80))
+}
+
+/// The address of a network card, as `aa:bb:cc:dd:ee:ff`. Colons, dashes, dots or nothing may stand between.
+pub fn read_card(typed: str) -> Option<str> {
+    let low = lower(typed.trim())
+    let digits = ""
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') { digits.push(low[i..i + 1]) }
+        else if b != ':' && b != '-' && b != '.' { return .None }
+    }
+    if digits.len() != 12 || digits == "000000000000" || digits == "ffffffffffff" { return .None }
+    .Some(std.text.join([digits[i * 2..i * 2 + 2].clone() for i in 0..6u64], ":"))
+}
+
+/// The six numbers of an address that `read_card` made.
+pub fn card_bytes(card: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in card.split(":") {
+        if part.len() != 2 { return [] }
+        let n: u64 = 0
+        for i in 0..2u64 { let b = part.byte(i); n = n * 16 + (if b >= 'a' { b - 'a' + 10 } else { b - '0' }).to_u64() }
+        out.push(n.to_u8())
+    }
+    if out.len() == 6 { out } else { [] }
+}
+
+pub fn Tunnel.is_good(t: Tunnel) -> bool {
+    !t.name.is_empty() && t.name.len() <= 80 && !has_control_chars(t.name) && valid_machine_name(t.machine) && valid_port(t.port) && t.port >= 1024 && valid_host(t.host) && valid_port(t.to)
+}
+
+pub fn Tunnel.address(t: Tunnel) -> str { "127.0.0.1:${t.port}" }
+
+/// What to run, when it can be. One line, so that all of it can be read before a yes.
+pub fn usable_command(typed: str) -> Result<str, str> {
+    let text = typed.trim()
+    if text.is_empty() { return .Err("Type a command") }
+    if text.len() > COMMAND_MAX { return .Err("The command is too long. Put it in a file there") }
+    if has_control_chars(text) { return .Err("Use one line for the command") }
+    .Ok(text)
+}
+
+/// Drops what cannot be used, such as after a change by hand, so nothing strange reaches `ssh`.
+pub fn tidy_book(b: RemoteBook) -> RemoteBook {
+    let out = RemoteBook {}
+    for m in b.machines {
+        if out.machines.len() >= MACHINES_MAX || !valid_machine_name(m.name) || (!m.host.is_empty() && !valid_host(m.host)) || (!m.user.is_empty() && !valid_user(m.user)) { continue }
+        if m.port != 0 && !valid_port(m.port) { continue }
+        if for o in out.machines { if o.name == m.name { break true } } else { false } { continue }
+        let next = m.clone()
+        next.wake = read_card(m.wake) ?? ""
+        if m.secret != "password" && m.secret != "passphrase" { next.secret = "" }
+        out.machines.push(next)
+    }
+    for c in b.commands {
+        if out.commands.len() >= SAVED_COMMANDS_MAX || c.name.trim().is_empty() || c.name.len() > 80 || has_control_chars(c.name) || !valid_machine_name(c.machine) || usable_command(c.run) is .Err(_) { continue }
+        if for o in out.commands { if o.name == c.name { break true } } else { false } { continue }
+        out.commands.push(c.clone())
+    }
+    for t in b.tunnels {
+        if out.tunnels.len() >= TUNNELS_MAX || !t.is_good() { continue }
+        if for o in out.tunnels { if o.name == t.name || o.port == t.port { break true } } else { false } { continue }
+        out.tunnels.push(t.clone())
+    }
+    out
+}

@@ -1,0 +1,12 @@
+/// Gives words to the screen reader, through the window that somebody is using.
+namespace vein
+
+fn say_aloud(words: str, soon: bool, mut r: ui.app.Runner<Win, Msg>, s: State) needs { std.sys.Stdio, ui.WindowHost, Native } {
+    // A message can come while Vein is hidden. It has a window of its own then.
+    let from: Win = if s.shown { .Panel } else { match s.side_in_use() {
+        .Settings => .Settings, .Chat => .AiChat, .Notes => .Notes, .Draw => .Draw
+        .None => if r.is_open(.Hud) { .Hud } else if s.ai.chat_open { .AiChat } else { .Panel }
+    } }
+    if Native.say(std.bytes.of_str(words)) != 1 { r.with_window(from) { mut w => let _ = w.a11y_announce(words, !soon) } }
+    if s.aloof { std.sys.Stdio.eprintln("spoken  $words") }
+}

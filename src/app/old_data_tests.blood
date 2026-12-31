@@ -1,0 +1,75 @@
+/// Data of an earlier version comes along whole, or stays where it is.
+namespace vein
+
+fn lay_old(old: str) -> bool needs { std.sys.Fs } {
+    let ok = ensure_private_dir("$old/scripts") && ensure_private_dir("$old/clips")
+    ok && put(old, "settings.json", "{\"trusted\":[${std.json.encode("$old/scripts/a.sh|x")}],\"other\":\"/else/Vein/scripts/b\"}")
+        && put("$old/scripts", "a.sh", "echo é") && put("$old/clips", "1.json", "VEINENC1 $old/ sealed")
+}
+
+test "data in the old folder is moved, and what is known by its place stays known" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-old")?
+        defer { let _ = try dir.close() }
+        // Homes on Windows have a sign that is written twice in such files. Elsewhere it is an ordinary letter of a name.
+        let own = if has_modes() { "${dir.path()}/a\\b" } else { dir.path() }
+        let (old, new) = ("$own/Roaming/Vein", "$own/Local/Vein")
+        assert bring_old_data(old, new) == .Nothing && bring_old_data("", new) == .Nothing
+        assert lay_old(old) && ensure_private_dir("$own/Local") && bring_old_data(old, new) == .Moved
+        assert !(std.sys.Fs.exists(old) ?? true) && text_in("$new/scripts/a.sh") == "echo é"
+        assert text_in("$new/settings.json") == "{\"trusted\":[${std.json.encode("$new/scripts/a.sh|x")}],\"other\":\"/else/Vein/scripts/b\"}"
+        // What is encrypted cannot be read here, and is not touched.
+        assert text_in("$new/clips/1.json") == "VEINENC1 $old/ sealed"
+        // A folder that came back later never replaces the one in use.
+        assert lay_old(old) && put(new, "settings.json", "{}") && bring_old_data(old, new) == .Nothing && text_in("$new/settings.json") == "{}"
+    }
+}
+
+test "a folder that cannot be renamed is copied and kept, and half a copy is never used" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-old")?
+        defer { let _ = try dir.close() }
+        let (old, half) = ("${dir.path()}/old", "${dir.path()}/half")
+        assert lay_old(old) && copy_old(old, half, 0) is .Ok
+        assert text_in("$half/scripts/a.sh") == "echo é" && text_in("$half/settings.json") == text_in("$old/settings.json") && text_in("$old/scripts/a.sh") == "echo é"
+        // Without a place to go to, nothing is lost and nothing is half there.
+        let nowhere = "${dir.path()}/missing/deep/Vein"
+        let before = text_in("$old/settings.json")
+        assert put(dir.path(), "missing", "a file in the way") && bring_old_data(old, nowhere) is .Stuck { .. } && text_in("$old/settings.json") == before
+        assert text_in("$old/scripts/a.sh") == "echo é" && !(std.sys.Fs.exists(nowhere) ?? false)
+    }
+}
+
+test "a folder of Vein that is only a link to another place is brought along too" {
+    provide { std.sys.Host } {
+        if !has_modes() { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-old")?
+        defer { let _ = try dir.close() }
+        let (real, old, new) = ("${dir.path()}/synced", "${dir.path()}/old", "${dir.path()}/new")
+        assert lay_old(real)
+        std.sys.Fs.symlink(real, old)?
+        assert bring_old_data(old, new) == .Moved && text_in("$new/scripts/a.sh") == "echo é" && text_in("$real/scripts/a.sh") == "echo é"
+    }
+}
+
+test "a workspace finds its scripts after the folder moved, also when its file was encrypted" {
+    let w = Workspace { name: "Mornings", first: "/r/Vein/scripts/a.sh", last: "/else/b.sh" }
+    let turned = scripts_moved([w.clone()], "/r/Vein", "/l/Vein")[0].clone()
+    assert turned.first == "/l/Vein/scripts/a.sh" && turned.last == "/else/b.sh" && scripts_moved([w.clone()], "", "/l/Vein")[0] == w
+}
+
+test "an old folder that cannot be reached, or holds what cannot be copied, stops the start and is not forgotten" {
+    provide { std.sys.Host } {
+        if !has_modes() { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-old")?
+        defer { let _ = try dir.close() }
+        let (old, new) = ("${dir.path()}/old", "${dir.path()}/new")
+        std.sys.Fs.symlink("${dir.path()}/a disk that is not here", old)?
+        assert bring_old_data(old, new) is .Stuck { .. } && !(std.sys.Fs.exists(new) ?? true)
+        // The scripts of somebody who keeps them elsewhere would be missing in the copy.
+        let own = "${dir.path()}/own"
+        assert lay_old(own)
+        std.sys.Fs.symlink("${dir.path()}/scripts of mine", "$own/skins")?
+        assert copy_old(own, "${dir.path()}/half", 0) is .Err(what) && what.ends_with("/skins")
+    }
+}

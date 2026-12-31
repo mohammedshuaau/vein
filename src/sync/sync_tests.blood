@@ -1,0 +1,398 @@
+/// Two and three computers that share things, without a computer around them.
+namespace vein
+
+const DEV_A: str = "aaaaaaaaaaaaaaaa"
+const DEV_B: str = "bbbbbbbbbbbbbbbb"
+const DEV_C: str = "cccccccccccccccc"
+const ALL_KINDS: [str; 7] = ["set", "link", "snip", "aicmd", "note", "event", "contact"]
+
+struct Desk { me: str, goods: Goods, book: SyncBook = SyncBook {}, copies: Vec<str> = [], news: Vec<str> = [] }
+
+fn desk(me: str) -> Desk { Desk { me: me.clone(), goods: Goods { kinds: [k.clone() for k in ALL_KINDS] } } }
+
+fn full_setup() -> SyncSetup { SyncSetup { on: true, kinds: [k.clone() for k in ALL_KINDS] } }
+
+/// One round of `d` with what the others wrote last.
+fn go(mut d: Desk, others: Vec<Vec<Record>>, now: u64) -> bool {
+    let r = Round { goods: d.goods.clone(), me: d.me.clone(), now, alone: others.is_empty(), chosen: [k.clone() for k in ALL_KINDS] }
+    match meet(d.book, others, r) {
+        .Asks { losses } => { let _ = losses; false }
+        .Done { met } => { d.goods = met.next.clone(); d.book = met.book.clone(); d.copies = met.copies.clone(); d.news = met.news.clone(); true }
+    }
+}
+
+fn sends(d: Desk) -> Vec<Record> { records_to_send(d.book.kept, full_setup()) }
+
+/// Both sync until nothing is left to say.
+fn settle_two(mut a: Desk, mut b: Desk, now: u64) -> bool {
+    let ok = go(mut a, [sends(b)], now) && go(mut b, [sends(a)], now + 1)
+    ok && go(mut a, [sends(b)], now + 2) && go(mut b, [sends(a)], now + 3)
+}
+
+fn shared_note(id: str, body: str) -> NoteDoc { NoteDoc { id: id.clone(), title: "Title $id", body: body.clone(), updated_at: 5 } }
+
+fn bodies(d: Desk) -> Vec<str> { let out = [n.body.clone() for n in d.goods.notes]; out.sort_by { x, y => x.cmp(y) }; out }
+
+test "a note goes to the other computer, and its change comes back" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    a.goods.notes = [shared_note("1", "milk")]
+    assert go(mut a, [], 100)
+    assert go(mut b, [sends(a)], 200)
+    assert b.goods.notes == a.goods.notes
+    b.goods.notes = [shared_note("1", "milk and bread")]
+    assert settle_two(mut a, mut b, 300)
+    assert bodies(a) == ["milk and bread"] && bodies(b) == ["milk and bread"]
+    assert a.copies.is_empty() && b.copies.is_empty()
+}
+
+test "a deletion travels, and does not come back" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    a.goods.notes = [shared_note("1", "one"), shared_note("2", "two"), shared_note("3", "three")]
+    assert go(mut a, [], 100)
+    assert go(mut b, [sends(a)], 200)
+    b.goods.notes = [shared_note("1", "one"), shared_note("3", "three")]
+    assert settle_two(mut a, mut b, 300)
+    assert bodies(a) == ["one", "three"] && bodies(b) == ["one", "three"]
+}
+
+test "two changes at the same time keep both versions on both computers" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    a.goods.notes = [shared_note("1", "start")]
+    assert go(mut a, [], 100)
+    assert go(mut b, [sends(a)], 200)
+    a.goods.notes = [shared_note("1", "from a")]
+    b.goods.notes = [shared_note("1", "from b")]
+    assert go(mut a, [sends(b)], 300)
+    assert go(mut b, [sends(a)], 310)
+    assert settle_two(mut a, mut b, 400)
+    assert bodies(a) == ["from a", "from b"] && bodies(b) == ["from a", "from b"]
+    // And it stays at two, however often they meet.
+    assert settle_two(mut a, mut b, 500)
+    assert a.goods.notes.len() == 2 && b.goods.notes.len() == 2
+}
+
+test "an edit wins over a deletion made at the same time" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    a.goods.notes = [shared_note("1", "one"), shared_note("2", "two"), shared_note("3", "three")]
+    assert go(mut a, [], 100)
+    assert go(mut b, [sends(a)], 200)
+    a.goods.notes = [shared_note("2", "two"), shared_note("3", "three")]
+    assert go(mut a, [], 900)
+    b.goods.notes = [shared_note("1", "one, longer"), shared_note("2", "two"), shared_note("3", "three")]
+    assert settle_two(mut a, mut b, 300)
+    assert bodies(a).contains("one, longer") && bodies(b).contains("one, longer")
+}
+
+test "three computers agree in whatever order they meet" {
+    for order in 0..2u64 {
+        let (a, b, c) = (desk(DEV_A), desk(DEV_B), desk(DEV_C))
+        a.goods.notes = [shared_note("1", "start")]
+        assert go(mut a, [], 100)
+        assert go(mut b, [sends(a)], 110)
+        assert go(mut c, [sends(a), sends(b)], 120)
+        a.goods.notes = [shared_note("1", "aa")]
+        b.goods.notes = [shared_note("1", "bb")]
+        c.goods.notes = [shared_note("1", "cc")]
+        if order == 0 {
+            assert go(mut a, [], 200)
+            assert go(mut b, [sends(a)], 201)
+            assert go(mut c, [sends(b), sends(a)], 202)
+        } else {
+            assert go(mut c, [], 202)
+            assert go(mut a, [sends(c)], 200)
+            assert go(mut b, [sends(c), sends(a)], 201)
+        }
+        for _ in 0..3u64 {
+            assert go(mut a, [sends(b), sends(c)], 300)
+            assert go(mut b, [sends(c), sends(a)], 300)
+            assert go(mut c, [sends(a), sends(b)], 300)
+        }
+        assert bodies(a) == ["aa", "bb", "cc"]
+        assert bodies(b) == bodies(a) && bodies(c) == bodies(a)
+        assert sends(a) == sends(b) && sends(b) == sends(c)
+    }
+}
+
+test "a clock that is behind does not lose a change" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    a.goods.notes = [shared_note("1", "old")]
+    assert go(mut a, [], 9_000)
+    assert go(mut b, [sends(a)], 10)
+    b.goods.notes = [shared_note("1", "new")]
+    assert settle_two(mut a, mut b, 20)
+    assert bodies(a) == ["new"] && bodies(b) == ["new"]
+}
+
+test "a computer that joins takes over the settings of the first and keeps its own notes" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    a.goods.prefs.look = 1
+    a.goods.prefs.skin = "Terminal"
+    a.goods.notes = [shared_note("1", "mine")]
+    b.goods.prefs.look = 2
+    b.goods.prefs.clipboard = true
+    b.goods.notes = [shared_note("9", "yours")]
+    assert go(mut a, [], 100)
+    assert go(mut b, [sends(a)], 50_000)
+    assert settle_two(mut a, mut b, 60_000)
+    assert b.goods.prefs.look == 1 && b.goods.prefs.skin == "Terminal"
+    assert a.goods.prefs.look == 1 && !a.goods.prefs.clipboard && b.goods.prefs.clipboard
+    assert bodies(a) == ["mine", "yours"] && bodies(b) == ["mine", "yours"]
+}
+
+test "what Vein came with does not replace what was changed elsewhere" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    a.goods.links = starter_links()
+    a.goods.links[0].link = "https://example.org/{argument}"
+    b.goods.links = starter_links()
+    assert go(mut a, [], 100)
+    assert settle_two(mut a, mut b, 50_000)
+    assert b.goods.links[0].link == "https://example.org/{argument}"
+    assert a.goods.links.len() == starter_links().len() && b.goods.links.len() == a.goods.links.len()
+}
+
+test "a setting that goes back to its default does so everywhere" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    a.goods.prefs.window_gap = 12
+    assert go(mut a, [], 100)
+    assert go(mut b, [sends(a)], 200)
+    assert b.goods.prefs.window_gap == 12
+    b.goods.prefs.window_gap = 0
+    assert settle_two(mut a, mut b, 300)
+    assert a.goods.prefs.window_gap == 0
+}
+
+test "nothing that protects or allows ever travels" {
+    let p = Prefs { trusted: ["/x|1"], trusted_extensions: ["e"], trusted_themes: ["t"], trusted_projects: ["p"], ai_trusted_mcp: ["m"], clipboard: true, encrypt_storage: true, require_auth: true
+        clip_ignored: ["bank"], find_roots: ["/secret"], space_terminal: "Evil", auto_quit_apps: ["Mail"], ai_active: "x", script_folders: ["/s"] }
+    assert setting_pieces(p).is_empty()
+    let own = Goods { kinds: ["set"], prefs: Prefs { trusted: ["mine"], require_auth: true } }
+    let next = own.with([Arrival { key: "set:trusted", value: .Some("[\"theirs\"]") }, Arrival { key: "set:require_auth", value: .Some("false") }, Arrival { key: "set:look", value: .Some("2") }])
+    assert next.prefs.trusted == ["mine"] && next.prefs.require_auth && next.prefs.look == 2
+}
+
+test "one setting that cannot be read does not stop the others" {
+    let next = Goods { kinds: ["set"] }.with([Arrival { key: "set:look", value: .Some("\"dark\"") }, Arrival { key: "set:keep_open", value: .Some("true") }, Arrival { key: "set:window_gap", value: .Some("900") }])
+    assert next.prefs.keep_open && next.prefs.look == 0 && next.prefs.window_gap == 0
+}
+
+test "links and notes from elsewhere pass the checks of an import" {
+    let g = Goods { kinds: ["link", "event", "contact", "note"] }
+    let next = g.with([
+        Arrival { key: "link:Bad", value: .Some(std.json.encode(Link { name: "Bad", link: "javascript:alert(1)" })) }
+        Arrival { key: "link:Good", value: .Some(std.json.encode(Link { name: "Good", link: "https://example.org" })) }
+        Arrival { key: "event:1", value: .Some(std.json.encode(CalEvent { id: "1", title: "Call", date: "2026-12-30", meeting_url: "file:///etc/passwd" })) }
+        Arrival { key: "event:2", value: .Some(std.json.encode(CalEvent { id: "2", title: "Call", date: "tomorrow" })) }
+        Arrival { key: "contact:1", value: .Some(std.json.encode(Contact { id: "1", name: "Ann", email: "a@b.c?bcc=x@y.z" })) }
+        Arrival { key: "note:1", value: .Some("not json") }
+    ])
+    assert next.links.len() == 1 && next.links[0].name == "Good"
+    assert next.events.len() == 1 && next.events[0].meeting_url.is_empty()
+    assert next.contacts.is_empty() && next.notes.is_empty()
+}
+
+test "many deletions at once are asked about, and can be undone" {
+    let a = desk(DEV_A)
+    a.goods.notes = [shared_note("$i", "text $i") for i in 0..12u64]
+    assert go(mut a, [], 100)
+    a.goods.notes = [shared_note("0", "text 0")]
+    assert !go(mut a, [], 200)
+    let r = Round { goods: a.goods.clone(), me: DEV_A, now: 200, chosen: ["note"], losses: .BringBack }
+    if meet(a.book, [], r) is .Done { met } { assert met.next.notes.len() == 12 } else { assert false }
+    let sure = Round { goods: a.goods.clone(), me: DEV_A, now: 200, chosen: ["note"], losses: .Delete }
+    if meet(a.book, [], sure) is .Done { met } { assert met.next.notes.len() == 1 } else { assert false }
+}
+
+test "a kind that is held back is not taken for deleted, and one that is switched off is forgotten" {
+    let a = desk(DEV_A)
+    a.goods.notes = [shared_note("1", "one")]
+    assert go(mut a, [], 100)
+    let without = Goods { kinds: ["set"] }
+    if meet(a.book, [], Round { goods: without.clone(), me: DEV_A, now: 200, chosen: ["set", "note"] }) is .Done { met } {
+        assert met.book.kept.len() == 1 && !met.book.kept[0].rec.gone && !met.book.kept[0].here.is_empty()
+    } else { assert false }
+    if meet(a.book, [], Round { goods: without, me: DEV_A, now: 200, chosen: ["set"] }) is .Done { met } { assert met.book.kept.is_empty() } else { assert false }
+}
+
+test "a line typed while notes were held back does not overwrite the other computer" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    a.goods.notes = [shared_note("1", "start")]
+    assert go(mut a, [], 100) && go(mut b, [sends(a)], 110)
+    a.goods.notes = [shared_note("1", "from a")]
+    assert go(mut a, [sends(b)], 200)
+    let notes = b.goods.notes.clone()
+    b.goods.kinds = ["set"]
+    b.goods.notes = []
+    assert go(mut b, [sends(a)], 210)
+    b.goods.kinds = [k.clone() for k in ALL_KINDS]
+    b.goods.notes = notes
+    b.goods.notes[0].body = "from b"
+    assert settle_two(mut a, mut b, 300) && settle_two(mut a, mut b, 400)
+    assert bodies(a) == ["from a", "from b"] && bodies(b) == bodies(a)
+}
+
+test "deleting something both had from the start deletes it" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    a.goods.notes = [shared_note("1", "same"), shared_note("2", "x"), shared_note("3", "y")]
+    b.goods.notes = a.goods.notes.clone()
+    assert go(mut a, [], 100) && go(mut b, [sends(a)], 110)
+    a.goods.notes = [shared_note("2", "x"), shared_note("3", "y")]
+    assert settle_two(mut a, mut b, 200)
+    assert bodies(a) == ["x", "y"] && bodies(b) == ["x", "y"]
+}
+
+test "a computer that begins again does not bring back what was deleted" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    a.goods.notes = [shared_note("1", "old"), shared_note("2", "x"), shared_note("3", "y")]
+    a.goods.links = []
+    assert go(mut a, [], 100) && go(mut b, [sends(a)], 110)
+    a.goods.notes = [shared_note("2", "x"), shared_note("3", "y")]
+    a.goods.links = [Link { name: "Docs", link: "https://a.example" }]
+    assert go(mut a, [sends(b)], 200)
+    let again = desk(DEV_C)
+    again.goods.notes = b.goods.notes.clone()
+    again.goods.links = starter_links()
+    assert go(mut again, [sends(a)], 300)
+    assert bodies(again) == ["x", "y"] && [l.name.clone() for l in again.goods.links] == ["Docs"]
+}
+
+test "a file that could not be read takes everything back from the others" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    a.goods.prefs.look = 1
+    a.goods.links = [Link { name: "Docs", link: "https://a.example" }]
+    a.goods.links.push(starter_links()[0].clone())
+    a.goods.links[1].link = "https://mine.example"
+    assert go(mut a, [], 100) && go(mut b, [sends(a)], 110)
+    b.goods.prefs = Prefs {}
+    b.goods.links = starter_links()
+    b.goods.unread = ["set", "link"]
+    assert settle_two(mut a, mut b, 200)
+    assert a.goods.prefs.look == 1 && b.goods.prefs.look == 1
+    assert b.goods.links.contains(a.goods.links[0]) && b.goods.links.contains(a.goods.links[1])
+}
+
+test "a value that is refused here is no news, and an edit of the old one keeps both" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    a.goods.notes = [shared_note("1", "fine")]
+    assert go(mut a, [], 100) && go(mut b, [sends(a)], 110)
+    let bad = sends(a)
+    bad[0].value = std.json.encode(shared_note("1", "x".repeat(NOTE_BODY_MAX + 1)))
+    bad[0].n = 2
+    bad[0].seen = [Tick { by: DEV_A, n: 2 }]
+    assert go(mut b, [bad.clone()], 200) && b.news.is_empty() && bodies(b) == ["fine"]
+    assert go(mut b, [bad], 210) && b.news.is_empty() && bodies(b) == ["fine"]
+}
+
+/// Three computers change, delete and meet at random. In the end all have the same, and the last text typed anywhere is still somewhere unless it was
+/// replaced or deleted by someone who had seen it.
+test "however three computers meet, they end the same and lose no edit" {
+    for seed in 1..25u64 {
+        let desks: Vec<Desk> = [desk(DEV_A), desk(DEV_B), desk(DEV_C)]
+        desks[0].goods.notes = [shared_note("$i", "start $i") for i in 0..4u64]
+        assert go(mut desks[0], [], 10)
+        let x = seed * 7919
+        let typed: Vec<str> = []
+        for turn in 0..24u64 {
+            x = (x * 1_103_515 + 12_345) % 2_147_483_648
+            let who = (x / 16) % 3
+            let what = (x / 256) % 4
+            let spot = (x / 4096) % 5
+            if what == 0 && spot < desks[who].goods.notes.len() {
+                let old = desks[who].goods.notes[spot].body.clone()
+                typed.retain({ t => t != old })
+                desks[who].goods.notes[spot].body = "edit $seed $turn"
+                typed.push("edit $seed $turn")
+            } else {
+                let others: Vec<Vec<Record>> = []
+                for i in 0..3u64 { if i != who && (what != 1 || i == spot % 3) && !desks[i].book.kept.is_empty() { others.push(sends(desks[i])) } }
+                assert go(mut desks[who], others, 100 + (x % 50))
+            }
+        }
+        for _ in 0..4u64 { for i in 0..3u64 { let others = [sends(desks[j]) for j in 0..3u64 if j != i]; assert go(mut desks[i], others, 1_000) } }
+        assert sends(desks[0]) == sends(desks[1]) && sends(desks[1]) == sends(desks[2])
+        assert bodies(desks[0]) == bodies(desks[1]) && bodies(desks[1]) == bodies(desks[2])
+        let all = bodies(desks[0])
+        for t in typed { assert all.contains(t) }
+    }
+}
+
+test "a kind that is switched on later meets the others as an equal" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    b.goods.kinds = ["set"]
+    a.goods.links = [Link { name: "Docs", link: "https://a.example" }]
+    b.goods.links = [Link { name: "Docs", link: "https://b.example" }]
+    assert go(mut a, [], 100)
+    assert go(mut b, [sends(a)], 200)
+    b.goods.kinds = ["set", "link"]
+    assert settle_two(mut a, mut b, 300)
+    assert a.goods.links.len() == 2 && b.goods.links.len() == 2
+    assert a.goods.links[0].link == "https://a.example" && b.goods.links[0].link == "https://a.example"
+}
+
+test "personal things never go into a file that anyone can read" {
+    let a = desk(DEV_A)
+    a.goods.notes = [shared_note("1", "secret")]
+    a.goods.links = [Link { name: "Docs", link: "https://a.example" }]
+    assert go(mut a, [], 100)
+    a.book.kept.push(Kept { rec: Record { key: "future:1", value: "1", at: 1, by: DEV_A, n: 1, seen: [Tick { by: DEV_A, n: 1 }] } })
+    let open = records_to_send(a.book.kept, SyncSetup { sealed: false, kinds: [k.clone() for k in ALL_KINDS] })
+    assert open.len() == 1 && open[0].key == "link:Docs"
+    assert sends(a).len() == 2
+}
+
+test "imported things that were only numbered get names of their own" {
+    let (one, two) = (CalEvent { id: "ics_0", title: "One", date: "2026-12-30" }, CalEvent { id: "ics_0", title: "Two", date: "2026-12-31" })
+    assert event_with_own_id(one).id != event_with_own_id(two).id && event_with_own_id(one) == event_with_own_id(one)
+    assert event_with_own_id(event_with_own_id(one)) == event_with_own_id(one)
+    assert contact_with_own_id(Contact { id: "vcf_1", name: "Ann" }).id != contact_with_own_id(Contact { id: "vcf_1", name: "Bob" }).id
+}
+
+test "of two things with one name the second stays as it is" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    a.goods.links = [Link { name: "X", link: "https://1.example" }, Link { name: "X", link: "https://2.example" }]
+    assert go(mut a, [], 100) && settle_two(mut a, mut b, 200)
+    assert a.goods.links.len() == 2 && b.goods.links == [a.goods.links[0].clone()]
+}
+
+test "a file from elsewhere is read with care" {
+    let good = Record { key: "note:1", value: "{}", at: 5, by: DEV_A, n: 1, seen: [Tick { by: DEV_A, n: 1 }] }
+    let text = sync_file_text(SyncFile { device: DEV_A, name: "Desk\nx", records: [
+        good.clone(), Record { at: 200_000_000_000, ..good.clone() }, Record { seen: [], ..good.clone() }, Record { gone: true, ..good.clone() }, Record { by: "../x", ..good.clone() }
+        Record { seen: [Tick { by: DEV_B, n: 1 }, Tick { by: DEV_A, n: 1 }], ..good.clone() }, Record { seen: [Tick { by: DEV_A, n: 18_000_000_000_000_000_000 }], ..good.clone() }
+    ] })
+    if read_sync_file(text) is .Some(f) { assert f.records == [good] && !f.name.contains("\n") } else { assert false }
+    assert read_sync_file("{}") is .None && read_sync_file("") is .None
+    assert is_sync_file("$DEV_A.vault") && is_sync_file("$DEV_A (Conflict é).json") && !is_sync_file("../$DEV_A.json") && !is_sync_file("notes.json")
+}
+
+test "a sync code survives copying, and a broken one is refused" {
+    let key: Vec<u8> = [(i * 7 % 256).to_u8() for i in 0..32u64]
+    let code = sync_code(key.view_of())
+    assert read_sync_code("  ${code}\n") == .Some(key.clone())
+    assert read_sync_code(code[0..code.len() - 1].clone()) is .None
+    assert read_sync_code(code.replace("07", "08")) is .None
+    assert read_sync_code("hello") is .None && read_sync_code("vein-sync-é") is .None
+}
+
+test "a server gives names, never places" {
+    let xml = "<d:multistatus><d:response><d:href>/dav/Vein%20Sync/</d:href></d:response><d:response><d:href>/dav/Vein%20Sync/$DEV_A.vault</d:href></d:response>"
+    xml.push("<D:href>https://evil.example/$DEV_B%2Evault</D:href><d:href>/x/..%2F..%2Fetc</d:href><d:href>")
+    assert names_from_server(xml) == ["$DEV_A.vault", "$DEV_B.vault"]
+    assert names_from_server("").is_empty()
+    assert good_server("cloud.example.org/dav/") == .Ok("https://cloud.example.org/dav")
+    assert good_server("http://example.org/dav") is .Err(_) && good_server("http://nas.local/dav") is .Ok(_)
+    assert good_server("https://me:pw@example.org") is .Err(_) && good_server("") is .Err(_)
+    assert server_login("me", "a\"b\\c") == "user = \"me:a\\\"b\\\\c\"\n"
+}
+
+test "what does not fit here is not deleted elsewhere, and dates stay in order" {
+    let (a, b) = (desk(DEV_A), desk(DEV_B))
+    a.goods.notes = [shared_note("a$i", "a $i") for i in 0..NOTES_MAX]
+    b.goods.notes = [shared_note("b$i", "b $i") for i in 0..NOTES_MAX]
+    a.goods.events = [CalEvent { id: "1", title: "Late", date: "2026-12-31" }]
+    b.goods.events = [CalEvent { id: "2", title: "Early", date: "2026-12-01" }]
+    assert go(mut a, [], 100)
+    assert settle_two(mut a, mut b, 200) && settle_two(mut a, mut b, 300)
+    assert a.goods.notes.len() == NOTES_MAX && b.goods.notes.len() == NOTES_MAX
+    assert bodies(a).contains("a 7") && bodies(b).contains("b 7") && a.goods.notes.len() == NOTES_MAX
+    assert [e.title.clone() for e in a.goods.events] == ["Early", "Late"] && b.goods.events == a.goods.events
+}

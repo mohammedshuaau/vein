@@ -1,0 +1,53 @@
+/// Formatting must never change what a text means.
+namespace vein
+
+test "SQL texts and names stay as they are in every dialect" {
+    for (q, keeps) in [("SELECT 'it\\'s  ok' FROM t", "'it\\'s  ok'"), ("SELECT façon FROM t", "façon"), ("SELECT 'C:\\' , 'a  b' FROM t", "'a  b'"), ("SELECT \"a\\\"  b\" FROM t", "\"a\\\"  b\"")] {
+        assert dev_sql_format(q).text.contains(keeps)
+    }
+}
+
+test "XML with words in an element keeps every space of it" {
+    let out = dev_xml_format("<a><name>Ann</name><p>Hi <b>you</b>!</p><c><d/></c><e></e></a>", false)
+    assert out.ok && out.copy.contains("<name>Ann</name>") && out.copy.contains("<p>Hi <b>you</b>!</p>") && out.copy.contains("<e></e>")
+    assert out.copy.lines().len() == 8
+    assert dev_xml_format(out.copy, false).copy == out.copy
+    assert !dev_xml_format("<![CDATA[x]]><a/>", false).ok && !dev_xml_format("<a/><![CDATA[x]]>", false).ok && dev_xml_format("<a><![CDATA[x]]></a>", false).ok
+}
+
+test "a cron line is explained as it runs" {
+    let two = explain_cron_fields(["0", "9", "1", "*", "1"])
+    assert two.contains("day 1 of the month or on weekday 1")
+    assert explain_cron_fields(["*/45", "*", "*", "*", "*"]) == "At minutes 0, 45 of every hour" && explain_cron_fields(["*/15", "*", "*", "*", "*"]) == "Every 15 minutes"
+    assert explain_cron_fields(["0", "*/7", "*", "*", "*"]) == "At hours 0, 7, 14, 21 of every day"
+}
+
+test "a placeholder or a column that is called like a keyword stays what it is" {
+    for (q, keeps) in [("select * from t limit :limit offset :offset", "LIMIT :limit"), ("insert into t values (:values)", "(:values)"), ("select t.key, t.set from t where a = @on", "t.key"),
+        ("select t.key, t.set from t where a = @on", "t.set"), ("select t.key, t.set from t where a = @on", "@on"), ("select 1 where a between .5 and .9", "BETWEEN .5"), ("select 'a'\n'b'", "'a'\n")] {
+        assert dev_sql_format(q).text.contains(keeps)
+    }
+}
+
+test "a list that begins with a step is not explained as the step alone" {
+    assert !explain_cron_fields(["*/20,5", "*", "*", "*", "*"]).contains("Every minute") && explain_cron_fields(["*/20", "*", "*", "*", "*"]).contains("Every 20 minutes")
+}
+
+test "formatting SQL never moves something into a comment, or cuts one" {
+    let hash = dev_sql_format("SELECT id, #key\n a, b FROM t").copy
+    assert hash.contains("#key\n") && hash.replace(" ", "").contains("\na,\nb\nFROM")
+    let two = dev_sql_format("SELECT a, #price\n b, #count\n name FROM t").copy
+    assert two.contains("#price\n") && two.contains("#count\n")
+    assert dev_sql_format("SELECT a||/* note */b").copy.contains("/* note */") && dev_sql_format("SELECT a#--x\n, b").copy.contains("--x\n")
+    assert dev_sql_format("SELECT 3. AS z").copy.contains("3. AS") && dev_sql_format("SELECT t.*, t.\"key\" FROM t").copy.contains("t.*") && dev_sql_format("SELECT t.\"key\" FROM t").copy.contains("t.\"key\"")
+}
+
+test "what no reader of XML takes is not called valid" {
+    assert dev_xml_format("<?xml version=\"1.0\"?><!-- c --><?xml-stylesheet href=\"a\"?><a/>", true).ok
+    assert dev_xml_format("<!-- c -->\n<?xml version=\"1.0\"?><a/>", true).text.contains("line 2, col 1")
+    assert dev_xml_format("<a>\n b\u{1}</a>", true).text.contains("line 2, col 3") && !dev_xml_format("<a b=\"\u{8}\"/>", true).ok && dev_xml_format("<a>\tb\r\n</a>", true).ok
+}
+
+test "an empty element ends with both signs together" {
+    assert dev_xml_format("<a><br/></a>", true).ok && dev_xml_format("<a><br /></a>", true).ok && !dev_xml_format("<a><br/ ></a>", true).ok
+}

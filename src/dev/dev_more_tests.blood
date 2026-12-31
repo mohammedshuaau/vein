@@ -1,0 +1,75 @@
+/// Unit tests for cross-platform network/machine parsers (`DEV-17`..`DEV-24`) and Dev core state.
+namespace vein
+
+test "HTTP request validation blocks unsafe schemes, control bytes, and invalid headers" {
+    assert(validate_http_request("get", "https://api.example.com/v1", "Accept: application/json") is .Some(_))
+    assert(validate_http_request("POST", "http://localhost:8080/health", "") is .Some(_))
+    assert(validate_http_request("GET", "file:///etc/passwd", "") is .None)
+    assert(validate_http_request("GET", "gopher://127.0.0.1/", "") is .None)
+    assert(validate_http_request("TRACE", "https://example.com", "") is .None)
+    assert(validate_http_request("GET", "https://example.com\nX-Evil: 1", "") is .None)
+    assert(validate_http_request("GET", "https://example.com", "BadHeaderWithoutColon") is .None)
+    let resp = format_http_response("GET", "https://example.com", "HTTP/2 200\r\ncontent-type: application/json\r\n\r\n{\"ok\":true}")
+    assert(resp.ok && resp.text.contains("HTTP/2 200") && resp.copy.contains("\"ok\": true"))
+}
+
+test "Open ports parser works for macOS lsof, Windows netstat, and Linux ss fixtures" {
+    let mac = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nnode 412 user 22u IPv4 0x1 0t0 TCP 127.0.0.1:3000 (LISTEN)\n"
+    let pm = parse_open_ports(mac, "lsof")
+    assert(pm.ok && pm.text.contains(":3000") && pm.text.contains("node (PID 412)"))
+    let win = "  TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       5120\r\n  TCP    127.0.0.1:5000 127.0.0.1:5001 ESTABLISHED 12\r\n"
+    let pw = parse_open_ports(win, "netstat")
+    assert(pw.ok && pw.text.contains(":8080") && pw.text.contains("PID 5120") && !pw.text.contains("ESTABLISHED"))
+    let lin = "State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\nLISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:((\"postgres\",pid=900))\n"
+    let pl = parse_open_ports(lin, "ss")
+    assert(pl.ok && pl.text.contains(":5432") && pl.text.contains("postgres"))
+}
+
+test "Local IP parser works for macOS ifconfig, Windows ipconfig, and Linux ip fixtures" {
+    let mac = "lo0: flags=8049\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863\n\tinet 10.0.0.42 netmask 0xffffff00\n"
+    let im = parse_local_ips(mac, "ifconfig")
+    assert(im.ok && im.copy == "10.0.0.42" && im.text.contains("en0  (IPv4):  10.0.0.42"))
+    let win = "Ethernet adapter Ethernet:\r\n   IPv4 Address. . . . . . . . . . . : 10.0.1.8(Preferred)\r\n"
+    let iw = parse_local_ips(win, "ipconfig")
+    assert(iw.ok && iw.copy == "10.0.1.8")
+    let lin = "1: lo    inet 127.0.0.1/8 scope host lo\n2: eth0    inet 10.0.2.15/24 brd 10.0.2.255 scope global eth0\n"
+    let il = parse_local_ips(lin, "ip")
+    assert(il.ok && il.copy == "10.0.2.15")
+}
+
+test "SSH config, Docker, Git status, and cross-platform process parsers format cleanly" {
+    let ssh = "# comment\nHost *\n  ServerAliveInterval 60\nHost prod-box\n  HostName 10.20.30.40\n  User deploy\n  Port 2222\n"
+    let sh = parse_ssh_config(ssh)
+    assert(sh.ok && sh.copy == "ssh prod-box" && sh.text.contains("deploy@10.20.30.40:2222") && !sh.text.contains("Host *"))
+    let dk = format_docker_output("web\tnginx:latest\tUp 2 hours\t80/tcp", "nginx:latest\t180MB")
+    assert(dk.ok && dk.text.contains("Containers (1):") && dk.text.contains("Images (1):"))
+    let gs = format_git_repo_line("/work/vein", "main")
+    assert(gs.contains("vein  [main]") && !gs.contains("clean"))
+    let ps = parse_processes("PID %CPU %MEM COMM\n123 4.5 1.2 /usr/bin/vein\n", "ps")
+    assert(ps.ok && ps.text.contains("PID 123") && ps.text.contains("vein"))
+    let tl = parse_processes("\"vein.exe\",\"777\",\"Console\",\"1\",\"42,000 K\"\r\n", "tasklist")
+    assert(tl.ok && tl.text.contains("PID 777") && tl.text.contains("vein.exe"))
+}
+
+test "Dev place exposes all tools, runs stateless tools directly, and drops late async answers" {
+    let s = State.new(Prefs {}, [])
+    s.shown = true
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Go { place: .Dev }, mut cmds)
+    assert(s.place == .Dev && s.results.len() == dev_items().len())
+    // Stateless tool (Hashes) opens a form and produces immediate output on submit.
+    s.open_dev(.Hashes, mut cmds)
+    assert(s.page == .Arguments && s.purpose == .DevTool { tool: .Hashes })
+    s.values = ["abc"]
+    s.submit(mut cmds)
+    assert(s.page == .Output && s.worked && s.output == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    // Async tool emits RunDev and drops stale run ids (Rule A4).
+    s.effects.clear()
+    s.open_dev(.UuidGen, mut cmds)
+    assert(s.page == .Busy && !s.effects.is_empty())
+    let active_run = s.run
+    update(mut s, .Dev { msg: .Done { run: active_run - 1, title: "Stale", out: DevOut { ok: true, text: "old", copy: "old" } } }, mut cmds)
+    assert(s.page == .Busy)
+    update(mut s, .Dev { msg: .Done { run: active_run, title: "UUID", out: DevOut { ok: true, text: "fresh-uuid", copy: "fresh-uuid" } } }, mut cmds)
+    assert(s.page == .Output && s.output == "fresh-uuid")
+}

@@ -1,0 +1,78 @@
+/// Commands that run by themselves (`EXT-20`) and the lines they put into Vein's menu (`EXT-21`): how often, what they may answer, and when the next is due.
+namespace vein
+
+const EVERY_LEAST: u64 = 60
+const EVERY_MOST: u64 = 86_400
+pub const MENU_LINES_MAX: u64 = 8
+/// After so many failures in a row a command rests until Vein starts again or the user runs it.
+pub const BACKGROUND_TRIES: u64 = 3
+
+/// `30s`, `15m`, `2h` or `1d` in seconds, between a minute and a day. 0 is not in the background.
+pub fn read_every(text: str) -> u64 {
+    let t = lower(text.trim())
+    if t.len() < 2 || t.len() > 6 || !t.is_ascii() { return 0 }
+    let .Some(n) = whole(t[0..t.len() - 1].clone()) else { return 0 }
+    let unit: u64 = match t[t.len() - 1..t.len()].clone() { "s" => 1, "m" => 60, "h" => 3600, "d" => 86_400, _ => 0 }
+    if n == 0 || unit == 0 { return 0 }
+    std.num.clamp<u64>(n * unit, EVERY_LEAST, EVERY_MOST)
+}
+
+/// What the user said yes to: this command, this often, with or without lines in the menu. Anything else needs another yes.
+pub fn background_terms(target: str, c: ExtCommand) -> str { "$target|${read_every(c.every)}${if c.menu { "|menu" } else { "" }}" }
+
+pub fn every_words(seconds: u64) -> str {
+    if seconds % 86_400 == 0 { "every day" } else if seconds == 3600 { "every hour" } else if seconds % 3600 == 0 { "every ${seconds / 3600} hours" }
+    else if seconds < 120 { "every minute" } else { "every ${seconds / 60} minutes" }
+}
+
+/// A line in Vein's menu. `open` goes to an address, and `run` opens a command of the same extension.
+@derive(Eq, std.Json) pub struct MenuLine { title: str = "", @std.Json(rename: "do") kind: str = "", target: str = "" }
+
+@derive(Eq, std.Json) pub struct ExtMenu { text: str = "", items: Vec<MenuLine> = [] }
+
+/// What came of one run.
+@derive(Eq) pub struct BackgroundReply { message: str = "", menu: Option<ExtMenu> = .None, storage: ExtStorageOps = ExtStorageOps {} }
+
+@derive(std.Json) struct BackResult { message: str = "", menu: Option<ExtMenu> = .None, storage_set: Vec<ExtKv> = [], storage_del: Vec<str> = [] }
+@derive(std.Json) struct BackEnvelope { id: u64 = 0, result: Option<BackResult> = .None, error: Option<RpcError> = .None }
+
+/// Reads the answer to `background`. Lines that the extension may not have are left out.
+pub fn parse_background(line: str, id: u64, ext: ExtManifest) -> Result<BackgroundReply, str> {
+    let raw: Option<BackEnvelope> = try std.json.decode<BackEnvelope>(line.trim())
+    let .Some(env) = raw else { return .Err("Its answer cannot be read") }
+    if env.error is .Some(e) { return .Err(one_line(shorten(if e.message.trim().is_empty() { "It reported an error" } else { e.message.trim() }, 200))) }
+    let .Some(r) = env.result else { return .Err("Its answer had no result") }
+    if env.id != id { return .Err("Its answer was for something else") }
+    let menu: Option<ExtMenu> = match r.menu { .Some(m) => .Some(tidy_menu(m, ext)), .None => .None }
+    .Ok(BackgroundReply { message: if ext.permissions.contains("notify") { one_line(shorten(r.message.trim(), 160)) } else { "" }, menu, storage: ExtStorageOps { set: r.storage_set, del: r.storage_del } })
+}
+
+fn tidy_menu(m: ExtMenu, ext: ExtManifest) -> ExtMenu {
+    let items: Vec<MenuLine> = []
+    for i in m.items {
+        let title = one_line(shorten(i.title.trim(), 80))
+        if title.is_empty() || items.len() >= MENU_LINES_MAX { continue }
+        let target = i.target.trim()
+        let fits = match i.kind {
+            // A click in a menu shows no address, so only the web is offered there, and only where the extension may go.
+            "open" => lower(target).starts_with("https://") && ext_allows_action(ext, ExtAction { title: title.clone(), kind: "open", target: target.clone() }) is .Ok(())
+            "run" => for c in ext.commands { if c.name == target { break true } } else { false }
+            "" => true
+            _ => false
+        }
+        if fits { items.push(MenuLine { title, kind: i.kind.clone(), target }) }
+    }
+    ExtMenu { text: one_line(shorten(m.text.trim(), 20)), items }
+}
+
+/// How one background command stands. Kept only while Vein runs.
+@derive(Eq) pub struct BackgroundRun { target: str, next: u64 = 0, last: u64 = 0, failures: u64 = 0, why: str = "", menu: ExtMenu = ExtMenu {} }
+
+pub fn BackgroundRun.rests(b: BackgroundRun) -> bool { b.failures >= BACKGROUND_TRIES }
+
+/// When to try again. Each failure in a row doubles the wait, up to a day.
+pub fn next_after(now: u64, every: u64, failures: u64) -> u64 {
+    let wait = every
+    for _ in 0..std.num.min<u64>(failures, 11) { wait = std.num.min<u64>(wait * 2, EVERY_MOST) }
+    now + wait
+}

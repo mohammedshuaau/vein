@@ -1,0 +1,182 @@
+/// Days and times the way people write them: "tomorrow 9am", "in 20 minutes", "friday", "31 dec".
+namespace vein
+
+/// When only a day is given, the reminder comes in the morning.
+const MORNING: u64 = 540
+
+/// The user's own clock, in seconds since January 1, 1970.
+pub fn local_seconds(now: u64, offset: i64) -> u64 {
+    let local = now.to_i64() + offset
+    if local < 0 { 0 } else { local.to_u64() }
+}
+
+/// 0 is Sunday. January 1, 1970 was a Thursday.
+pub fn weekday(day: u64) -> u64 { (day + 4) % 7 }
+
+const WEEK: [str; 7] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+
+/// A day in words: today, tomorrow, a weekday, or a date that exists. Weekdays and dates without a year are the next ones.
+pub fn read_day(text: str, today: u64) -> Option<u64> {
+    let t = lower(text.trim())
+    if t.is_empty() || t.len() > 40 { return .None }
+    match t { "today" | "tonight" => return .Some(today), "tomorrow" => return .Some(today + 1), "yesterday" => return if today == 0 { .None } else { .Some(today - 1) }, _ => {} }
+    for i in 0..7u64 {
+        if t == WEEK[i] || (t.len() == 3 && WEEK[i].starts_with(t)) { return .Some(today + (i + 6 - weekday(today)) % 7 + 1) }
+    }
+    let words = t.split(" ")
+    if words.len() == 3 && words[0] == "in" {
+        let each: u64 = match words[2] { "day" | "days" => 1, "week" | "weeks" => 7, _ => return .None }
+        let .Some(n) = amount(words[1]) else { return .None }
+        return if n > 5000 { .None } else { .Some(today + n * each) }
+    }
+    let .Some(date) = parse_date_expr(t, civil_from_days(today.to_i64()), false) else { return .None }
+    let day = days_from_civil(date.year, date.month, date.day)
+    if day <= 0 || day.to_u64() > LAST_DAY { return .None }
+    .Some(day.to_u64())
+}
+
+/// The next time that the day and month of a written date come round, for a birthday long ago.
+pub fn next_such_day(text: str, today: u64) -> Option<u64> {
+    let now = civil_from_days(today.to_i64())
+    let .Some(date) = parse_date_expr(lower(text.trim()), now, false) else { return .None }
+    // February 29 can be eight years away.
+    for year in now.year..=now.year + 8 {
+        if real_date(year, date.month, date.day) is .None { continue }
+        let day = days_from_civil(year, date.month, date.day)
+        if day >= today.to_i64() { return .Some(day.to_u64()) }
+    }
+    .None
+}
+
+pub fn iso_day(day: u64) -> str { format_iso_date(civil_from_days(day.to_i64())) }
+
+/// "Today", "Friday" within a week, and otherwise a date, with its year when it is not this one.
+pub fn on_day(day: u64, today: u64) -> str {
+    if day == today { return "Today" }
+    if day == today + 1 { return "Tomorrow" }
+    if day + 1 == today { return "Yesterday" }
+    if day > today && day < today + 7 { return weekday_name(day.to_i64()) }
+    let (d, t) = (civil_from_days(day.to_i64()), civil_from_days(today.to_i64()))
+    if d.year == t.year { "${month_short(d.month)} ${d.day}" } else { format_pretty_date(d) }
+}
+
+/// The same inside a sentence.
+pub fn on_day_inside(day: u64, today: u64) -> str { if day <= today + 1 && day + 1 >= today { lower(on_day(day, today)) } else { on_day(day, today) } }
+
+pub fn minute_words(minute: u64) -> str { format_time_12h((minute / 60).to_i64(), (minute % 60).to_i64()) }
+
+/// A length of time that is easy to read: "2 h 05 min", "45 min", "30 s".
+pub fn span_words(seconds: u64) -> str {
+    let (h, m) = (seconds / 3600, seconds / 60 % 60)
+    if h > 0 { "$h h ${pad2(m.to_i64())} min" } else if m > 0 { "$m min" } else { "$seconds s" }
+}
+
+/// The same as a clock that runs: "1:02:07" or "2:07".
+pub fn clock_span(seconds: u64) -> str {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, pad2((seconds % 60).to_i64()))
+    if h > 0 { "$h:${pad2(m.to_i64())}:$s" } else { "$m:$s" }
+}
+
+/// A text with a moment at its end, taken apart.
+@derive(Eq) pub struct Timed { words: str, day: u64, minute: Option<u64> }
+
+fn joined(words: Vec<str>, from: u64, to: u64) -> str { std.text.join([words[i].clone() for i in from..to], " ") }
+
+/// "call mum tomorrow 5 pm": what to do, and when. Nothing when no day or time is at the end, or nothing is left to do.
+/// A time that has passed today means tomorrow.
+pub fn read_timed(text: str, now: u64, zone: LocalZone) -> Option<Timed> {
+    let local = local_seconds(now, zone.ahead(now.to_i64()))
+    if text.len() > DAY_TEXT_MAX { return .None }
+    let words: Vec<str> = [w.clone() for w in text.trim().split(" ") if !w.is_empty()]
+    let from: u64 = 0
+    let low = [lower(w) for w in words]
+    if low.len() > 2 && low[0] == "remind" && low[1] == "me" { from = if low[2] == "to" { 3 } else { 2 } }
+    let end = words.len()
+    let today = local / DAY_SECONDS
+    // "in 20 minutes" is a day and a time in one.
+    if end >= from + 4 && low[end - 3] == "in" {
+        let each: u64 = match low[end - 1] { "minute" | "minutes" | "min" | "mins" => 60, "hour" | "hours" | "h" => 3600, _ => 0 }
+        if each > 0 && amount(low[end - 2]) is .Some(n) && n > 0 && n <= 10_000 {
+            // Rounded up, so that it never comes early.
+            let then = now + n * each
+            let at = (local_seconds(then, zone.ahead(then.to_i64())) + 59) / 60
+            return .Some(Timed { words: day_text(joined(words, from, end - 3)), day: at / 1440, minute: .Some(at % 1440) })
+        }
+    }
+    let day: Option<u64> = .None
+    let minute: Option<u64> = .None
+    while end > from + 1 {
+        let next: u64 = end
+        if minute is .None {
+            for size in [1u64, 2] {
+                if next != end || end < from + 1 + size { continue }
+                if parse_hm_minutes(read_hm(joined(words, end - size, end)) ?? "") is .Some(m) { minute = .Some(m); next = end - size }
+            }
+            if next != end && next > from + 1 && low[next - 1] == "at" { next -= 1 }
+        }
+        if next == end && day is .None {
+            for size in [3u64, 2, 1] {
+                if next != end || end < from + 1 + size { continue }
+                if read_day(joined(words, end - size, end), today) is .Some(d) { day = .Some(d); next = end - size }
+            }
+            if next != end && next > from + 1 && (low[next - 1] == "on" || low[next - 1] == "by") { next -= 1 }
+        }
+        if next == end { break }
+        end = next
+    }
+    if day is .None && minute is .None { return .None }
+    let what = day_text(joined(words, from, end))
+    if what.is_empty() || read_day(what, today) is .Some(_) || read_hm(what) is .Some(_) { return .None }
+    let on = match (day, minute) {
+        (.Some(d), _) => d
+        (.None, .Some(m)) => if m * 60 <= local % DAY_SECONDS { today + 1 } else { today }
+        _ => today
+    }
+    .Some(Timed { words: what, day: on, minute })
+}
+
+/// Whether a reminder's moment has come.
+pub fn Reminder.at(r: Reminder) -> u64 { r.day * DAY_SECONDS + r.minute * 60 }
+
+/// The day on which it comes next, after the present moment on the user's clock. One that is ticked off the next morning still comes that evening.
+pub fn Reminder.next_day(r: Reminder, local: u64) -> u64 {
+    let today = local / DAY_SECONDS
+    let step: u64 = if r.repeat == "weekly" { 7 } else { 1 }
+    let day = r.day + step
+    // Straight to about now, in whole steps, when it was due long ago.
+    if day < today { day += (today - day) / step * step }
+    while day * DAY_SECONDS + r.minute * 60 <= local || (r.repeat == "weekdays" && (weekday(day) == 0 || weekday(day) == 6)) { day += step }
+    day
+}
+
+pub fn repeat_words(repeat: str) -> str { match repeat { "daily" => "every day", "weekdays" => "on weekdays", "weekly" => "every week", _ => "once" } }
+
+/// Marks what has become due, and answers with it and with the seconds until the next.
+pub fn look_at_reminders(mut list: Vec<Reminder>, local: u64) -> (Vec<str>, Option<u64>) {
+    let news: Vec<str> = []
+    let wait: Option<u64> = .None
+    for r in mut list {
+        if r.due { continue }
+        if r.at() <= local { r.due = true; news.push(r.text.clone()); continue }
+        let left = r.at() - local
+        if wait is .Some(w) && w <= left { continue }
+        wait = .Some(left)
+    }
+    (news, wait)
+}
+
+/// Days until a date, for a yearly one until it comes round again. Below zero when it has passed.
+pub fn BigDay.left(d: BigDay, today: u64) -> i64 {
+    if !d.yearly || d.day >= today { return d.day.to_i64() - today.to_i64() }
+    let (own, now) = (civil_from_days(d.day.to_i64()), civil_from_days(today.to_i64()))
+    for year in now.year..now.year + 2 {
+        // February 29 is kept on March 1 in other years.
+        let next = days_from_civil(year, own.month, own.day)
+        if next >= today.to_i64() { return next - today.to_i64() }
+    }
+    0
+}
+
+pub fn left_words(left: i64) -> str {
+    if left == 0 { "Today" } else if left == 1 { "Tomorrow" } else if left > 0 { "$left days left" } else if left == -1 { "Yesterday" } else { "${-left} days ago" }
+}

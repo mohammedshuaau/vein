@@ -1,0 +1,200 @@
+/// Shared placeholder expansion engine for Snippets and Quicklinks:
+/// `{clipboard}`, `{date}`, `{date offset="+3d"}`, `{time}`, `{datetime}`, `{day}`, `{uuid}`, `{cursor}`, `{argument}`.
+namespace vein
+
+/// What the filled text is part of. A value inside an address or a path must not change where that leads.
+@derive(Copy, Eq) pub enum Within { Text, Address, Path }
+
+/// Inputs needed to expand dynamic placeholders deterministically without touching the OS.
+pub struct ExpandCtx {
+    now_s: u64 = 0
+    tz_offset_s: i64 = 0
+    clipboard: str = ""
+    uuid_seed: u64 = 0
+    values: Vec<str> = []
+    within: Within = .Text
+}
+
+/// Expanded text plus the optional byte offset where `{cursor}` appeared.
+@derive(Eq) pub struct Expanded { text: str, cursor: Option<u64> = .None }
+
+/// Something between braces: its words, and where it starts and ends.
+@derive(Eq) struct Gap { body: str, from: u64, to: u64 }
+
+/// Every pair of braces that has no other one inside, as in `{"name": "{argument}"}`. What is asked and what is filled in are both read here.
+fn gaps(text: str) -> Vec<Gap> {
+    let out: Vec<Gap> = []
+    let open: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == '{' { open = .Some(i) }
+        if text.byte(i) == '}' && open is .Some(from) { out.push(Gap { body: text[from + 1..i].trim(), from, to: i + 1 }); open = .None }
+    }
+    out
+}
+
+/// What it stands for, without what is done to it, such as `| trim`.
+fn Gap.head(g: Gap) -> str { g.body.split("|")[0].trim() }
+
+/// Returns every distinct `{argument}` label asked for in `template`, in order.
+pub fn template_labels(template: str) -> Vec<str> { labels(template) }
+
+/// Expands all placeholders and pipe transforms (`| trim | uppercase | lowercase | capitalize | slug`).
+pub fn expand_template(template: str, ctx: ExpandCtx) -> Expanded {
+    let arg_names = template_labels(template)
+    let out = ""
+    let cursor: Option<u64> = .None
+    let done: u64 = 0
+    for g in gaps(template) {
+        out.push(template[done..g.from])
+        done = g.to
+        if g.body == "cursor" { cursor = .Some(out.len()); continue }
+        match eval_placeholder(g.body, ctx, arg_names) {
+            .Some(val) => out.push(match ctx.within { .Text => val, .Address => escape(val), .Path => sanitize_path_arg(val) })
+            // Braces that mean nothing here stay as they are.
+            .None => out.push(template[g.from..g.to])
+        }
+    }
+    out.push(template[done..template.len()])
+    Expanded { text: out, cursor }
+}
+
+fn eval_placeholder(body: str, ctx: ExpandCtx, arg_names: Vec<str>) -> Option<str> {
+    let segs = [p.trim() for p in body.split("|")]
+    if segs.is_empty() || segs[0].is_empty() { return .None }
+    let head = segs[0].clone()
+    let raw = eval_head(head, ctx, arg_names)
+    let .Some(val) = raw else { return .None }
+    let out = val
+    for i in 1..segs.len() { out = apply_filter(out, segs[i]) }
+    .Some(out)
+}
+
+fn eval_head(head: str, ctx: ExpandCtx, arg_names: Vec<str>) -> Option<str> {
+    if head == "clipboard" { return .Some(ctx.clipboard.clone()) }
+    if head == "uuid" { return .Some(make_uuid_v4(ctx.uuid_seed, ctx.now_s)) }
+    if head == "query" || head.starts_with("argument") {
+        let lbl = gap_label(head)
+        for i in 0..arg_names.len() {
+            if arg_names[i] == lbl && i < ctx.values.len() { return .Some(ctx.values[i].clone()) }
+        }
+        return .Some("")
+    }
+    if head == "date" || head.starts_with("date ") {
+        let off = parse_offset_days(head)
+        let local_s = ctx.now_s.to_i64() + ctx.tz_offset_s
+        let days = (if local_s >= 0 { local_s / 86400 } else { (local_s - 86399) / 86400 }) + off
+        return .Some(format_iso_date(civil_from_days(days)))
+    }
+    if head == "time" {
+        let local_s = ctx.now_s.to_i64() + ctx.tz_offset_s
+        let sec = ((local_s % 86400) + 86400) % 86400
+        return .Some(format_time_12h(sec / 3600, (sec % 3600) / 60))
+    }
+    if head == "datetime" || head.starts_with("datetime ") {
+        let off = parse_offset_days(head)
+        let local_s = ctx.now_s.to_i64() + ctx.tz_offset_s
+        let days = (if local_s >= 0 { local_s / 86400 } else { (local_s - 86399) / 86400 }) + off
+        let sec = ((local_s % 86400) + 86400) % 86400
+        return .Some("${format_iso_date(civil_from_days(days))} ${format_time_12h(sec / 3600, (sec % 3600) / 60)}")
+    }
+    if head == "day" || head.starts_with("day ") {
+        let off = parse_offset_days(head)
+        let local_s = ctx.now_s.to_i64() + ctx.tz_offset_s
+        let days = (if local_s >= 0 { local_s / 86400 } else { (local_s - 86399) / 86400 }) + off
+        return .Some(weekday_name(days))
+    }
+    .None
+}
+
+/// Parses `offset="+3d"`, `offset="-2w"`, `offset="+1y"` inside `{date ...}` placeholders.
+fn parse_offset_days(head: str) -> i64 {
+    let .Ok(i) = try head.find("offset=\"") else { return 0 }
+    let rest = head[i + 8..head.len()].clone()
+    let .Ok(e) = try rest.find("\"") else { return 0 }
+    let spec = lower(rest[0..e].trim())
+    if spec.len() < 2 || !spec.is_char_boundary(spec.len() - 1) { return 0 }
+    let unit = spec.byte(spec.len() - 1)
+    let num_s = spec[0..spec.len() - 1].clone()
+    let num_clean = if num_s.starts_with("+") { num_s[1..num_s.len()].clone() } else { num_s }
+    let no: Option<i64> = try std.num.parse_i64(num_clean)
+    let .Some(n) = no else { return 0 }
+    day_offset(n, match unit { 'd' => 1, 'w' => 7, 'm' => 30, 'y' => 365, _ => 0 }) ?? 0
+}
+
+fn apply_filter(text: str, filter: str) -> str {
+    match lower(filter) {
+        "trim" => text.trim()
+        "lowercase" | "lower" => std.text.lower(text)
+        "uppercase" | "upper" => std.text.upper(text)
+        "capitalize" | "title" => titled(text)
+        "slug" => slugify(text)
+        _ => text.clone()
+    }
+}
+
+fn upper_ascii(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        b.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    b.to_str() ?? text.clone()
+}
+
+/// Each word with a capital, in every alphabet that has them.
+fn titled(text: str) -> str {
+    let out = ""
+    let first = true
+    for c in text.chars() {
+        let one = std.text.from_scalar(c)
+        let ends = one == " " || one == "-" || one == "_" || one == "\n"
+        out.push(if ends { one } else if first { std.text.upper(one) } else { std.text.lower(one) })
+        first = ends
+    }
+    out
+}
+
+fn slugify(text: str) -> str {
+    let low = lower(text.trim())
+    let b = std.bytes.Bytes.new()
+    let dash = false
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            b.push_byte(c)
+            dash = false
+        } else if !dash && b.len() > 0 {
+            b.push_byte('-')
+            dash = true
+        }
+    }
+    let out = b.to_str() ?? ""
+    if out.ends_with("-") { out[0..out.len() - 1].clone() } else { out }
+}
+
+/// Generates a deterministic UUID v4 string from `seed` and `now_s` via SHA-256.
+fn make_uuid_v4(seed: u64, now_s: u64) -> str {
+    let raw = std.crypto.sha256(std.bytes.of_str("vein-uuid:$seed:$now_s"))
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        let b = if i == 6 { (raw[i] & 15) | 64 } else if i == 8 { (raw[i] & 63) | 128 } else { raw[i] }
+        let hi = (b / 16).to_u64()
+        let lo = (b % 16).to_u64()
+        out.push(hex[hi..hi + 1])
+        out.push(hex[lo..lo + 1])
+    }
+    out
+}
+
+/// More steps than this take too long, so the caret then stays at the end.
+const CARET_STEPS_MAX: u64 = 400
+
+/// How many steps to the left lead back to `{cursor}` after pasting (`SNIP-07`). One step goes over a whole sign, also over an emoji of several parts.
+pub fn trailing_chars(text: str, cursor: Option<u64>) -> u32 {
+    let .Some(pos) = cursor else { return 0 }
+    if pos >= text.len() { return 0 }
+    let steps = std.text.grapheme_count(text[pos..text.len()])
+    if steps > CARET_STEPS_MAX { 0 } else { steps.to_u32() }
+}

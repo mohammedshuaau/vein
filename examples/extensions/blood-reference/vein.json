@@ -1,0 +1,26 @@
+{
+  "name": "blood-reference",
+  "title": "Blood Reference",
+  "version": "1.0.0",
+  "protocol": 1,
+  "icon": "🩸",
+  "description": "Interactive Blood language and Vein reference",
+  "run": ["python3", "main.py"],
+  "commands": [
+    {
+      "name": "guide",
+      "title": "Blood Reference",
+      "description": "Search Blood topics, read Markdown guides, copy snippets",
+      "icon": "🩸",
+      "keywords": ["blood", "docs", "guide", "syntax", "reference"]
+    },
+    {
+      "name": "checklist",
+      "title": "Vein Standards Checklist",
+      "description": "Quickly check and copy Vein architecture rules",
+      "icon": "✅",
+      "keywords": ["standards", "rules", "vein", "checklist"]
+    }
+  ],
+  "permissions": ["clipboard:write"]
+}

@@ -1,0 +1,95 @@
+/// The windows Vein has now, with their timers, and who draws each of them.
+namespace vein
+
+/// An ordinary window. In a test it floats and never takes the keyboard from whoever is using the computer.
+fn side_window(s: State, size: ui.app.Size, least: ui.app.Size) -> ui.app.WindowKind {
+    if s.aloof { .FloatingPanel { size, focus: .NoKey, visible: true } } else { .Standard { initial_size: size, min: .Some(least) } }
+}
+
+fn declare(s: State, hud_placed: bool, mut sh: ui.app.Shell<Win, Msg>) needs {} {
+    let theme: ui.tokens.Theme = if s.dark() { .Dark } else { .Light }
+    sh.window_with(.Panel, "Vein", ui.app.WindowSpec {
+        kind: .FloatingPanel { size: ui.app.Size.new(s.skin.width, s.frame_h()), focus: if s.aloof { .NoKey } else { .NonActivating }, visible: s.shown }, theme
+    })
+    sh.on_close(.Hide)
+    if s.automations.delay is .Some(delay) {
+        sh.every("review", std.time.millis(delay.to_i64() * 1000), .Recipes { msg: .Deadline })
+    }
+    if s.spaces.delay is .Some(wait) { sh.every("space", std.time.millis(wait.to_i64() * 1000), .Spaces { msg: .Deadline }) }
+    if s.shelf.delay is .Some(wait) { sh.every("back", std.time.millis(wait.to_i64() * 1000), .Spaces { msg: .ClockMoved }) }
+    if s.sign_in_wait() is .Some((run, wait)) { sh.every("sign $run", std.time.millis(wait.to_i64() * 1000), .Shelf { msg: .PollDue { run } }) }
+    if s.day.delay is .Some(wait) { sh.every("day", std.time.millis(wait.to_i64() * 1000), .Spaces { msg: .ClockMoved }) }
+    if s.prefs.day.app_use && !s.day.front.is_empty() { sh.every("use", std.time.millis(USE_SAVE_EVERY.to_i64() * 1000), .Day { msg: .CountUse }) }
+    if s.watches_day() { sh.every("second", std.time.millis(1000), .Day { msg: .Second }) }
+    if s.watches_monitor() { sh.every("monitor", std.time.millis(s.monitor_wait()), .Monitor { msg: .Tick }) }
+    // Systems tell of their own limits, not of those chosen here, so Vein has to look. Only while an alert is on, and a few
+    // thousandths of a second of work each minute.
+    if s.prefs.limits.any() { sh.every("limits", std.time.millis(LIMITS_WAIT), .Monitor { msg: .CheckLimits }) }
+    if s.clip_expiry() is .Some(wait) { sh.every("clips", std.time.millis(wait.to_i64() * 1000), .ClipsDue) }
+    sh.on_change({ info => .Focused { on: info.focused } })
+    if s.hud is .Some(note) {
+        sh.window_with(.Hud, "Vein message", ui.app.WindowSpec { kind: .OverlayHud { size: ui.app.Size.new(HUD_W, HUD_H), ignores_mouse: true, visible: hud_placed }, theme })
+        // A timer goes on as it was when its name stays, so a new message needs one of its own.
+        sh.every("hud ${note.text}", std.time.millis(if note.long { HUD_LONG } else { HUD_TIME }), .HudGone)
+    }
+    declare_stickies(s, theme, mut sh)
+    if s.settings {
+        let size = ui.app.Size.new(SETTINGS_W, SETTINGS_H)
+        sh.window_with(.Settings, "Vein Settings", ui.app.WindowSpec { kind: side_window(s, size, size), theme })
+        sh.on_close(.CloseSettings); sh.on_change({ info => .InUse { side: .Settings, on: info.focused } })
+    }
+    if s.ai.chat_open {
+        let size = ui.app.Size.new(AI_CHAT_W, AI_CHAT_H)
+        sh.window_with(.AiChat, "Vein AI Chat", ui.app.WindowSpec { kind: side_window(s, size, ui.app.Size.new(640.0, 480.0)), theme })
+        sh.on_close(.Ai { msg: .CloseChatWindow }); sh.on_change({ info => .InUse { side: .Chat, on: info.focused } })
+    }
+    if s.shots.drawing is .Some(_) {
+        sh.window_with(.Draw, "Draw on Picture", ui.app.WindowSpec { kind: side_window(s, ui.app.Size.new(DRAW_W, DRAW_H), ui.app.Size.new(900.0, 420.0)), theme })
+        // Asks first when something is not saved. The window stays until the state lets go of it.
+        sh.on_close(.Shots { msg: .Draw { msg: .Escape } }); sh.on_change({ info => .InUse { side: .Draw, on: info.focused } })
+    }
+    if s.tools.notes_open {
+        let size = ui.app.Size.new(NOTES_WIN_W, NOTES_WIN_H)
+        sh.window_with(.Notes, "Vein Floating Notes", ui.app.WindowSpec { kind: side_window(s, size, ui.app.Size.new(520.0, 380.0)), theme })
+        sh.on_close(.Tools { msg: .CloseNotesWindow }); sh.on_change({ info => .InUse { side: .Notes, on: info.focused } })
+    }
+}
+
+fn draw(id: Win, s: State, glass: bool, mut v: ui.View<Msg>) {
+    match id {
+        .Panel => draw_panel(s, glass, mut v)
+        .Settings => with_title_bar(s, "Vein Settings", .CloseSettings, mut v) { mut v => draw_settings(s, s.pal(), mut v) }
+        .Hud => draw_hud(s, s.pal(), mut v)
+        .AiChat => with_title_bar(s, "Vein AI Chat", .Ai { msg: .CloseChatWindow }, mut v) { mut v => draw_ai_chat(s, s.pal(), mut v) }
+        .Notes => with_title_bar(s, "Vein Floating Notes", .Tools { msg: .CloseNotesWindow }, mut v) { mut v => draw_notes_window(s, s.pal(), mut v) }
+        .Draw => with_title_bar(s, "Draw on Picture", .Shots { msg: .Draw { msg: .Escape } }, mut v) { mut v => draw_drawing_window(s, s.pal(), mut v) }
+        .Sticky { id: note } => draw_sticky(s, note, mut v)
+    }
+}
+
+/// Places the panel according to `screen_mode` (`LAUNCH-27`), `pos_rule` (`LOOK-16`), and dragged `(dx, dy)` clamped on-screen. Answers how far it
+/// really stands from its usual place, which is less than what was dragged at the edge. `most_h`: how high it can become, so that it does not grow off the screen.
+fn place_at(mut w: ui.Window, width: f32, most_h: f32, dx: f32, dy: f32, screen_mode: str, pos_rule: str) -> (f32, f32) needs { ui.WindowHost } {
+    let disp = if screen_mode == "primary" { w.window_display() } else { w.display_at_pointer() }
+    let .Some(d) = disp else { return (dx, dy) }
+    let a = std.simd.f32x4.to_array(d.visible)
+    // From below, the place depends on how high it is right now. From above, on how high it can get.
+    let height = if d.flags & ui.DISPLAY_TOP_LEFT_ORIGIN != 0 { most_h } else { w.pixel_size().h.to_f32() / d.scale }
+    let home_x = a[0] + (a[2] - width) / 2.0
+    let top_left = d.flags & ui.DISPLAY_TOP_LEFT_ORIGIN != 0
+    let frac: f32 = if pos_rule == "bottom" { 0.52 } else if pos_rule == "top" { 0.12 } else { 0.18 }
+    let home_y = if top_left { a[1] + a[3] * frac } else { a[1] + a[3] * (1.0 - frac) - height }
+    let tx = home_x + dx
+    let ty = if top_left { home_y + dy } else { home_y - dy }
+    let (cx, cy) = clamp_panel_origin(tx, ty, width, height, a[0], a[1], a[2], a[3])
+    let _ = w.set_panel_origin(cx, cy)
+    if cx == tx && cy == ty { (dx, dy) } else { (cx - home_x, if top_left { cy - home_y } else { home_y - cy }) }
+}
+
+/// Puts the brief message low on the screen that has the pointer.
+fn place_hud(mut w: ui.Window) needs { ui.WindowHost } {
+    let .Some(d) = w.display_at_pointer() else { return }
+    let a = std.simd.f32x4.to_array(d.visible)
+    let y = if d.flags & ui.DISPLAY_TOP_LEFT_ORIGIN != 0 { a[1] + a[3] * 0.88 } else { a[1] + a[3] * 0.12 - HUD_H }
+    let _ = w.set_panel_origin(a[0] + (a[2] - HUD_W) / 2.0, y)
+}

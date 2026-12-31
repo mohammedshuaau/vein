@@ -1,0 +1,57 @@
+/// The hidden folders of captures, and drawings on disk.
+namespace vein
+
+test "only the hidden folders of a Vein that is gone are removed" {
+    assert work_owner(".vein-work-123-abc") == .Some("123") && work_owner(".vein-work-x-abc") is .None && work_owner(".vein-work-12") is .None
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-sweep")?
+        defer { let _ = try dir.close() }
+        let base = dir.path()
+        let (own, _) = std.sys.Fs.temp_seed("x")
+        for name in [".vein-work-999999999-1", ".vein-work-$own-1", "Trip"] {
+            std.sys.Fs.make_dir_all("$base/$name")?
+            std.sys.Fs.write("$base/$name/film.mp4", std.bytes.of_str("x"))?
+        }
+        // In a shared folder a fresh one can belong to another computer.
+        sweep_work(base, SHARED_REST_NS)
+        assert std.sys.Fs.exists("$base/.vein-work-999999999-1/film.mp4")?
+        sweep_work(base, 0)
+        assert !(std.sys.Fs.exists("$base/.vein-work-999999999-1")?) && (std.sys.Fs.exists("$base/.vein-work-$own-1/film.mp4")?) && (std.sys.Fs.exists("$base/Trip/film.mp4")?)
+    }
+}
+
+test "a capture is saved as a smaller JPEG where the system can" {
+    provide { std.sys.Host, Native } {
+        if Native.media_can() & CAN_PICTURES == 0 { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-jpeg")?
+        defer { let _ = try dir.close() }
+        let answers = std.sync.Channel.new<Answer>(0)
+        defer std.sync.Channel.release(move answers)
+        // No two dots are alike, so a PNG of it is large.
+        let (w, h, x) = (400u64, 300u64, 1u64)
+        let dots: Vec<u8> = []
+        for _ in 0..w * h { for _ in 0..3 { x = (x * 48_271) % 2_147_483_647; dots.push((x % 256).to_u8()) }; dots.push(255) }
+        std.sys.Fs.write("${dir.path()}/a.png", (png_of(Pixels { w, h, rgba: dots }) ?? []))?
+        let room = MediaRoom { home: dir.path(), paths: "", env_vars: [], only_in: dir.path() }
+        let made = as_kind(room, dir.path(), "${dir.path()}/a.png", "jpg", answers)
+        assert made.ends_with("a.jpg") && std.sys.Fs.read(made)?.len() * 2 < std.sys.Fs.read("${dir.path()}/a.png")?.len()
+    }
+}
+
+test "each way to capture is asked for what was chosen, and the program of the desktop goes first" {
+    let all = shot_calls(.Screen, "/t", "", "")
+    assert !all.is_empty()
+    match std.os.target() {
+        .MacOs => {
+            assert !all[0].args.contains("-i")
+            assert shot_calls(.Region, "/t", "", "")[0].args.contains("-i") && !shot_calls(.Region, "/t", "", "")[0].args.contains("-W")
+            assert shot_calls(.Window, "/t", "", "")[0].args.contains("-W")
+        }
+        .Windows => assert shot_calls(.Region, "/t", "", "").is_empty() && shot_calls(.Window, "/t", "", "").is_empty()
+        _ => {
+            assert all[0].program == "grim" && shot_calls(.Region, "/t", "", "KDE")[0].args.contains("-r")
+            assert shot_calls(.Region, "/t", "", "ubuntu:GNOME")[0].program == "gnome-screenshot" && shot_calls(.Region, "/t", "", "sway")[0].first is .Some(_)
+            assert shot_calls(.Window, "/t", "", "GNOME").len() == 2
+        }
+    }
+}

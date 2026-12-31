@@ -1,0 +1,330 @@
+/// Confirmation, async update, and section/paging navigation handlers for polish (`src/core/polish.blood`).
+namespace vein
+
+fn State.confirm_polish_ask(mut s: State, op: PolishForm) -> bool {
+    match op {
+        .ClearCalcHistory => {
+            s.calc_history = []
+            s.effects.push(.Polish { work: .SaveCalcHistory })
+            s.settle("Calculator history cleared")
+            true
+        }
+        .ConfirmExportSettings { path } => { s.leave_page(); s.effects.push(.Polish { work: .ExportSettings { path: path.clone() } }); true }
+        .ConfirmExportAll { path } => { s.leave_page(); s.effects.push(.Polish { work: .ExportAll { path: path.clone() } }); true }
+        .DeleteEverything => {
+            s.leave_page()
+            s.deleting = true
+            let ids = [p.id.clone() for p in s.prefs.ai_providers]
+            s.effects.push(.Polish { work: .DeleteEverything { require_auth: s.prefs.require_auth && !s.aloof, provider_ids: ids } })
+            s.note = .Some(Note { text: "Deleting all local Vein data…" })
+            true
+        }
+        .ConfirmImport => {
+            let .Some(next) = s.importing.clone() else { s.leave_page(); return true }
+            s.importing = .None
+            s.keep_file("settings-before-import.json", std.json.encode(s.prefs))
+            s.automations.delay = .None
+            s.prefs = keep_own_safeguards(next, s.prefs); s.wear(); s.effects.push(.SavePrefs); s.prefs.icon_keys_given = true; s.effects.push(.BindKey); s.effects.push(.ShowIcon)
+            s.settle("Settings imported. Vein asks again before it runs scripts and extensions")
+            true
+        }
+        .FollowLink { name, values } => {
+            s.leave_page()
+            if s.link_at(name) is .Some(l) { s.follow_link(l, values) }
+            true
+        }
+        _ => s.confirm_ext_replace(op)
+    }
+}
+
+fn State.update_polish(mut s: State, move msg: PolishMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .FilesOpened { names, unopened } => {
+            s.locked.retain({ f => !names.contains(f) })
+            for f in unopened.locked { s.locked.push(f.clone()) }
+            // Quicklinks and snippets are read at every opening. What was read before is still here then, so nothing is missing.
+            for f in unopened.broken { if kind_in(f) is .Some(kind) && !((kind == "link" || kind == "snip") && !s.awaited.contains(kind)) { s.could_not_read(kind) } }
+            if !unopened.locked.is_empty() { let _ = s.tell_unopened(LOCKED) }
+            s.tell_broken(unopened.broken)
+        }
+        .HoldLink { url } => s.held_link = url
+        .NotSaved { end } => s.not_saved(end)
+        .QueueCopied { ids } => {
+            s.clip_queue.retain({ q => !ids.contains(q) })
+            s.say("Copied all queued clipboard items", true)
+        }
+        .CalcHistoryLoaded { list } => { s.calc_history = list; if s.place == .Calculator { s.refresh() } }
+        .FaviconFetched { name, host, ok, detail } => {
+            // The link can lead elsewhere by now.
+            let wears = ok && for l in s.links { if l.name == name && link_host(l.link) == host { break true } } else { false }
+            if ok && !wears { return }
+            if wears {
+                for l in mut s.links { if l.name == name { l.icon = "$SITE_ICON$host" } }
+                s.effects.push(.SaveLinks)
+                s.effects.push(.Polish { work: .LoadSiteIcons })
+                s.reindex(); s.refresh_kept()
+            }
+            s.say_late(detail, ok)
+        }
+        .SiteIcon { host, image } => s.site_icons.insert(host, image)
+        .FilePreviewReady { run, title, out } => { if run == s.run && s.shown && s.page == .Busy { s.show_dev_output(title, out) } }
+        .FilePictureReady { run, title, image, w, h, path } => {
+            if !s.awaits(run) { return }
+            s.heading = title; s.picture = .Some(image); s.picture_w = w; s.picture_h = h; s.output = path; s.page = .Picture
+        }
+        .ExportExists { path, bundle, exists } => if exists {
+            s.ask_to_overwrite(.Polish { op: if bundle { .ConfirmExportAll { path: path.clone() } } else { .ConfirmExportSettings { path: path.clone() } } }, path)
+        } else if bundle { s.effects.push(.Polish { work: .ExportAll { path } }) }
+        else { s.effects.push(.Polish { work: .ExportSettings { path } }) }
+        .SettingsImported { prefs, large } => match prefs {
+            .Some(next) => {
+                if !s.shown || s.page != .List { s.say_late("The settings were read, but you went on. Import them again", false); return }
+                s.importing = .Some(next)
+                s.ask_about(.Polish { op: .ConfirmImport }, "Import Settings")
+            }
+            .None => s.say_late(if large { "That file is too large for Vein to read" } else { "That is not a settings file of Vein" }, false)
+        }
+        .ClipsEncrypted { failed } => {
+            let said = if failed == 0 { Note { text: "Everything saved is encrypted" } } else { Note { text: "$failed copied items could not be encrypted. Turn it on again to retry", ok: false } }
+            if s.shown { s.note = .Some(said) } else { s.hud = .Some(said) }
+        }
+        .AuthChecked { ok } => if !s.auth_asked {} else if ok {
+            s.auth_asked = false
+            s.prefs.require_auth = !s.prefs.require_auth
+            s.effects.push(.SavePrefs)
+            s.say_late(if s.prefs.require_auth { "Vein asks for you before it deletes everything" } else { "Vein no longer asks for you before it deletes everything" }, true)
+        } else { s.auth_asked = false; s.say_late("Not confirmed, so nothing changed", false) }
+        .ExportDone { ok, path, what } => if !what.is_empty() { s.say_late(if ok { "Exported $what to $path" } else { "Could not export $what to $path" }, ok) }
+        .VaultKeyReady { ok } => if ok {
+            s.prefs.encrypt_storage = true; s.effects.push(.SavePrefs)
+            // Each file is written again by the part that owns it, so nothing newer can be replaced.
+            s.effects.push(.Tools { work: .SaveNotes }); s.effects.push(.Tools { work: .SaveCalendar }); s.effects.push(.Tools { work: .SaveContacts })
+            s.effects.push(.Ai { work: .SaveChats }); s.effects.push(.Ai { work: .SaveProfile }); s.effects.push(.Ai { work: .SaveMemories })
+            s.effects.push(.Polish { work: .SaveCalcHistory }); s.effects.push(.Spaces { work: .Save }); s.effects.push(.Shots { work: .Save }); s.ask_pictures(.Save { encrypt: true })
+            s.effects.push(.Sync { work: .SealBook }); s.effects.push(.Remote { work: .Save }); s.effects.push(.Day { work: .Save }); s.effects.push(.Day { work: .SaveUse })
+            s.effects.push(.Polish { work: .EncryptClips })
+            s.say_late("Encryption is on. What you copied is being encrypted", true)
+        } else {
+            s.say_late("Could not store encryption key in OS keychain", false)
+        }
+        .EverythingDeleted { ok, reason } => if ok {
+            s.start_over(reason)
+        } else {
+            s.end_deleting(false); s.plan_pictures(); s.learn_clips()
+            s.say_late(reason, false)
+        }
+        .EditClipReady { id, text } => {
+            // Whoever went on meanwhile stands on something else.
+            let still = for i in 0..s.results.len() { if s.results[i].target == clip_target(id) { break s.sel == i } } else { false }
+            if !s.shown || s.page != .List || !still { return }
+            s.show_form(.Polish { op: .EditClip { id, paste: s.can_paste } }, "Edit Before Pasting", [Argument { placeholder: "Text to paste" }], [text], mut cmds)
+        }
+        .WindowsLoaded { list } => {
+            s.open_windows = list
+            s.reindex()
+            if s.place == .Windows { s.refresh_kept() }
+            if s.open_windows.is_empty() && s.place == .Windows { s.note = .Some(Note { text: if s.can_paste { no_windows_words() } else { permission_summary(false) }, ok: false }) }
+        }
+        .MenusLoaded { list, app } => {
+            if list.len() >= MENU_ITEMS_MAX { s.note = .Some(Note { text: "Only the first $MENU_ITEMS_MAX menu items are here" }) }
+            s.app_menus = list
+            s.menus_app = app
+            s.reindex()
+            if s.place == .Windows { s.refresh_kept() }
+            if s.app_menus.is_empty() && s.place == .Windows { s.note = .Some(Note { text: if s.can_paste { "The app in front has no menus that Vein can read" } else { permission_summary(false) }, ok: false }) }
+        }
+        .MenuGone => {
+            s.app_menus = []; s.menus_app = ""
+            s.reindex()
+            s.hud = .Some(Note { text: "Another app is in front now. Search its menus again", ok: false })
+        }
+        .FrontAppSampled { front } => s.handle_front_app_sample(front)
+        .JumpSection { by } => s.jump_section(by)
+        .PageBy { by } => s.page_by(by)
+        other => s.update_polish_ext(move other, mut cmds)
+    }
+}
+
+/// Keeps favourites, words, shortcuts and use counts when a quicklink gets a new name.
+fn State.rename_target(mut s: State, from: str, to: str) {
+    for f in mut s.prefs.favourites { if f == from { f = to.clone() } }
+    for a in mut s.prefs.aliases { if a.target == from { a.target = to.clone() } }
+    for k in mut s.prefs.shortcuts { if k.target == from { k.target = to.clone() } }
+    for u in mut s.uses { if u.target == from { u.target = to.clone() } }
+    s.effects.push(.SavePrefs)
+    s.effects.push(.SaveUses)
+}
+
+fn State.delete_link(mut s: State, name: str) {
+    s.links.retain({ l => l.name != name })
+    s.effects.push(.SaveLinks)
+    s.forget_target(link_target(name))
+    s.settle("$name deleted")
+}
+
+/// Handles clipboard action menu deeds (`CLIP-*`), keeping `src/core/action.blood` focused.
+fn State.perform_clip_deed(mut s: State, deed: Deed, item: Item, mut cmds: ui.Cmds<Msg>) {
+    if deed == .PastePermit { s.effects.push(.CanPaste { ask: 2 }); s.hide(); return }
+    let .Some(c) = s.clip_at(item.target) else { return }
+    match deed {
+        .CopyClip => s.use_clip(c, false)
+        .Preview => s.preview(c)
+        .OpenClip => { s.effects.push(.OpenClip { clip: c }); s.hide() }
+        .Pin => s.pin_clip(c.id)
+        .DeleteClip => s.delete_clip(c)
+        .IgnoreApp => s.ignore_app(c)
+        .EditClip => {
+            if c.long { s.effects.push(.Polish { work: .LoadClipForEdit { clip: c } }) }
+            else {
+                s.show_form(.Polish { op: .EditClip { id: c.id, paste: s.can_paste } }, "Edit Before Pasting", [
+                    Argument { placeholder: "Text to paste" }
+                ], [c.text], mut cmds)
+            }
+        }
+        .PasteMarkdown => { s.clip_use += 1; s.effects.push(.Polish { work: .UseClipTransformed { clip: c, mode: "md", paste: s.can_paste } }); s.hide() }
+        .PasteJson => { s.clip_use += 1; s.effects.push(.Polish { work: .UseClipTransformed { clip: c, mode: "json", paste: s.can_paste } }); s.hide() }
+        .TagClip => {
+            let csv = std.text.join(c.tags, ", ")
+            s.show_form(.Polish { op: .TagClip { id: c.id } }, "Clipboard Collection & Tags", [
+                Argument { placeholder: "Collection (e.g. Work, Snippets)", optional: true }
+                Argument { placeholder: "Tags (comma-separated, e.g. api, docs)", optional: true }
+            ], [c.collection, csv], mut cmds)
+        }
+        .QueueClip => s.toggle_queue_clip(c.id)
+        _ => {}
+    }
+}
+
+/// Handles window switcher, menu search, custom positions/layouts, gaps, and snippet exclusion commands.
+fn State.begin_win_snip_polish(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) -> bool {
+    match target {
+        "pol:win-switch" => { s.go(.Windows); true }
+        "pol:win-menus" => { s.go(.Windows); s.effects.push(.Polish { work: .LoadMenus }); true }
+        "pol:win-new-pos" => {
+            s.show_form(.Polish { op: .WinNewPos }, "New Custom Window Position", [
+                Argument { placeholder: "Name (e.g. Coding Left)" }
+                Argument { placeholder: "X percent (0..95)" }
+                Argument { placeholder: "Y percent (0..95)" }
+                Argument { placeholder: "Width percent (5..100)" }
+                Argument { placeholder: "Height percent (5..100)" }
+            ], ["", "0", "0", "60", "100"], mut cmds)
+            true
+        }
+        "pol:win-new-layout" => {
+            s.show_form(.Polish { op: .WinNewLayout }, "New Multi-Window Layout", [
+                Argument { placeholder: "Layout name (e.g. Coding)" }
+                Argument { placeholder: "Slots: App=left, App2=right (or App=0:0:60:100)" }
+            ], ["", "Editor=left, Browser=right"], mut cmds)
+            true
+        }
+        "pol:win-gap" => {
+            s.show_form(.Polish { op: .WinGap }, "Window Gaps & Spacing", [
+                Argument {
+                    placeholder: "Gap around tiled windows", kind: "dropdown"
+                    data: [
+                        Choice { title: "0 px (edge-to-edge)", value: "0" }
+                        Choice { title: "4 px", value: "4" }
+                        Choice { title: "8 px", value: "8" }
+                        Choice { title: "12 px", value: "12" }
+                        Choice { title: "16 px", value: "16" }
+                        Choice { title: "24 px", value: "24" }
+                    ]
+                }
+            ], ["${s.prefs.window_gap}"], mut cmds)
+            true
+        }
+        "pol:snip-ignored" => {
+            s.show_form(.Polish { op: .SnipIgnored }, "Excluded Snippet Apps", [
+                Argument { placeholder: "Comma-separated app names (copies instead of auto-pasting)", optional: true }
+            ], [std.text.join(s.prefs.snip_ignored, ", ")], mut cmds)
+            true
+        }
+        _ => s.begin_sys_polish(target, mut cmds)
+    }
+}
+
+fn State.submit_win_snip_form(mut s: State, op: PolishForm, mut cmds: ui.Cmds<Msg>) -> bool {
+    match op {
+        .WinNewPos => {
+            let name = s.values[0].trim()
+            let x: Option<u32> = try std.num.parse_u32(s.values[1].trim())
+            let y: Option<u32> = try std.num.parse_u32(s.values[2].trim())
+            let w: Option<u32> = try std.num.parse_u32(s.values[3].trim())
+            let h: Option<u32> = try std.num.parse_u32(s.values[4].trim())
+            let (xv, yv, wv, hv) = (x ?? 101, y ?? 101, w ?? 0, h ?? 0)
+            if name.is_empty() || wv < 5 || hv < 5 || !fits_screen(xv, yv, wv, hv) {
+                s.note = .Some(Note { text: "Enter a name and valid percentages (X+W <= 100, Y+H <= 100)", ok: false }); return true
+            }
+            s.prefs.win_positions.retain({ p => p.name != name })
+            s.prefs.win_positions.push(CustomWinPos { name: name.clone(), x_pct: xv, y_pct: yv, w_pct: wv, h_pct: hv })
+            s.effects.push(.SavePrefs); s.settle("Saved custom window position “$name”"); true
+        }
+        .WinNewLayout => {
+            let name = s.values[0].trim()
+            let slots = parse_layout_slots(s.values[1])
+            if name.is_empty() || slots.is_empty() {
+                s.note = .Some(Note { text: "Enter a name and at least one slot like Browser=left, Editor=right", ok: false }); return true
+            }
+            s.prefs.win_layouts.retain({ l => l.name != name })
+            s.prefs.win_layouts.push(CustomWinLayout { name: name.clone(), slots })
+            s.effects.push(.SavePrefs); s.settle("Saved window layout “$name”"); true
+        }
+        .WinGap => {
+            let g: Option<u32> = try std.num.parse_u32(s.values[0].trim())
+            s.prefs.window_gap = std.num.min<u32>(g ?? 0, 48)
+            s.effects.push(.SavePrefs); s.settle("Window gap set to ${s.prefs.window_gap} px"); true
+        }
+        .SnipIgnored => {
+            let list: Vec<str> = []
+            for p in s.values[0].split(",") { let t = lower(p.trim()); if !t.is_empty() && !list.contains(t) { list.push(t) } }
+            s.prefs.snip_ignored = list
+            s.effects.push(.SavePrefs); s.settle("Updated excluded snippet apps (${s.prefs.snip_ignored.len()})"); true
+        }
+        _ => s.submit_sys_form(op, mut cmds)
+    }
+}
+
+/// Dispatches standard window placement (`WIN-01..09`, `WIN-13` cycling, `WIN-14` gaps), custom positions/layouts,
+/// open window switching (`WIN-15`), and menu bar commands (`WIN-16`).
+fn State.begin_window_item(mut s: State, item: Item) {
+    if item.target.starts_with("winopen:") {
+        let id = item.target[8..item.target.len()].clone()
+        s.hide(); s.effects.push(.Polish { work: .FocusWindow { id } }); return
+    }
+    if item.target.starts_with("winmenu:") {
+        let path = item.target[8..item.target.len()].clone()
+        s.hide(); s.effects.push(.Polish { work: .ClickMenu { path, app: s.menus_app.clone() } }); return
+    }
+    if !s.can_paste {
+        if permission_can_prompt() {
+            s.effects.push(.CanPaste { ask: 2 })
+            s.note = .Some(Note { text: permission_request("move windows"), ok: false })
+        } else { s.note = .Some(Note { text: permission_summary(false), ok: false }) }
+        return
+    }
+    if item.target.starts_with("winpos:") {
+        let name = item.target[7..item.target.len()].clone()
+        for p in s.prefs.win_positions {
+            if p.name == name {
+                s.remember(item.target); s.hide()
+                s.effects.push(.Polish { work: .PlaceWindowRect { x_bp: p.x_pct * 100, y_bp: p.y_pct * 100, w_bp: p.w_pct * 100, h_bp: p.h_pct * 100, gap_px: s.prefs.window_gap } })
+                return
+            }
+        }
+    } else if item.target.starts_with("winlay:") {
+        let name = item.target[7..item.target.len()].clone()
+        for l in s.prefs.win_layouts {
+            if l.name == name {
+                s.remember(item.target); s.hide()
+                s.effects.push(.Polish { work: .ApplyLayout { layout: l.clone(), gap_px: s.prefs.window_gap } })
+                return
+            }
+        }
+    } else if parse_window_target(item.target) is .Some(action) {
+        let elapsed = if s.now >= s.last_win_at { s.now - s.last_win_at } else { 99 }
+        let (eff, step) = cycle_window_action(action, s.last_win_action, elapsed, s.win_cycle_step)
+        s.last_win_action = action; s.last_win_at = s.now; s.win_cycle_step = step
+        s.remember(item.target); s.hide()
+        s.effects.push(.PlaceWindow { action: pack_window_action(eff, s.prefs.window_gap) })
+    }
+}

@@ -1,0 +1,268 @@
+/// The file tools that make a new file from a picture, a document, a video or a recording.
+namespace vein
+
+/// Every function here answers with what went wrong, or nothing. New files are noted in `end`.
+fn read_picture_facts(room: MediaRoom, work: str, path: str, t: MediaTell, answers: std.sync.Channel<Answer>) -> PictureFacts needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if Native.media_can() & CAN_PICTURES == 0 {
+        let (_, said) = call_program(room, work, magick_question(path), t, answers)
+        return read_magick(said)
+    }
+    let buf: Vec<u8> = [0u8 for _ in 0..65_536u64]
+    let got = Native.picture_facts(std.bytes.of_str(path), mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { PictureFacts {} } else { read_facts(std.text.from_utf8_lossy(buf.view_of()[0..got])) }
+}
+
+fn change_picture(room: MediaRoom, f: MediaFile, edit: PictureEdit, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) -> Option<str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let folder = folder_of(f.path)
+    let work = match work_folder(folder) { .Ok(dir) => dir, .Err(why) => return .Some(why) }
+    defer clear_work(work)
+    let own = Native.media_can() & CAN_PICTURES != 0
+    let from = f.path.clone()
+    if !own { match copy_in(work, f, "in") { .Some(name) => from = name, .None => return .Some("It could not be read") } }
+    let facts = read_picture_facts(room, work, from, t, answers)
+    let plan = match edit.plan(facts) { .Ok(p) => p, .Err(why) => return .Some(why) }
+    let now = file_end(f.path)
+    // Pictures without loss hardly get smaller, so what has nothing see-through becomes a JPEG.
+    let want = if edit.smaller && !facts.clear && edit.to.is_empty() && is_one_of(now, ["png", "tif", "tiff", "bmp"]) { "jpg" } else { edit.to.clone() }
+    let made = "out.${picture_end(want, now, facts.clear, picture_formats())}"
+    let to = inside(work, made)
+    if own { if native_trouble(Native.picture_make(std.bytes.of_str(from), std.bytes.of_str(to), std.bytes.of_str(plan.text()))) is .Some(why) { return .Some(why) } }
+    else {
+        let (ok, said) = call_program(room, work, magick_change(plan, from, made), t, answers)
+        if !ok { return .Some(if said.is_empty() { "ImageMagick could not change it" } else { shorten(visible(last_line(said)), 140) }) }
+    }
+    // Someone who shares the clean copy relies on this, so it is looked at and not assumed.
+    let after = if edit.strip { read_picture_facts(room, work, if own { to } else { made }, t, answers) } else { facts }
+    if edit.strip && (after.w == 0 || !after.lines.is_empty() || !after.also.is_empty()) { return .Some("Some details could not be removed, so no copy was saved") }
+    if edit.smaller { if (try std.sys.Fs.lstat(to)) is .Ok(st) && st.len >= f.size { return .Some("It is already as small as it gets") } }
+    land(to, NewName { folder, stem: file_stem(f.path), word: edit.word.clone() }, mut end.made)
+}
+
+fn show_facts(room: MediaRoom, f: MediaFile, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if Native.media_can() & CAN_PICTURES != 0 {
+        let facts = read_picture_facts(room, "", f.path, t, answers)
+        if facts.w == 0 { return .Some("It could not be read as a picture") }
+        end.page = facts_text(file_name(f.path), f.size, facts)
+        return .None
+    }
+    let work = match own_work_folder(room) { .Ok(dir) => dir, .Err(why) => return .Some(why) }
+    defer clear_work(work)
+    let .Some(name) = copy_in(work, f, "in") else { return .Some("It could not be read") }
+    let facts = read_picture_facts(room, work, name, t, answers)
+    if facts.w == 0 { return .Some("It could not be read as a picture") }
+    end.page = facts_text(file_name(f.path), f.size, facts)
+    .None
+}
+
+/// How many pages a PDF has, or why nobody knows.
+fn count_pages(room: MediaRoom, work: str, f: MediaFile, t: MediaTell, answers: std.sync.Channel<Answer>) -> Result<u64, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if Native.media_can() & CAN_PDF != 0 {
+        let n = Native.pdf_pages(std.bytes.of_str(f.path))
+        return if n > 0 { .Ok(n.to_u64()) } else if n == 0 { .Err("It could not be read as a PDF") } else { .Err(native_trouble(n) ?? "") }
+    }
+    let .Some(name) = copy_in(work, f, "in") else { return .Err("It could not be read") }
+    let (ok, said) = call_program(room, work, ProgramCall { program: "qpdf", args: ["--show-npages", name], out: "" }, t, answers)
+    match whole(said.trim()) { .Some(n) => if ok && n > 0 { return .Ok(n) }, .None => {} }
+    .Err(if lower(said).contains("password") { "It is locked with a password" } else { "It could not be read as a PDF" })
+}
+
+/// Makes `made` in the hidden folder from these pages.
+fn write_pages(room: MediaRoom, work: str, f: MediaFile, pages: Vec<u64>, made: str, t: MediaTell, answers: std.sync.Channel<Answer>) -> Option<str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if Native.media_can() & CAN_PDF != 0 {
+        let plan = "pages ${std.text.join(["$p" for p in pages], " ")}"
+        return native_trouble(Native.pdf_make(std.bytes.of_str(f.path), std.bytes.of_str(inside(work, made)), std.bytes.of_str(plan)))
+    }
+    let (ok, said) = call_program(room, work, qpdf_pages("in.pdf", pages, made), t, answers)
+    if ok { .None } else { .Some(shorten(visible(last_line(said)), 140)) }
+}
+
+fn split_pdf(room: MediaRoom, f: MediaFile, every: u64, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let folder = folder_of(f.path)
+    let work = match work_folder(folder) { .Ok(dir) => dir, .Err(why) => return .Some(why) }
+    defer clear_work(work)
+    let count = match count_pages(room, work, f, t, answers) { .Ok(n) => n, .Err(why) => return .Some(why) }
+    if count <= every { return .Some("It has only ${how_many(count, "page", "pages")}") }
+    let parts = (count + every - 1) / every
+    if parts > MEDIA_FILES_MAX { return .Some("That would make $parts files. Put more pages in each") }
+    for i in 0..parts {
+        if stopped() { return .Some("Stopped") }
+        let last = std.num.min<u64>(count, (i + 1) * every)
+        let pages: Vec<u64> = [p for p in i * every..last]
+        if write_pages(room, work, f, pages, "part$i.pdf", t, answers) is .Some(why) { return .Some(why) }
+    }
+    // Only now, so that a problem in the middle leaves nothing half done.
+    for i in 0..parts {
+        let word = if every == 1 { "page-${i + 1}" } else { "pages-${i * every + 1}-${std.num.min<u64>(count, (i + 1) * every)}" }
+        if land(inside(work, "part$i.pdf"), NewName { folder: folder.clone(), stem: file_stem(f.path), word }, mut end.made) is .Some(why) { return .Some(why) }
+    }
+    .None
+}
+
+fn take_pages(room: MediaRoom, f: MediaFile, typed: str, keep: bool, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) -> Option<str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let folder = folder_of(f.path)
+    let work = match work_folder(folder) { .Ok(dir) => dir, .Err(why) => return .Some(why) }
+    defer clear_work(work)
+    let count = match count_pages(room, work, f, t, answers) { .Ok(n) => n, .Err(why) => return .Some(why) }
+    let pages = match read_pages(typed, count) { .Ok(list) => if keep { list } else { other_pages(list, count) }, .Err(why) => return .Some(why) }
+    if pages.is_empty() { return .Some("No page would be left") }
+    if write_pages(room, work, f, pages, "out.pdf", t, answers) is .Some(why) { return .Some(why) }
+    land(inside(work, "out.pdf"), NewName { folder, stem: file_stem(f.path), word: "pages" }, mut end.made)
+}
+
+fn shrink_pdf(room: MediaRoom, f: MediaFile, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let folder = folder_of(f.path)
+    let work = match work_folder(folder) { .Ok(dir) => dir, .Err(why) => return .Some(why) }
+    defer clear_work(work)
+    let to = inside(work, "out.pdf")
+    if Native.media_can() & CAN_SHRINK_PDF != 0 {
+        if native_trouble(Native.pdf_make(std.bytes.of_str(f.path), std.bytes.of_str(to), std.bytes.of_str("small"))) is .Some(why) { return .Some(why) }
+    } else {
+        let .Some(name) = copy_in(work, f, "in") else { return .Some("It could not be read") }
+        let (ok, said) = call_program(room, work, ghostscript_shrink(ghostscript_name(), name, "out.pdf"), t, answers)
+        if !ok { return .Some(if said.is_empty() { "Ghostscript could not read it" } else { shorten(visible(last_line(said)), 140) }) }
+    }
+    if (try std.sys.Fs.lstat(to)) is .Ok(st) && st.len >= f.size { return .Some("It is already as small as it gets") }
+    land(to, NewName { folder, stem: file_stem(f.path), word: "small" }, mut end.made)
+}
+
+/// Pictures become pages first, so PDFs and photos can be mixed.
+fn merge_pdfs(room: MediaRoom, files: Vec<MediaFile>, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let folder = folder_of(files[0].path)
+    let work = match work_folder(folder) { .Ok(dir) => dir, .Err(why) => { end.problems.push(why); return } }
+    defer clear_work(work)
+    let own = Native.media_can() & CAN_PDF != 0
+    let parts: Vec<str> = []
+    for i in 0..files.len() {
+        if stopped() { return }
+        let f = files[i].clone()
+        let name = "Page ${shorten(visible(file_name(f.path)), 60)}"
+        if f.kind() == .Pdf {
+            if own { parts.push(f.path.clone()) } else { match copy_in(work, f, "part$i") { .Some(n) => parts.push(n), .None => { end.problems.push("$name could not be read"); return } } }
+            continue
+        }
+        if !MediaTool.Convert.works(room.can) { end.problems.push("Pictures cannot be made into pages here"); return }
+        let page: Vec<MediaFile> = []
+        if picture_page(room, work, f, i, t, answers, mut page) is .Some(why) { end.problems.push("${shorten(visible(file_name(f.path)), 60)}: $why"); return }
+        parts.push(if own { page[0].path.clone() } else { file_name(page[0].path) })
+    }
+    let trouble: Option<str> = if own { native_trouble(Native.pdf_make(std.bytes.of_str(std.text.join(parts, "\n")), std.bytes.of_str(inside(work, "out.pdf")), std.bytes.of_str("merge"))) } else {
+        let (ok, said) = call_program(room, work, qpdf_merge(parts, "out.pdf"), t, answers)
+        if ok { .None } else { .Some(shorten(visible(last_line(said)), 140)) }
+    }
+    if trouble is .Some(why) { end.problems.push("They could not be merged. $why"); return }
+    if land(inside(work, "out.pdf"), NewName { folder, stem: file_stem(files[0].path), word: "merged" }, mut end.made) is .Some(why) { end.problems.push(why) }
+}
+
+fn picture_page(room: MediaRoom, work: str, f: MediaFile, at: u64, t: MediaTell, answers: std.sync.Channel<Answer>, mut page: Vec<MediaFile>) -> Option<str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let own = Native.media_can() & CAN_PICTURES != 0
+    let from = f.path.clone()
+    if !own { match copy_in(work, f, "photo$at") { .Some(name) => from = name, .None => return .Some("It could not be read") } }
+    let edit = PictureEdit { quality: 88 }
+    let plan = match edit.plan(read_picture_facts(room, work, from, t, answers)) { .Ok(p) => p, .Err(why) => return .Some(why) }
+    let made = "photo-page$at.pdf"
+    if own { if native_trouble(Native.picture_make(std.bytes.of_str(from), std.bytes.of_str(inside(work, made)), std.bytes.of_str(plan.text()))) is .Some(why) { return .Some(why) } }
+    else { let (ok, _) = call_program(room, work, magick_change(plan, from, made), t, answers); if !ok { return .Some("ImageMagick could not make a page of it") } }
+    page.push(MediaFile { path: inside(work, made) })
+    .None
+}
+
+/// Another kind of document in the hidden folder, as `out` with this ending. PDFs are drawn from rich text where the system does it.
+fn make_document(room: MediaRoom, work: str, f: MediaFile, to: str, t: MediaTell, answers: std.sync.Channel<Answer>) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let made = inside(work, "out.$to")
+    let .Some(name) = copy_in(work, f, "in") else { return .Some("It could not be read") }
+    let step = if to == "pdf" { inside(work, "step.rtf") } else { made.clone() }
+    if system_document_command(inside(work, name), step) is .Some((program, args)) {
+        let (ok, said) = run_program(room, MediaRunner { program, args, folder: work.clone() }, t, answers)
+        if !ok || !(std.sys.Fs.exists(step) ?? false) { return .Some(if said.trim().is_empty() { "It could not be read as a document" } else { shorten(visible(last_line(said)), 140) }) }
+        return if to == "pdf" { native_trouble(Native.document_make(std.bytes.of_str(step), std.bytes.of_str(made))) } else { .None }
+    }
+    // Only the Mac's own converter is known to fetch nothing for a web page. LibreOffice is told not to as well, but nobody watched it obey.
+    if is_one_of(file_end(f.path), ["html", "htm"]) { return .Some("Web pages cannot be converted here, because that could load things from the internet") }
+    let settings = inside(work, "profile/user")
+    if (try std.sys.Fs.make_dir_all(settings)) is .Err
+        || (try std.sys.Fs.write(inside(settings, "registrymodifications.xcu"), std.bytes.of_str(office_settings()))) is .Err { return .Some("Vein could not get LibreOffice ready") }
+    let call = office_convert(name, to, work)
+    let (ok, _) = call_program(room, work, call, t, answers)
+    if !ok || Native.move_new(std.bytes.of_str(inside(work, call.out)), std.bytes.of_str(made)) != 1 { return .Some("LibreOffice could not convert it. Close it if it is open, and try again") }
+    .None
+}
+
+fn convert_document(room: MediaRoom, f: MediaFile, to: str, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if !document_formats().contains(to) { return .Some(NOT_HERE) }
+    if file_end(f.path) == to { return .Some("It is one already") }
+    let folder = folder_of(f.path)
+    let work = match work_folder(folder) { .Ok(dir) => dir, .Err(why) => return .Some(why) }
+    defer clear_work(work)
+    if make_document(room, work, f, to, t, answers) is .Some(why) { return .Some(why) }
+    land(inside(work, "out.$to"), NewName { folder, stem: file_stem(f.path), word: "" }, mut end.made)
+}
+
+/// The words of a picture, a PDF or a document: on a page, or in a text file beside it.
+fn take_words(room: MediaRoom, f: MediaFile, save: bool, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let folder = folder_of(f.path)
+    let work = match if save { work_folder(folder) } else { own_work_folder(room) } { .Ok(dir) => dir, .Err(why) => return .Some(why) }
+    defer clear_work(work)
+    let to = inside(work, "out.txt")
+    let kind = f.kind()
+    let trouble: Option<str> = if kind == .Document {
+        if room.can & CAN_DOCUMENTS == 0 { .Some(NOT_HERE) } else { make_document(room, work, f, "txt", t, answers) }
+    } else if Native.media_can() & (if kind == .Pdf { CAN_READ_PDF } else { CAN_READ_PICTURES }) != 0 {
+        native_trouble(Native.words_make(std.bytes.of_str(f.path), std.bytes.of_str(to)))
+    } else {
+        let .Some(name) = copy_in(work, f, "in") else { return .Some("It could not be read") }
+        let c = if kind == .Pdf { ProgramCall { program: "pdftotext", args: ["-enc", "UTF-8", name, "out.txt"], out: "out.txt" } } else { ProgramCall { program: "tesseract", args: [name, "out"], out: "out.txt" } }
+        let (ok, said) = call_program(room, work, c, t, answers)
+        if ok { .None } else { .Some(shorten(visible(last_line(said)), 140)) }
+    }
+    if trouble is .Some(why) { return .Some(if why == "There is nothing to find in it" { "There are no words in it" } else { why }) }
+    if save { return land(to, NewName { folder, stem: file_stem(f.path), word: "" }, mut end.made) }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(to, TEXT_MAX)
+    let .Some(bytes) = raw else { return .Some("The text is too long to show. Save it as a file") }
+    // Readers put a sign for a new sheet between pages and at the end.
+    let text = std.text.from_utf8_lossy(bytes.view_of()).replace("\u{c}", "\n").trim()
+    if text.is_empty() { return .Some("There are no words in it") }
+    let part = if t.count > 1 { "${visible(file_name(f.path))}\n\n$text" } else { text }
+    if end.page.len() + part.len() > TEXT_MAX { return .Some("The text is too long to show. Save it as a file") }
+    end.page = if end.page.is_empty() { part } else { "${end.page}\n\n\n$part" }
+    .None
+}
+
+fn change_film(room: MediaRoom, f: MediaFile, w: FilmWork, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let folder = folder_of(f.path)
+    let work = match work_folder(folder) { .Ok(dir) => dir, .Err(why) => return .Some(why) }
+    defer clear_work(work)
+    let word = match w { .Trim { .. } => "trimmed", .Shrink { .. } => "small", .Even { .. } => "even", _ => "" }
+    let to = ""
+    if !has_program(room, "ffmpeg") {
+        let kind = f.kind()
+        to = inside(work, "out.${w.end(file_end(f.path), FilmFacts { video: kind == .Video, sound: true })}")
+        let .Some((program, args)) = system_film_command(w, f.path, to) else { return .Some(NOT_HERE) }
+        let (ok, _) = run_program(room, MediaRunner { program, args, folder: work.clone() }, t, answers)
+        if !ok { return .Some("The system could not convert it. Installing ffmpeg gives Vein more ways") }
+    } else {
+        let asks: MediaRunner = MediaRunner { program: "ffmpeg", args: film_question(f.path), folder: work.clone() }
+        let (_, about) = run_program(room, asks, t, answers)
+        let facts = read_film(about)
+        if !facts.video && !facts.sound { return .Some(film_problem(about)) }
+        if (w is .Sound { .. } || w is .Even { .. }) && !facts.sound { return .Some("It has no sound") }
+        if w is .Shrink { .. } && !facts.video { return .Some("It has no picture") }
+        let begins: u64 = match w { .Trim { from, .. } => from, _ => 0 }
+        if facts.length > 0 && begins >= facts.length { return .Some("It is only ${time_words(facts.length)} long") }
+        to = inside(work, "out.${w.end(file_end(f.path), facts)}")
+        let even = ""
+        if w is .Even { level } {
+            let (_, said) = run_program(room, MediaRunner { args: listen_command(level, f.path), ..asks.clone() }, t, answers)
+            match read_loudness(level, said) { .Some(filter) => even = filter, .None => return .Some("It is silent, or too short to measure") }
+        }
+        let (_, list) = run_program(room, MediaRunner { args: ["-hide_banner", "-encoders"], ..asks.clone() }, t, answers)
+        let args = film_command(w, facts, FileMove { from: f.path.clone(), to: to.clone() }, pick_encoder(list), even)
+        let (ok, said) = run_program(room, MediaRunner { args, length: w.length(facts), ..asks }, t, answers)
+        if !ok { return .Some(film_problem(said)) }
+    }
+    if w is .Shrink { .. } { if (try std.sys.Fs.lstat(to)) is .Ok(st) && st.len >= f.size { return .Some("It is already as small as it gets") } }
+    land(to, NewName { folder, stem: file_stem(f.path), word: word }, mut end.made)
+}

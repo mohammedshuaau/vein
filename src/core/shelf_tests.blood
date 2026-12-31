@@ -1,0 +1,186 @@
+/// Indexes, background commands, menu lines and sign-ins as the launcher sees them.
+namespace vein
+
+fn watcher() -> ExtManifest {
+    ExtManifest { name: "w", title: "Watch", run: ["x"], folder: "/e/w", digest: "1", permissions: ["network:example.org", "notify"], sign_in: [ExtService { name: "hub", title: "Hub",
+        token_url: "https://example.org/t", client_id: "c" }]
+        commands: [ExtCommand { name: "go", title: "Go" }, ExtCommand { name: "check", title: "Check", every: "10m", menu: true }] }
+}
+
+fn with_watcher() -> State {
+    let s = State.new(Prefs {}, [])
+    s.extensions = [watcher()]
+    s.prefs.trusted_extensions = [trust_key(watcher())]
+    s.shown = true
+    s.go(.Extensions)
+    s.effects = []
+    s
+}
+
+fn background_runs(s: State) -> u64 { let n: u64 = 0; for e in s.effects { if e is .Shelf { work: .Background { .. } } { n += 1 } }; n }
+
+fn answered(mut s: State, reply: Result<BackgroundReply, str>, now: u64) { send(mut s, .Shelf { msg: .Ran { req: s.shelf.busy, name: "w", target: "ext:w/check", reply: reply.clone(), now, ms: 1, bytes: 1 } }) }
+
+test "nothing runs by itself before a yes, and no timer waits" {
+    let s = with_watcher()
+    s.advance_background(1000)
+    assert s.shelf.delay is .None && background_runs(s) == 0
+    s.turn_background("ext:w/check")
+    assert s.page == .Ask && s.prefs.background_commands.is_empty()
+    send(mut s, .Run)
+    assert s.runs_alone("ext:w/check")
+    s.turn_background("ext:w/go")
+    assert s.page == .List && s.prefs.background_commands.len() == 1
+}
+
+test "what is due runs once, and the next time follows its answer" {
+    let s = with_watcher()
+    s.prefs.background_commands = ["ext:w/check|600|menu"]
+    s.advance_background(1000)
+    assert s.shelf.delay == .Some(FIRST_RUN_AFTER) && background_runs(s) == 0
+    s.advance_background(1000 + FIRST_RUN_AFTER)
+    s.advance_background(1001 + FIRST_RUN_AFTER)
+    assert background_runs(s) == 1 && s.shelf.busy != 0
+    let old = s.shelf.busy
+    answered(mut s, .Ok(BackgroundReply { message: "New" }), 2000)
+    assert s.shelf.busy == 0 && s.shelf.delay == .Some(600) && s.hud is .Some(h) && h.text == "Watch: New"
+    s.hud = .None
+    send(mut s, .Shelf { msg: .Ran { req: old, name: "w", target: "ext:w/check", reply: .Ok(BackgroundReply { message: "Late" }), now: 2001, ms: 1, bytes: 1 } })
+    assert s.hud is .None
+}
+
+test "failures rest after three, and opening it by hand wakes it" {
+    let s = with_watcher()
+    s.prefs.background_commands = ["ext:w/check|600|menu"]
+    s.advance_background(0)
+    let now: u64 = 100
+    for _ in 0..BACKGROUND_TRIES { s.shelf.back[0].next = now; s.advance_background(now); assert s.shelf.busy != 0; answered(mut s, .Err("No"), now); now += 1 }
+    assert s.shelf.back[0].rests() && s.shelf.delay is .None
+    s.advance_background(now + 1_000_000)
+    assert s.shelf.busy == 0
+    s.wake_background("w")
+    s.advance_background(now + 1_000_000)
+    assert s.shelf.busy != 0
+}
+
+test "code that changed neither runs by itself nor keeps its lines" {
+    let s = with_watcher()
+    s.prefs.background_commands = ["ext:w/check|600|menu"]
+    s.advance_background(0)
+    s.advance_background(FIRST_RUN_AFTER)
+    answered(mut s, .Ok(BackgroundReply { menu: .Some(ExtMenu { text: "1", items: [MenuLine { title: "A", kind: "open", target: "https://example.org/" }] }) }), 100)
+    assert s.shelf.menu_lines.len() == 2 && s.shelf.menu_text == "1"
+    let gen = s.shelf.menu_gen
+    send(mut s, .Ext { msg: .Found { exts: [ExtManifest { digest: "2", ..watcher() }] } })
+    assert s.shelf.menu_lines.is_empty() && s.shelf.menu_text.is_empty() && s.shelf.menu_gen != gen
+    s.effects = []
+    s.advance_background(1_000_000)
+    assert background_runs(s) == 0 && s.shelf.delay is .None
+    send(mut s, .Shelf { msg: .MenuPicked { tag: menu_tag(gen, 1) } })
+    assert !(for e in s.effects { if e is .Open { .. } { break true } } else { false })
+}
+
+fn device() -> DeviceCode { DeviceCode { device_code: "d", user_code: "AB", verification_uri: "https://example.org/d", expires_in: 30, interval: 10 } }
+
+fn signing_in() -> State {
+    let s = with_watcher()
+    s.start_sign_in("w/hub")
+    send(mut s, .Shelf { msg: .CodeReady { run: s.shelf.runs, answer: .Ok(device()) } })
+    s
+}
+
+test "leaving the page with the code ends the sign-in, and a late token is given back" {
+    let s = signing_in()
+    assert s.page == .Ask && s.sign_in_wait() is .None
+    let run = s.shelf.runs
+    send(mut s, .Escape)
+    assert s.shelf.sign is .None
+    s.effects = []
+    send(mut s, .Shelf { msg: .Polled { run, state: .Done { account: "w/hub" } } })
+    assert s.shelf.signed_in.is_empty() && s.effects.contains(.Shelf { work: .SignOut { account: "w/hub" } })
+}
+
+test "a sign-in goes on in the browser until it works or nobody types the code" {
+    let s = signing_in()
+    send(mut s, .Run)
+    assert !s.shown && s.sign_in_wait() == .Some((s.shelf.runs, 10)) && s.effects.contains(.Open { target: "https://example.org/d" })
+    let run = s.shelf.runs
+    send(mut s, .Shelf { msg: .PollDue { run } })
+    assert s.sign_in_wait() is .None
+    send(mut s, .Shelf { msg: .Polled { run, state: .Slower } })
+    assert s.sign_in_wait() == .Some((run, 15))
+    let done = s.clone()
+    send(mut s, .Shelf { msg: .PollDue { run } })
+    send(mut s, .Shelf { msg: .Polled { run, state: .Done { account: "w/hub" } } })
+    assert s.shelf.signed_in == ["w/hub"] && s.shelf.sign is .None
+    for _ in 0..3u64 { send(mut done, .Shelf { msg: .PollDue { run } }); send(mut done, .Shelf { msg: .Polled { run, state: .Wait } }) }
+    assert done.shelf.sign is .None && done.hud is .Some(h) && !h.ok
+}
+
+test "an index is read once at a time, and another one cannot take its name" {
+    let s = with_watcher()
+    s.read_indexes(["/a", "/b", "/a"])
+    assert s.shelf.reading != 0 && s.shelf.waiting == ["/b"]
+    let run = s.shelf.reading
+    send(mut s, .Shelf { msg: .IndexRead { run, source: "/a", answer: .Ok(ExtIndex { slug: "x", name: "X", source: "/a" }) } })
+    send(mut s, .Shelf { msg: .IndexRead { run, source: "/a", answer: .Err("late") } })
+    assert s.shelf.indexes.len() == 1 && s.shelf.reading != run && s.shelf.reading != 0
+    let both: Vec<ExtIndex> = [ExtIndex { slug: "x", name: "X", source: "/a" }]
+    assert !index_problem(both, ExtIndex { slug: "x", name: "X", source: "/b" }).is_empty() && index_problem(both, both[0].clone()).is_empty()
+    send(mut s, .Shelf { msg: .IndexRead { run: s.shelf.reading, source: "/b", answer: .Err("taken") } })
+    assert s.shelf.indexes.len() == 1 && s.shelf.indexes[0].source == "/a" && s.shelf.reading == 0
+}
+
+test "an extension without what it needs does not start, and says what is missing" {
+    let s = with_watcher()
+    s.extensions = [ExtManifest { needs: ExtNeeds { extensions: ["lib"] }, ..watcher() }]
+    let c = ui.Cmds.new<Msg>()
+    s.start_ext("ext:w/go", mut c)
+    assert s.page == .List && s.note is .Some(n) && n.text.contains("lib")
+}
+
+test "imported settings cannot let something run by itself" {
+    assert keep_own_safeguards(Prefs { background_commands: ["ext:w/check"] }, Prefs {}).background_commands.is_empty()
+}
+
+test "a yes to running by itself ends when the command changes its terms or its extension goes" {
+    let s = with_watcher()
+    s.prefs.background_commands = ["ext:w/check|600|menu"]
+    let often = ExtManifest { digest: "2", commands: [ExtCommand { name: "check", title: "Check", every: "1m", menu: true }], ..watcher() }
+    send(mut s, .Ext { msg: .Found { exts: [often] } })
+    assert s.prefs.background_commands.is_empty() && s.hud is .Some(h) && !h.ok
+    let gone = with_watcher()
+    gone.prefs.background_commands = ["ext:w/check|600|menu"]
+    send(mut gone, .Ext { msg: .Found { exts: [] } })
+    send(mut gone, .Ext { msg: .Found { exts: [watcher()] } })
+    assert gone.prefs.background_commands.is_empty()
+}
+
+test "a second index that comes first in the list does not mix up the lines of both" {
+    let s = with_watcher()
+    let many = [IndexEntry { name: "e$i", title: "E$i" } for i in 0..5u64]
+    s.hold_indexes([ExtIndex { slug: "x", name: "X", source: "/x", entries: many }])
+    s.read_indexes(["/a"])
+    send(mut s, .Typed { text: "e" })
+    send(mut s, .Shelf { msg: .IndexRead { run: s.shelf.reading, source: "/a", answer: .Ok(ExtIndex { slug: "a", name: "A", source: "/a", entries: [IndexEntry { name: "o", title: "O" }] }) } })
+    assert s.query.is_empty() && s.shelf.names.len() == 6 && s.shelf.names[0].title == "o"
+}
+
+test "an index that was removed while it was read does not come back" {
+    let s = with_watcher()
+    s.shelf.indexes = [ExtIndex { slug: "x", name: "X", source: "/a" }]
+    s.read_indexes(["/a"])
+    s.ask_about(.Shelf { op: .RemoveIndex { slug: "x" } }, "X")
+    send(mut s, .Run)
+    send(mut s, .Shelf { msg: .IndexRead { run: s.shelf.reading, source: "/a", answer: .Ok(ExtIndex { slug: "x", name: "X", source: "/a" }) } })
+    assert s.shelf.indexes.is_empty() && s.shelf.reading == 0
+}
+
+test "an account whose extension is gone can still be signed out" {
+    let s = with_watcher()
+    s.shelf.signed_in = ["old/hub"]
+    s.renew_shelf()
+    assert (for i in s.results { if i.target == "shelf:out:old/hub" { break true } } else { false })
+    send(mut s, .Shelf { msg: .SignInEnded { account: "old/hub" } })
+    assert s.shelf.signed_in.is_empty() && s.note is .Some(n) && !n.ok
+}

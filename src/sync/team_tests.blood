@@ -1,0 +1,101 @@
+/// What a team shares, and what of it is taken over.
+namespace vein
+
+fn team_of(links: Vec<Link>) -> Vec<Piece> { team_pieces(TeamFile { links: links.clone() }) }
+
+fn my_goods(links: Vec<Link>) -> Goods { Goods { kinds: ["set", "link", "snip"], links: links.clone() } }
+
+fn link_to(name: str, to: str) -> Link { Link { name: name.clone(), link: "https://$to" } }
+
+test "a team's links come, follow the team, and leave with it" {
+    let first = plan_team(my_goods([]), team_of([link_to("Wiki", "one")]), [])
+    let here = my_goods([]).with(first.changes)
+    assert here.links == [link_to("Wiki", "one")] && first.news.len() == 1
+    let again = plan_team(here, team_of([link_to("Wiki", "one")]), first.taken)
+    assert again.is_empty() && again.taken == first.taken
+    let next = plan_team(here, team_of([link_to("Wiki", "two")]), first.taken)
+    let then = here.with(next.changes)
+    assert then.links == [link_to("Wiki", "two")]
+    let left = plan_team(then, [], next.taken)
+    assert then.with(left.changes).links.is_empty() && left.gone == ["Quicklinks: Wiki"]
+}
+
+test "what the user made or changed stays" {
+    let own = my_goods([link_to("Wiki", "mine")])
+    let plan = plan_team(own, team_of([link_to("Wiki", "theirs")]), [])
+    assert plan.is_empty() && plan.stays.len() == 1 && plan.taken.is_empty()
+    let first = plan_team(my_goods([]), team_of([link_to("Wiki", "one")]), [])
+    let changed = my_goods([link_to("Wiki", "changed here")])
+    assert plan_team(changed, team_of([link_to("Wiki", "two")]), first.taken).is_empty()
+    assert plan_team(changed, [], first.taken).is_empty()
+    // Deleted here on purpose, so it does not come back by itself.
+    assert plan_team(my_goods([]), team_of([link_to("Wiki", "two")]), first.taken).is_empty()
+}
+
+test "a short word that is taken stays where it is" {
+    let own = my_goods([Link { keyword: "w", ..link_to("Weather", "sky") }])
+    let plan = plan_team(own, team_of([Link { keyword: "w", ..link_to("Wiki", "one") }]), [])
+    let here = own.with(plan.changes)
+    assert here.links.len() == 2 && here.links[1].keyword.is_empty()
+    assert plan_team(here, team_of([Link { keyword: "w", ..link_to("Wiki", "one") }]), plan.taken).is_empty()
+}
+
+test "a team cannot take over words, keys or everything that is typed" {
+    let file = "{\"format\":\"vein-team-v1\",\"name\":\"Acme\",\"links\":[{\"name\":\"All\",\"link\":\"https://x.example/{argument}\",\"fallback\":true},"
+    file.push("{\"name\":\"Bad\",\"link\":\"javascript:1\"}],")
+    file.push("\"settings\":{\"look\":1,\"aliases\":[{\"target\":\"x\",\"word\":\"g\"}],\"require_auth\":true,\"trusted\":[\"x\"]}}")
+    let .Ok(f) = read_team_file(file) else { assert false; return }
+    assert f.links.len() == 1 && !f.links[0].fallback
+    assert [p.key.clone() for p in team_pieces(f)] == ["set:look", "link:All"]
+}
+
+test "a team file without a name or with mistakes says so" {
+    assert read_team_file("{") is .Err(_) && read_team_file("{\"format\":\"vein-team-v1\"}") is .Err(_) && read_team_file("{\"format\":\"other\",\"name\":\"A\"}") is .Err(_)
+}
+
+test "the file for a team holds what was chosen and nothing personal" {
+    let g = Goods { kinds: ["link", "set"], prefs: Prefs { look: 2, trusted: ["x"], aliases: [Alias { target: "t", word: "w" }] }, links: starter_links(), snippets: [Snippet { name: "Mine", text: "secret" }] }
+    g.links.push(link_to("Wiki", "one"))
+    let text = team_file_text("Acme \"1\"", "", g)
+    assert !text.contains("secret") && !text.contains("trusted") && !text.contains("aliases")
+    assert team_file_lines(text) == ["Settings: look = 2", "Quicklinks: Wiki → https://one"]
+}
+
+test "a word given here stays when the team changes its link, and every word and line is shown" {
+    let first = plan_team(my_goods([]), team_of([link_to("Wiki", "one")]), [])
+    let here = my_goods([Link { keyword: "jira", ..link_to("Wiki", "one") }])
+    let next = plan_team(here, team_of([Link { keyword: "w", ..link_to("Wiki", "two") }]), first.taken)
+    assert here.with(next.changes).links == [Link { keyword: "jira", ..link_to("Wiki", "two") }]
+    let shown = plan_team(my_goods([]), team_pieces(TeamFile { links: [Link { keyword: "bank", ..link_to("C# docs", "one") }], snippets: [Snippet { name: "S", text: "a\nsecret" }] }), []).news
+    assert shown == ["Quicklinks: C# docs (short word bank) → https://one", "Snippets: S: a ⏎ secret"]
+}
+
+test "teams with names in any letters have folders of their own" {
+    assert team_slug("Acme Works") == "acme-works" && team_slug("ދިވެހި") != team_slug("日本") && valid_safe_name(team_slug("日本"))
+}
+
+fn wiki(name: str, word: str) -> Link { Link { keyword: word.clone(), ..link_to(name, "wiki.example") } }
+
+test "a word goes over to what takes the place of its old link" {
+    let first = plan_team(my_goods([]), team_of([wiki("Wiki", "w")]), [])
+    let have = my_goods([wiki("Wiki", "w")])
+    let next = plan_team(have, team_of([wiki("Company Wiki", "w")]), first.taken)
+    let all = have.with(next.changes).links
+    assert all.len() == 1 && all[0].name == "Company Wiki" && all[0].keyword == "w"
+}
+
+test "a word that a team adds or changes later comes, unless another one was chosen here" {
+    let first = plan_team(my_goods([]), team_of([wiki("Wiki", "")]), [])
+    let later = plan_team(my_goods([wiki("Wiki", "")]), team_of([wiki("Wiki", "w")]), first.taken)
+    assert my_goods([wiki("Wiki", "")]).with(later.changes).links[0].keyword == "w"
+    // And only once.
+    assert plan_team(my_goods([wiki("Wiki", "w")]), team_of([wiki("Wiki", "w")]), later.taken).is_empty()
+    assert plan_team(my_goods([wiki("Wiki", "mine")]), team_of([wiki("Wiki", "w")]), first.taken).is_empty()
+    // Somebody took the word away here.
+    assert plan_team(my_goods([wiki("Wiki", "")]), team_of([wiki("Wiki", "w")]), later.taken).is_empty()
+}
+
+test "the question names only the words that will really be there" {
+    let p = plan_team(my_goods([wiki("Mine", "w")]), team_of([Link { keyword: "w", ..link_to("Theirs", "t.example") }]), [])
+    assert p.news.len() == 1 && !p.news[0].contains("short word")
+}

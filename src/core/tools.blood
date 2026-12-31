@@ -1,0 +1,344 @@
+/// Pure state & reducers for Everyday Tools (`TOOLS-01`..`TOOLS-09`, `TOOLS-11`, `TOOLS-12`).
+namespace vein
+
+@derive(Eq) pub enum ToolsForm {
+    NewNote
+    FocusStart, FocusAddBlock
+    CalNew, CalIcs, ConfirmExportIcs { path: str }, DeleteEvent { id: str }
+    ContactNew, ContactImport, ConfirmExportVcf { path: str }, DeleteContact { id: str }
+    Translate, Flight
+}
+
+@derive(Eq) pub enum ToolsEffect {
+    LoadAll
+    SaveNotes
+    SaveFocus
+    SaveCalendar
+    SaveContacts
+    SetFocusApps { apps: Vec<str> }
+    ImportIcs { path: str }
+    CheckExportIcs { path: str }
+    ExportIcs { path: str }
+    ImportVcf { path: str }
+    CheckExportVcf { path: str }
+    ExportVcf { path: str }
+    ScanScreenshots { run: u64 }
+    PreviewScreenshot { run: u64, path: str }
+    Translate { run: u64, text: str, target_lang: str }
+    TrackFlight { run: u64, full: str, iata: str, num: str }
+}
+
+pub enum ToolsMsg {
+    Loaded { notes: Vec<NoteDoc>, focus: FocusConfig, events: Vec<CalEvent>, contacts: Vec<Contact> }
+    EventAdded { event: CalEvent }
+    AppBlockedByFocus { app: str }
+    ScreenshotsFound { run: u64, items: Vec<Item> }
+    ScreenshotImage { run: u64, title: str, image: ui.ImageId, w: f32, h: f32, path: str }
+    /// `why` says why nothing could be read, or what was not taken over.
+    IcsImported { why: str, events: Vec<CalEvent>, left: str = "" }
+    ExportExists { path: str, is_vcf: bool, exists: bool }
+    IcsExported { ok: bool, path: str }
+    VcfImported { why: str, contacts: Vec<Contact> }
+    OutputReady { run: u64, title: str, out: DevOut }
+    CloseNotesWindow
+    /// Sent to the notes window itself when it opens. Another window cannot give it the keyboard.
+    FocusDraft { again: bool }
+    SelectNote { id: str }
+    NewBlankNote
+    NoteTitleTyped { text: str }
+    NoteBodyTyped { text: str }
+    NoteSearchTyped { text: str }
+    NoteDraftTyped { text: str }
+    NoteSubmitLine
+    NoteEditLine { line: u64 }
+    NoteCancelEdit
+    NoteToggleTodo { line: u64 }
+    NoteDeleteLine { line: u64 }
+    NotePrefix { prefix: str }
+    TogglePinNote
+    CopyActiveNote
+    AskDeleteNote
+    CancelDeleteNote
+    DeleteActiveNote
+    ActivateWidget { at: u64 }
+    /// The end of a session may have come. `read` once the clock was looked at.
+    FocusTick { gen: u64, read: bool = false }
+    FocusUiTick { gen: u64 }
+    TogglePanelWidgets
+}
+
+pub struct ToolsState {
+    notes: Vec<NoteDoc> = []
+    notes_open: bool = false
+    active_note_id: str = ""
+    note_search: str = ""
+    note_draft: str = ""
+    note_edit_line: Option<u64> = .None
+    /// A new line that was begun, while an older one is being changed.
+    note_aside: str = ""
+    note_copied: bool = false
+    /// The line does not fit into the note any more.
+    note_full: bool = false
+    confirm_delete_note: bool = false
+    focus_cfg: FocusConfig = FocusConfig {}
+    focus: FocusSession = FocusSession {}
+    focus_gen: u64 = 0
+    focus_ui_gen: u64 = 0
+    events: Vec<CalEvent> = []
+    contacts: Vec<Contact> = []
+    screenshots: Vec<Item> = []
+}
+
+/// Height of the compact Home Panel Widgets strip (`TOOLS-12`) when shown.
+pub const WIDGETS_H: f32 = 56.0
+
+pub fn State.widgets_h(s: State) -> f32 {
+    if !s.at_home() || s.skin.tile_style == "hidden" || s.prefs.visible_tools().is_empty() { 0.0 } else { WIDGETS_H }
+}
+
+fn State.begin_tools(mut s: State, item: Item, mut cmds: ui.Cmds<Msg>) {
+    s.remember(item.target)
+    if item.target.starts_with("tool:emoji:") {
+        let glyph = item.target[11..item.target.len()].clone()
+        if s.can_paste { s.effects.push(.PasteText { text: glyph, cursor_back: 0 }); s.hide() }
+        else { s.effects.push(.CopyText { text: glyph.clone() }); s.note = .Some(Note { text: "Copied $glyph" }) }
+        return
+    }
+    if item.target.starts_with("tool:join:") {
+        let id = item.target[10..item.target.len()].clone()
+        for e in s.tools.events {
+            if e.id == id && !e.meeting_url.is_empty() {
+                s.effects.push(.Open { target: e.meeting_url.clone() })
+                s.hide()
+                return
+            }
+        }
+        return
+    }
+    if item.target.starts_with("tool:event:") {
+        let id = item.target[11..item.target.len()].clone()
+        for e in s.tools.events {
+            if e.id == id {
+                if !e.meeting_url.is_empty() { s.effects.push(.Open { target: e.meeting_url.clone() }); s.hide(); return }
+                let detail = "${e.title}\n\nDate: ${e.date}\nTime: ${format_hm_12h(e.start_hm)}${if e.location.is_empty() { "" } else { "\nLocation: ${e.location}" }}"
+                s.show_dev_output(e.title, DevOut { ok: true, text: detail.clone(), copy: detail })
+                return
+            }
+        }
+        return
+    }
+    if item.target.starts_with("tool:shot:") {
+        let path = item.target[10..item.target.len()].clone()
+        s.run += 1; s.heading = path_name(path); s.page = .Busy
+        s.effects.push(.Tools { work: .PreviewScreenshot { run: s.run, path } })
+        return
+    }
+    if item.target.starts_with("tool:contact:") {
+        let id = item.target[13..item.target.len()].clone()
+        for c in s.tools.contacts {
+            if c.id == id {
+                let card = format_contact_card(c)
+                let copy = if !c.email.is_empty() { c.email.clone() } else if !c.phone.is_empty() { c.phone.clone() } else { card.clone() }
+                s.show_dev_output(c.name, DevOut { ok: true, text: card, copy })
+                return
+            }
+        }
+        return
+    }
+    match item.target {
+        "tool:notes-window" => { s.tools.notes_open = true; s.ensure_active_note(); s.hide() }
+        "tool:new-note" => s.show_form(.Tools { op: .NewNote }, "New Floating Note", [
+            Argument { placeholder: "Title", optional: true }
+            Argument { placeholder: "Note text" }
+        ], ["", ""], mut cmds)
+        "tool:focus-start" => s.show_form(.Tools { op: .FocusStart }, "Start Focus Session", [
+            Argument { placeholder: "Goal", optional: true }
+            Argument {
+                placeholder: "Duration", kind: "dropdown"
+                data: [
+                    Choice { title: "15 minutes", value: "15" }, Choice { title: "25 minutes", value: "25" }
+                    Choice { title: "45 minutes", value: "45" }, Choice { title: "60 minutes", value: "60" }
+                    Choice { title: "90 minutes", value: "90" }
+                ]
+            }
+        ], ["", "${s.tools.focus_cfg.default_minutes}"], mut cmds)
+        "tool:focus-stop" => s.stop_focus_session(false)
+        "tool:focus-status" => {
+            let txt = format_focus_summary(s.tools.focus, s.tools.focus_cfg, s.now)
+            s.show_dev_output("Focus Session", DevOut { ok: true, text: txt.clone(), copy: txt })
+        }
+        "tool:focus-add-block" => s.show_form(.Tools { op: .FocusAddBlock }, "Manage Focus App Blocklist", [
+            Argument {
+                placeholder: "Action", kind: "dropdown"
+                data: [
+                    Choice { title: "Add blocked app", value: "add-app" }
+                    Choice { title: "Remove blocked app", value: "rm-app" }
+                ]
+            }
+            Argument { placeholder: "App name (e.g. Discord, Slack, Messages)" }
+        ], ["add-app", ""], mut cmds)
+        "tool:cal-view" => {
+            let txt = format_calendar_view(s.tools.events, local_iso_date(s.now, s.tz_offset))
+            s.show_dev_output("Calendar", DevOut { ok: true, text: txt.clone(), copy: txt })
+        }
+        "tool:cal-new" => s.show_form(.Tools { op: .CalNew }, "Create Calendar Event", [
+            Argument { placeholder: "Event title" }
+            Argument { placeholder: "Date, such as 2026-12-31" }
+            Argument { placeholder: "Start time, such as 3:00 PM. Empty means all day", optional: true }
+            Argument { placeholder: "Location or https:// meeting URL", optional: true }
+        ], ["", local_iso_date(s.now, s.tz_offset), "10:00 AM", ""], mut cmds)
+        "tool:cal-ics" => s.show_form(.Tools { op: .CalIcs }, "Import or Export Calendar (.ics)", [
+            Argument {
+                placeholder: "Action", kind: "dropdown"
+                data: [Choice { title: "Export to .ics file", value: "export" }, Choice { title: "Import from .ics file", value: "import" }]
+            }
+            Argument { placeholder: "Local .ics file path" }
+        ], ["export", "~/Desktop/vein-calendar.ics"], mut cmds)
+        "tool:contact-new" => s.show_form(.Tools { op: .ContactNew }, "Add Contact", [
+            Argument { placeholder: "Full name" }
+            Argument { placeholder: "Email address", optional: true }
+            Argument { placeholder: "Phone number", optional: true }
+            Argument { placeholder: "Company / note", optional: true }
+        ], ["", "", "", ""], mut cmds)
+        "tool:contact-import" => s.show_form(.Tools { op: .ContactImport }, "Import or Export Contacts (.vcf)", [
+            Argument {
+                placeholder: "Action", kind: "dropdown"
+                data: [Choice { title: "Import from .vcf file", value: "import" }, Choice { title: "Export to .vcf file", value: "export" }]
+            }
+            Argument { placeholder: "Path to vCard (.vcf) file" }
+        ], ["import", "~/Downloads/contacts.vcf"], mut cmds)
+        "tool:screenshots" => {
+            s.run += 1; s.heading = "Recent Screenshots"; s.page = .Busy
+            s.effects.push(.Tools { work: .ScanScreenshots { run: s.run } })
+        }
+        "tool:translate" => s.show_form(.Tools { op: .Translate }, "Translate", [
+            Argument { placeholder: "Target language", kind: "dropdown", data: translate_language_choices() }
+            Argument { placeholder: "Text. Empty takes what you copied. It goes to ${match s.active_ai_provider() { .Some(p) => visible(p.name), .None => "MyMemory, a public service on the internet" }}", optional: true }
+        ], ["en", ""], mut cmds)
+        "tool:flight" => s.show_form(.Tools { op: .Flight }, "Track Flight", [
+            Argument { placeholder: "Flight number (e.g. EK653, BA117, SQ452)" }
+        ], [""], mut cmds)
+        "tool:open-emoji" => s.go(.Emoji)
+        "tool:toggle-widgets" => {
+            s.widget = .None
+            s.prefs.panel_widgets = !s.prefs.panel_widgets
+            s.effects.push(.SavePrefs)
+            s.settle(if s.prefs.panel_widgets { "Quick Tools shown" } else { "Quick Tools hidden" })
+        }
+        _ => {}
+    }
+}
+
+fn State.submit_tools_form(mut s: State, op: ToolsForm, mut cmds: ui.Cmds<Msg>) -> bool {
+    match op {
+        .NewNote => {
+            let body = s.values[1].trim()
+            let title = if s.values[0].trim().is_empty() { note_title_from_body(body) } else { s.values[0].trim() }
+            if s.tools.notes.len() >= NOTES_MAX { s.note = .Some(Note { text: "Vein holds $NOTES_MAX notes. Delete one first", ok: false }); return true }
+            let id = s.new_note_id()
+            upsert_note(mut s.tools.notes, NoteDoc { id: id.clone(), title: title.clone(), body, pinned: false, updated_at: s.now })
+            s.tools.show_note(id)
+            s.effects.push(.Tools { work: .SaveNotes })
+            s.settle("Saved note “$title”")
+            true
+        }
+        .FocusStart => {
+            let goal = s.values[0].trim()
+            let mins_opt: Option<u64> = try std.num.parse_u64(s.values[1].trim())
+            let mins = std.num.max<u64>(1, std.num.min<u64>(mins_opt ?? 25, 240))
+            s.start_focus_session(goal, mins, mut cmds)
+            s.settle("Focus started ($mins min)")
+            true
+        }
+        .FocusAddBlock => {
+            let act = s.values[0].trim()
+            let raw = s.values[1].trim()
+            if act == "rm-app" {
+                let want = lower(raw)
+                let before = s.tools.focus_cfg.blocked_apps.len()
+                s.tools.focus_cfg.blocked_apps.retain({ a => lower(a) != want })
+                if s.tools.focus_cfg.blocked_apps.len() == before { s.note = .Some(Note { text: "$raw is not in the Focus list", ok: false }); return true }
+                s.effects.push(.Tools { work: .SaveFocus }); s.sync_active_focus_rules(); s.settle("Removed $raw from Focus app blocklist")
+            } else {
+                let .Some(app) = normalize_block_app(raw) else { s.note = .Some(Note { text: "Enter a valid non-system app name", ok: false }); return true }
+                if s.tools.focus_cfg.blocked_apps.len() < FOCUS_RULES_MAX && !s.tools.focus_cfg.blocked_apps.contains(app) {
+                    s.tools.focus_cfg.blocked_apps.push(app.clone())
+                }
+                s.effects.push(.Tools { work: .SaveFocus }); s.sync_active_focus_rules(); s.settle("Added $app to Focus blocklist")
+            }
+            true
+        }
+        .CalNew => {
+            let title = s.values[0].trim()
+            let date = s.values[1].trim()
+            let typed = s.values[2].trim()
+            let loc = s.values[3].trim()
+            if !is_valid_iso_date(date) { s.note = .Some(Note { text: "Write the date as 2026-12-31", ok: false }); return true }
+            let read: Option<str> = if typed.is_empty() { .Some("") } else { read_hm(typed) }
+            let .Some(hm) = read else { s.note = .Some(Note { text: "Write a time such as 3:00 PM or 15:00", ok: false }); return true }
+            let meet = if lower(loc).starts_with("https://") {
+                match validate_event_https_url(loc) { .Some(u) => u, .None => { s.note = .Some(Note { text: "Meeting URL must be a valid public https:// link", ok: false }); return true } }
+            } else { extract_meeting_url("", loc, "") }
+            if s.tools.events.len() >= CAL_EVENTS_MAX { s.note = .Some(Note { text: "Vein holds $CAL_EVENTS_MAX events. Delete one first", ok: false }); return true }
+            let id = free_id("ev_${s.now}", [e.id.clone() for e in s.tools.events])
+            upsert_event(mut s.tools.events, CalEvent { id, title: title.clone(), date, start_hm: hm, location: loc, meeting_url: meet })
+            s.effects.push(.Tools { work: .SaveCalendar })
+            s.settle("Created event “$title”")
+            true
+        }
+        .CalIcs => {
+            let act = s.values[0].trim()
+            let path = s.values[1].trim()
+            s.leave_page()
+            if act == "import" { s.effects.push(.Tools { work: .ImportIcs { path } }) }
+            else { s.effects.push(.Tools { work: .CheckExportIcs { path } }) }
+            true
+        }
+        .ContactNew => {
+            let name = s.values[0].trim()
+            let email = s.values[1].trim()
+            let phone = s.values[2].trim()
+            let company = s.values[3].trim()
+            if !is_safe_email(email) { s.note = .Some(Note { text: "Enter a valid email address", ok: false }); return true }
+            if s.tools.contacts.len() >= CONTACTS_MAX { s.note = .Some(Note { text: "Vein holds $CONTACTS_MAX contacts. Delete one first", ok: false }); return true }
+            let id = free_id("ct_${s.now}", [c.id.clone() for c in s.tools.contacts])
+            upsert_contact(mut s.tools.contacts, Contact { id, name: name.clone(), email, phone, company })
+            s.effects.push(.Tools { work: .SaveContacts })
+            s.settle("Saved contact “$name”")
+            true
+        }
+        .ContactImport => {
+            let act = s.values[0].trim()
+            let path = s.values[1].trim()
+            s.leave_page()
+            if act == "export" { s.effects.push(.Tools { work: .CheckExportVcf { path } }) }
+            else { s.effects.push(.Tools { work: .ImportVcf { path } }) }
+            true
+        }
+        .Translate => {
+            let lang = s.values[0].trim()
+            let clip_now = s.copied_now()
+            let text = if s.values[1].trim().is_empty() { clip_now.trim() } else { s.values[1].trim() }
+            if text.is_empty() { s.note = .Some(Note { text: s.copy_unknown(), ok: false }); return true }
+            let title = "Translate → ${language_name(lang)}"
+            // With an AI of one's own the text goes there and nowhere else, also when it does not answer.
+            if s.active_ai_provider() is .Some(_) {
+                s.start_plain_command(AiCommand { title, system_prompt: "You are a precise translator. Translate the user's text into ${language_name(lang)} naturally. Return only the translation." }, text)
+                return true
+            }
+            s.run += 1; s.heading = title; s.page = .Busy
+            s.effects.push(.Tools { work: .Translate { run: s.run, text, target_lang: lang } })
+            true
+        }
+        .Flight => {
+            let .Some((full, iata, num)) = normalize_flight_number(s.values[0]) else {
+                s.note = .Some(Note { text: "Enter a valid flight number like EK653 or BA117", ok: false })
+                return true
+            }
+            s.run += 1; s.heading = "Flight $full"; s.page = .Busy
+            s.effects.push(.Tools { work: .TrackFlight { run: s.run, full, iata, num } })
+            true
+        }
+        _ => false
+    }
+}

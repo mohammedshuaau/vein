@@ -1,0 +1,155 @@
+/// Two computers on one disk: whole rounds through a shared folder, copied computers, strange files, and the files of a team.
+namespace vein
+
+struct Pc { room: MediaRoom, setup: SyncSetup, goods: Goods }
+
+fn sync_room(home: str) -> MediaRoom { MediaRoom { home: home.clone(), paths: "", env_vars: [], only_in: "" } }
+
+/// Without encryption, because the key would come from the keychain of whoever runs the tests. The walkthrough covers that.
+fn plain_setup(place: str, device: str, name: str) -> SyncSetup { SyncSetup { on: true, place: place.clone(), sealed: false, device: device.clone(), name: name.clone(), kinds: ["set", "link", "snip"] } }
+
+fn pc(home: str, place: str, device: str, name: str) -> Pc { Pc { room: sync_room(home), setup: plain_setup(place, device, name), goods: Goods { kinds: ["set", "link", "snip"] } } }
+
+/// One round, with everything saved in between. Answers with what went wrong.
+fn round_of(mut p: Pc) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, Native } {
+    let held: Option<SyncHeld> = .None
+    let msg = one_round(p.room, SyncAsk { run: 1, setup: p.setup.clone(), goods: p.goods.clone(), losses: .Ask, encrypt: false }, mut held)
+    match move msg {
+        .Met { next, .. } => p.goods = next
+        .Failed { why, .. } => return why
+        _ => return "asks"
+    }
+    // What the loop does in the app: everything is saved before the round ends.
+    let _ = save(p.room.home, "settings.json", p.goods.prefs) && save(p.room.home, "links.json", p.goods.links) && save(p.room.home, "snippets.json", p.goods.snippets)
+    let .Some(h) = move held else { return "nothing held" }
+    if finish_round(p.room, h) is .Kept { device, why, .. } { p.setup.device = device; why } else { "not kept" }
+}
+
+fn listed_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let out = [e.name.clone() for e in list ?? []]
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+test "two computers meet in a folder, and a round without news writes nothing" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-sync")?
+        defer { let _ = try dir.close() }
+        let place = "${dir.path()}/Shared Things"
+        assert ensure_private_dir(place)
+        let (a, b) = (pc("${dir.path()}/a", place, DEV_A, "Desk"), pc("${dir.path()}/b", place, DEV_B, "Attic"))
+        a.goods.links = [Link { name: "Docs", link: "https://a.example" }]
+        assert round_of(mut a) == "" && round_of(mut b) == ""
+        assert b.goods.links == a.goods.links && listed_in("$place/$SYNC_FOLDER") == ["$DEV_A.json", "$DEV_B.json"]
+        assert round_of(mut a) == ""
+        let before = std.sys.Fs.read_text("$place/$SYNC_FOLDER/$DEV_A.json")?
+        std.sys.Fs.write("$place/$SYNC_FOLDER/readme.txt", std.bytes.of_str("mine"))?
+        assert round_of(mut a) == "" && std.sys.Fs.read_text("$place/$SYNC_FOLDER/$DEV_A.json")? == before
+        b.goods.links = []
+        b.goods.snippets = [Snippet { name: "Hi", text: "Hello" }]
+        assert round_of(mut b) == "" && round_of(mut a) == ""
+        assert a.goods.links.is_empty() && a.goods.snippets.len() == 1 && std.sys.Fs.read_text("$place/$SYNC_FOLDER/readme.txt")? == "mine"
+    }
+}
+
+test "a folder that is not there is not taken for an empty one" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-sync")?
+        defer { let _ = try dir.close() }
+        let a = pc("${dir.path()}/a", "${dir.path()}/Gone", DEV_A, "Desk")
+        assert round_of(mut a).contains("is not there") && !(std.sys.Fs.exists("${dir.path()}/Gone")?)
+    }
+}
+
+test "a computer that was copied gets a name of its own" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-sync")?
+        defer { let _ = try dir.close() }
+        let place = "${dir.path()}/s"
+        assert ensure_private_dir(place)
+        let a = pc("${dir.path()}/a", place, DEV_A, "Desk")
+        a.goods.links = [Link { name: "One", link: "https://one.example" }, Link { name: "Two", link: "https://two.example" }]
+        assert round_of(mut a) == ""
+        // The copy knows what the first knew then, and the first goes on.
+        let twin = pc("${dir.path()}/twin", place, DEV_A, "Desk")
+        twin.goods = a.goods.clone()
+        assert ensure_private_dir(data_folder(twin.room.home))
+        for f in ["settings.json", "links.json", "snippets.json"] { assert write_private_atomic("${data_folder(twin.room.home)}/$f", std.bytes.of_str(text_at("${data_folder(a.room.home)}/$f"))) is .Ok }
+        assert write_private_atomic("${data_folder(twin.room.home)}/sync-book.json", std.bytes.of_str(text_at("${data_folder(a.room.home)}/sync-book.json"))) is .Ok
+        a.goods.links[0].link = "https://changed.example"
+        assert round_of(mut a) == ""
+        twin.goods.links[1].link = "https://twin.example"
+        assert round_of(mut twin) == "" && twin.setup.device != DEV_A && valid_device(twin.setup.device)
+        assert round_of(mut a) == "" && a.setup.device == DEV_A
+        assert [l.link.clone() for l in a.goods.links] == ["https://changed.example", "https://twin.example"] && twin.goods.links == a.goods.links
+    }
+}
+
+test "a book that was lost begins again and loses nothing" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-sync")?
+        defer { let _ = try dir.close() }
+        let place = "${dir.path()}/s"
+        assert ensure_private_dir(place)
+        let (a, b) = (pc("${dir.path()}/a", place, DEV_A, "Desk"), pc("${dir.path()}/b", place, DEV_B, "Attic"))
+        a.goods.links = [Link { name: "One", link: "https://one.example" }]
+        assert round_of(mut a) == "" && round_of(mut b) == ""
+        std.sys.Fs.write("${data_folder(a.room.home)}/sync-book.json", std.bytes.of_str("not json"))?
+        b.goods.links[0].link = "https://newer.example"
+        assert round_of(mut b) == "" && round_of(mut a) == "" && round_of(mut b) == ""
+        assert (for l in a.goods.links { if l.link == "https://newer.example" { break true } } else { false })
+        assert a.goods.links == b.goods.links && a.setup.device != DEV_A
+    }
+}
+
+test "damaged, foreign and closed files are named and left out" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-sync")?
+        defer { let _ = try dir.close() }
+        let shared = "${dir.path()}/s/$SYNC_FOLDER"
+        assert ensure_private_dir(shared)
+        std.sys.Fs.write("$shared/$DEV_B.json", std.bytes.of_str("{\"format\":\"vein-sync-v9\"}"))?
+        std.sys.Fs.write("$shared/$DEV_C.vault", std.bytes.of_str("VEINENC1 nothing that could be opened here"))?
+        let a = pc("${dir.path()}/a", "${dir.path()}/s", DEV_A, "Desk")
+        let held: Option<SyncHeld> = .None
+        let msg = one_round(a.room, SyncAsk { run: 1, setup: a.setup.clone(), goods: a.goods.clone(), losses: .Ask, encrypt: false }, mut held)
+        if msg is .Met { others, .. } { assert others.len() == 2 && !others[0].trouble.is_empty() && others[1].trouble.contains("encrypted") } else { assert false }
+        let _ = move held
+    }
+}
+
+test "an encrypted file opens only with its key, and a plain one is refused beside it" {
+    let key: Vec<u8> = [7u8 for _ in 0..32u64]
+    let nonce: Vec<u8> = [1u8 for _ in 0..12u64]
+    let other: Vec<u8> = [8u8 for _ in 0..32u64]
+    let .Some(sealed) = vault_seal(key.view_of(), nonce.view_of(), SYNC_AAD, std.bytes.of_str("hello")) else { assert false; return }
+    assert open_sync_file("x.vault", sealed.view_of(), .Some(key.clone())) == .Ok("hello")
+    assert open_sync_file("x.vault", sealed.view_of(), .Some(other)) is .Err(_) && open_sync_file("x.vault", sealed.view_of(), .None) is .Err(_)
+    assert open_sync_file("x.json", std.bytes.of_str("{}"), .Some(key.clone())) is .Err(_) && open_sync_file("x.json", std.bytes.of_str("{}"), .None) == .Ok("{}")
+    // Another encrypted file of Vein's, put there by someone who has both.
+    let .Some(notes) = vault_seal(key.view_of(), nonce.view_of(), "notes.json", std.bytes.of_str("hello")) else { assert false; return }
+    assert open_sync_file("x.vault", notes.view_of(), .Some([7u8 for _ in 0..32u64])) is .Err(_)
+}
+
+test "a team's folder is copied, broken extensions are left out, and a good one can be installed" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-team")?
+        defer { let _ = try dir.close() }
+        let (home, shared) = ("${dir.path()}/home", "${dir.path()}/Shared Things")
+        assert ensure_private_dir(shared) && ensure_private_dir(home)
+        let room = sync_room(home)
+        if read_team_files(room, 1, shared) is .TeamRead { why, .. } { assert why.contains("team.json") } else { assert false }
+        assert write_team(room, shared, team_file_text("Acme Works", "", Goods { kinds: ["link"], links: [Link { name: "Wiki", link: "https://wiki.example" }] })) == ""
+        assert write_ext("$shared/extensions/echo", "echo", "1.0", "one") && write_ext("$shared/extensions/other", "liar", "1.0", "one") && ensure_private_dir("$shared/extensions/empty")
+        if read_team_files(room, 1, shared) is .TeamRead { file, extensions, why, .. } { assert why.is_empty() && file.name == "Acme Works" && extensions.len() == 1 && extensions[0].name == "echo" } else { assert false }
+        assert install_extension(home, "", [], "team:acme-works/echo") is .Err(_)
+        assert keep_team_files(room) == ""
+        assert install_extension(home, "", [], "team:acme-works/echo") is .Ok(_)
+        assert install_extension(home, "", [], "team:../echo") is .Err(_) && install_extension(home, "", [], "team:acme-works/../../x") is .Err(_)
+        assert write_ext("$shared/extensions/echo", "echo", "1.1", "two")
+        assert read_team_files(room, 2, shared) is .TeamRead { .. } && keep_team_files(room) == ""
+        assert update_extension(home, "", [], ExtUpdate { source: "team:acme-works/echo", ..the_ext(home) }) == .Updated { version: "1.1" }
+        assert listed_in(teams_dir(home)) == ["acme-works"]
+    }
+}

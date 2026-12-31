@@ -1,0 +1,35 @@
+/// Draws the action menu.
+namespace vein
+
+pub fn draw_menu(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let view_h = s.list_h()
+    if s.menu.is_empty() {
+        v.col("none", ui.Box { h: .Fixed(view_h), align: .Center, justify: .Center }) { mut v => v.text("t", "No action has that name", v.style(type_of(13.0, ui.FACE_REGULAR, p.soft))) }
+        return
+    }
+    let gliding = glide(s, "menu", s.offset, ui.motion.SWIFT, mut v)
+    let offset = if s.wheel { s.offset } else { gliding }
+    let first = std.num.min<u64>((offset / ACTION_H).to_u64(), s.menu.len() - 1)
+    let end = std.num.min<u64>(first + (view_h / ACTION_H).to_u64() + 2, s.menu.len())
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * ACTION_H + LIST_PAD - offset, sticky: .None, count: s.menu.len() }
+    v.stack("menu", ui.Box { w: .Fill, h: .Fixed(view_h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.list("rows", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(LIST_PAD, 0.0) }, at) { mut v =>
+            for i in first..end { draw_action(s, i, p, mut v) }
+        }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll { by: dy }), _ => .Pass } }
+}
+
+fn draw_action(s: State, i: u64, p: Pal, mut v: ui.View<Msg>) {
+    let on = i == s.menu_at
+    let a = s.menu[i].clone()
+    let st = v.style(ui.Style { radius: s.skin.pick_radius * 0.8, corners: .Squircle, bg: .Some(if on { p.pick } else { ui.Color.clear() }), hover_bg: .Some(if on { p.pick } else { p.hover }) })
+    v.row_ix(i, ui.Box { h: .Fixed(ACTION_H), align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 0.0), style: st }) { mut v =>
+        v.on_click(.Do { at: i })
+        draw_symbol(mut v, "s", a.symbol, 22.0, 14.0, 1, if on { p.text } else { p.soft })
+        v.text("t", a.title, v.style(type_of(s.skin.title, ui.FACE_MEDIUM, p.text)))
+        v.space()
+        caps(mut v, "keys", "", a.keys, 4.0, p)
+    }
+    name_line(mut v, a.title, on)
+}

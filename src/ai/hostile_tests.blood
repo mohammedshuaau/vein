@@ -1,0 +1,17 @@
+/// Text from web pages and providers that used to stop the whole app.
+namespace vein
+
+test "web pages in any language become plain text" {
+    assert html_to_plain_text("<p>日本語のページ</p>", 200) == "日本語のページ"
+    assert html_to_plain_text("<script>let a = 'é日'</script><b>ok</b>", 200) == "ok"
+    assert html_to_plain_text("<é日><style>é</style>x &日本 &amp; y", 200) == "x &日本 & y"
+    assert html_to_plain_text("<", 10) == "" && html_to_plain_text("&", 10) == "&"
+}
+
+test "a search result snippet may end in the middle of a letter" {
+    for pad in 0..4u64 {
+        let filler = "x".repeat(pad)
+        let page = "<a class=\"result__a\" href=\"https://example.com\">T</a>$filler${"日".repeat(900)}"
+        assert parse_ddg_html(page, 5).len() == 1
+    }
+}

@@ -1,0 +1,34 @@
+/// Daily reminders use local calendar days. A backward clock change cannot repeat a delivery.
+namespace vein
+
+const DAY_SECONDS: u64 = 86400
+const MINUTE_SECONDS: u64 = 60
+
+@derive(Eq, std.Json) pub struct DailyReview {
+    name: str
+    digest: str
+    minute: u64
+    next_day: Option<u64> = .None
+    due: bool = false
+}
+
+fn Recipe.digest(recipe: Recipe) -> str {
+    sha256_hex(std.bytes.of_str(std.json.encode(recipe)))
+}
+
+fn DailyReview.label(review: DailyReview) -> str {
+    let time = format_time_12h((review.minute / 60).to_i64(), (review.minute % 60).to_i64())
+    "Daily · $time"
+}
+
+/// First save schedules the next occurrence. Missed days become one pending review.
+fn DailyReview.advance(mut review: DailyReview, local: u64) -> u64 {
+    let day = local / DAY_SECONDS
+    let clock = local % DAY_SECONDS
+    let target = review.minute * MINUTE_SECONDS
+    let next = day + (if clock >= target { 1 } else { 0 })
+    if review.next_day is .Some(armed) {
+        if armed < next { review.due = true; review.next_day = .Some(next) }
+    } else { review.next_day = .Some(next) }
+    if target > clock { target - clock } else { DAY_SECONDS - clock + target }
+}

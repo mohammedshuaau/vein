@@ -1,0 +1,89 @@
+/// The tunnels that are open. Each is an `ssh` of its own, and all of them end with Vein.
+namespace vein
+
+/// Nothing tells when one of several programs ends, so that is looked up: often while one is opening, and every two seconds while one is
+/// open. A look takes a few millionths of a second, and there is none without a tunnel.
+const GATE_OPENING_NS: u64 = 150_000_000
+const GATE_OPEN_NS: u64 = 2_000_000_000
+const GATE_PATIENCE_NS: u64 = 30_000_000_000
+
+struct Gate { name: str, run: u64, port: u64, machine: Machine, child: std.sys.IoChild, said: std.bytes.Bytes, up: bool, secret: str, began: u64 }
+
+fn run_tunnels(room: MediaRoom, gates: std.sync.Channel<RemoteEffect>, answers: std.sync.Channel<Answer>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let live: Vec<Gate> = []
+    let opening = false
+    loop {
+        let next: Option<RemoteEffect> = if live.is_empty() {
+            let got: Option<RemoteEffect> = try gates.recv()
+            if got is .None { break }
+            got
+        } else {
+            match gates.recv_timeout(if opening { GATE_OPENING_NS } else { GATE_OPEN_NS }) { .Ok(work) => .Some(work.clone()), .Err(.Timeout) => .None, .Err(.Closed) => break }
+        }
+        let close = ""
+        match move next {
+            .Some(.OpenTunnel { run, tunnel, machine }) => match open_gate(room, run, tunnel, machine) {
+                .Ok(gate) => live.push(move gate)
+                .Err(why) => { let _ = tell_remote(.TunnelNow { name: tunnel.name.clone(), run, on: false, why }, answers) }
+            }
+            .Some(.CloseTunnel { name }) => close = name
+            _ => {}
+        }
+        opening = false
+        let i: u64 = 0
+        while i < live.len() {
+            let gone = live[i].name == close
+            if !gone && look_at_gate(mut live[i]) is .Some(why) {
+                let _ = tell_remote(.TunnelNow { name: live[i].name.clone(), run: live[i].run, on: false, why }, answers)
+                gone = true
+            }
+            if gone { if live.try_remove(i) is .Some(gate) { end_gate(move gate) }; continue }
+            if !live[i].up && std.text.from_utf8_lossy(live[i].said.view_of()).contains(TUNNEL_READY) {
+                live[i].up = true
+                wipe_ephemeral_file(live[i].secret)
+                live[i].secret = ""
+                let _ = tell_remote(.TunnelNow { name: live[i].name.clone(), run: live[i].run, on: true, why: "" }, answers)
+            }
+            if !live[i].up { opening = true }
+            i += 1
+        }
+    }
+    live.drain_with({ move gate => end_gate(move gate) })
+}
+
+fn end_gate(move gate: Gate) needs { std.sys.Fs, std.sys.Process } {
+    let Gate { child, secret, .. } = move gate
+    wipe_ephemeral_file(secret)
+    child.abort()
+}
+
+fn open_gate(room: MediaRoom, run: u64, t: Tunnel, m: Machine) -> Result<Gate, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if m.name.is_empty() { return .Err("${t.machine} is not in the list any more, so this tunnel leads nowhere") }
+    let answering = ready_to_answer(room, m, .None)
+    if !answering.why.is_empty() { return .Err(answering.why.clone()) }
+    let cmd = std.sys.command(resolve_program("ssh", room.paths))
+    cmd.args = ssh_tunnel(m, own_settings(room), t)
+    cmd.cwd = room.home.clone()
+    cmd.env = .Some(remote_env(room, answering.env))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false, detached: false }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else { wipe_ephemeral_file(answering.file); return .Err("The system's ssh could not be started") }
+    .Ok(Gate { name: t.name.clone(), run, port: t.port, machine: m.clone(), child: move child, said: std.bytes.Bytes.new(), up: false, secret: answering.file.clone(), began: std.sys.Clock.now() })
+}
+
+/// Why it is over, or nothing while it goes on.
+fn look_at_gate(mut gate: Gate) -> Option<str> needs { std.sys.Clock } {
+    let over = false
+    loop {
+        // `ssh` can complain for as long as it runs, and only the last of it matters.
+        if gate.said.len() > TALK_KEEP { gate.said = std.bytes.Bytes.new() }
+        let got: Result<u64, std.sys.IoError> = try gate.child.read_stdout_within(mut gate.said, 0)
+        match got { .Ok(0) => { over = true; break }, .Ok(_) => {}, .Err(e) => { if e.kind != .TimedOut { over = true }; break } }
+    }
+    if !over {
+        if gate.up || std.sys.Clock.now() - gate.began < GATE_PATIENCE_NS { return .None }
+        return .Some("${gate.machine.name} takes too long to answer")
+    }
+    let said = std.text.from_utf8_lossy(gate.said.view_of()).replace(TUNNEL_READY, "").trim()
+    .Some(if gate.up { "The tunnel ${gate.name} closed. ${if said.is_empty() { "The connection ended" } else { explain_tunnel(said, gate.machine, gate.port) }}" } else { explain_tunnel(said, gate.machine, gate.port) })
+}

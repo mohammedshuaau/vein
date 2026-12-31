@@ -1,0 +1,161 @@
+/// Extension indexes on disk (`EXT-41`), what `vein --check-extension` says about a folder, and signing one (`EXT-39`).
+namespace vein
+
+const INDEXES_FILE: str = "ext-indexes.json"
+const INDEX_FILE_MAX: u64 = 4_194_304
+const SIGNING_ACCOUNT: str = "vein.signing.key"
+
+fn known_indexes(home: str) -> Vec<ExtIndex> needs { std.sys.Fs, std.sys.Stdio } { load<Vec<ExtIndex>>("${data_folder(home)}/$INDEXES_FILE") ?? [] }
+
+/// Reads `index.json` from a folder or repository. Nothing else of it is kept.
+fn fetch_index(room: MediaRoom, typed: str) -> Result<ExtIndex, str> needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let source = expand(room.home, typed.trim())
+    let kind = match validate_install_source(source) { .Ok(k) => k, .Err(why) => return .Err(why) }
+    let (pid, nonce) = std.sys.Fs.temp_seed("vein-index")
+    let clone = "${data_folder(room.home)}/tmp/index-$pid-$nonce"
+    defer remove_dir_safe(clone)
+    let from = match kind {
+        .Folder { path } => if may_open(path, room.only_in) { path } else { return .Err("That folder was not found.") }
+        other => {
+            if !ensure_private_dir("${data_folder(room.home)}/tmp") { return .Err("Vein could not make a folder for it.") }
+            if fetch_repository(room, other, "", clone) is .Err(why) { return .Err(why) }
+            clone.clone()
+        }
+    }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("$from/index.json", INDEX_FILE_MAX)
+    let .Some(b) = raw else { return .Err("There is no index.json there, so it is not an index.") }
+    let text: Option<str> = try b.to_str()
+    match read_index(text ?? "", source) { .Ok(x) => .Ok(ExtIndex { read: clock_now().0, ..x }), .Err(why) => .Err(why) }
+}
+
+/// Reads an index and keeps it. Only here is the list written, one after the other, so that none comes back or gets lost.
+fn read_and_keep(room: MediaRoom, source: str, new: bool) -> Result<ExtIndex, str> needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let x = match fetch_index(room, source) { .Ok(found) => found, .Err(why) => return .Err(why) }
+    let .Some(held) = hold_file(room.home, "indexes.lock") else { return .Err("Vein could not save it. Check that the disk has free space.") }
+    defer std.sys.Fs.close_quiet(move held)
+    let list = known_indexes(room.home)
+    let known = for old in list { if old.source == x.source { break true } } else { false }
+    // Removed while it was being read.
+    if !known && !new { return .Ok(x) }
+    let why = index_problem(list, x)
+    if !why.is_empty() { return .Err(why) }
+    if save(room.home, INDEXES_FILE, with_index(list, x)) { .Ok(x) } else { .Err("Vein could not save it. Check that the disk has free space.") }
+}
+
+fn drop_index(home: str, slug: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(held) = hold_file(home, "indexes.lock") else { return }
+    let list = known_indexes(home)
+    list.retain({ x => x.slug != slug })
+    let _ = save(home, INDEXES_FILE, list)
+    std.sys.Fs.close_quiet(move held)
+}
+
+/// Before updating from an index, its newest state counts. Answers the addresses of those that could not be read.
+fn refresh_for(room: MediaRoom, updates: Vec<ExtUpdate>) -> Vec<str> needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let bad: Vec<str> = []
+    for x in known_indexes(room.home) {
+        let wanted = for u in updates { if read_index_address(u.source) is .Some((slug, _)) && slug == x.slug { break true } } else { false }
+        if wanted && read_and_keep(room, x.source, false) is .Err(_) { bad.push(x.slug.clone()) }
+    }
+    bad
+}
+
+/// `vein --check-extension FOLDER`: whether it could be installed, its fingerprint, and the lines for an index. For authors and for the checks of an index.
+fn check_extension(folder: str) -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let .Some(home) = check_home() else { return 2 }
+    defer remove_dir_safe(home)
+    let path: Option<str> = try std.sys.Fs.resolve(folder)
+    match stage_extension(home, "", [], path ?? folder) {
+        .Err(why) => { std.sys.Stdio.eprintln("Not ready: $why"); 1 }
+        .Ok(new) => {
+            let m = new.manifest.clone()
+            print_line(std.json.encode_pretty(IndexEntry { name: m.name.clone(), title: m.title.clone(), version: m.version.clone(), description: m.description.clone(), digest: new.digest.clone(),
+                key: new.signer.clone(), permissions: m.permissions.clone(), needs: m.needs.clone() }))
+        }
+    }
+}
+
+/// Answers what the program ends with.
+fn print_line(text: str) -> u8 needs { std.sys.Stdio } { if (try std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))) is .Err { 2 } else { 0 } }
+
+/// `vein --check-index FOLDER [ADDRESS]`: names every entry that Vein would leave out, and looks at the files of those that lie in the index itself.
+/// `ADDRESS` is where the index will be, which counts for entries over SSH.
+fn check_index(folder: str, address: str) -> u8 needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("$folder/index.json", INDEX_FILE_MAX)
+    let text = match raw { .Some(b) => b.to_str() ?? "", .None => "" }
+    if read_index(text, address) is .Err(why) { std.sys.Stdio.eprintln(why); return 1 }
+    let file: Option<IndexFile> = try std.json.decode<IndexFile>(text)
+    let .Some(home) = check_home() else { return 2 }
+    defer remove_dir_safe(home)
+    let whole: Option<str> = try std.sys.Fs.resolve(folder)
+    let bad: u64 = 0
+    let names: Vec<str> = []
+    for e in (file ?? IndexFile {}).extensions {
+        let why = entry_problem(e, address)
+        if why.is_empty() && names.contains(lower(e.name)) { why = "The name is there twice" }
+        names.push(lower(e.name))
+        if why.is_empty() && e.source.is_empty() {
+            // Gathered as for an installation, because that leaves some files out.
+            match stage_extension(home, "", [], "${whole ?? folder}/${e.path}") {
+                .Ok(new) => { remove_dir_safe(new.folder); if as_described(new, tidy_entry(e)) is .Err(said) { why = said } }
+                .Err(said) => why = said
+            }
+        }
+        if !why.is_empty() { bad += 1; std.sys.Stdio.eprintln("${visible(e.name)}: $why") }
+    }
+    let skins = (file ?? IndexFile {}).skins
+    let named: Vec<str> = []
+    for o in skins {
+        let why = offer_problem(o, address)
+        if why.is_empty() && named.contains(lower(o.name)) { why = "The name is there twice" }
+        named.push(lower(o.name))
+        if why.is_empty() && o.source.is_empty() { why = offer_file_problem(home, whole ?? folder, o) }
+        if !why.is_empty() { bad += 1; std.sys.Stdio.eprintln("${visible(o.name)}: $why") }
+    }
+    let told = print_line("${how_many(names.len(), "extension", "extensions")}, ${how_many(named.len(), "skin", "skins")}, $bad with problems")
+    if bad == 0 { told } else { 1 }
+}
+
+/// A folder in the place of the user's, for looking without touching anything.
+fn check_home() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("vein-check")
+    let home = "${std.sys.temp_dir()}/vein-check-$pid-$nonce"
+    if (try std.sys.Fs.create_dir_mode(home, ONLY_OWNER)) is .Ok { return .Some(home) }
+    std.sys.Stdio.eprintln("Could not make a folder for the check")
+    .None
+}
+
+/// The signing key of this user, made when it is needed for the first time. Its text is the seed in hex.
+fn signing_seed() -> Result<[u8; 32], str> needs { std.sys.Random, Native } {
+    let account = std.bytes.of_str(SIGNING_ACCOUNT)
+    let known = read_secret(SIGNING_ACCOUNT)
+    if is_hex_of(known, 64) { return .Ok(key_of(known)) }
+    // A refused question of the keychain must not look like a missing key, or the old one would be lost.
+    if !known.is_empty() || !surely_none(Native.secret_missing(account)) { return .Err("The keychain did not give your signing key.") }
+    let .Ok(fresh) = try std.sys.Random.bytes(32) else { return .Err("The system gave no random numbers.") }
+    let text = hex_text(fresh.view_of())
+    if Native.secret_set(account, std.bytes.of_str(text)) != 1 { return .Err("The keychain did not take a signing key.") }
+    .Ok(key_of(text))
+}
+
+/// Writes `vein.sig` into the folder of an extension, for the files as they would be installed.
+fn sign_folder(room: MediaRoom, typed: str) -> Result<(str, str), str> needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, Native } {
+    let folder = expand(room.home, typed.trim())
+    if !may_open(folder, room.only_in) || !is_real_folder(folder) { return .Err("That folder was not found.") }
+    let (now, kept) = ("$folder/$SIGNATURE_FILE", "$folder/.$SIGNATURE_FILE.old")
+    // The last signature does not fit any more and would fail the check. Names with a dot are never installed. It comes back when something goes wrong.
+    if (std.sys.Fs.exists(now) ?? false) && !move_folder(now, kept) { return .Err("The old signature could not be replaced.") }
+    match sign_staged(room, folder, now) {
+        .Ok(done) => { if (try std.sys.Fs.remove(kept)) is .Err {}; .Ok(done) }
+        .Err(why) => { if std.sys.Fs.exists(kept) ?? false { let _ = move_folder(kept, now) }; .Err(why) }
+    }
+}
+
+fn sign_staged(room: MediaRoom, folder: str, to: str) -> Result<(str, str), str> needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, Native } {
+    let new = match stage_extension(room.home, "", [], folder) { .Ok(n) => n, .Err(why) => return .Err(why) }
+    remove_dir_safe(new.folder)
+    let seed = match signing_seed() { .Ok(k) => k, .Err(why) => return .Err(why) }
+    let text = sign_extension(seed, new.manifest.name, new.manifest.version, new.digest)
+    if write_private_mode(to, std.bytes.of_str(text), SHARED_FILE) is .Err { return .Err("Vein could not write in that folder.") }
+    .Ok((new.manifest.title.clone(), hex_text(std.crypto.ed25519_public(seed))))
+}

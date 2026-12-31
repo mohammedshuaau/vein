@@ -1,0 +1,104 @@
+/// Which files belong to an app. Only an exact identifier or an exact name counts, because what is found here can be removed.
+namespace vein
+
+/// How things in a folder are named after their app.
+@derive(Copy, Eq) pub enum NamedBy { Id, IdOrName, Group }
+
+/// `closed` means that looking inside would make the system ask the user.
+@derive(Eq) pub struct AppFolder { path: str, by: NamedBy, closed: bool = false
+    /// Users put things of their own there too, so nothing in it counts as left over.
+    by_hand: bool = false }
+
+/// Something an app keeps. The size is missing where Vein does not look inside.
+@derive(Eq) pub struct AppPart { path: str, size: Option<u64> = .None }
+
+/// What is left of an app that is gone.
+@derive(Eq) pub struct Remains { id: str, parts: Vec<AppPart> }
+
+/// Names that many programs share, so a folder called so belongs to nobody alone.
+const SHARED_NAMES: [str; 16] = ["apple", "google", "microsoft", "adobe", "mozilla", "jetbrains", "app", "apps", "data", "logs", "cache", "caches", "default", "test", "update", "updater"]
+const ENDINGS: [str; 5] = [".plist", ".savedstate", ".binarycookies", ".sfl3", ".shipit"]
+/// The first part of identifiers that makers use.
+const ID_STARTS: [str; 22] = ["com", "org", "net", "io", "co", "app", "dev", "me", "de", "fr", "uk", "jp", "cn", "nl", "se", "ch", "at", "ru", "us", "eu", "tv", "im"]
+
+/// The name without its ending, in lower case.
+pub fn part_stem(name: str) -> str {
+    let low = lower(name)
+    for end in ENDINGS { if low.ends_with(end) && low.len() > end.len() { return low[0..low.len() - end.len()].clone() } }
+    low
+}
+
+/// Whether `stem` is `id` or something of it, such as `com.a.b.helper` for `com.a.b`.
+fn is_of(stem: str, id: str) -> bool { !id.is_empty() && (stem == lower(id) || stem.starts_with("${lower(id)}.")) }
+
+/// Whether an identifier says enough to look for files with it. `chrome` or `com.x` would find too much.
+pub fn is_full_id(id: str) -> bool {
+    let parts = id.split(".")
+    if parts.len() < 2 || id.len() < 7 || id.len() > 200 { return false }
+    for p in parts { if p.is_empty() { return false } }
+    for i in 0..id.len() { let b = id.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_') { return false } }
+    parts.len() >= 3
+}
+
+/// Whether the entry `name` of a folder belongs to the app and to no other one. `others` are the identifiers and names of the other apps.
+pub fn belongs_to(name: str, by: NamedBy, app: (str, str), others: Vec<(str, str)>) -> bool {
+    let (id, title) = (app.0.clone(), lower(app.1))
+    if name.is_empty() || name.starts_with(".") { return false }
+    let stem = part_stem(name)
+    if is_full_id(id) {
+        if by == .Group {
+            // One group can serve several apps of a maker, so it goes only with the last of them.
+            let cut: Option<u64> = try stem.find(".")
+            let .Some(at) = cut else { return false }
+            if stem[at + 1..stem.len()] != lower(id) { return false }
+            return for o in others { if maker_of(o.0) == maker_of(id) { break false } } else { true }
+        }
+        if is_of(stem, id) {
+            // `com.a.b.beta` can be an app of its own.
+            return for o in others { if o.0.len() >= id.len() && is_of(stem, o.0) { break false } } else { true }
+        }
+    }
+    if by != .IdOrName || title.len() < 3 || lower(name) != title || is_one_of(title, SHARED_NAMES) { return false }
+    // Editions of one app, such as one for testers, often share the folder with the name.
+    for o in others { if lower(o.1) == title || (!o.0.is_empty() && maker_of(o.0) == maker_of(id)) { break false } } else { true }
+}
+
+/// `com.maker` of `com.maker.app`.
+pub fn maker_of(id: str) -> str {
+    let p = lower(id).split(".")
+    if p.len() < 2 { lower(id) } else { "${p[0]}.${p[1]}" }
+}
+
+/// All identifiers that `stem` could belong to, from `com.a.b` to itself.
+pub fn ids_within(stem: str) -> Vec<str> {
+    let p = stem.split(".")
+    let out: Vec<str> = []
+    let now = ""
+    for i in 0..p.len() {
+        now = if i == 0 { p[0].clone() } else { "$now.${p[i]}" }
+        if i >= 2 { out.push(now.clone()) }
+    }
+    out
+}
+
+/// The identifier of an app that seems to be gone, from the name of a file it left. `makers` are those of the apps that are there: their
+/// files are left alone, because helpers and plug-ins have identifiers of their own.
+pub fn orphan_id(name: str, makers: Vec<str>) -> Option<str> {
+    if name.starts_with(".") { return .None }
+    let stem = part_stem(name)
+    if !is_full_id(stem) || !is_one_of(stem.split(".")[0], ID_STARTS) || is_own_maker(maker_of(stem)) || makers.contains(maker_of(stem)) { return .None }
+    .Some(ids_within(stem)[0].clone())
+}
+
+pub fn parts_size(parts: Vec<AppPart>) -> u64 { let n: u64 = 0; for p in parts { n = add_capped(n, p.size ?? 0) }; n }
+
+/// The size in words. What was not measured is not hidden.
+pub fn parts_size_words(parts: Vec<AppPart>) -> str {
+    let open = for p in parts { if p.size is .None { break true } } else { false }
+    if open { "at least ${disk_size(parts_size(parts))}" } else { disk_size(parts_size(parts)) }
+}
+
+/// The list in a question: every path in full, with its size.
+pub fn parts_text(parts: Vec<AppPart>) -> str {
+    std.text.join([if p.size is .Some(n) { "${home_relative(visible(p.path))}  (${disk_size(n)})" } else { "${home_relative(visible(p.path))}  (not measured, can hold documents)" } for p in parts], "\n")
+}

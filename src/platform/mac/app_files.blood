@@ -1,0 +1,53 @@
+/// Where Mac apps keep their files, and what the keys in an app mean.
+namespace vein
+
+/// The system keeps Safari and its like in a place of their own. Temporary folders have two names.
+fn mac_plain_app_path(path: str) -> str {
+    let cryptex = "/System/Volumes/Preboot/Cryptexes/App/System"
+    if path.starts_with("$cryptex/") { return path[cryptex.len()..path.len()].clone() }
+    if path.starts_with("/private/tmp/") || path.starts_with("/private/var/") { return path[8..path.len()].clone() }
+    path.clone()
+}
+
+fn mac_is_system_app(path: str) -> bool { path.starts_with("/System/") || path == "/Applications/Safari.app" }
+
+fn mac_app_part_folders(home: str) -> Vec<AppFolder> {
+    let lib = "$home/Library"
+    [
+        AppFolder { path: "$lib/Application Support", by: .IdOrName }, AppFolder { path: "$lib/Caches", by: .IdOrName }, AppFolder { path: "$lib/Logs", by: .IdOrName }
+        AppFolder { path: "$lib/Preferences", by: .Id }, AppFolder { path: "$lib/Saved Application State", by: .Id }, AppFolder { path: "$lib/HTTPStorages", by: .Id }
+        AppFolder { path: "$lib/WebKit", by: .Id }, AppFolder { path: "$lib/Cookies", by: .Id }, AppFolder { path: "$lib/LaunchAgents", by: .Id, by_hand: true }, AppFolder { path: "$lib/Application Scripts", by: .Id }
+        AppFolder { path: "$lib/Containers", by: .Id, closed: true }, AppFolder { path: "$lib/Group Containers", by: .Group, closed: true }
+    ]
+}
+
+fn mac_ask_words(key: str) -> str {
+    match key {
+        "NSCameraUsageDescription" => "The camera", "NSMicrophoneUsageDescription" => "The microphone", "NSPhotoLibraryUsageDescription" | "NSPhotoLibraryAddUsageDescription" => "Your photos"
+        "NSContactsUsageDescription" => "Your contacts", "NSCalendarsUsageDescription" | "NSCalendarsFullAccessUsageDescription" | "NSCalendarsWriteOnlyAccessUsageDescription" => "Your calendars"
+        "NSRemindersUsageDescription" | "NSRemindersFullAccessUsageDescription" => "Your reminders", "NSAppleEventsUsageDescription" => "Controlling other apps",
+            "NSBluetoothAlwaysUsageDescription" | "NSBluetoothPeripheralUsageDescription" => "Bluetooth"
+        "NSLocationUsageDescription" | "NSLocationWhenInUseUsageDescription" | "NSLocationAlwaysUsageDescription" | "NSLocationAlwaysAndWhenInUseUsageDescription" => "Where you are"
+        "NSDesktopFolderUsageDescription" => "Files on your desktop", "NSDocumentsFolderUsageDescription" => "Files in Documents", "NSDownloadsFolderUsageDescription" => "Files in Downloads"
+        "NSRemovableVolumesUsageDescription" => "Files on removable disks", "NSNetworkVolumesUsageDescription" => "Files on network disks", "NSLocalNetworkUsageDescription" => "Devices on your network"
+        "NSSpeechRecognitionUsageDescription" => "Speech recognition", "NSFaceIDUsageDescription" => "Touch ID", "NSSystemAdministrationUsageDescription" => "Changing system settings",
+            "NSAudioCaptureUsageDescription" => "Sound of other apps"
+        "NSHomeKitUsageDescription" => "Your home devices", "NSAppleMusicUsageDescription" => "Your music and media", "NSSiriUsageDescription" => "Siri", "NSFocusStatusUsageDescription" => "Whether you are in a Focus"
+        _ => ""
+    }
+}
+
+fn mac_right_words(key: str) -> str {
+    match key {
+        "com.apple.security.app-sandbox" => "A sandbox, so it only reaches what it was given"
+        "com.apple.security.network.client" => "The network", "com.apple.security.network.server" => "Connections from other devices"
+        "com.apple.security.device.camera" => "The camera", "com.apple.security.device.audio-input" | "com.apple.security.device.microphone" => "The microphone"
+        "com.apple.security.personal-information.location" => "Where you are", "com.apple.security.personal-information.addressbook" => "Your contacts",
+            "com.apple.security.personal-information.calendars" => "Your calendars"
+        "com.apple.security.personal-information.photos-library" => "Your photos", "com.apple.security.files.downloads.read-write" => "Files in Downloads",
+            "com.apple.security.automation.apple-events" => "Controlling other apps"
+        "com.apple.security.files.user-selected.read-write" | "com.apple.security.files.user-selected.read-only" => "Files you choose", "com.apple.security.device.usb" => "USB devices",
+            "com.apple.security.device.bluetooth" => "Bluetooth"
+        _ => ""
+    }
+}

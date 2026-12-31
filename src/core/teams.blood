@@ -1,0 +1,147 @@
+/// Teams in the launcher: joining, taking over what is new, installing what a team shares, leaving, and writing a team's file.
+namespace vein
+
+fn State.submit_join(mut s: State, typed: str, mut cmds: ui.Cmds<Msg>) {
+    let source = typed.trim()
+    if validate_install_source(source) is .Err(why) { s.sync_problem(0, why, mut cmds); return }
+    let known = for t in s.sync.teams { if t.source == source { break true } } else { false }
+    if !known && s.sync.teams.len() >= TEAMS_MAX { s.sync_problem(0, "Vein holds $TEAMS_MAX teams. Leave one first", mut cmds); return }
+    s.leave_page()
+    s.read_team(source)
+    s.focus_list(mut cmds)
+}
+
+fn State.read_team(mut s: State, source: str) {
+    if s.sync.reading != 0 { s.say("Another team is still being read", false); return }
+    s.sync.runs += 1
+    s.sync.reading = s.sync.runs
+    s.sync.offer = .None
+    s.note = .Some(Note { text: "Reading the team…" })
+    s.effects.push(.Sync { work: .ReadTeam { run: s.sync.reading, source: source.clone() } })
+    s.renew_sync()
+}
+
+/// What a team is compared with. Everything it can share counts, whatever is synced.
+fn State.team_goods(s: State) -> Goods { Goods { kinds: ["set", "link", "snip"], prefs: s.prefs.clone(), links: s.links.clone(), snippets: s.snippets.clone() } }
+
+fn State.team_read(mut s: State, run: u64, source: str, file: TeamFile, extensions: Vec<TeamExt>, why: str) {
+    if run != s.sync.reading { return }
+    s.sync.reading = 0
+    s.renew_sync()
+    if !why.is_empty() {
+        if s.shown && s.page == .List && s.place == .Sync { s.show_dev_output("Team", DevOut { ok: false, text: why.clone(),
+            copy: why.clone() }) } else { s.say("The team could not be read. Try again to see why", false) }
+        return
+    }
+    let slug = team_slug(file.name)
+    let old = s.team_at(slug)
+    if old is .Some(t) && t.source != source { s.say("You are already in a team called ${t.name}. Leave it first", false); return }
+    // The address can lead to a team with a new name, and then the old name goes with its things.
+    for t in s.sync.teams { if t.source == source && t.slug != slug { s.say("${t.name} is called ${file.name} now. Leave the old one, then join again", false); return } }
+    let before: Vec<Taken> = match old { .Some(t) => t.taken, .None => [] }
+    let plan = plan_team(s.team_goods(), team_pieces(file), before)
+    let team = Team { slug, name: file.name.clone(), note: file.note.clone(), source: source.clone(), taken: before, extensions: extensions.clone(), read: s.now }
+    let nothing = plan.is_empty()
+    s.sync.offer = .Some(TeamOffer { run, team, pieces: team_pieces(file), plan })
+    if nothing { s.effects.push(.Sync { work: .KeepTeam { run } }); return }
+    if s.shown && s.page == .List && s.place == .Sync { s.ask_about(.Sync { op: .TakeTeam }, "Team") } else { s.say("${file.name} has something new. See Sync & Teams", true) }
+}
+
+/// The user's yes. What is here may have changed since the question, so it is compared once more.
+fn State.take_team(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.leave_page()
+    s.focus_list(mut cmds)
+    let .Some(offer) = s.sync.offer.clone() else { return }
+    let now = plan_team(s.team_goods(), offer.pieces, offer.team.taken)
+    if team_plan_text(now) != team_plan_text(offer.plan) {
+        s.sync.offer = .Some(TeamOffer { plan: now, ..offer })
+        s.ask_about(.Sync { op: .TakeTeam }, "Team")
+        s.say("Something changed here meanwhile. Look once more", false)
+        return
+    }
+    s.effects.push(.Sync { work: .KeepTeam { run: offer.run } })
+}
+
+/// The files of the team lie ready now, so its things can be taken over.
+fn State.team_kept(mut s: State, run: u64, why: str) {
+    let .Some(offer) = s.sync.offer.clone() else { return }
+    if offer.run != run || offer.leaving { return }
+    s.sync.offer = .None
+    if !why.is_empty() { s.say(why, false); return }
+    let plan = plan_team(s.team_goods(), offer.pieces, offer.team.taken)
+    s.apply_team(plan.changes)
+    s.sync.teams.retain({ t => t.slug != offer.team.slug })
+    s.sync.teams.push(Team { taken: plan.taken.clone(), ..offer.team.clone() })
+    s.sync.teams.sort_by { a, b => lower(a.name).cmp(lower(b.name)) }
+    s.effects.push(.Sync { work: .SaveTeams })
+    s.reindex()
+    s.renew_sync()
+    let fresh: u64 = 0
+    for x in offer.team.extensions { if s.ext_manifest(x.name) is .None { fresh += 1 } }
+    let more = if fresh == 0 { "" } else { ". It also has ${how_many(fresh, "extension", "extensions")} to install" }
+    s.say(if plan.is_empty() { "${offer.team.name} has nothing new$more" } else { "Took over ${how_many(plan.changes.len(), "thing", "things")} from ${offer.team.name}$more" }, true)
+}
+
+/// Saved in the ordinary way, so that syncing takes it along to the user's other computers.
+fn State.apply_team(mut s: State, changes: Vec<Arrival>) {
+    if changes.is_empty() { return }
+    for part in s.take_goods(s.team_goods().with(changes)) {
+        match part { .Settings => s.effects.push(.SavePrefs), .Links => s.effects.push(.SaveLinks), .Snippets => s.effects.push(.SaveSnippets), _ => {} }
+    }
+}
+
+/// Compares with an empty team, so what came from it and was not touched goes.
+fn State.offer_leaving(mut s: State, t: Team) {
+    s.sync.offer = .Some(TeamOffer { run: 0, plan: plan_team(s.team_goods(), [], t.taken), team: t.clone(), leaving: true })
+    s.ask_about(.Sync { op: .LeaveTeam { slug: t.slug.clone() } }, "Team")
+}
+
+fn State.leave_team(mut s: State, slug: str, mut cmds: ui.Cmds<Msg>) {
+    s.leave_page()
+    s.focus_list(mut cmds)
+    let .Some(t) = s.team_at(slug) else { return }
+    s.apply_team(plan_team(s.team_goods(), [], t.taken).changes)
+    s.sync.offer = .None
+    s.sync.teams.retain({ x => x.slug != slug })
+    s.effects.push(.Sync { work: .SaveTeams })
+    s.effects.push(.Sync { work: .DropTeam { slug: slug.clone() } })
+    s.reindex()
+    s.renew_sync()
+    s.say("Left ${t.name}", true)
+}
+
+/// Goes the way of every extension, so it is checked the same way and asks before it runs.
+fn State.install_from_team(mut s: State, rest: str) {
+    let slug = rest.split("/")[0].clone()
+    let name = kind_after_slash(rest)
+    if s.team_at(slug) is .None || !valid_safe_name(name) { return }
+    let source = "$TEAM_SOURCE$slug/$name"
+    if s.ext_manifest(name) is .Some(m) { s.send_updates([ExtUpdate { source, ..ext_update_of(m) }]) } else { s.send_install(source) }
+}
+
+/// Stands for Vein's copy of a team's files. The app side knows where that is.
+pub const TEAM_SOURCE: str = "team:"
+
+fn State.show_make_team(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let which: Vec<Choice> = [Choice { title: "All of mine", value: "all" }, Choice { title: "None", value: "none" }]
+    s.show_form(.Sync { op: .MakeTeam }, "Share with a Team", [
+        Argument { placeholder: "Folder that the team shares" }, Argument { placeholder: "Name of the team" }, Argument { placeholder: "A word about it", optional: true }
+        choices("Quicklinks", which), choices("Snippets", which), choices("Settings", which)
+    ], ["", "", "", "all", "none", "none"], mut cmds)
+}
+
+fn State.submit_make_team(mut s: State, v: Vec<str>, mut cmds: ui.Cmds<Msg>) {
+    let folder = v[0].trim()
+    if !is_path(folder) || is_unc_path(folder) || has_control_chars(folder) { s.sync_problem(0, "Write the full path of the folder, or start it with ~/", mut cmds); return }
+    let kinds: Vec<str> = []
+    if v[3] == "all" { kinds.push("link") }
+    if v[4] == "all" { kinds.push("snip") }
+    if v[5] == "all" { kinds.push("set") }
+    let text = team_file_text(v[1].trim(), v[2].trim(), Goods { kinds, ..s.team_goods() })
+    if read_team_file(text) is .Err(_) { s.sync_problem(1, "Give the team a name of at most 60 letters, and share at most $TEAM_ITEMS_MAX of each kind", mut cmds); return }
+    s.leave_page()
+    s.sync.writing = text.clone()
+    s.effects.push(.Sync { work: .LookForTeam { folder, text } })
+    s.focus_list(mut cmds)
+    s.note = .Some(Note { text: "Looking there…" })
+}

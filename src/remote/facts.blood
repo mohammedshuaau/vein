@@ -1,0 +1,174 @@
+/// Reading what another machine says about itself: its load, containers and services.
+namespace vein
+
+pub const REMOTE_LIST_MAX: u64 = 1000
+
+/// The lines after `==key`, up to the next mark. What a login shell says before the first mark is left out.
+pub fn marked(said: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let on = false
+    for raw in said.lines() {
+        let line = raw.trim()
+        if line.starts_with("==") { on = line == "==$key"; continue }
+        if on && !line.is_empty() { out.push(line) }
+    }
+    out
+}
+
+/// Whether the script there ran at all, and to its end.
+pub fn has_mark(said: str, key: str) -> bool { for l in said.lines() { if l.trim() == "==$key" { break true } } else { false } }
+
+/// Processor `use` in thousandths, memory in bytes, `up` in seconds. What was not told is left out.
+@derive(Eq) pub struct MachineFacts {
+    system: str = "", cores: u64 = 0, use: Option<u64> = .None, total: u64 = 0, used: u64 = 0, load: str = "", up: u64 = 0
+    /// Name, all and used, in bytes.
+    disks: Vec<(str, u64, u64)> = [], cards: Vec<str> = []
+}
+
+fn first_of(lines: Vec<str>) -> str { if lines.is_empty() { "" } else { lines[0].clone() } }
+
+/// Numbers from elsewhere can be huge, and an overflow would stop Vein.
+fn bytes_of_kilo(kilo: u64) -> u64 { if kilo > 1_000_000_000_000_000 { 0 } else { kilo * 1024 } }
+
+/// Busy and all time of the processor, from a line of `/proc/stat`.
+fn processor_time(line: str) -> Option<(u64, u64)> {
+    let (idle, all): (u64, u64) = (0, 0)
+    let words = split_ws(line)
+    if words.len() < 5 || words[0] != "cpu" { return .None }
+    // The two after the eighth are counted in the first ones already.
+    for i in 1..std.num.min<u64>(words.len(), 9) {
+        let .Some(n) = amount(words[i]) else { return .None }
+        all = add_capped(all, n)
+        if i == 4 || i == 5 { idle = add_capped(idle, n) }
+    }
+    if idle > all { .None } else { .Some((all - idle, all)) }
+}
+
+fn kilo_after(lines: Vec<str>, key: str) -> u64 { for l in lines { if l.starts_with(key) { let w = split_ws(l); if w.len() > 1 { return bytes_of_kilo(amount(w[1]) ?? 0) } } }; 0 }
+
+/// `Pages active:   192656.`
+fn pages_after(lines: Vec<str>, key: str) -> u64 {
+    for l in lines { if l.starts_with(key) { let rest = l[key.len()..l.len()].clone(); return amount(rest.replace(".", "").trim()) ?? 0 } }
+    0
+}
+
+/// The part before a point is enough for seconds.
+fn seconds_of(text: str) -> u64 { amount(text.split(".")[0].trim()) ?? 0 }
+
+pub fn read_machine_facts(said: str) -> MachineFacts {
+    let f = MachineFacts { system: first_of(marked(said, "vein")), cores: amount(first_of(marked(said, "cores"))) ?? 0 }
+    let name = marked(said, "name")
+    if !name.is_empty() {
+        let own = std.text.join(name, " ").replace("PRETTY_NAME=", "").replace("\"", "")
+        f.system = if f.system.is_empty() { own } else { "$own (${f.system})" }
+    }
+    let stat = marked(said, "stat")
+    if stat.len() > 1 && processor_time(stat[0]) is .Some(a) && processor_time(stat[1]) is .Some(b) && b.1 > a.1 && b.0 >= a.0 { f.use = .Some(std.num.min<u64>(1000, thousandths(b.0 - a.0, b.1 - a.1))) }
+    // The first of two readings is about the time since it started.
+    let top = marked(said, "top")
+    if !top.is_empty() {
+        for part in top[top.len() - 1].split(",") { if part.contains("idle") {
+            let digits = part.replace("% idle", "").trim().split(".")
+            let share = (amount(digits[0]) ?? 100) * 10 + (if digits.len() > 1 && !digits[1].is_empty() { amount(cap_str(digits[1], 1)) ?? 0 } else { 0 })
+            f.use = .Some(if share > 1000 { 0 } else { 1000 - share })
+        } }
+    }
+    let mem = marked(said, "mem")
+    f.total = kilo_after(mem, "MemTotal:")
+    let free = kilo_after(mem, "MemAvailable:")
+    f.used = if f.total > free { f.total - free } else { 0 }
+    let vm = marked(said, "vm")
+    if !vm.is_empty() {
+        f.total = amount(first_of(marked(said, "total"))) ?? 0
+        let size: u64 = if vm[0].contains("16384") { 16384 } else { 4096 }
+        // As the system's own monitor counts it: what apps hold, what cannot be moved, and what was made smaller.
+        let pages = add_capped(add_capped(pages_after(vm, "Anonymous pages:"), pages_after(vm, "Pages wired down:")), pages_after(vm, "Pages occupied by compressor:"))
+        f.used = if pages > f.total / size { f.total } else { pages * size }
+    }
+    let load = split_ws(first_of(marked(said, "load")).replace("{", "").replace("}", ""))
+    if load.len() >= 3 { f.load = "${load[0]}  ${load[1]}  ${load[2]}" }
+    f.up = seconds_of(split_ws("${first_of(marked(said, "up"))} 0")[0])
+    let boot = marked(said, "boot")
+    if boot.len() > 1 {
+        let words = split_ws(boot[0].replace(",", " "))
+        let began = for i in 0..words.len() { if words[i] == "sec" && i + 2 < words.len() { break amount(words[i + 2]) ?? 0 } } else { 0 }
+        let now = amount(boot[1]) ?? 0
+        if began > 0 && now > began { f.up = now - began }
+    }
+    for line in marked(said, "disk") { if read_disk(line) is .Some(d) && f.disks.len() < 12 { f.disks.push(d) } }
+    for line in marked(said, "cards") { if read_card(line.replace("ether", "").trim()) is .Some(c) && !f.cards.contains(c) && f.cards.len() < 6 { f.cards.push(c) } }
+    f
+}
+
+/// A line of `df -Pk`. Only real disks, and not the parts that a system keeps for itself.
+fn read_disk(line: str) -> Option<(str, u64, u64)> {
+    let w = split_ws(line)
+    if w.len() < 6 || !w[0].starts_with("/dev/") || w[0].starts_with("/dev/loop") { return .None }
+    let (.Some(all), .Some(used)) = (amount(w[1]), amount(w[2])) else { return .None }
+    let place = std.text.join([w[i].clone() for i in 5..w.len()], " ")
+    if is_inner_disk(place) { return .None }
+    .Some((place, bytes_of_kilo(all), bytes_of_kilo(used)))
+}
+
+pub fn machine_page(f: MachineFacts) -> str {
+    let out: Vec<str> = []
+    if !f.system.is_empty() { out.push(fact("System", f.system)) }
+    if f.up > 0 { out.push(fact("Running for", long_time(f.up))) }
+    out.push("")
+    let cores = if f.cores > 0 { " of ${how_many(f.cores, "core", "cores")}" } else { "" }
+    if f.use is .Some(u) { out.push(fact("Processor", "${percent(u)}$cores")); out.push(fact("", bar(u))) } else if f.cores > 0 { out.push(fact("Processor", how_many(f.cores, "core", "cores"))) }
+    if !f.load.is_empty() { out.push(fact("Load", "${f.load}   over 1, 5 and 15 minutes")) }
+    if f.total > 0 { out.push(fact("Memory", "${format_bytes(f.used)} of ${format_bytes(f.total)}")); out.push(fact("", bar(std.num.min<u64>(1000, thousandths(f.used, f.total))))) }
+    if !f.disks.is_empty() { out.push(""); out.push("Storage") }
+    for d in f.disks { out.push("  ${disk_size(d.2)} of ${disk_size(d.1)}   ${d.0}") }
+    if !f.cards.is_empty() { out.push(""); out.push(fact("To wake it", std.text.join(f.cards, "  "))) }
+    std.text.join([visible(l) for l in out], "\n")
+}
+
+@derive(Eq) pub struct RemoteBox { name: str, image: str, status: str, runs: bool }
+
+/// Containers with those that run first.
+pub fn read_boxes(said: str) -> Vec<RemoteBox> {
+    let out: Vec<RemoteBox> = []
+    for line in marked(said, "vein") {
+        let w = line.split("|")
+        if w.len() != 3 || space_container(w[0]) is .Err(_) || out.len() >= REMOTE_LIST_MAX { continue }
+        out.push(RemoteBox { name: w[0].clone(), image: w[1].clone(), status: w[2].clone(), runs: w[2].starts_with("Up") })
+    }
+    out.sort_by { a, b => if a.runs != b.runs { if a.runs { .Less } else { .Greater } } else { a.name.cmp(b.name) } }
+    out
+}
+
+@derive(Eq) pub struct RemoteService { name: str, about: str, runs: bool, failed: bool }
+
+/// A name that `systemctl` gives. Its own patterns are left out, because one could mean many services.
+pub fn valid_service(name: str) -> bool { plain_word(name, "@:\\") && name.ends_with(".service") }
+
+/// Services: failed ones first, then those that run.
+pub fn read_services(said: str) -> Vec<RemoteService> {
+    let out: Vec<RemoteService> = []
+    for line in marked(said, "vein") {
+        let w = split_ws(line)
+        if w.len() < 4 || !valid_service(w[0]) || w[1] == "not-found" || out.len() >= REMOTE_LIST_MAX { continue }
+        out.push(RemoteService { name: w[0].clone(), about: std.text.join([w[i].clone() for i in 4..w.len()], " "), runs: w[2] == "active", failed: w[2] == "failed" })
+    }
+    out.sort_by { a, b =>
+        let (x, y): (u64, u64) = (if a.failed { 0 } else if a.runs { 1 } else { 2 }, if b.failed { 0 } else if b.runs { 1 } else { 2 })
+        if x != y { x.cmp(y) } else { a.name.cmp(b.name) }
+    }
+    out
+}
+
+/// What a container or service answered, without the marks.
+pub fn said_words(said: str) -> str { std.text.join([l.clone() for l in marked_raw(said)], "\n").trim() }
+
+fn marked_raw(said: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let on = false
+    for line in said.lines() {
+        if line.trim() == "==vein" { on = true; continue }
+        if line.trim() == "==end" { break }
+        if on { out.push(visible(line.replace("\t", "    "))) }
+    }
+    out
+}

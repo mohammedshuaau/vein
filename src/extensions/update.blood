@@ -1,0 +1,94 @@
+/// Where an installed extension came from, and what came of an update (`EXT-40`).
+namespace vein
+
+/// What Vein remembers about an extension it installed. Kept by Vein, away from the data the extension itself can write.
+@derive(Eq, std.Json) pub struct ExtSource {
+    name: str = ""
+    /// A folder, or an `https://` Git address.
+    source: str = ""
+    version: str = ""
+    /// The files as they were installed. Anything else in the folder was changed on this computer.
+    digest: str = ""
+    /// The key it was signed with, if it was. Updates have to come from the same one.
+    key: str = ""
+    /// Where the index is, when `source` names one. Another index can have the same name later.
+    index: str = ""
+}
+
+/// One extension to update. `replace` is the user's yes to losing changes made on this computer.
+@derive(Eq) pub struct ExtUpdate { name: str = "", title: str = "", version: str = "", folder: str = "", source: str = "", replace: bool = false }
+
+@derive(Eq) pub enum ExtUpdateEnd {
+    Updated { version: str }
+    Current
+    /// Its files are not the ones Vein installed, so nothing was replaced.
+    Edited
+    Failed { why: str }
+}
+
+@derive(Eq) pub struct ExtUpdated { update: ExtUpdate, end: ExtUpdateEnd }
+
+pub fn ext_update_of(ext: ExtManifest) -> ExtUpdate {
+    ExtUpdate { name: ext.name.clone(), title: ext.title.clone(), version: ext.version.clone(), folder: ext.folder.clone(), source: ext.source.clone() }
+}
+
+fn update_line(r: ExtUpdated) -> str {
+    let title = r.update.title.clone()
+    match r.end.clone() {
+        .Updated { version } => {
+            let before = r.update.version.clone()
+            let older = if compare_versions(version, before) == .Less { ", which is older" } else { "" }
+            if version.is_empty() || version == before { "Updated $title" } else if before.is_empty() { "Updated $title to $version" } else { "Updated $title from $before to $version$older" }
+        }
+        .Current => "$title is up to date"
+        .Edited => "$title was changed on this computer, so it was left alone"
+        .Failed { why } => "$title was not updated. $why"
+    }
+}
+
+/// One line about a single update, and whether it is good news.
+pub fn update_note(r: ExtUpdated) -> (str, bool) { (update_line(r), r.end is .Updated { .. } || r.end == .Current) }
+
+pub fn count_updated(results: Vec<ExtUpdated>) -> u64 {
+    let n: u64 = 0
+    for r in results { if r.end is .Updated { .. } { n += 1 } }
+    n
+}
+
+/// Everything that happened, problems first. `unknown` are extensions without a known source.
+pub fn update_report(results: Vec<ExtUpdated>, unknown: Vec<str>) -> str {
+    let (bad, good): (Vec<str>, Vec<str>) = ([], [])
+    for r in results { if r.end is .Failed { .. } || r.end == .Edited { bad.push(update_line(r)) } else { good.push(update_line(r)) } }
+    let lines: Vec<str> = []
+    if !bad.is_empty() {
+        lines.push("These still work as before:")
+        for b in bad { lines.push("• $b") }
+    }
+    if !bad.is_empty() && !good.is_empty() { lines.push("") }
+    for g in good { lines.push("• $g") }
+    if count_updated(results) > 0 { lines.push(""); lines.push("Vein asks before an updated extension runs again.") }
+    if !unknown.is_empty() {
+        lines.push("")
+        lines.push("Vein does not know where these came from. Open the actions of one and choose Update from…")
+        for u in unknown { lines.push("• $u") }
+    }
+    std.text.join(lines, "\n").trim()
+}
+
+/// Files in its own folder that a command needs. Without them a new version could not start.
+pub fn needed_files(run: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..run.len() {
+        let arg = run[i].trim()
+        if arg.is_empty() || arg.starts_with("-") || arg.contains(" ") || arg.contains("://") || is_abs_path(arg) || is_unc_path(arg) { continue }
+        let named = if i == 0 { arg.contains("/") || arg.contains("\\") } else { is_code_name(arg) }
+        if named { out.push(arg) }
+    }
+    out
+}
+
+fn is_code_name(name: str) -> bool {
+    let low = lower(name)
+    for end in [".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".rb", ".sh", ".pl", ".php", ".lua", ".swift", ".blood", ".jar", ".ps1"] { if low.ends_with(end) { return true } }
+    false
+}

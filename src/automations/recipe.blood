@@ -1,0 +1,95 @@
+/// Portable recipes reference installed script titles. No executable paths or interpreter options come from a recipe.
+namespace vein
+
+pub const RECIPE_LIMIT: u64 = 100
+pub const RECIPE_BYTES: u64 = 32768
+const STEP_LIMIT: u64 = 16
+const INPUT_LIMIT: u64 = 1024
+
+@derive(Eq, std.Json) pub struct Recipe {
+    version: u64 = 1
+    name: str
+    steps: Vec<RecipeStep>
+}
+
+@derive(Eq, std.Json) pub struct RecipeStep {
+    script: str
+    inputs: Vec<str> = []
+    repeat: u64 = 1
+    after: Option<str> = .None
+}
+
+fn recipe_label(value: str) -> bool {
+    !value.is_empty() && value.len() <= 80 && value == value.trim() && !has_control_chars(value)
+}
+
+pub fn valid_recipe(recipe: Recipe) -> bool {
+    if recipe.version != 1 || !recipe_label(recipe.name) || recipe.steps.is_empty() || recipe.steps.len() > STEP_LIMIT { return false }
+    let total: u64 = 0
+    for step in recipe.steps {
+        if !recipe_label(step.script) || step.repeat == 0 || step.repeat > STEP_LIMIT || step.inputs.len() > 8 { return false }
+        if step.after is .Some(required) {
+            if total == 0 || required.len() > INPUT_LIMIT || has_control_chars(required) { return false }
+        }
+        total += step.repeat
+        if total > STEP_LIMIT { return false }
+        for value in step.inputs { if value.len() > INPUT_LIMIT || has_control_chars(value) { return false } }
+    }
+    std.json.encode(recipe).len() <= RECIPE_BYTES
+}
+
+pub fn read_recipe(text: str) -> Option<Recipe> {
+    if text.len() > RECIPE_BYTES { return .None }
+    let .Ok(recipe) = try std.json.decode<Recipe>(text) else { return .None }
+    if valid_recipe(recipe) { .Some(recipe) } else { .None }
+}
+
+/// Reject ambiguous matches even when one of the two scripts has already been trusted.
+fn recipe_script(scripts: Vec<Script>, title: str) -> Option<Script> {
+    let found: Option<Script> = .None
+    for script in scripts {
+        if script.title != title { continue }
+        if found is .Some(_) || script.hash.is_empty() { return .None }
+        for arg in script.arguments { if arg.kind != "text" && arg.kind != "dropdown" { return .None } }
+        found = .Some(script.clone())
+    }
+    found
+}
+
+/// Substitutions consume the whole argument and are never interpreted a second time.
+fn step_values(step: RecipeStep, script: Script, previous: str, iteration: u64) -> Option<Vec<str>> {
+    if step.inputs.len() != script.arguments.len() { return .None }
+    let values: Vec<str> = []
+    for i in 0..step.inputs.len() {
+        let arg = script.arguments[i].clone()
+        let value = match step.inputs[i] {
+            "{previous}" => previous.trim().clone()
+            "{iteration}" => "$iteration"
+            _ => step.inputs[i].clone()
+        }
+        if value.len() > INPUT_LIMIT || has_control_chars(value) || (!arg.optional && value.trim().is_empty()) { return .None }
+        if arg.kind == "dropdown" && !value.is_empty() {
+            let valid = for choice in arg.data { if choice.value == value { break true } } else { false }
+            if !valid { return .None }
+        }
+        values.push(if arg.encoded { escape(value) } else { value })
+    }
+    .Some(values)
+}
+
+@derive(Eq) pub struct RecipeProgress {
+    recipe: Recipe
+    index: u64 = 0
+    iteration: u64 = 1
+    previous: str = ""
+}
+
+fn RecipeProgress.advance(mut progress: RecipeProgress, text: str) {
+    progress.previous = text.clone()
+    if progress.iteration < progress.recipe.steps[progress.index].repeat { progress.iteration += 1 }
+    else { progress.index += 1; progress.iteration = 1 }
+    while progress.index < progress.recipe.steps.len() {
+        if progress.recipe.steps[progress.index].after is .Some(required) && text.trim() != required { progress.index += 1 }
+        else { break }
+    }
+}

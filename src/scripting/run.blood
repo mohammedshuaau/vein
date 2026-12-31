@@ -1,0 +1,149 @@
+/// Finding scripts on disk, and running them directly in bounded, isolated child processes.
+namespace vein
+
+/// The version, as scripts, extensions and themes are told it. Everything else in the app reads it from here.
+pub const VERSION_LINE: str = "VEIN_VERSION=0.52.0"
+
+pub fn vein_version() -> str { VERSION_LINE[13..VERSION_LINE.len()].clone() }
+
+const SCRIPT_MAX: u64 = 1048576
+const SCRIPT_OUT_MAX: u64 = 2097152
+const RUN_SECONDS: u64 = 120
+
+pub fn scripts_dir(home: str) -> str { "${data_folder(home)}/scripts" }
+
+/// Every script in the primary scripts folder plus any user-configured extra folders (`EXT-07`).
+pub fn find_scripts(home: str, extra_dirs: Vec<str> = []) -> Vec<Script> needs { std.sys.Fs } {
+    let out: Vec<Script> = []
+    let seen: Vec<str> = []
+    let dirs: Vec<str> = [scripts_dir(home)]
+    for raw in extra_dirs {
+        let p = expand(home, raw.trim())
+        if !p.is_empty() && !is_unc_path(p) && !has_control_chars(p) && !dirs.contains(p) { dirs.push(p) }
+    }
+    for dir in dirs {
+        let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+        for e in entries ?? [] {
+            if e.name.starts_with(".") { continue }
+            if e.kind == .Dir {
+                let inner: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("$dir/${e.name}")
+                for f in inner ?? [] { if !f.name.starts_with(".") { read_script_unique("$dir/${e.name}/${f.name}", mut seen, mut out) } }
+            } else { read_script_unique("$dir/${e.name}", mut seen, mut out) }
+        }
+    }
+    out.sort_by { a, b => a.title.cmp(b.title) }
+    out
+}
+
+fn read_script_unique(path: str, mut seen: Vec<str>, mut out: Vec<Script>) needs { std.sys.Fs } {
+    if seen.contains(path) { return }
+    let bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, SCRIPT_MAX)
+    let .Some(b) = bytes else { return }
+    let text: Option<str> = try b.to_str()
+    let .Some(t) = text else { return }
+    if parse_script(path, t) is .Some(s) { seen.push(path.clone()); out.push(s) }
+}
+
+/// Runs a script directly without `/usr/bin/env`, with an allowlisted environment, own process group, and 2 MB output cap.
+pub fn run_script(home: str, path_list: str, env_vars: Vec<(str, str)>, dark: bool, s: Script, values: Vec<str>, leave: |u64| -> bool) -> (bool, str)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let data = "${data_folder(home)}/script-data"
+    if !ensure_private_dir(data) { return (false, "Could not create the folder for script data.") }
+    let .Some((raw_prog, args)) = script_exec_parts(s, values) else {
+        return (false, "Refused to run: invalid interpreter command.")
+    }
+    let full_path = tool_path(home, path_list)
+    let cmd = std.sys.command(resolve_program(raw_prog, full_path))
+    cmd.args = args
+    cmd.cwd = if s.folder.starts_with("~") { "$home${s.folder[1..s.folder.len()]}" } else if is_abs_path(s.folder) { s.folder.clone() } else {
+        let own = std.path.parent(s.path) ?? home
+        if s.folder.is_empty() { own } else { "$own/${s.folder}" }
+    }
+    cmd.env = .Some(safe_child_env(full_path, env_vars, [
+        "VEIN=1", VERSION_LINE, "VEIN_DARK=${if dark { "1" } else { "0" }}", "VEIN_DATA=$data"
+    ]))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false, detached: false }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else { return (false, "Could not run it. Check that “$raw_prog” is installed.") }
+    read_script_output(move child, leave)
+}
+
+const SCRIPT_LOOK_NS: u64 = 250_000_000
+
+/// `leave` is asked a few times a second with the time, and ends the script.
+fn read_script_output(move child: std.sys.IoChild, leave: |u64| -> bool) -> (bool, str) needs { std.sys.Clock, std.sys.Process } {
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + RUN_SECONDS * 1_000_000_000
+    let timed_out = false
+    let too_big = false
+    loop {
+        if buf.len() > SCRIPT_OUT_MAX { too_big = true; break }
+        let now = std.sys.Clock.now()
+        if now >= deadline { timed_out = true; break }
+        if leave(now) { child.abort(); return (false, "Stopped") }
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, std.num.min<u64>(deadline - now, SCRIPT_LOOK_NS))
+        match got {
+            .Ok(0) => break
+            .Ok(_) => {}
+            .Err(e) => if e.kind != .TimedOut { break }
+        }
+    }
+    if timed_out { child.abort(); return (false, "Stopped: it took longer than two minutes.") }
+    if too_big { child.abort(); return (false, "Stopped: it printed more than 2 MB.") }
+    let now = std.sys.Clock.now()
+    let left = if deadline > now { deadline - now } else { 1_000_000 }
+    let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(left)
+    child.abort()
+    let ok = match waited { .Ok(.Some(exit)) => exit == .Code { code: 0 }, _ => false }
+    let text = plain(std.text.from_utf8_lossy(buf.view_of()))
+    (ok, text)
+}
+
+const TEMPLATE: str = """
+#!/bin/bash
+# The lines below tell Vein what this script is. Any language works: change the first line.
+# @vein.title My Script
+# @vein.mode compact
+# @vein.icon ✨
+# @vein.description Says hello
+# @vein.argument1 { "type": "text", "placeholder": "Your name", "optional": true }
+#
+# Modes: full (a page), compact (one line in Vein), silent (a brief message), inline (beside the title)
+
+name="$$1"
+echo "Hello, $${name:-world}!"
+"""
+
+/// The same in the language that Windows brings.
+const TEMPLATE_PS1: str = """
+# The lines below tell Vein what this script is. Any language works: the end of the name says which.
+# @vein.title My Script
+# @vein.mode compact
+# @vein.icon ✨
+# @vein.description Says hello
+# @vein.argument1 { "type": "text", "placeholder": "Your name", "optional": true }
+#
+# Modes: full (a page), compact (one line in Vein), silent (a brief message), inline (beside the title)
+
+$$name = if ($$args[0]) { $$args[0] } else { "world" }
+"Hello, $$name!"
+"""
+
+fn script_template(end: str) -> str { if end == ".ps1" { TEMPLATE_PS1 } else { TEMPLATE } }
+
+/// Writes a new script from the template under a free name atomically (`O_EXCL`, `0600`), and returns its path.
+pub fn new_script(home: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = scripts_dir(home)
+    if !ensure_private_dir(dir) { return .None }
+    for n in 1..100u64 {
+        let path = if n == 1 { "$dir/my-script${new_script_end()}" } else { "$dir/my-script-$n${new_script_end()}" }
+        let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, ONLY_OWNER_FILE)
+        let .Ok(fd) = move opened else { continue }
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(script_template(new_script_end())))
+        std.sys.Fs.close_quiet(move fd)
+        if wrote is .Ok { return .Some(path) }
+        if (try std.sys.Fs.remove(path)) is .Err { return .None }
+        return .None
+    }
+    .None
+}

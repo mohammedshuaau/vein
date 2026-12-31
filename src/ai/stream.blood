@@ -1,0 +1,145 @@
+/// Incremental server-sent event decoding. Never run a tool from a partial event.
+namespace vein
+
+struct AiStream {
+    proto: AiProtocol
+    scanned: u64 = 0
+    start: u64 = 0
+    events: u64 = 0
+    done: bool = false
+    parts: Vec<str> = []
+    args: Vec<str> = []
+    call: AiToolCall = AiToolCall {}
+    /// Whether the present part is one more call, which is left out.
+    other: bool = false
+    /// Letters so far.
+    size: u64 = 0
+    reply: AiReply = AiReply {}
+}
+
+/// More than anyone reads. What came until then is kept.
+const ANSWER_LETTERS_MAX: u64 = 1_048_576
+
+/// How much at the beginning of the buffer is not needed any more. An answer that turns out to be no stream needs all of it.
+fn AiStream.used_up(mut s: AiStream) -> u64 {
+    if s.events == 0 { return 0 }
+    let n = s.start
+    s.scanned = s.scanned - n
+    s.start = 0
+    n
+}
+
+fn AiStream.say(mut s: AiStream, text: str) { s.size += text.len(); s.parts.push(text.clone()) }
+
+/// The transport owns the buffer. Scan only new bytes so split UTF-8 stays intact.
+fn AiStream.consume(mut s: AiStream, bytes: [u8]) -> bool {
+    while s.scanned < bytes.len() {
+        let i = s.scanned
+        s.scanned += 1
+        if bytes[i] != 10 { continue }
+        let line: Option<str> = try std.text.from_utf8_slice(bytes[s.start..i])
+        s.start = s.scanned
+        let .Some(raw) = line else { return false }
+        if !raw.starts_with("data:") { continue }
+        let data = raw[5..raw.len()].trim()
+        if data.is_empty() { continue }
+        s.events += 1
+        if data == "[DONE]" && s.proto == .OpenAi { s.done = true; continue }
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(data)
+        let .Some(root) = parsed else { return false }
+        if root.get_view("error") is .Some(e) && !(e is .Null) {
+            let why = if e.get_view("message") is .Some(m) { m.as_str() ?? "" } else { e.as_str() ?? "" }
+            s.reply.error = if why.is_empty() { "The provider reported an error." } else { why }
+            s.done = true
+            continue
+        }
+        match s.proto {
+            .OpenAi => s.openai_event(root)
+            .Anthropic => s.anthropic_event(root)
+            .Gemini => s.gemini_event(root)
+        }
+    }
+    true
+}
+
+fn AiStream.openai_event(mut s: AiStream, root: std.json.Value) {
+    if root.get_view("usage") is .Some(u) {
+        if u.get_view("prompt_tokens") is .Some(v) { s.reply.usage.input_tokens = v.as_u64() ?? 0 }
+        if u.get_view("completion_tokens") is .Some(v) { s.reply.usage.output_tokens = v.as_u64() ?? 0 }
+    }
+    if root.get_view("choices") is .Some(cs) && cs.at_view(0) is .Some(c) {
+        // Some send an empty reason with each piece.
+        if c.get_view("finish_reason") is .Some(reason) && reason.as_str() is .Some(r) && !r.is_empty() {
+            s.done = true
+            let (cut, trouble) = openai_end(r)
+            if !cut.is_empty() { s.reply.cut = cut }
+            if !trouble.is_empty() { s.reply.error = trouble }
+        }
+        if c.get_view("delta") is .Some(d) {
+            if d.get_view("content") is .Some(t) && t.as_str() is .Some(text) { s.say(text) }
+            if d.get_view("tool_calls") is .Some(calls) && calls.at_view(0) is .Some(call) {
+                if call.get_view("index") is .Some(i) && (i.as_u64() ?? 0) != 0 { return }
+                // Some servers send both again with every piece, but empty.
+                if call.get_view("id") is .Some(v) && v.as_str() is .Some(id) && !id.is_empty() { s.call.id = id }
+                if call.get_view("function") is .Some(f) {
+                    if f.get_view("name") is .Some(v) && v.as_str() is .Some(name) && !name.is_empty() { s.call.name = name }
+                    if f.get_view("arguments") is .Some(a) { s.args.push(a.as_str() ?? "") }
+                }
+            }
+        }
+    }
+}
+
+fn AiStream.anthropic_event(mut s: AiStream, root: std.json.Value) {
+    let kind = if root.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    if kind == "message_stop" { s.done = true }
+    if root.get_view("message") is .Some(m) && m.get_view("usage") is .Some(u) && u.get_view("input_tokens") is .Some(i) {
+        s.reply.usage.input_tokens = i.as_u64() ?? 0
+    }
+    if root.get_view("usage") is .Some(u) && u.get_view("output_tokens") is .Some(o) { s.reply.usage.output_tokens = o.as_u64() ?? 0 }
+    if root.get_view("content_block") is .Some(b) && b.get_view("type") is .Some(k) && (k.as_str() ?? "") == "tool_use" {
+        s.other = !s.call.name.is_empty()
+        if s.other { return }
+        if b.get_view("name") is .Some(n) { s.call.name = n.as_str() ?? "" }
+        if b.get_view("id") is .Some(id) { s.call.id = id.as_str() ?? "" }
+    }
+    if root.get_view("delta") is .Some(d) {
+        if d.get_view("text") is .Some(t) { s.say(t.as_str() ?? "") }
+        if !s.other && d.get_view("partial_json") is .Some(a) { s.args.push(a.as_str() ?? "") }
+        if d.get_view("stop_reason") is .Some(r) {
+            let (cut, trouble) = anthropic_end(r.as_str() ?? "")
+            if !cut.is_empty() { s.reply.cut = cut }
+            if !trouble.is_empty() { s.reply.error = trouble }
+        }
+    }
+}
+
+fn AiStream.gemini_event(mut s: AiStream, root: std.json.Value) {
+    if gemini_refusal(root) is .Some(why) { s.reply.error = why; s.done = true; return }
+    let part = parse_gemini_reply(root)
+    if !part.text.is_empty() { s.say(part.text) }
+    if !part.tool_calls.is_empty() && s.reply.tool_calls.is_empty() { s.reply.tool_calls = part.tool_calls.clone() }
+    if root.get_view("usageMetadata") is .Some(_) { s.reply.usage = part.usage }
+    if root.get_view("candidates") is .Some(cs) && cs.at_view(0) is .Some(c) && c.get_view("finishReason") is .Some(r) {
+        s.done = true
+        if (r.as_str() ?? "") == "MAX_TOKENS" { s.reply.cut = AT_LIMIT } else if (r.as_str() ?? "") != "STOP" { s.reply.error = "Gemini stopped before completing the answer." }
+    }
+}
+
+fn AiStream.result(s: AiStream) -> AiReply {
+    if !s.reply.error.is_empty() { return AiReply { error: s.reply.error.clone(), usage: s.reply.usage } }
+    // Vein itself ended it. What came until then is still worth reading.
+    let ended = !s.reply.cut.is_empty() && !s.done && s.call.name.is_empty()
+    if !ended && (!s.done || s.start != s.scanned) { return AiReply { error: "Interrupted answer. Please try again.", usage: s.reply.usage } }
+    let out = s.reply.clone()
+    out.text = std.text.join(s.parts, "")
+    if !s.call.name.is_empty() {
+        let call = s.call.clone()
+        if !s.args.is_empty() { call.args_json = std.text.join(s.args, "") }
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(call.args_json)
+        if parsed is .None { return AiReply { error: "Incomplete tool arguments.", usage: s.reply.usage } }
+        out.tool_calls.push(call)
+    }
+    if out.text.is_empty() && out.tool_calls.is_empty() { out.error = "Empty response from provider." }
+    out
+}

@@ -1,0 +1,82 @@
+/// Questions to AI about the app in front (`AI-37`). What was read there is held in memory for as long as its answer shows, and never saved.
+namespace vein
+
+/// What a conversation is about, and the only provider that the user agreed to send it to.
+@derive(Eq) pub struct AiAbout { chat: str, words: str, provider: AiProvider }
+
+const QUESTION_MAX: u64 = 8_000
+
+/// Nothing from an app whose copies are ignored goes to an AI. Password managers are among them from the start.
+fn State.is_ignored_app(s: State, app: FrontApp) -> bool {
+    for id in s.prefs.clip_ignored { if !id.is_empty() && (lower(id) == lower(app.id) || lower(id) == lower(app.name)) { return true } }
+    false
+}
+
+/// The question, and a choice of what goes along with it.
+fn State.ask_around(mut s: State, around: Around, mut cmds: ui.Cmds<Msg>) {
+    s.moment.asking = 0
+    s.moment.around = around.clone()
+    let offers = around.offers()
+    s.show_form(.Moment { op: .Question }, "Ask About ${s.moment_name()}", [must_ask("Your question"), choices("What goes along", [around.choice(o) for o in offers])], ["", offers[0].key()], mut cmds)
+    // Some apps do not tell it, so nobody should have to wonder where it is.
+    if around.text.is_empty() && around.names.is_empty() && moment_powers() & READ_TEXT != 0 { s.note = .Some(Note { text: "No selected text was found in ${s.moment_name()}" }) }
+}
+
+fn State.confirm_around(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let question = s.values[0].trim()
+    if question.len() > QUESTION_MAX { s.note = .Some(Note { text: "Shorten the question", ok: false }); cmds.focus(value_id(0)); return }
+    for o in s.moment.around.offers() { if o.key() == s.values[1] { s.moment.along = o } }
+    s.moment.text = question
+    s.confirm_moment(.SendAround, "Ask About ${s.moment_name()}")
+}
+
+/// Asks after the yes. The question is kept with the other chats, and what was read is not.
+fn State.send_around(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let .Some(prov) = s.active_ai_provider() else { s.moment_refused("Add an AI provider first", mut cmds); return }
+    let (question, around, along) = (s.moment.text.clone(), s.moment.around.clone(), s.moment.along)
+    s.leave_page()
+    s.ai.panel_draft = ""
+    let id = s.new_chat_id()
+    let turns: Vec<AiTurn> = [AiTurn { role: "user", text: question.clone(), model: prov.model.clone(), at: s.now, attachment_name: around.label(along) }]
+    upsert_chat(mut s.ai.chats, AiChat { id: id.clone(), title: chat_title_from_prompt(question), provider_id: prov.id.clone(), model: prov.model.clone(), updated_at: s.now, turns: turns.clone(), plain: true })
+    s.ai.about = .Some(AiAbout { chat: id.clone(), words: around.words(along), provider: prov.clone() })
+    if !s.ai.chat_open { s.ai.active_chat_id = id.clone() }
+    s.effects.push(.Ai { work: .SaveChats })
+    s.dispatch_ai_chat(id, prov, "", turns, "", AiAskOpts { title: chat_title_from_prompt(question) })
+}
+
+/// An id that no chat has. The clock of the launcher can stand still for minutes, so the time alone does not tell two apart.
+fn State.new_chat_id(s: State) -> str {
+    let n = s.run + 1
+    loop {
+        let id = "chat_${s.now}_$n"
+        let taken = for c in s.ai.chats { if c.id == id { break true } } else { false }
+        if !taken { return id }
+        n += 1
+    }
+}
+
+/// Whether a conversation holds words that somebody else can have written, so that its AI never gets tools, also not after a restart.
+fn State.is_plain_chat(s: State, id: str) -> bool { for c in s.ai.chats { if c.id == id { break c.plain } } else { false } }
+
+/// What was read goes with the first question each time, because a provider remembers nothing. Another provider never gets it.
+fn State.about_for(s: State, id: str, provider: AiProvider) -> Option<str> {
+    let .Some(a) = s.ai.about.clone() else { return .None }
+    if a.chat == id && s.is_plain_chat(id) && a.provider.id == provider.id && same_destination(a.provider, provider) { .Some(a.words) } else { .None }
+}
+
+fn turns_about(turns: Vec<AiTurn>, words: str) -> Vec<AiTurn> {
+    let out = [t.clone() for t in turns]
+    for i in 0..out.len() { if out[i].role == "user" { out[i].text = with_around(out[i].text, words); break } }
+    out
+}
+
+/// Forgets what was read once neither the launcher nor the Chat window shows the conversation.
+fn State.settle_about(mut s: State) {
+    let .Some(a) = s.ai.about.clone() else { return }
+    // A launcher that was only interrupted shows its answer again. One that was closed does not.
+    let here = (s.shown || s.paused_panel) && s.ai.panel_provider is .Some(_) && s.ai.panel_chat_id == a.chat
+    let there = s.ai.chat_open && s.ai.active_chat_id == a.chat
+    let kept = for c in s.ai.chats { if c.id == a.chat { break true } } else { false }
+    if !kept || (!here && !there) { s.ai.about = .None }
+}

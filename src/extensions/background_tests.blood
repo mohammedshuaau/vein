@@ -1,0 +1,67 @@
+/// How often things run, what they may say, and what a service may answer.
+namespace vein
+
+test "how often is read in plain steps between a minute and a day" {
+    assert read_every("15m") == 900 && read_every("2H") == 7200 && read_every("1d") == 86_400 && read_every("5s") == 60 && read_every("9d") == 86_400
+    for bad in ["", "m", "0m", "-5m", "5", "5x", "ü5m", "9999999m"] { assert read_every(bad) == 0 }
+    assert every_words(900) == "every 15 minutes" && every_words(3600) == "every hour" && every_words(7200) == "every 2 hours" && every_words(86_400) == "every day" && every_words(60) == "every minute"
+}
+
+fn a_watcher() -> ExtManifest { ExtManifest { name: "w", title: "Watch", permissions: ["network:example.org", "notify"], commands: [ExtCommand { name: "go", title: "Go", every: "1m", menu: true }] } }
+
+test "a background answer keeps only lines that the extension may have" {
+    let line = r#"{"jsonrpc":"2.0","id":4,"result":{"message":"Two\nnew",
+"menu":{"text":"2 open and much more than fits here","items":[{"title":"One","do":"open","target":"https://example.org/1"},{"title":"Evil","do":"open","target":"https://evil.example/"},
+{"title":"File","do":"open","target":"/etc/passwd"},{"title":"Go","do":"run","target":"go"},{"title":"No","do":"run","target":"nope"},{"title":"Words"},{"title":"X","do":"copy","target":"x"}]}}}"#
+    let .Ok(r) = parse_background(line, 4, a_watcher()) else { assert false; return }
+    let .Some(m) = r.menu else { assert false; return }
+    assert [i.title.clone() for i in m.items] == ["One", "Go", "Words"] && m.text.len() <= 24 && !r.message.contains("\n") && !r.message.is_empty()
+    let .Ok(silent) = parse_background(line, 4, ExtManifest { permissions: [], ..a_watcher() }) else { assert false; return }
+    assert silent.message.is_empty()
+    assert parse_background(line, 5, a_watcher()) is .Err(_) && parse_background("nonsense", 4, a_watcher()) is .Err(_)
+    assert parse_background(r#"{"id":4,"error":{"message":"No network"}}"#, 4, a_watcher()) == .Err("No network")
+    let many = std.text.join([r#"{"title":"L"}"# for _ in 0..40u64], ",")
+    let .Ok(full) = parse_background("{\"id\":4,\"result\":{\"menu\":{\"items\":[$many]}}}", 4, a_watcher()) else { assert false; return }
+    assert full.menu is .Some(all) && all.items.len() == MENU_LINES_MAX
+}
+
+test "failures wait longer each time, but never more than a day" {
+    assert next_after(1000, 60, 0) == 1060 && next_after(1000, 60, 1) == 1120 && next_after(1000, 60, 2) == 1240 && next_after(0, 60, 99) == EVERY_MOST
+}
+
+test "a command in the background needs a time, and a menu needs a background" {
+    let raw = r#"{"name":"w","protocol":1,"run":["a"],"commands":[{"name":"a","every":"soon","menu":true},{"name":"b","every":"5m","menu":true}]}"#
+    let .Some(m) = parse_manifest("/e", raw) else { assert false; return }
+    assert m.commands[0].every.is_empty() && !m.commands[0].menu && m.commands[1].every == "5m" && m.commands[1].menu
+}
+
+fn a_service() -> ExtService { ExtService { name: "hub", title: "Hub", code_url: "https://example.org/code", token_url: "https://example.org/token", client_id: "c", scopes: ["read"] } }
+
+test "a service has to be encrypted, public and among the permissions" {
+    let may: Vec<str> = ["network:example.org"]
+    assert tidy_services([a_service()], may).len() == 1 && tidy_services([a_service(), a_service()], may).len() == 1
+    assert tidy_services([a_service()], []).is_empty() && tidy_services([a_service()], ["network:other.example"]).is_empty()
+    for bad in ["http://example.org/token", "https://evil.example/token", "https://127.0.0.1/token", "https://example.org.evil.example/token", "file:///etc",
+        ""] { assert tidy_services([ExtService { token_url: bad.clone(), ..a_service() }], may).is_empty() }
+}
+
+test "a code is shown only with a page that can be trusted to be what it says" {
+    let good = r#"{"device_code":"d","user_code":"AB-12","verification_uri":"https://example.org/go","expires_in":600,"interval":5}"#
+    let .Ok(c) = read_code(good) else { assert false; return }
+    assert c.user_code == "AB-12" && c.interval == 5
+    assert read_code(good.replace("verification_uri", "verification_url")) is .Ok(_)
+    for bad in [good.replace("https:", "http:"), good.replace("example.org/go", "me@example.org"), good.replace("AB-12", "a\\nb"), good.replace("AB-12", ""), "{",
+        r#"{"error":"nope"}"#] { assert read_code(bad) is .Err(_) }
+    let .Ok(odd) = read_code(good.replace("600", "99999999").replace("\"interval\":5", "\"interval\":0")) else { assert false; return }
+    assert odd.expires_in == CODE_MOST && odd.interval == CODE_ASK_LEAST
+}
+
+test "tokens belong to the service that gave them" {
+    let x = a_service()
+    assert read_tokens(r#"{"error":"authorization_pending"}"#, x, 0, "") == .Wait && read_tokens(r#"{"error":"slow_down"}"#, x, 0, "") == .Slower
+    assert read_tokens(r#"{"error":"access_denied"}"#, x, 0, "") is .Failed { .. } && read_tokens("{}", x, 0, "") is .Failed { .. } && read_tokens("<html>", x, 0, "") == .Wait
+    let .Done { tokens } = read_tokens(r#"{"access_token":"t","expires_in":3600}"#, x, 1000, "old") else { assert false; return }
+    assert tokens == ExtTokens { access: "t", refresh: "old", expires: 4600, place: token_place(x) }
+    assert token_place(x) != token_place(ExtService { client_id: "other", ..a_service() })
+    assert token_request(x, "a&b=c").contains("device_code=a%26b%3Dc")
+}

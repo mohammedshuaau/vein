@@ -1,0 +1,316 @@
+/// The app manager from the launcher: its views, what it offers for an app, questions before anything goes, and late answers.
+namespace vein
+
+const MANAGER_NOW: u64 = 1_798_500_000
+
+fn here(name: str) -> str { if app_powers() & APPS_REMOVE != 0 { "/Applications/$name.app" } else { "/opt/$name" } }
+
+fn installed(name: str, days: u64) -> ManagedApp {
+    ManagedApp { path: here(name), name: name.clone(), facts: AppFacts { id: "com.test.$name", version: "1.0", build: "10", used: .Some(MANAGER_NOW - days * 86_400) } }
+}
+
+fn app_reading() -> Readings {
+    Readings {
+        processor: .Some(100), core_count: 4
+        apps: [AppUse { path: here("Orchid"), name: "Orchid", share: .Some(50), memory: 4000, count: 2 }, AppUse { path: here("Clip"), name: "Clip", share: .Some(0), memory: 9000, count: 1 }]
+        running: [RunningApp { pid: 5, shows: .Open, path: here("Orchid"), name: "Orchid" }, RunningApp { pid: 6, shows: .Menu, path: here("Clip"), name: "Clip" }, RunningApp { pid: 7, shows: .Hidden,
+            path: here("Ghost"), name: "Ghost" }]
+    }
+}
+
+fn managing() -> State {
+    let s = sample()
+    s.apps = [Item { kind: .App, title: n.clone(), detail: "", target: here(n) } for n in ["Orchid", "Clip", "Old"]]
+    s.reindex()
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Manager })
+    s.now = MANAGER_NOW
+    send(mut s, .Manage { msg: .Looked { apps: [installed("Orchid", 0), installed("Clip", 2), installed("Old", 200)] } })
+    send(mut s, .Monitor { msg: .Read { now: app_reading() } })
+    s.effects = []
+    s
+}
+
+
+fn app_offers(s: State, item: Item) -> Vec<str> { [a.title.clone() for a in s.actions_for(item)] }
+
+fn line(s: State, target: str) -> Item { for r in s.results { if r.target == target { return r.clone() } }; Item { kind: .Command, title: "missing", detail: "", target: "" } }
+
+fn act_on(mut s: State, item: Item, title: str) {
+    let cmds = ui.Cmds.new<Msg>()
+    for a in s.actions_for(item) { if a.title == title { s.perform(a, item, mut cmds); return } }
+    assert false
+}
+
+fn sent(s: State) -> Vec<ManagerEffect> { let out: Vec<ManagerEffect> = []; for e in s.effects { if e is .Manage { work } { out.push(work.clone()) } }; out }
+
+fn small_plan(name: str) -> Removal { Removal { name: name.clone(), app: here(name), parts: [AppPart { path: here(name), size: .Some(100) }, AppPart { path: "/L/com.test.$name", size: .Some(20) }] } }
+
+test "the overview shows what is open and in the background, and hides what nobody ever sees" {
+    let s = managing()
+    assert s.watches_monitor() && s.results[0].title == "Orchid" && s.results[0].detail.contains("5.0%")
+    assert titles(s).contains("Clip") && !titles(s).contains("Ghost") && !titles(s).contains("Old")
+    send(mut s, .Typed { text: "ghost" })
+    assert titles(s) == ["Ghost"]
+    // Typing also finds what is not running.
+    send(mut s, .Typed { text: "old" })
+    assert app_powers() & APPS_FACTS == 0 || titles(s).contains("Old")
+}
+
+test "the first reading brings the list to its top, and later ones leave the chosen line alone" {
+    let s = managing()
+    send(mut s, .Hide)
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Manager })
+    send(mut s, .Monitor { msg: .Read { now: app_reading() } })
+    assert s.sel == 0 && s.offset == 0.0 && s.results[0].title == "Orchid"
+    s.sel = 1
+    let more = app_reading()
+    more.running.push(RunningApp { pid: 9, shows: .Open, path: here("Abacus"), name: "Abacus" })
+    send(mut s, .Monitor { msg: .Read { now: more } })
+    assert s.results[s.sel].title == "Clip"
+}
+
+test "an app that has just ended is not listed any more" {
+    let apps = app_reading().running
+    let left = still_running(apps, [ProcessUse { pid: 6, path: "/x", name: "x", share: .None, memory: .None }])
+    assert [a.name.clone() for a in left] == ["Clip"] && still_running(apps, []).is_empty()
+}
+
+test "the place asks which programs are apps, the system monitor does not" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Manager })
+    assert s.effects.contains(.Monitor { work: .ReadApps })
+    let m = sample()
+    send(mut m, .Shown)
+    send(mut m, .Go { place: .Monitor })
+    assert m.effects.contains(.Monitor { work: .Read })
+}
+
+test "only what runs can be quit, and what the system needs is never offered to end or remove" {
+    let s = managing()
+    let open = app_offers(s, line(s, "apps:of:${here("Orchid")}"))
+    assert open.contains("Quit") && open.contains("Force Quit") && open.contains("Restart App") && !open.contains("Add to Favourites") && !open.contains("Set Shortcut")
+    send(mut s, .Typed { text: "old" })
+    if app_powers() & APPS_FACTS != 0 { let idle = app_offers(s, line(s, "apps:of:${here("Old")}")); assert !idle.contains("Quit") && idle.contains("Uninstall") }
+    let own = app_offers(s, Item { kind: .Command, title: "Vein", detail: "", target: "apps:of:${here("Vein")}" })
+    assert !own.contains("Quit") && !own.contains("Uninstall")
+    // The same is offered for an app found from Home.
+    let home = app_offers(s, Item { kind: .App, title: "Orchid", detail: "", target: here("Orchid") })
+    assert home.contains("Quit") && (app_powers() & APPS_REMOVE == 0 || home.contains("Uninstall")) && home.contains("Add to Favourites")
+}
+
+test "quitting asks the app at once, forcing asks the user first" {
+    let s = managing()
+    let item = line(s, "apps:of:${here("Orchid")}")
+    act_on(mut s, item, "Quit")
+    assert sent(s) == [.End { path: here("Orchid"), name: "Orchid", how: .Quit }]
+    s.effects = []
+    act_on(mut s, item, "Force Quit")
+    assert s.page == .Ask && sent(s).is_empty()
+    send(mut s, .Escape)
+    assert s.page == .List && sent(s).is_empty()
+    act_on(mut s, item, "Force Quit")
+    send(mut s, .Run)
+    assert sent(s) == [.End { path: here("Orchid"), name: "Orchid", how: .Force }] && s.place == .Manager
+    send(mut s, .Manage { msg: .Ended { name: "Orchid", how: .Force, problem: "" } })
+    assert s.note is .Some(n) && n.ok && n.text == "Orchid has ended"
+}
+
+test "a process in the system monitor is ended only after a yes, with its number and program" {
+    let s = managing()
+    let item = Item { kind: .Command, title: "node", detail: "", target: "mon:pid:42:/usr/bin/node" }
+    act_on(mut s, item, "End Process")
+    assert s.page == .Ask && s.manager_question(.EndProcess { pid: 42, path: "/usr/bin/node", name: "node" }).2.contains("42")
+    send(mut s, .Run)
+    assert sent(s) == [.EndProcess { pid: 42, path: "/usr/bin/node", name: "node" }]
+    // Without a path nothing guards against a number that was given to another program.
+    assert !app_offers(s, Item { kind: .Command, title: "x", detail: "", target: "mon:pid:1:" }).contains("End Process")
+}
+
+test "uninstalling shows every path first, and only a yes moves exactly those" {
+    if app_powers() & APPS_REMOVE == 0 { return }
+    let s = managing()
+    act_on(mut s, line(s, "apps:of:${here("Orchid")}"), "Uninstall")
+    assert s.page == .Busy && sent(s).len() == 1
+    s.effects = []
+    let plan = Removal { running: true, ..small_plan("Orchid") }
+    send(mut s, .Manage { msg: .Found { run: s.run, plan: .Some(plan.clone()), why: "" } })
+    let (question, advice, details) = s.manager_question(.Remove)
+    assert s.page == .Ask && question.contains("Orchid") && advice.contains("quit first") && details.contains(here("Orchid")) && details.contains("/L/com.test.Orchid")
+    assert sent(s).is_empty()
+    send(mut s, .Run)
+    assert sent(s) == [.Remove { run: s.run, plan }] && s.page == .Busy
+    let moves: Vec<FileMove> = [FileMove { from: here("Orchid"), to: "/T/Orchid" }, FileMove { from: "/L/com.test.Orchid", to: "/T/x" }]
+    send(mut s, .Manage { msg: .Removed { run: s.run, name: "Orchid", moves, problems: [] } })
+    assert s.page == .List && s.note is .Some(n) && n.ok && s.effects.contains(.ScanApps) && !s.manager.removing
+    assert [a.name.clone() for a in s.manager.apps] == ["Clip", "Old"] && titles(s).contains("Put Back Orchid")
+}
+
+test "Escape forgets the plan, and an answer that comes too late asks nothing" {
+    if app_powers() & APPS_REMOVE == 0 { return }
+    let s = managing()
+    act_on(mut s, line(s, "apps:of:${here("Orchid")}"), "Uninstall")
+    let run = s.run
+    send(mut s, .Escape)
+    send(mut s, .Manage { msg: .Found { run, plan: .Some(small_plan("Orchid")), why: "" } })
+    assert s.page == .List && s.manager.plan is .None
+    // A newer question is not replaced by the older answer.
+    act_on(mut s, line(s, "apps:of:${here("Clip")}"), "Uninstall")
+    send(mut s, .Manage { msg: .Found { run, plan: .Some(small_plan("Orchid")), why: "" } })
+    assert s.page == .Busy
+    send(mut s, .Manage { msg: .Found { run: s.run, plan: .None, why: "Clip is not there any more" } })
+    assert s.page == .List && s.note is .Some(n) && !n.ok
+}
+
+test "each removal can be put back, asks once, and keeps what could not go back" {
+    let s = managing()
+    let cmds = ui.Cmds.new<Msg>()
+    s.begin_manager("apps:undo:1", mut cmds)
+    assert sent(s).is_empty()
+    send(mut s, .Manage { msg: .Removed { run: s.run, name: "Orchid", moves: [FileMove { from: "/a", to: "/t/a" }, FileMove { from: "/b", to: "/t/b" }], problems: [] } })
+    send(mut s, .Manage { msg: .Removed { run: s.run, name: "Clip", moves: [FileMove { from: "/c", to: "/t/c" }], problems: [] } })
+    assert titles(s).contains("Put Back Orchid") && titles(s).contains("Put Back Clip")
+    s.begin_manager("apps:undo:1", mut cmds)
+    s.begin_manager("apps:undo:2", mut cmds)
+    assert sent(s) == [.PutBack { id: 1, moves: [FileMove { from: "/t/b", to: "/b" }, FileMove { from: "/t/a", to: "/a" }] }]
+    send(mut s, .Manage { msg: .Returned { id: 1, left: [FileMove { from: "/b", to: "/t/b" }] } })
+    assert s.manager.gone.len() == 2 && s.manager.gone[1].moves == [FileMove { from: "/b", to: "/t/b" }] && s.note is .Some(n) && !n.ok
+    send(mut s, .Manage { msg: .Returned { id: 1, left: [] } })
+    assert s.manager.gone.len() == 1 && s.note is .Some(m) && m.text == "Orchid is back"
+}
+
+test "a shell or another shared program is never quit as a whole" {
+    let s = managing()
+    let r = app_reading()
+    r.apps.push(AppUse { path: "/bin/zsh", name: "zsh", share: .None, memory: 5, count: 9 })
+    send(mut s, .Monitor { msg: .Read { now: r } })
+    let titles_of = app_offers(s, Item { kind: .Command, title: "zsh", detail: "", target: "mon:app:/bin/zsh" })
+    assert !titles_of.contains("Quit") && !titles_of.contains("Force Quit") && !titles_of.contains("Restart App")
+}
+
+test "going away or hiding stops asking online, and nobody reads nothing before an answer" {
+    if app_powers() & APPS_FACTS == 0 { return }
+    let s = managing()
+    let cmds = ui.Cmds.new<Msg>()
+    s.begin_manager("apps:updates", mut cmds)
+    send(mut s, .Run)
+    let run = s.manager.asking
+    send(mut s, .Escape)
+    assert s.manager.view == .Overview && sent(s).contains(.StopLookUp) && s.manager.asking == 0
+    send(mut s, .Manage { msg: .Newer { run, list: [], silent: [] } })
+    assert !s.manager.seen_newer
+    s.begin_manager("apps:updates", mut cmds)
+    send(mut s, .Run)
+    s.effects = []
+    send(mut s, .Hide)
+    assert sent(s) == [.StopLookUp] && !s.manager_empty().contains("No newer")
+}
+
+test "leftovers are looked for again when Vein comes back" {
+    if app_powers() & APPS_LEFT == 0 { return }
+    let s = managing()
+    let cmds = ui.Cmds.new<Msg>()
+    s.begin_manager("apps:leftovers", mut cmds)
+    assert s.manager_empty() == "Looking…"
+    send(mut s, .Manage { msg: .Orphans { run: s.manager.seeking, list: [] } })
+    assert s.manager_empty() == "No leftovers were found."
+    send(mut s, .Hide)
+    s.effects = []
+    send(mut s, .Shown)
+    send(mut s, .Manage { msg: .Looked { apps: [installed("Orchid", 0)] } })
+    let again = for w in sent(s) { if w is .Orphans { .. } { break true } } else { false }
+    assert again
+}
+
+test "a removal that ends while Vein is hidden is told, and the plan does not come back" {
+    let s = managing()
+    s.ask_removal(small_plan("Orchid"))
+    send(mut s, .Run)
+    send(mut s, .Hide)
+    send(mut s, .Manage { msg: .Removed { run: s.run, name: "Orchid", moves: [], problems: ["Orchid is still open. It may be asking you something. Nothing was removed"] } })
+    assert !s.shown && s.hud is .Some(h) && !h.ok && s.manager.plan is .None && !s.manager.removing
+}
+
+test "sizes are added up one at a time, only while they can be seen" {
+    if app_powers() & APPS_FACTS == 0 { return }
+    let s = managing()
+    assert sent(s).is_empty()
+    let cmds = ui.Cmds.new<Msg>()
+    s.begin_manager("apps:installed", mut cmds)
+    assert sent(s) == [.Measure { path: here("Orchid") }]
+    send(mut s, .Manage { msg: .Measured { path: here("Orchid"), size: 5_000_000 } })
+    assert sent(s).len() == 2 && s.manager.measuring == here("Clip") && titles(s)[0] == "Orchid" && s.results[0].detail.starts_with("5.0 MB")
+    send(mut s, .Hide)
+    send(mut s, .Manage { msg: .Measured { path: here("Clip"), size: 9_000_000 } })
+    assert sent(s).len() == 2 && s.manager.measuring.is_empty()
+    // Coming back goes on where it stopped, and a new look keeps sizes of the same build only.
+    send(mut s, .Shown)
+    assert sent(s).contains(.Measure { path: here("Old") }) && s.manager.measuring == here("Old")
+    let next = installed("Clip", 2)
+    next.facts.build = "11"
+    send(mut s, .Manage { msg: .Looked { apps: [installed("Orchid", 0), next] } })
+    assert s.manager.apps[0].size == .Some(5_000_000) && s.manager.apps[1].size is .None
+}
+
+test "Escape and Backspace go from a list to the overview, then Home" {
+    let s = managing()
+    let cmds = ui.Cmds.new<Msg>()
+    s.begin_manager("apps:starters", mut cmds)
+    assert s.manager.view == .Starters
+    send(mut s, .Escape)
+    assert s.place == .Manager && s.manager.view == .Overview
+    s.begin_manager("apps:starters", mut cmds)
+    send(mut s, .Back)
+    assert s.place == .Manager && s.manager.view == .Overview
+    send(mut s, .Escape)
+    assert s.place == .Home
+}
+
+test "nothing goes online before a yes, and the question names who is asked" {
+    if app_powers() & APPS_FACTS == 0 { return }
+    let s = managing()
+    s.manager.apps[0].facts.feed = "https://orchid.example/feed.xml"
+    s.manager.apps[1].facts.store = true
+    let cmds = ui.Cmds.new<Msg>()
+    s.begin_manager("apps:updates", mut cmds)
+    let (_, _, details) = s.manager_question(.LookUp)
+    assert s.page == .Ask && sent(s).is_empty() && details.contains("orchid.example") && details.contains("Clip") && !details.contains("Old")
+    send(mut s, .Escape)
+    assert sent(s).is_empty()
+    s.begin_manager("apps:updates", mut cmds)
+    send(mut s, .Run)
+    let run = s.manager.asking
+    assert sent(s).len() == 1 && s.manager_empty() == "Asking…"
+    let u = AppUpdate { name: "Orchid", path: here("Orchid"), have: "1.0", new: "2.0", from: .Maker }
+    send(mut s, .Manage { msg: .Newer { run: run + 7, list: [u.clone()], silent: [] } })
+    assert s.results.is_empty()
+    send(mut s, .Manage { msg: .Newer { run, list: [u], silent: ["Clip"] } })
+    assert titles(s) == ["Orchid", "Clip", "Look Again"] && s.results[0].detail.starts_with("1.0  →  2.0")
+}
+
+test "leftovers are asked about with their paths, and leave the list when they went" {
+    if app_powers() & APPS_LEFT == 0 { return }
+    let s = managing()
+    let cmds = ui.Cmds.new<Msg>()
+    s.begin_manager("apps:leftovers", mut cmds)
+    assert sent(s).len() == 1
+    send(mut s, .Manage { msg: .Orphans { run: s.manager.seeking, list: [Remains { id: "com.gone.tool", parts: [AppPart { path: "/L/com.gone.tool" }] }] } })
+    s.begin_manager("apps:left:com.gone.tool", mut cmds)
+    assert s.page == .Ask && s.manager_question(.Remove).2.contains("/L/com.gone.tool")
+    send(mut s, .Run)
+    send(mut s, .Manage { msg: .Removed { run: s.run, name: "com.gone.tool", moves: [FileMove { from: "/L/com.gone.tool", to: "/T/x" }], problems: [] } })
+    assert s.manager.view == .Leftovers && titles(s) == ["Put Back com.gone.tool"]
+}
+
+test "the end of a removal does not close a page that somebody opened meanwhile" {
+    let s = managing()
+    send(mut s, .Manage { msg: .Found { run: s.run, plan: .Some(small_plan("Orchid")), why: "" } })
+    s.manager.removing = true
+    let removing = s.run
+    s.run += 1
+    s.page = .Busy; s.purpose = .Manage { op: .Remove }
+    send(mut s, .Manage { msg: .Removed { run: removing, name: "Orchid", moves: [], problems: [] } })
+    assert s.page == .Busy
+}

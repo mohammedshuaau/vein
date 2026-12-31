@@ -1,0 +1,50 @@
+/// What an index may say about a skin.
+namespace vein
+
+fn mint_offer() -> SkinOffer { SkinOffer { name: "Mint", version: "1.0", author: "Ada", path: "skins/mint.json", digest: "a".repeat(64), preview: .Some(Skin { name: "Mint", width: 700.0 }) } }
+
+test "an entry for a skin has to be whole, and says what is wrong" {
+    let good = mint_offer()
+    assert offer_problem(good, "/x").is_empty()
+    let theme = SkinOffer { path: "skins/tide", programs: ["python3"], ..good.clone() }
+    assert offer_problem(theme, "/x").is_empty() && theme.scripted() && !good.scripted()
+    let bad: Vec<SkinOffer> = [
+        SkinOffer { name: "", ..good.clone() }, SkinOffer { name: "../x", ..good.clone() }, SkinOffer { name: ".x", ..good.clone() }, SkinOffer { name: "liquid", ..good.clone() }
+        SkinOffer { digest: "ab", ..good.clone() }, SkinOffer { path: "../mint.json", ..good.clone() }, SkinOffer { path: "/mint.json", ..good.clone() }, SkinOffer { path: "", ..good.clone() }
+        SkinOffer { preview: .None, ..good.clone() }, SkinOffer { programs: ["python3"], ..good.clone() }, SkinOffer { programs: ["-x"], ..theme.clone() }
+        SkinOffer { source: "https://example.org/a", ..good.clone() }, SkinOffer { source: "http://example.org/a", commit: "b".repeat(40), ..good.clone() }
+        SkinOffer { source: "git@example.org:a/b.git", commit: "b".repeat(40), ..good.clone() }
+    ]
+    for o in bad { assert !offer_problem(o, "https://example.org/index").is_empty() }
+    assert offer_problem(SkinOffer { source: "https://example.org/a", commit: "b".repeat(40), ..good.clone() }, "/x").is_empty()
+}
+
+test "an index can hold skins only, and leaves out broken ones and second ones of a name" {
+    let twice = SkinOffer { name: "MINT", ..mint_offer() }
+    let wild = SkinOffer { name: "Wild", description: "a\nb", preview: .Some(Skin { name: "Liquid", width: 99999.0 }), ..mint_offer() }
+    let file = IndexFile { format: INDEX_FORMAT, name: "Acme", skins: [mint_offer(), twice, SkinOffer { name: "x" }, wild] }
+    let .Ok(x) = read_index(std.json.encode(file), "/x") else { assert false; return }
+    assert x.entries.is_empty() && x.skins.len() == 2 && x.left_out == 2
+    // The look goes by the name of its entry and stays within what a skin may be.
+    let look = x.skins[1].preview ?? Skin {}
+    assert look.name == "Wild" && look.width == 1200.0 && !x.skins[1].description.contains("\n")
+    let many = IndexFile { format: INDEX_FORMAT, name: "Acme", skins: [mint_offer() for _ in 0..OFFERS_MAX + 1] }
+    assert read_index(std.json.encode(many), "/x") is .Err(_)
+}
+
+test "an index that was kept by an older version has no skins and still reads" {
+    let old: Option<ExtIndex> = try std.json.decode<ExtIndex>(r#"{"slug":"acme","name":"Acme","source":"/x","read":5,"entries":[]}"#)
+    assert old is .Some(x) && x.skins.is_empty() && x.slug == "acme"
+}
+
+test "the address of a skin leads to it and to nothing else" {
+    let list: Vec<ExtIndex> = [ExtIndex { slug: "acme", skins: [mint_offer()] }]
+    assert offer_in(list, skin_address("acme", "Mint")) is .Some(_)
+    for bad in ["index:acme/Mint", "index-skin:acme/mint", "index-skin:other/Mint", "index-skin:acme", "index-skin:../Mint", ""] { assert offer_in(list, bad) is .None }
+    assert read_index_address(skin_address("acme", "Mint")) is .None
+}
+
+test "two looks are the same whatever they are called" {
+    assert same_look(Skin { name: "A", author: "x" }, Skin { name: "B" }) && !same_look(Skin {}, Skin { width: 700.0 })
+    assert theme_programs(["python3", "theme.py"]) == ["python3"] && theme_programs(["./run", "x"]).is_empty() && theme_programs([]).is_empty()
+}

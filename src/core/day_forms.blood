@@ -1,0 +1,235 @@
+/// The forms and questions of the dashboard, the checks behind them, and the actions of its lines.
+namespace vein
+
+fn yes_no(label: str) -> Argument { choices(label, [Choice { title: "No", value: "no" }, Choice { title: "Yes", value: "yes" }]) }
+
+fn yes(on: bool) -> str { if on { "yes" } else { "no" } }
+
+/// A day as a form shows it, so that it can be read back.
+fn State.day_field(s: State, day: u64) -> str { if day == 0 { "" } else if day == s.today() { "today" } else if day == s.today() + 1 { "tomorrow" } else { iso_day(day) } }
+
+/// Shows the form for something new, or for the thing with this number.
+fn State.ask_day(mut s: State, op: DayForm, mut cmds: ui.Cmds<Msg>) {
+    let b = s.day.book.clone()
+    let when = "Day, such as tomorrow, friday or 2026-12-31"
+    let (title, fields, values): (str, Vec<Argument>, Vec<str>) = match op {
+        .Task { id } => {
+            let t = for x in b.tasks { if x.id == id { break x.clone() } } else { DayTask {} }
+            (if id == 0 { "New Task" } else { "Edit Task" }, [Argument { placeholder: "What to do" }, Argument { placeholder: when, optional: true }], [t.text.clone(), s.day_field(t.day)])
+        }
+        .Reminder { id } => {
+            let r = for x in b.reminders { if x.id == id { break x.clone() } } else { Reminder { day: s.today() } }
+            let again: Vec<Choice> = [Choice { title: "Never", value: "" }, Choice { title: "Every day", value: "daily" }, Choice { title: "On weekdays", value: "weekdays" },
+                Choice { title: "Every week", value: "weekly" }]
+            (if id == 0 { "New Reminder" } else { "Edit Reminder" }, [Argument { placeholder: "What to remind you of" }, Argument { placeholder: when },
+                Argument { placeholder: "Time, such as 9:00 AM" }, may_be_none("Again", again)],
+                [r.text.clone(), s.day_field(r.day), if id == 0 { "" } else { minute_words(r.minute) }, r.repeat.clone()])
+        }
+        .Habit { id } => (if id == 0 { "New Habit" } else { "Edit Habit" }, [Argument { placeholder: "What to do every day" }], [for x in b.habits { if x.id == id { break x.name.clone() } } else { "" }])
+        .Date { id } => {
+            let d = for x in b.dates { if x.id == id { break x.clone() } } else { BigDay {} }
+            (if id == 0 { "New Countdown" } else { "Edit Countdown" }, [Argument { placeholder: "What you look forward to" }, Argument { placeholder: when }, yes_no("Comes back every year")],
+                [d.name.clone(), if d.day == 0 { "" } else { iso_day(d.day) }, yes(d.yearly)])
+        }
+        .Project { id } => {
+            let p = for x in b.projects { if x.id == id { break x.clone() } } else { Project {} }
+            (if id == 0 { "New Project" } else { "Edit Project" }, [Argument { placeholder: "Name" }, Argument { placeholder: "Hours a week you plan for it", optional: true }],
+                [p.name.clone(), if p.goal == 0 { "" } else { "${p.goal}" }])
+        }
+        .AddTime { project } => ("Add Time to ${s.project_name(project)}", [Argument { placeholder: "Minutes" }, Argument { placeholder: when },
+            Argument { placeholder: "What you did", optional: true }], ["", "today", ""])
+        .Expense { id } => {
+            let e = for x in b.expenses { if x.id == id { break x.clone() } } else { Expense { day: s.today() } }
+            (if id == 0 { "Write Down an Expense" } else { "Edit Expense" }, [Argument { placeholder: "Amount, such as 12.50" }, Argument { placeholder: "For what" },
+                Argument { placeholder: "Kind, such as food", optional: true }, Argument { placeholder: when }],
+                [if id == 0 { "" } else { "${e.cents / 100}.${pad2((e.cents % 100).to_i64())}" }, e.what.clone(), e.tag.clone(), s.day_field(e.day)])
+        }
+        .Sticky { id } => {
+            let n = for x in b.stickies { if x.id == id { break x.clone() } } else { Sticky {} }
+            (if id == 0 { "New Sticky Note" } else { "Edit Sticky Note" }, [Argument { placeholder: "Text. A | begins a new line" },
+                choices("Colour", [Choice { title: c.clone(), value: c.clone() } for c in STICKY_COLOURS])], [n.text.replace("\n", " | "), n.colour.clone()])
+        }
+        .Times => {
+            let p = s.prefs.day.tidy()
+            ("My Day Settings", [Argument { placeholder: "Minutes of work" }, Argument { placeholder: "Minutes of a short break" },
+                Argument { placeholder: "Minutes of a long break, after four rounds" }, Argument { placeholder: "Currency, such as $ or MVR", optional: true }], ["${p.work}", "${p.rest}",
+                    "${p.long_rest}", p.currency.clone()])
+        }
+        .Menu => ("Menu Bar Widgets", [yes_no("What is running, in minutes"), yes_no("The next reminder or event of today"), yes_no("How many tasks are left for today")],
+            [yes(s.prefs.day.menu_timer), yes(s.prefs.day.menu_next), yes(s.prefs.day.menu_tasks)])
+        .Export { money } => (if money { "Export Expenses" } else { "Export Time" }, [Argument { placeholder: "Where to save the .csv file" }], [if money { "~/Documents/expenses.csv" } else { "~/Documents/time.csv" }])
+        .Delete { .. } | .ClearDone | .DeleteUse => return
+    }
+    s.show_form(.Day { op: op.clone() }, title, move fields, move values, mut cmds)
+}
+
+/// Stays on the field that is wrong and says why.
+fn State.day_field_wrong(mut s: State, at: u64, why: str, mut cmds: ui.Cmds<Msg>) { s.value_at = at; s.note = .Some(Note { text: why.clone(), ok: false }); cmds.focus(value_id(at)) }
+
+const NO_DAY: str = "Write a day such as tomorrow, friday or 2026-12-31"
+
+/// The answers can speak of today or of a time, so the clock is read first. `answer_day` goes on from there.
+fn State.submit_day(mut s: State) { s.at_moment(.Submit) }
+
+/// Chooses the thing that was made last, where the list shows it. Everything in the book has a number of its own.
+fn State.choose_made(mut s: State) {
+    for i in 0..s.results.len() { if day_thing(s.results[i].target) is .Some((_, id)) && id == s.day.book.count { s.sel = i; s.follow(); return } }
+}
+
+fn State.after_day_form(mut s: State, said: str, mut cmds: ui.Cmds<Msg>) {
+    let makes = s.sel < s.results.len() && s.results[s.sel].target.starts_with("day:new:")
+    // What was typed to find the form has done its work, and the list shows the change.
+    if s.place == .Day { s.query = ""; s.turn += 1 }
+    s.settle(said)
+    // The new thing is wanted next, and not the line that makes another one.
+    if makes { if s.place == .Day { s.top() }; s.choose_made() }
+    s.focus_list(mut cmds)
+}
+
+fn State.answer_day(mut s: State, op: DayForm, mut cmds: ui.Cmds<Msg>) {
+    let v = [x.trim() for x in s.values]
+    let today = s.today()
+    let said: Result<str, str> = match op {
+        .Task { id } => {
+            let on: Option<u64> = if v[1].is_empty() { .Some(0) } else { read_day(v[1], today) }
+            let .Some(d) = on else { s.day_field_wrong(1, NO_DAY, mut cmds); return }
+            s.keep_task(DayTask { id, text: day_text(v[0]), day: d })
+        }
+        .Reminder { id } => {
+            let .Some(d) = read_day(v[1], today) else { s.day_field_wrong(1, NO_DAY, mut cmds); return }
+            let .Some(minute) = parse_hm_minutes(read_hm(v[2]) ?? "") else { s.day_field_wrong(2, "Write a time such as 9:00 AM or 21:00", mut cmds); return }
+            let next = Reminder { id, text: day_text(v[0]), day: d, minute, repeat: v[3].clone() }
+            if next.at() <= local_seconds(s.now, s.tz_offset) { s.day_field_wrong(if d < today { 1 } else { 2 }, "That moment has passed", mut cmds); return }
+            s.keep_reminder(next)
+        }
+        .Habit { id } => s.keep_habit(Habit { id, name: day_text(v[0]) })
+        .Date { id } => {
+            let yearly = v[2] == "yes"
+            let on: Option<u64> = if read_day(v[1], today) is .Some(d) { .Some(d) } else if yearly { next_such_day(v[1], today) } else { .None }
+            let .Some(d) = on else { s.day_field_wrong(1, NO_DAY, mut cmds); return }
+            s.keep_date(BigDay { id, name: day_text(v[0]), day: d, yearly })
+        }
+        .Project { id } => {
+            let goal: Option<u64> = if v[1].is_empty() { .Some(0) } else { amount(v[1]) }
+            let .Some(hours) = goal else { s.day_field_wrong(1, "Write hours as a number, such as 10", mut cmds); return }
+            if hours > 168 { s.day_field_wrong(1, "A week has 168 hours", mut cmds); return }
+            s.keep_project(Project { id, name: day_text(v[0]), goal: hours })
+        }
+        .AddTime { project } => {
+            let minutes = amount(v[0]) ?? 0
+            if minutes == 0 || minutes > 1440 { s.day_field_wrong(0, "Write the minutes as a number, up to 1440", mut cmds); return }
+            let .Some(d) = read_day(v[1], today) else { s.day_field_wrong(1, NO_DAY, mut cmds); return }
+            if d > today || d + 3650 < today { s.day_field_wrong(1, "Choose a day that has been", mut cmds); return }
+            if s.day.book.stretches.len() >= STRETCHES_MAX { s.day_field_wrong(0, TIME_FULL, mut cmds); return }
+            // All of it belongs to the day that was chosen.
+            let start = s.zone().day_start(d)
+            let so_far = s.now - std.num.min<u64>(start, s.now)
+            if d == today && minutes * 60 > so_far { s.day_field_wrong(0, "Today is only ${span_words(so_far)} old", mut cmds); return }
+            let from = std.num.max<u64>(if d == today { s.now - minutes * 60 } else { start }, 1)
+            s.day.book.stretches.push(Stretch { project, from, to: from + minutes * 60, note: day_text(v[2]) })
+            .Ok("Added ${span_words(minutes * 60)}")
+        }
+        .Expense { id } => {
+            let .Some(cents) = read_cents(v[0]) else { s.day_field_wrong(0, "Write an amount such as 12.50", mut cmds); return }
+            let .Some(d) = read_day(v[3], today) else { s.day_field_wrong(3, NO_DAY, mut cmds); return }
+            s.keep_expense(Expense { id, cents, what: day_text(v[1]), tag: lower(day_text(v[2])), day: d })
+        }
+        .Sticky { id } => {
+            let text = std.text.join([visible(l.trim()) for l in v[0].split("|")], "\n")
+            s.keep_sticky(Sticky { id, text: cap_str(text, DAY_LONG_MAX), colour: v[1].clone() })
+        }
+        .Times => {
+            let numbers: Vec<u64> = []
+            for i in 0..3u64 {
+                let n = amount(v[i]) ?? 0
+                if n == 0 || n > (if i == 0 { 180 } else if i == 1 { 60 } else { 120 }) { s.day_field_wrong(i, "Write minutes as a number, such as ${[25u64, 5, 15][i]}", mut cmds); return }
+                numbers.push(n)
+            }
+            s.prefs.day = DayPrefs { work: numbers[0], rest: numbers[1], long_rest: numbers[2], currency: v[3].clone(), ..s.prefs.day.clone() }.tidy()
+            s.effects.push(.SavePrefs)
+            .Ok("Saved")
+        }
+        .Menu => {
+            s.prefs.day.menu_timer = v[0] == "yes"; s.prefs.day.menu_next = v[1] == "yes"; s.prefs.day.menu_tasks = v[2] == "yes"
+            s.effects.push(.SavePrefs)
+            .Ok("Saved")
+        }
+        .Export { money } => {
+            s.effects.push(.Day { work: .Export { path: v[0].clone(), text: if money { s.day.book.money_csv() } else { s.day.book.time_csv(s.now, s.zone()) } } })
+            s.note = .Some(Note { text: "Saving…" })
+            return
+        }
+        .Delete { id, .. } => { s.delete_day_thing(id); .Ok("Deleted") }
+        .ClearDone => { s.day.book.tasks.retain({ t => t.done == 0 }); .Ok("Cleared") }
+        .DeleteUse => {
+            s.day.use = []
+            // Counting begins again from this moment.
+            s.day.front = ""
+            s.effects.push(.Day { work: .DeleteUse })
+            if s.prefs.day.app_use { s.effects.push(.Day { work: .WatchFront { on: true } }) }
+            .Ok("Deleted") }
+    }
+    match said {
+        .Ok(text) => { s.save_day(); s.effects.push(.ReadScheduleClock); s.after_day_form(text, mut cmds) }
+        .Err(why) => if s.page == .Arguments { s.day_field_wrong(0, why, mut cmds) } else { s.note = .Some(Note { text: why, ok: false }) }
+    }
+}
+
+pub const TIME_FULL: str = "There is no room for more time. Export it, then delete an old project"
+
+fn full(what: str, most: u64) -> Result<str, str> { .Err("There is room for $most $what. Delete one first") }
+
+fn State.keep_task(mut s: State, t: DayTask) -> Result<str, str> {
+    if t.text.is_empty() { return .Err("Write what to do") }
+    for old in mut s.day.book.tasks { if old.id == t.id { old.text = t.text.clone(); old.day = t.day; s.save_day(); return .Ok("Saved") } }
+    if s.day.book.tasks.len() >= TASKS_MAX { return full("tasks", TASKS_MAX) }
+    let id = s.day.book.next_id()
+    s.day.book.tasks.push(DayTask { id, ..t.clone() })
+    s.save_day()
+    // The menu bar can count it.
+    s.effects.push(.ReadScheduleClock)
+    .Ok("Added “${shorten(t.text, 40)}”")
+}
+
+fn State.keep_reminder(mut s: State, r: Reminder) -> Result<str, str> {
+    if r.text.is_empty() { return .Err("Write what to remind you of") }
+    let said = "${on_day(r.day, s.today())}, ${minute_words(r.minute)}: ${shorten(r.text, 40)}"
+    for old in mut s.day.book.reminders { if old.id == r.id { old = r.clone(); s.save_day(); return .Ok(said) } }
+    if s.day.book.reminders.len() >= REMINDERS_MAX { return full("reminders", REMINDERS_MAX) }
+    let id = s.day.book.next_id()
+    s.day.book.reminders.push(Reminder { id, ..r.clone() })
+    s.save_day()
+    s.effects.push(.ReadScheduleClock)
+    .Ok(said)
+}
+
+fn State.keep_habit(mut s: State, h: Habit) -> Result<str, str> {
+    if h.name.is_empty() { return .Err("Write what to do every day") }
+    for old in mut s.day.book.habits { if old.id == h.id { old.name = h.name.clone(); s.save_day(); return .Ok("Saved") } }
+    if s.day.book.habits.len() >= HABITS_MAX { return full("habits", HABITS_MAX) }
+    let id = s.day.book.next_id()
+    s.day.book.habits.push(Habit { id, ..h.clone() })
+    s.save_day()
+    .Ok("Added “${shorten(h.name, 40)}”")
+}
+
+fn State.keep_date(mut s: State, d: BigDay) -> Result<str, str> {
+    if d.name.is_empty() { return .Err("Write what you look forward to") }
+    for old in mut s.day.book.dates { if old.id == d.id { old = d.clone(); s.save_day(); return .Ok("Saved") } }
+    if s.day.book.dates.len() >= DATES_MAX { return full("countdowns", DATES_MAX) }
+    let id = s.day.book.next_id()
+    s.day.book.dates.push(BigDay { id, ..d.clone() })
+    s.save_day()
+    .Ok("${shorten(d.name, 40)}: ${left_words(d.left(s.today()))}")
+}
+
+fn State.keep_project(mut s: State, p: Project) -> Result<str, str> {
+    if p.name.is_empty() { return .Err("Write a name") }
+    for old in s.day.book.projects { if old.id != p.id && lower(old.name) == lower(p.name) { return .Err("There is already a project called ${old.name}") } }
+    for old in mut s.day.book.projects { if old.id == p.id { old = p.clone(); s.save_day(); return .Ok("Saved") } }
+    if s.day.book.projects.len() >= PROJECTS_MAX { return full("projects", PROJECTS_MAX) }
+    let id = s.day.book.next_id()
+    s.day.book.projects.push(Project { id, ..p.clone() })
+    s.save_day()
+    .Ok("Added “${shorten(p.name, 40)}”. Return starts its time")
+}

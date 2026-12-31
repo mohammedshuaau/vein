@@ -1,0 +1,137 @@
+/// Unit tests for `find/`: flat arena, SIMD/Bloom search, zstd codec, .gitignore, smart queries, PDF/ZIP, content & regex.
+namespace vein
+
+test "flat packed arena indexes files with SIMD lowercase and ranks exact, prefix, and multi-token queries" {
+    let idx = FindIndex.new()
+    let d1 = idx.add_dir("/work/Downloads", 1766750000)
+    let d2 = idx.add_dir("/work/Projects/vein", 1766750100)
+    assert idx.add_entry(d1, "Invoice_2026_December.PDF", 240_000, 1766700000, 0)
+    assert idx.add_entry(d1, "vacation_photo_🌴.png", 4_200_000, 1766740000, 0)
+    assert idx.add_entry(d2, "search_engine.blood", 12_000, 1766749000, 0)
+    assert idx.add_entry(d2, "vein", 0, 1766749500, FIND_FLAG_DIR | FIND_FLAG_GIT)
+    assert idx.len() == 4 && idx.dir_count() == 2
+    let h1 = idx.search(parse_find_query("invoice pdf", 1766750400), 10)
+    assert h1.len() == 1 && h1[0].name == "Invoice_2026_December.PDF"
+    let h2 = idx.search(parse_find_query("🌴", 1766750400), 10)
+    assert h2.len() == 1 && h2[0].name == "vacation_photo_🌴.png"
+    let h3 = idx.search(parse_find_query("git repos", 1766750400), 10)
+    assert h3.len() == 1 && h3[0].is_git && h3[0].name == "vein"
+    // Size filter >1mb returns only the 4.2 MB photo.
+    let h4 = idx.search(parse_find_query(">1mb", 1766750400), 10)
+    assert h4.len() == 1 && h4[0].name == "vacation_photo_🌴.png"
+}
+
+test "zstd binary codec round-trips arena cleanly and rejects malformed or truncated payloads" {
+    let idx = FindIndex.new()
+    let d = idx.add_dir("/home/docs", 1766700000)
+    for i in 0..40u64 {
+        let _ = idx.add_entry(d, "document_number_${i}.txt", (i + 1) * 512, 1766700000 + i.to_i64(), 0)
+    }
+    idx.updated_at = 1766750400
+    let z = encode_find_index(idx)
+    assert !z.is_empty()
+    let dec = decode_find_index(z.view_of())
+    assert dec is .Some(_)
+    if dec is .Some(restored) {
+        assert restored.len() == 40 && restored.updated_at == 1766750400
+        let hits = restored.search(parse_find_query("number_17", 1766750400), 5)
+        assert hits.len() == 1 && hits[0].name == "document_number_17.txt"
+    }
+    assert decode_find_index(std.bytes.of_str("not valid zstd")) is .None
+    assert decode_find_index([]) is .None
+}
+
+test "gitignore parser and linear-time glob matcher handle comments, negation, dir-only, and double-star" {
+    let rules = parse_gitignore("/repo", "# comment\n*.log\n!keep.log\nbuild/\n/root_only.txt\ndocs/**/draft.md\n")
+    assert is_path_ignored("/repo/debug.log", "debug.log", false, rules, [])
+    assert !is_path_ignored("/repo/keep.log", "keep.log", false, rules, [])
+    assert is_path_ignored("/repo/build", "build", true, rules, [])
+    assert !is_path_ignored("/repo/build", "build", false, rules, [])
+    assert is_path_ignored("/repo/root_only.txt", "root_only.txt", false, rules, [])
+    assert !is_path_ignored("/repo/sub/root_only.txt", "root_only.txt", false, rules, [])
+    assert is_path_ignored("/repo/docs/a/b/draft.md", "draft.md", false, rules, [])
+    assert is_path_ignored("/repo/secret/x.txt", "x.txt", false, [], ["/repo/secret"])
+    assert is_default_excluded_dir("node_modules") && is_default_excluded_dir(".git")
+}
+
+test "smart query parser understands plain language, size bounds, dates, and content modes" {
+    let now: u64 = 1766750400
+    let q1 = parse_find_query("PDFs I downloaded yesterday", now)
+    assert q1.exts == [".pdf"] && q1.folder_hint == "downloads" && q1.min_mtime > 0 && q1.max_mtime > q1.min_mtime
+    let q2 = parse_find_query("large videos over 100mb", now)
+    assert q2.min_size == 104_857_600 && q2.exts.contains(".mp4") && q2.sort_by_size
+    let q3 = parse_find_query("projects changed this week", now)
+    assert q3.only_git && q3.min_mtime == (now - 604_800).to_i64()
+    let q4 = parse_find_query("in:needle text", now)
+    assert q4.mode == .Content && q4.content_needle == "needle text"
+    let q5 = parse_find_query("regex:fn\\s+main", now)
+    assert q5.mode == .Regex && q5.content_needle == "fn\\s+main"
+    let q6 = parse_find_query("pdf:quarterly report", now)
+    assert q6.mode == .Pdf && q6.content_needle == "quarterly report"
+    let q7 = parse_find_query("zip:config", now)
+    assert q7.mode == .Zip && q7.content_needle == "config"
+    let q8 = parse_find_query("duplicate files", now)
+    assert q8.mode == .Duplicates
+}
+
+test "PDF extractor reads both plain and FlateDecode zlib streams cleanly" {
+    let stream_text = "BT /F1 12 Tf (Quarterly Revenue 2026) Tj ET"
+    let comp = std.compress.deflate.deflate_zlib(std.bytes.of_str(stream_text))
+    let pdf = std.bytes.Bytes.new()
+    pdf.push_str("%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n")
+    pdf.push_bytes(comp.view_of())
+    pdf.push_str("\nendstream\nendobj\n%%EOF")
+    let extracted = read_pdf(pdf.view_of()).text
+    assert extracted.contains("Quarterly Revenue 2026")
+    assert read_pdf(std.bytes.of_str("not a pdf")).text == ""
+}
+
+test "ZIP searcher matches entry names and Stored or Deflate-compressed text entries" {
+    let zip = make_test_zip("notes/hello.txt", "Secret Needle Inside Deflate Zip")
+    let by_name = search_zip_bytes(zip.view_of(), std.bytes.of_str("hello"), 5)
+    assert by_name.len() == 1 && by_name[0].contains("notes/hello.txt")
+    let by_body = search_zip_bytes(zip.view_of(), std.bytes.of_str("secret needle"), 5)
+    assert by_body.len() == 1 && by_body[0].contains("content match")
+    assert search_zip_bytes(std.bytes.of_str("corrupt zip"), std.bytes.of_str("abc"), 5).is_empty()
+}
+
+test "content and regex line searchers skip binaries, resist ReDoS, and find line numbers" {
+    let src = "line one\nfn main() -> u8 {\n  let x = 42\n}\n"
+    let m1 = search_text_lines(std.bytes.of_str(src), std.bytes.of_str("fn main"), 5)
+    assert m1.len() == 1 && m1[0].0 == 2 && m1[0].1.contains("fn main")
+    let bin: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 0x00, 'f', 'n']
+    assert search_text_lines(bin.view_of(), std.bytes.of_str("fn"), 5).is_empty()
+    let .Some(re) = compile_regex("fn\\s+[a-z]+\\(\\)", "i") else { assert false; return }
+    let m2 = search_regex_lines(std.bytes.of_str(src), re, 5)
+    assert m2.len() == 1 && m2[0].0 == 2
+}
+
+/// Builds a minimal valid single-entry Deflate ZIP archive in memory for testing `FIND-08`.
+fn make_test_zip(name: str, body: str) -> Vec<u8> {
+    let nb = std.bytes.of_str(name)
+    let raw = std.bytes.of_str(body)
+    let comp = std.compress.deflate.deflate(raw)
+    let out = std.bytes.Bytes.new()
+    // Local file header
+    out.push_u32_le(0x04034B50)
+    out.push_u16_le(20); out.push_u16_le(0); out.push_u16_le(8)
+    out.push_u16_le(0); out.push_u16_le(0); out.push_u32_le(0)
+    out.push_u32_le(comp.len().to_u32()); out.push_u32_le(raw.len().to_u32())
+    out.push_u16_le(nb.len().to_u16()); out.push_u16_le(0)
+    out.push_bytes(nb); out.push_bytes(comp.view_of())
+    let cd_off = out.len().to_u32()
+    // Central directory header
+    out.push_u32_le(0x02014B50)
+    out.push_u16_le(20); out.push_u16_le(20); out.push_u16_le(0); out.push_u16_le(8)
+    out.push_u16_le(0); out.push_u16_le(0); out.push_u32_le(0)
+    out.push_u32_le(comp.len().to_u32()); out.push_u32_le(raw.len().to_u32())
+    out.push_u16_le(nb.len().to_u16()); out.push_u16_le(0); out.push_u16_le(0)
+    out.push_u16_le(0); out.push_u16_le(0); out.push_u32_le(0); out.push_u32_le(0)
+    out.push_bytes(nb)
+    let cd_sz = out.len().to_u32() - cd_off
+    // End of central directory
+    out.push_u32_le(0x06054B50)
+    out.push_u16_le(0); out.push_u16_le(0); out.push_u16_le(1); out.push_u16_le(1)
+    out.push_u32_le(cd_sz); out.push_u32_le(cd_off); out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,179 @@
+/// Cross-platform spring-animated drag-to-reorder list for Settings -> "What to show".
+/// Uses Blood's native `View.on_drag`, FLIP layout springs (`animate: true`), and elevated floating card.
+namespace vein
+
+fn reorder_heading(quick: bool, p: Pal, mut v: ui.View<Msg>) {
+    let st = v.style(type_of(12.5, ui.FACE_SEMIBOLD, p.soft))
+    let sub = v.style(type_of(11.5, ui.FACE_REGULAR, p.faint))
+    let reset_st = v.style(ui.Style { bg: .Some(p.chip), hover_bg: .Some(p.pick), radius: 6.0, corners: .Squircle })
+    let reset_tx = v.style(type_of(11.5, ui.FACE_MEDIUM, p.soft))
+    v.row("hw", ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.text("t", "What to show", st)
+        v.text("s", if quick { "Drag to reorder" } else { "Drag to reorder or move to More" }, sub)
+        v.space()
+        v.row("rst", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: reset_st }) { mut v =>
+            if quick { v.on_click(.Customize { change: .ResetTools }) } else { v.on_click(.Tiles { msg: .Reset }) }
+            v.text("l", "Reset default", reset_tx)
+        }
+    }
+}
+
+struct SettingsRow {
+    key: str
+    sign: Sign
+    on: bool
+    quick: bool = false
+    number: u64 = 0
+}
+
+fn settings_rows(s: State) -> Vec<SettingsRow> {
+    let rows: Vec<SettingsRow> = []
+    if s.settings_tab == .Quick {
+        let shown: u64 = 0
+        for id in s.preview_tools() {
+            let key = QUICK_KEYS[id].clone()
+            let on = !s.prefs.quick_hidden.contains(key)
+            if on { shown += 1 }
+            let (title, hint, symbol, top, bottom) = quick_info(id)
+            rows.push(SettingsRow { key, sign: Sign { title, hint, symbol, top, bottom, empty: "" }, on, quick: true, number: shown })
+        }
+    } else {
+        for pl in s.ordered_places() {
+            rows.push(SettingsRow { key: pl.key(), sign: pl.sign(), on: s.home_shows(pl), number: (s.home_index(pl) ?? 0) + 1 })
+        }
+    }
+    rows
+}
+
+/// Both tabs share the same stable row keys, switches, drop targets and floating overlay.
+fn draw_what_to_show_card(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let rows = settings_rows(s)
+    if rows.is_empty() { return }
+    let total_h = rows.len().to_f32() * WHAT_ROW_H
+    let dragged_key = match s.tile_drag.clone() { .Some(d) => if d.lifted { d.key } else { "" }, .None => "" }
+    let lifted = !dragged_key.is_empty()
+    let lift = glide_settings(s, "drag_lift", if lifted { 1.0 } else { 0.0 }, ui.motion.POP, mut v)
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.card), radius: 12.0, corners: .Squircle, border_w: 1.0, border: .Some(p.line), clip_children: true
+    })
+    v.stack("what_stack", ui.Box { w: .Fill, h: .Fixed(total_h) }) { mut v =>
+        v.col("card", ui.Box { w: .Fill, h: .Fixed(total_h), style: card_st }) { mut v =>
+            for i in 0..rows.len() {
+                let is_slot = lifted && rows[i].key == dragged_key
+                draw_what_row(rows[i], i, is_slot, s.quick_row, p, mut v)
+            }
+        }
+        if s.tile_drag is .Some(d) && d.lifted {
+            for row in rows {
+                if row.key == d.key { draw_floating_tile(row, d, rows.len(), lift, p, mut v); break }
+            }
+        }
+    }
+}
+
+fn draw_what_row(row: SettingsRow, idx: u64, is_slot: bool, selected: u64, p: Pal, mut v: ui.View<Msg>) {
+    let key = row.key.clone()
+    let sign = row.sign.clone()
+    let on = row.on
+    let active = row.quick && idx == selected && !is_slot
+    let row_st = v.style(ui.Style {
+        bg: .Some(if active { p.hover } else { ui.Color.clear() }), hover_bg: .Some(if is_slot { ui.Color.clear() } else { p.hover })
+        animate: true
+    })
+    let pocket_st = v.style(ui.Style {
+        bg: .Some(ink(0xff4d5e, if p.dark { 0.11 } else { 0.08 }))
+        border_w: 1.5, border: .Some(ink(0xff4d5e, 0.55)), radius: 9.0, corners: .Squircle
+    })
+    let name = v.style(type_of(13.5, ui.FACE_MEDIUM, p.text))
+    let note = v.style(type_of(11.5, ui.FACE_REGULAR, p.soft))
+    let num_st = v.style(ui.Style { bg: .Some(p.chip), radius: 6.0, corners: .Squircle })
+    let num_tx = v.style(type_of(11.0, ui.FACE_SEMIBOLD, p.soft))
+    let rule_st = v.style(ui.Style { bg: .Some(p.line) })
+    let drag_key = key.clone()
+    v.col("r_$key", ui.Box { w: .Fill, h: .Fixed(WHAT_ROW_H), style: row_st }) { mut v =>
+        if idx > 0 {
+            v.row("div", ui.Box { h: .Fixed(1.0), pad: ui.Insets { left: 50.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.rect("l", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule_st })
+            }
+        }
+        v.row("body", ui.Box { w: .Fill, h: .Fixed(if idx > 0 { WHAT_ROW_H - 1.0 } else { WHAT_ROW_H }), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            // What is dragged lies under the words, so that they are not taken for a button.
+            v.stack("grab", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.rect("grip", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+                v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                    match ev.kind {
+                        .Start => .Some(.Tiles { msg: .DragStart { key: drag_key.clone(), index: idx } })
+                        .Move => .Some(.Tiles { msg: .DragMove { dy: ev.dy } })
+                        .End => .Some(.Tiles { msg: .DragEnd })
+                        .Cancel => .Some(.Tiles { msg: .DragCancel })
+                    }
+                })
+                v.decorative()
+                v.row("what", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                    if is_slot {
+                        v.row("slot", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, style: pocket_st }) { mut v =>
+                            let pos_label = if row.quick { "Drop here" } else if on { "Drop here — Home #${idx + 1}" } else { "Drop here — Move to More" }
+                            v.text("st", pos_label, v.style(type_of(11.5, ui.FACE_SEMIBOLD, p.accent)))
+                        }
+                    } else {
+                        draw_symbol(mut v, "grip", "line.3.horizontal", 16.0, 12.0, 1, p.faint)
+                        tile(mut v, "i", sign.symbol, 24.0, sign.top, sign.bottom)
+                        v.col("t", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                            v.text("a", sign.title, name)
+                            v.text("b", if on { "Shown on Home" } else if row.quick { "Hidden" } else { "In More" }, note)
+                        }
+                        if on {
+                            v.row("ord", ui.Box { w: .Fixed(22.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: num_st }) { mut v =>
+                                v.text("n", "${row.number}", num_tx)
+                            }
+                        }
+                    }
+                }
+            }
+            if !is_slot {
+                v.spacer("sp", .Fixed(8.0), .Fixed(1.0))
+                v.row("tog", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center }) { mut v =>
+                    if row.quick { v.on_click(.Customize { change: .Toggle { row: idx } }) }
+                    else { v.on_click(.Tiles { msg: .Toggle { key: key.clone() } }) }
+                    say(mut v, "what", if row.quick { "Show ${sign.title}" } else { "Show ${sign.title} on Home" })
+                    draw_switch(on, p, mut v)
+                }
+            }
+        }
+    }
+}
+
+/// Elevated floating card that tracks the pointer with spring-animated drop shadow, accent glow, and live slot badge.
+fn draw_floating_tile(row: SettingsRow, d: TileDrag, total: u64, lift: f32, p: Pal, mut v: ui.View<Msg>) {
+    let sign = row.sign.clone()
+    let on = row.on
+    let max_y = if total > 0 { (total - 1).to_f32() * WHAT_ROW_H } else { 0.0 }
+    let raw_y = d.start_index.to_f32() * WHAT_ROW_H + d.dy
+    let y = if raw_y < -4.0 { -4.0 } else if raw_y > max_y + 4.0 { max_y + 4.0 } else { raw_y }
+    let lift_c = if lift < 0.0 { 0.0 } else if lift > 1.0 { 1.0 } else { lift }
+    let card_bg = if p.dark { ink(0x2a2a32, 1.0) } else { ink(0xffffff, 1.0) }
+    let float_st = v.style(ui.Style {
+        bg: .Some(card_bg), radius: 11.0, corners: .Squircle
+        border_w: 1.5, border: .Some(p.accent)
+        shadow_blur: 18.0 * lift_c, shadow_dy: 8.0 * lift_c, shadow_alpha: 0.36 * lift_c
+    })
+    let pill_bg = v.style(ui.Style { bg: .Some(p.accent), radius: 7.0, corners: .Squircle })
+    let pill_tx = v.style(type_of(11.5, ui.FACE_SEMIBOLD, p.on_accent()))
+    let name = v.style(type_of(14.0, ui.FACE_SEMIBOLD, p.text))
+    let note = v.style(type_of(11.5, ui.FACE_REGULAR, p.soft))
+    let badge = if on { "Home #${row.number}" } else if row.quick { "Hidden" } else { "In More" }
+    v.col("floating", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(4.0 * (1.0 - lift_c), 0.0) }) { mut v =>
+        if y > 0.0 { v.spacer("fy", .Fill, .Fixed(y)) }
+        v.row("lifted_card", ui.Box { w: .Fill, h: .Fixed(WHAT_ROW_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0), style: float_st }) { mut v =>
+            draw_symbol(mut v, "grip", "line.3.horizontal", 16.0, 12.0, 1, p.accent)
+            tile(mut v, "i", sign.symbol, 26.0, sign.top, sign.bottom)
+            v.col("t", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                v.text("a", sign.title, name)
+                v.text("b", if row.quick || on { "Drag up or down to reorder" } else { "Drag up to show on Home" }, note)
+            }
+            v.row("bd", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: pill_bg }) { mut v =>
+                v.text("l", badge, pill_tx)
+            }
+        }
+    }
+}

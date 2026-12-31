@@ -1,0 +1,277 @@
+/// The app manager in the launcher: its lists, and what can be done with an app.
+namespace vein
+
+/// What the place is showing. Escape goes from any of them to the overview.
+@derive(Copy, Eq) pub enum ManagerView { Overview, Installed, Unused, Starters, Leftovers, Updates }
+
+/// How a running app is ended.
+@derive(Copy, Eq) pub enum EndHow { Quit, Restart, Force }
+
+/// What is going to the trash, exactly as the question showed it. `app` is empty when only leftovers go. `shared` says that another copy still needs its files.
+@derive(Eq) pub struct Removal { name: str, app: str, parts: Vec<AppPart>, running: bool = false, shared: bool = false }
+
+@derive(Eq) pub enum ManagerEffect {
+    /// Reads what the apps at these paths say about themselves.
+    Look { apps: Vec<(str, str)> }
+    Measure { path: str }, Starters, Page { run: u64, app: ManagedApp }
+    Orphans { run: u64, ids: Vec<str> }, LookUp { run: u64, apps: Vec<ManagedApp> }, StopLookUp
+    /// Finds what belongs to an app, before anything is asked. `others` are the paths and names of the other apps.
+    Belongings { run: u64, path: str, name: str, alone: bool, others: Vec<(str, str)> }
+    /// `run` tells whether somebody still waits for the end of it.
+    Remove { run: u64, plan: Removal }, PutBack { id: u64, moves: Vec<FileMove> }
+    End { path: str, name: str, how: EndHow }, EndProcess { pid: u64, path: str, name: str }
+}
+
+pub enum ManagerMsg {
+    Looked { apps: Vec<ManagedApp> }, Measured { path: str, size: u64 }, Starters { list: Vec<Starter> }, Page { run: u64, app: ManagedApp }
+    Orphans { run: u64, list: Vec<Remains> }, Progress { run: u64, done: u64, count: u64 }, Newer { run: u64, list: Vec<AppUpdate>, silent: Vec<str> }
+    Found { run: u64, plan: Option<Removal>, why: str }, Removed { run: u64 = 0, name: str, moves: Vec<FileMove>, problems: Vec<str> }, Returned { id: u64, left: Vec<FileMove> }
+    Ended { name: str, how: EndHow, problem: str }
+}
+
+/// Something in the trash that can be put back.
+@derive(Eq) pub struct GoneThing { id: u64, name: str, moves: Vec<FileMove> }
+
+/// What a question is about.
+@derive(Eq) pub enum ManagerForm { Remove, Force { path: str, name: str }, EndProcess { pid: u64, path: str, name: str }, LookUp }
+
+@derive(Copy, Eq) pub enum ManagerDeed { Details, OpenApp, Quit, Restart, Force, Uninstall, UninstallOnly, Reveal, CopyPath, EndProcess }
+
+pub struct Manager {
+    view: ManagerView = .Overview
+    apps: Vec<ManagedApp> = []
+    looked: bool = false
+    /// The app whose size is being added up. One at a time, and only while someone looks.
+    measuring: str = ""
+    starters: Vec<Starter> = []
+    remains: Vec<Remains> = []
+    newer: Vec<AppUpdate> = []
+    /// Makers that did not answer.
+    silent: Vec<str> = []
+    /// Which look at leftovers and at updates is on its way, or 0, and what the second says meanwhile.
+    seeking: u64 = 0
+    asking: u64 = 0
+    tasks: u64 = 0
+    progress: str = ""
+    /// Whether an answer came at all, so that nobody reads "nothing" before that.
+    seen_starters: bool = false
+    seen_remains: bool = false
+    seen_newer: bool = false
+    plan: Option<Removal> = .None
+    /// Under the spinner.
+    waiting: str = ""
+    removing: bool = false
+    /// The newest first.
+    gone: Vec<GoneThing> = []
+    gone_count: u64 = 0
+}
+
+fn apps_item(title: str, detail: str, k: LineLook) -> Item { place_line("apps", title, detail, k) }
+
+/// What can be found from Home.
+fn manager_items() -> Vec<Item> {
+    let can = app_powers()
+    let out: Vec<Item> = [apps_item("App Manager", "What runs, what is installed, and removing it", LineLook { key: "home", symbol: "square.stack.3d.down.right.fill", words: "apps manage running quit uninstall force" })]
+    if can & APPS_FACTS != 0 {
+        out.push(apps_item("Installed Apps", "Their size, version and last use", LineLook { key: "installed", symbol: "internaldrive.fill", words: "apps installed size space storage uninstall remove" }))
+        out.push(apps_item("Unused Apps", "Not opened for $UNUSED_DAYS days", LineLook { key: "unused", symbol: "moon.zzz.fill", words: "apps unused old never opened" }))
+    }
+    if can & APPS_STARTERS != 0 { out.push(apps_item("What Starts by Itself", "At login, or when something needs it", LineLook { key: "starters", symbol: "power",
+        words: "login startup launch agents background items autostart" })) }
+    if can & APPS_LEFT != 0 { out.push(apps_item("Leftovers of Removed Apps", "Files whose app is gone", LineLook { key: "leftovers", symbol: "shippingbox.fill",
+        words: "leftovers clean orphan files removed uninstalled" })) }
+    if can & APPS_UPDATES != 0 { out.push(apps_item("Look for App Updates", "Goes online after you say yes", LineLook { key: "updates", symbol: "arrow.triangle.2.circlepath",
+        words: "apps update updates newer version outdated" })) }
+    out
+}
+
+/// The path of the app that a line is about.
+pub fn managed_path(target: str) -> Option<str> { if target.starts_with("apps:of:") { .Some(target[8..target.len()].clone()) } else { .None } }
+
+/// Lines that are only true for the moment cannot be a favourite or have a shortcut.
+pub fn is_managed_thing(target: str) -> bool { for start in ["apps:of:", "apps:start:", "apps:left:", "apps:new:", "apps:undo", "apps:startpage"] { if target.starts_with(start) { break true } } else { false } }
+
+pub fn State.running_apps(s: State) -> Vec<RunningApp> { match s.monitor.now { .Some(r) => r.running.clone(), .None => [] } }
+
+fn State.is_running_app(s: State, path: str) -> bool { for a in s.running_apps() { if a.path == path { break true } } else { false } }
+
+fn State.runs_now(s: State, path: str) -> bool {
+    if s.monitor.now is .Some(r) {
+        for a in r.running { if a.path == path { return true } }
+        for a in r.apps { if plain_app_path(a.path) == path { return true } }
+    }
+    false
+}
+
+/// What an app uses now, with its helpers.
+fn State.use_words(s: State, path: str) -> str {
+    if s.monitor.now is .Some(r) { for a in r.apps { if plain_app_path(a.path) == path { return app_line(a) } } }
+    ""
+}
+
+/// What every app uses, by its path, so that a long list does not look through all of them for each line.
+fn State.uses_by_path(s: State) -> Map<str, AppUse> {
+    let out: Map<str, AppUse> = Map.new()
+    if s.monitor.now is .Some(r) { for a in r.apps { out.insert(plain_app_path(a.path), a.clone()) } }
+    out
+}
+
+fn State.running_items(s: State, shows: AppShows, all: bool, uses: Map<str, AppUse>) -> Vec<Item> {
+    let list: Vec<(u64, Item)> = []
+    let seen: Map<str, bool> = Map.new()
+    for a in s.running_apps() {
+        if a.shows != shows || seen.get_cloned(a.path) is .Some(_) || (!all && shows != .Open && is_system_app(a.path)) { continue }
+        seen.insert(a.path.clone(), true)
+        let use = uses.get_cloned(a.path)
+        let (memory, words): (u64, str) = match use { .Some(u) => (u.memory, app_line(u)), .None => (0, "") }
+        list.push((memory, apps_item(visible(shorten(a.name, 60)), words, LineLook { key: "of:${a.path}", symbol: "app.fill" })))
+    }
+    list.sort_by { a, b => b.0.cmp(a.0) }
+    [i.1.clone() for i in list]
+}
+
+/// A system that does not say which programs are apps still tells what they use.
+fn State.plain_running_items(s: State) -> Vec<Item> {
+    let .Some(r) = s.monitor.now else { return [] }
+    if !r.running.is_empty() { return [] }
+    let apps = r.apps.clone()
+    apps.sort_by { a, b => b.memory.cmp(a.memory) }
+    [apps_item(visible(shorten(apps[i].name, 60)), app_line(apps[i]), LineLook { key: "of:${apps[i].path}", symbol: "app.fill" }) for i in 0..std.num.min<u64>(apps.len(), 20)]
+}
+
+fn State.installed_item(s: State, a: ManagedApp) -> Item {
+    let line = installed_line(a, s.now)
+    apps_item(visible(shorten(a.name, 60)), if a.size is .None && !a.system && s.manager.measuring == a.path { "Measuring… · $line" } else { line }, LineLook { key: "of:${a.path}", symbol: "app.fill" })
+}
+
+fn State.undo_items(s: State) -> Vec<Item> {
+    [apps_item("Put Back ${visible(shorten(g.name, 40))}", how_many(g.moves.len(), "thing from the ${trash_name()}", "things from the ${trash_name()}")
+        LineLook { key: "undo:${g.id}", symbol: "arrow.uturn.backward", words: "undo restore put back" }) for g in s.manager.gone]
+}
+
+fn fitting(q: str, packed: str, all: Vec<Item>) -> Vec<Item> { [i.clone() for i in all if fits_media(q, packed, i)] }
+
+/// The place, in whichever view.
+fn State.browse_manager(mut s: State, query: str) {
+    let q = lower(query)
+    let packed = q.replace(" ", "")
+    match s.manager.view {
+        .Overview => {
+            let uses = s.uses_by_path()
+            s.section("Open", fitting(q, packed, s.running_items(.Open, true, uses)))
+            s.section("Running", fitting(q, packed, s.plain_running_items()))
+            s.section("In the background", fitting(q, packed, s.running_items(.Menu, !q.is_empty(), uses)))
+            if !q.is_empty() {
+                s.section("Never seen", fitting(q, packed, s.running_items(.Hidden, true, uses)))
+                let open: Vec<str> = [a.path.clone() for a in s.running_apps()]
+                let rest = [s.installed_item(a) for a in s.manager.apps if !open.contains(a.path) && uses.get_view(a.path) is .None && (fits_level(q, packed, lower(a.name), 0))]
+                s.section("Installed", fitting(q, packed, rest))
+            }
+            let more = s.undo_items()
+            for i in manager_items() { if i.target != "apps:home" { more.push(i.clone()) } }
+            s.section("Look after", fitting(q, packed, more))
+        }
+        .Installed => {
+            let all = s.manager.apps.clone()
+            by_size(mut all)
+            let total: u64 = 0
+            for a in all { total = add_capped(total, a.size ?? 0) }
+            let waiting = for a in all { if a.size is .None && !a.system { break true } } else { false }
+            s.section("${how_many(all.len(), "app", "apps")} · ${disk_size(total)}${if waiting { " so far" } else { "" }}", fitting(q, packed, [s.installed_item(a) for a in all]))
+        }
+        .Unused => {
+            let old = [a.clone() for a in s.manager.apps if a.is_unused(s.now)]
+            old.sort_by { a, b => (a.facts.used ?? 0).cmp(b.facts.used ?? 0) }
+            s.section("Not opened for $UNUSED_DAYS days", fitting(q, packed, [s.installed_item(a) for a in old]))
+            s.section("No known use", fitting(q, packed, [s.installed_item(a) for a in s.manager.apps if !a.system && a.facts.used is .None]))
+        }
+        .Starters => s.browse_starters(q, packed)
+        .Leftovers => {
+            let items = [apps_item(visible(r.id), "${how_many(r.parts.len(), "thing", "things")} · ${disk_size(parts_size(r.parts))}", LineLook { key: "left:${r.id}",
+                symbol: "shippingbox.fill" }) for r in s.manager.remains]
+            s.section("Files whose app Vein cannot find", fitting(q, packed, items))
+            s.section("Manage", fitting(q, packed, s.undo_items()))
+        }
+        .Updates => {
+            let again = apps_item("Look Again", "Goes online after you say yes", LineLook { key: "again", symbol: "arrow.triangle.2.circlepath", words: "look again updates" })
+            let items: Vec<Item> = []
+            for i in 0..s.manager.newer.len() { let u = s.manager.newer[i].clone(); items.push(apps_item(visible(shorten(u.name, 60)), newer_line(u), LineLook { key: "new:$i:${u.path}",
+                symbol: "arrow.down.app.fill" })) }
+            s.section(if items.is_empty() && s.manager.seen_newer { "No newer versions were found" } else { "Newer versions" }, if items.is_empty() && s.manager.seen_newer { [again.clone()] }
+                else { fitting(q, packed, items) })
+            if !s.manager.silent.is_empty() { s.section("No answer", fitting(q, packed, [apps_item(visible(shorten(n, 60)), "Its maker did not say", LineLook { key: "new:none",
+                symbol: "questionmark.circle.fill" }) for n in s.manager.silent])) }
+            if !items.is_empty() { s.section("Manage", fitting(q, packed, [again])) }
+        }
+    }
+}
+
+fn State.browse_starters(mut s: State, q: str, packed: str) {
+    let groups: [(StartsFor, str); 3] = [(.User, "For you"), (.Everyone, "For everyone here"), (.System, "With all rights")]
+    for g in groups {
+        let list: Vec<Item> = []
+        for t in s.manager.starters {
+            if t.who != g.0 { continue }
+            let item = apps_item(visible(shorten(t.name, 60)), starter_line(t), LineLook { key: "start:${t.file}", symbol: if t.when == .Login { "power" } else { "pause.circle.fill" } })
+            if fits_media(q, packed, item) { list.push(item) }
+        }
+        s.section(g.1, list)
+    }
+    if starters_page() is .Some((title, _)) {
+        let page = apps_item(title, "Switch these off there, and see the rest", LineLook { key: "startpage", symbol: "gearshape.fill", words: "settings switch off" })
+        if fits_media(q, packed, page) { s.section("Manage", [page]) }
+    }
+}
+
+/// What the list says when nothing is in it.
+pub fn State.manager_empty(s: State) -> str {
+    let m = s.manager
+    if !s.query.trim().is_empty() { return "Nothing here has that name." }
+    match m.view {
+        .Overview => "Measuring…"
+        .Installed => "Looking…"
+        .Unused => if m.looked { "You opened every app in the last $UNUSED_DAYS days." } else { "Looking…" }
+        .Starters => if m.seen_starters { "Nothing starts by itself." } else { "Looking…" }
+        .Leftovers => if m.seen_remains && m.seeking == 0 { "No leftovers were found." } else { "Looking…" }
+        .Updates => if m.asking != 0 { m.progress.clone() } else { "Vein has not asked yet." }
+    }
+}
+
+/// What can be done with an app or a process, in any list.
+fn State.manager_actions(s: State, item: Item) -> Vec<Action> {
+    let can = app_powers()
+    let out: Vec<Action> = []
+    if monitor_process(item.target) is .Some((_, place)) {
+        if can & APPS_END != 0 && !place.is_empty() && !never_end(place) { out.push(action(.Manage { deed: .EndProcess }, "End Process", "xmark.octagon.fill", [])) }
+        return out
+    }
+    if item.target.starts_with("apps:start:") {
+        out.push(action(.Manage { deed: .Reveal }, show_in_files(), "folder.fill", []))
+        out.push(action(.Manage { deed: .CopyPath }, "Copy Path", "doc.on.doc.fill", []))
+        return out
+    }
+    let own = managed_path(item.target)
+    let path = if own is .Some(p) { p } else if monitor_app(item.target) is .Some(p) { plain_app_path(p) } else if item.kind == .App { item.target.clone() } else { return out }
+    if own is .Some(_) && opens_by_file(path) && (is_app(path) || s.is_running_app(path)) { out.push(action(.Manage { deed: .OpenApp }, "Open App", "arrow.up.forward.app.fill", [])) }
+    else if item.kind == .App && can & APPS_FACTS != 0 { out.push(action(.Manage { deed: .Details }, "App Details", "info.circle.fill", [])) }
+    // A program such as a shell can run many times for many things, so all of it is never ended at once.
+    if can & APPS_END != 0 && !never_end(path) && s.runs_now(path) && (is_app(path) || s.is_running_app(path)) {
+        out.push(action(.Manage { deed: .Quit }, "Quit", "xmark.circle.fill", []))
+        if opens_by_file(path) { out.push(action(.Manage { deed: .Restart }, "Restart App", "arrow.clockwise", [])) }
+        out.push(action(.Manage { deed: .Force }, "Force Quit", "xmark.octagon.fill", []))
+    }
+    if can & APPS_REMOVE != 0 && is_app(path) && !is_system_app(path) && !never_end(path) {
+        out.push(action(.Manage { deed: .Uninstall }, "Uninstall", "trash.fill", []))
+        out.push(action(.Manage { deed: .UninstallOnly }, "Uninstall, Keep Its Files", "trash", []))
+    }
+    if own is .Some(_) {
+        out.push(action(.Manage { deed: .Reveal }, show_in_files(), "folder.fill", []))
+        out.push(action(.Manage { deed: .CopyPath }, "Copy Path", "doc.on.doc.fill", []))
+    }
+    out
+}
+
+pub fn manager_verb(target: str) -> str {
+    if target.starts_with("apps:of:") { "Details" } else if target.starts_with("apps:left:") { "Review" } else if target.starts_with("apps:undo") { "Put Back" } else if target.starts_with("apps:new:")
+        && target.ends_with(":") { "Copy Command" } else { "Open" }
+}

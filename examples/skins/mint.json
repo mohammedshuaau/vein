@@ -1,0 +1,27 @@
+{
+  "name": "Mint",
+  "author": "Vein",
+  "description": "Translucent emerald glass with fresh mint highlights",
+  "glass": "regular",
+  "radius": 24,
+  "pick_radius": 14,
+  "dark": {
+    "solid": "#172622F5",
+    "solid_low": "#0E1816F5",
+    "rim": "#3DDC972B",
+    "pick": "#3DDC971A",
+    "accent": "#3DDC97",
+    "soft": "#BCE0D0",
+    "faint": "#92B8A8"
+  },
+  "light": {
+    "solid": "#F4FBF8FA",
+    "solid_low": "#E5F4EDFA",
+    "rim": "#137A5026",
+    "pick": "#139B6420",
+    "accent": "#139B64",
+    "text": "#0E221A",
+    "soft": "#34574A",
+    "faint": "#4D7364"
+  }
+}

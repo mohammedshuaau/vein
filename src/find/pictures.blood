@@ -1,0 +1,178 @@
+/// The words in pictures (`FIND-09`): what was read, which pictures come next, and finding them by their text.
+namespace vein
+
+/// Limits, so that memory and the file stay small (Rule F5).
+pub const PICTURES_MAX: u64 = 20_000
+pub const PICTURE_WORDS_MAX: u64 = 4000
+pub const PICTURE_TEXT_MAX: u64 = 8_388_608
+/// What is smaller is an icon, and what is larger takes too long.
+const PICTURE_SMALLEST: u64 = 4_096
+const PICTURE_LARGEST: u64 = 62_914_560
+pub const WORD_FILE_MAX: u64 = 33_554_432
+const PICTURE_RAW_MAX: u64 = 100_663_296
+const PICTURE_MAGIC: u32 = 0x44525756 // "VWRD" LE
+const PICTURE_FMT_VER: u32 = 1
+const PICTURE_WORDS: [str; 3] = ["image:", "picture:", "photo:"]
+
+/// A picture as the index saw it. When its size or time changes, it has to be read again.
+@derive(Eq) pub struct PictureJob { path: str, size: u64, mtime: i64 }
+
+pub struct PictureWords { job: PictureJob, text: str }
+
+/// Everything that was read. Pictures without words are in it too, so that they are not read twice.
+pub struct WordBook { list: Vec<PictureWords> = [], at: Map<str, u64> = Map.new(), bytes: u64 = 0 }
+
+@derive(Eq) pub struct PictureHit { job: PictureJob, line: str }
+
+/// `image: orchid` gives `orchid`. None when something else was typed.
+pub fn picture_query(raw: str) -> Option<str> {
+    let t = raw.trim()
+    let low = lower(t)
+    for word in PICTURE_WORDS { if low.starts_with(word) { return .Some(t[word.len()..t.len()].trim()) } }
+    .None
+}
+
+/// What may be kept of the words in a picture: no line that looks like a password, code or key, and no more than the limit.
+pub fn words_to_keep(text: str) -> str {
+    if text.contains("PRIVATE KEY") { return "" }
+    cap_str(std.text.join([line.trim() for line in text.lines() if !line.trim().is_empty() && !looks_sensitive(line)], "\n"), PICTURE_WORDS_MAX)
+}
+
+/// Whether every word that is typed is in it. Both in small letters.
+pub fn has_words(typed: str, low: str) -> bool { for w in typed.split(" ") { if !w.is_empty() && !low.contains(w) { break false } } else { true } }
+
+/// The line in which the first typed word was read, to show why something was found. `typed` is in small letters.
+pub fn line_with(typed: str, text: str) -> str {
+    for w in typed.split(" ") {
+        if w.is_empty() { continue }
+        for line in text.lines() { if std.text.lower(line).contains(w) { return shorten(visible(line.trim()), 60) } }
+    }
+    ""
+}
+
+pub fn WordBook.knows(b: WordBook, job: PictureJob) -> bool { if b.at.get_cloned(job.path) is .Some(i) { b.list[i].job == job } else { false } }
+
+/// Whether another picture with many words may not fit any more.
+fn WordBook.is_full(b: WordBook) -> bool { b.list.len() >= PICTURES_MAX || b.bytes + PICTURE_WORDS_MAX + 4096 > PICTURE_TEXT_MAX }
+
+/// When it is full, only pictures newer than this one are worth reading.
+pub fn WordBook.oldest_when_full(b: WordBook) -> Option<i64> {
+    if !b.is_full() { return .None }
+    .Some(b.list[b.oldest()].job.mtime)
+}
+
+fn WordBook.oldest(b: WordBook) -> u64 {
+    let at: u64 = 0
+    for i in 1..b.list.len() { if b.list[i].job.mtime < b.list[at].job.mtime { at = i } }
+    at
+}
+
+fn WordBook.drop_at(mut b: WordBook, i: u64) {
+    let last = b.list.len() - 1
+    b.bytes -= b.list[i].job.path.len() + b.list[i].text.len()
+    let _ = b.at.remove(b.list[i].job.path)
+    if i < last {
+        b.list[i] = b.list[last].clone()
+        b.at.insert(b.list[i].job.path.clone(), i)
+    }
+    b.list.truncate(last)
+}
+
+/// Keeps what a picture says. When there is no room, the oldest picture makes some. False when this one is the oldest.
+pub fn WordBook.keep(mut b: WordBook, job: PictureJob, text: str) -> bool {
+    let words = cap_str(text, PICTURE_WORDS_MAX)
+    let size = job.path.len() + words.len()
+    if b.at.get_cloned(job.path) is .Some(i) {
+        b.bytes -= b.list[i].job.path.len() + b.list[i].text.len()
+        b.bytes += size
+        b.list[i] = PictureWords { job: job.clone(), text: words }
+        return true
+    }
+    while b.is_full() {
+        let old = b.oldest()
+        if b.list[old].job.mtime >= job.mtime { return false }
+        b.drop_at(old)
+    }
+    b.at.insert(job.path.clone(), b.list.len())
+    b.list.push(PictureWords { job: job.clone(), text: words })
+    b.bytes += size
+    true
+}
+
+/// Forgets every picture that is not among `wanted`. Answers whether something went.
+pub fn WordBook.keep_only(mut b: WordBook, wanted: Map<str, bool>) -> bool {
+    let had = b.list.len()
+    if (for p in b.list { if !wanted.contains(p.job.path) { break true } } else { false }) == false { return false }
+    let old = std.mem.take(mut b.list)
+    b.at = Map.new()
+    b.bytes = 0
+    for p in old { if wanted.contains(p.job.path) { let _ = b.keep(p.job, p.text) } }
+    b.list.len() != had
+}
+
+/// The pictures that say all of the typed words, the newest first.
+pub fn WordBook.search(b: WordBook, typed: str, limit: u64) -> Vec<PictureHit> {
+    let low = std.text.lower(typed.trim())
+    if low.is_empty() { return [] }
+    let found: Vec<u64> = [i for i in 0..b.list.len() if !b.list[i].text.is_empty() && has_words(low, std.text.lower(b.list[i].text))]
+    found.sort_by { x, y => b.list[y].job.mtime.cmp(b.list[x].job.mtime) }
+    if found.len() > limit { found.truncate(limit) }
+    [PictureHit { job: b.list[i].job.clone(), line: line_with(low, b.list[i].text) } for i in found]
+}
+
+/// The pictures of the index worth reading, the newest first. `leave_out` says which places are none of our business.
+pub fn picture_files(idx: FindIndex, leave_out: |str| -> bool) -> Vec<PictureJob> {
+    let ends: Vec<Vec<u8>> = [std.bytes.of_str(e) for e in [".png", ".jpg", ".jpeg", ".heic", ".heif", ".webp", ".tif", ".tiff", ".gif", ".bmp"]]
+    let names = idx.lower_pool.view_of()
+    let found: Vec<u64> = []
+    for i in 0..idx.len() {
+        if idx.flags[i] & FIND_FLAG_DIR != 0 || idx.size[i] < PICTURE_SMALLEST || idx.size[i] > PICTURE_LARGEST { continue }
+        let from = idx.low_off[i].to_u64()
+        if matches_any_ext(names[from..from + idx.low_len[i].to_u64()], ends) { found.push(i) }
+    }
+    found.sort_by { a, b => idx.mtime[b].cmp(idx.mtime[a]) }
+    let out: Vec<PictureJob> = []
+    for i in found {
+        if out.len() >= PICTURES_MAX { break }
+        let path = idx.full_path(i)
+        if !leave_out(path) { out.push(PictureJob { path, size: idx.size[i], mtime: idx.mtime[i] }) }
+    }
+    out
+}
+
+pub fn encode_word_book(b: WordBook) -> Vec<u8> {
+    let raw = std.bytes.Bytes.with_capacity(b.bytes + b.list.len() * 24 + 16)
+    raw.push_u32_le(PICTURE_MAGIC)
+    raw.push_u32_le(PICTURE_FMT_VER)
+    raw.push_u32_le(b.list.len().to_u32())
+    for p in b.list {
+        push_str_len(mut raw, p.job.path)
+        push_str_len(mut raw, p.text)
+        raw.push_u64_le(p.job.size)
+        raw.push_u64_le(p.job.mtime.to_u64())
+    }
+    std.compress.zstd.compress(raw.view_of())
+}
+
+/// None when the file is damaged or of another kind. It can always be made again from the pictures.
+pub fn decode_word_book(packed: [u8]) -> Option<WordBook> {
+    if packed.is_empty() || packed.len() > WORD_FILE_MAX { return .None }
+    let raw = match try std.compress.zstd.decompress(packed, PICTURE_RAW_MAX) { .Ok(v) => v, .Err(_) => return .None }
+    let b = raw.view_of()
+    if b.len() < 12 { return .None }
+    let at: u64 = 0
+    if read_u32_le(b, mut at) != PICTURE_MAGIC || read_u32_le(b, mut at) != PICTURE_FMT_VER { return .None }
+    let count = read_u32_le(b, mut at).to_u64()
+    if count > PICTURES_MAX { return .None }
+    let book = WordBook {}
+    for _ in 0..count {
+        let path = read_str_len(b, mut at, 4096)?
+        let text = read_str_len(b, mut at, PICTURE_WORDS_MAX)?
+        if at + 16 > b.len() { return .None }
+        let size = read_u64_le(b, mut at)
+        let mtime = read_u64_le(b, mut at).to_i64()
+        // Texts that grew can have made it fuller than it may be. Then the oldest are left out, and not all of them.
+        let _ = book.keep(PictureJob { path, size, mtime }, text)
+    }
+    .Some(book)
+}

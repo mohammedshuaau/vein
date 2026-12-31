@@ -1,0 +1,229 @@
+/// `vein --look SCRIPT` plays a script in the real windows, for looking at them and testing them without taking the keyboard.
+namespace vein
+
+/// How long an `<expect …>` waits for its words, in ticks. An answer from another thread takes a moment.
+const EXPECT_TICKS: u64 = 60
+
+/// Where a script is, and how long its present part has waited.
+@derive(Copy) struct LookTurn { step: u64 = 0, began: u64, held: u64 = 0 }
+
+@derive(Copy) enum Played { On, Seen, Hold, Failed }
+
+/// A comma inside `<…>` belongs to the text there.
+fn look_parts(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (from, inside): (u64, bool) = (0, false)
+    for i in 0..script.len() {
+        let b = script.byte(i)
+        if b == '<' { inside = true } else if b == '>' { inside = false }
+        else if b == ',' && !inside { out.push(script[from..i].clone()); from = i + 1 }
+    }
+    out.push(script[from..script.len()].clone())
+    out
+}
+
+/// Input wakes the loop, so a script follows the clock and not the number of turns. Not 0 when an expectation was not met.
+fn follow_script(script: str, mut turn: LookTurn, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost, Native } {
+    let tick = TEST_TICK.to_u64() * 1_000_000
+    if turn.step >= (std.sys.Clock.now() - turn.began) / tick { return 0 }
+    match play(script, turn.step + 1, turn.held, mut r, mut s) {
+        .On => { turn.step += 1; turn.held = 0; 0 }
+        // Nothing has to settle after a look, so the next part follows at once.
+        .Seen => { turn.step += 1; turn.held = 0; turn.began = turn.began - 4 * tick; 0 }
+        // The rest of the script waits just as long.
+        .Hold => { turn.began = turn.began + tick; turn.held += 1; 0 }
+        .Failed => LOOK_FAILED
+    }
+}
+
+const LOOK_FAILED: u8 = 4
+
+/// `<expect words>` waits until the page says them, `<never words>` fails when it does.
+fn play_expect(query: str, held: u64, s: State) -> Option<Played> needs { std.sys.Stdio } {
+    let said = s.page_text()
+    if query.starts_with("<never ") {
+        let words = query[7..query.len() - 1].clone()
+        if !said.contains(words) { return .Some(.Seen) }
+        std.sys.Stdio.eprintln("vein: this should not be on the page: $words\n--- the page\n$said")
+        return .Some(.Failed)
+    }
+    if query == "<say>" { std.sys.Stdio.eprintln("--- the page\n$said"); return .Some(.On) }
+    if !query.starts_with("<expect ") { return .None }
+    let words = query[8..query.len() - 1].clone()
+    if said.contains(words) { std.sys.Stdio.eprintln("saw   $words"); return .Some(.Seen) }
+    if held < EXPECT_TICKS { return .Some(.Hold) }
+    std.sys.Stdio.eprintln("vein: this is not on the page: $words\n--- the page\n$said")
+    .Some(.Failed)
+}
+
+/// Plays `script` in the real windows, half a second for each part, then quits when the last part is `<quit>`.
+/// A part is a search such as `saf`, a named step such as `<down>`, or one of these, which arrive like real input:
+/// `<key 13>`, `<key k 1>` (a key, and the held keys as a number), `<type words>`, `<click 120 40>`, `<drag 120 40 300 40>`,
+/// `<wheel 200 200 -90>`, `<wait>`, `<shot /path/file.png>`, which saves what the window shows, `<expect words>`, `<never words>`, and
+/// `<say>`, which prints what the page says.
+fn play(script: str, step: u64, held: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> Played needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost, Native } {
+    let parts = look_parts(script)
+    if step % 5 != 2 || step / 5 >= parts.len() { return .On }
+    let query = parts[step / 5].clone()
+    if query.starts_with("<") && query.ends_with(">") {
+        if play_expect(query, held, s) is .Some(done) { return done }
+        let words = query[1..query.len() - 1].clone().split(" ")
+        if play_input(words, mut r, s) { return .On }
+        if query == "<quit>" { tell(mut r, mut s, .Quit); return .On }
+    }
+    let m: Msg = match query {
+        "browse" | "<down>" => .Move { by: 1 }
+        "<up>" => .Move { by: -1 }
+        "<right>" => .Step { by: 1 }
+        "<enter>" => .Run
+        "<esc>" => .Escape
+        "<open>" => if s.shown { .Woke } else { .Summon }
+        "<menu>" => .Menu
+        "<tab>" => .Complete
+        "<clips>" => .Go { place: .Clipboard }
+        "<look>" => .Quick { deed: .Preview }
+        "<links>" => .Go { place: .Links }
+        "<scripts>" => .Go { place: .Scripts }
+        "<exts>" => .Go { place: .Extensions }
+        "<skins>" => .Go { place: .Skins }
+        _ => if query.starts_with("/") { .MenuTyped { text: query[1..query.len()].clone() } }
+            else if query.starts_with("=") { .Value { at: s.value_at, text: query[1..query.len()].clone() } }
+            else { .Typed { text: query } }
+    }
+    tell(mut r, mut s, move m)
+    .On
+}
+
+fn number(word: str) -> i32 { try_number(word) ?? 0 }
+
+/// Pointer events count in sixteenths of a point.
+fn place(word: str) -> i32 { number(word) * 16 }
+
+fn try_number(word: str) -> Option<i32> {
+    let n: Option<i32> = try std.num.parse_i32(word)
+    n
+}
+
+/// The window that a person would be using now.
+fn front_window(r: ui.app.Runner<Win, Msg>) -> Win {
+    for w in [Win.Settings, Win.AiChat, Win.Notes, Win.Draw] { if r.is_open(w) { return w } }
+    .Panel
+}
+
+/// Sends one part of a script as input. False when it is none of these.
+fn play_input(words: Vec<str>, mut r: ui.app.Runner<Win, Msg>, s: State) -> bool needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost, Native } {
+    let front = front_window(r)
+    match words[0] {
+        "wait" => true
+        "key" => {
+            if words.len() < 2 { return true }
+            let code = try_number(words[1]) ?? words[1].byte(0).to_i32()
+            let held: u32 = if words.len() > 2 { number(words[2]).to_u32() } else { 0 }
+            // Without the keyboard only the launcher takes the system's key presses, so other windows get theirs directly.
+            if front == .Panel { test_key(mut r, code.to_u32(), held) }
+            else { r.with_window(front) { mut w => let _ = w.post_event(ui.engine.EV_KEY, held, code, 0) } }
+            true
+        }
+        "type" => {
+            let text = std.text.join([words[i].clone() for i in 1..words.len()], " ")
+            r.with_window(front) { mut w => for c in text.chars() { let n: u32 = c; let _ = w.post_event(ui.engine.EV_TEXT, 0, 0, n.to_i32()) } }
+            true
+        }
+        "click" => {
+            if words.len() < 3 { return true }
+            let (x, y) = (place(words[1]), place(words[2]))
+            r.with_window(front) { mut w =>
+                let _ = w.post_event(ui.engine.EV_MOVE, 0, x, y)
+                let _ = w.post_event(ui.engine.EV_DOWN, 0, x, y)
+                let _ = w.post_event(ui.engine.EV_UP, 0, x, y)
+            }
+            true
+        }
+        "drag" => {
+            if words.len() < 5 { return true }
+            let (x, y, to_x, to_y) = (place(words[1]), place(words[2]), place(words[3]), place(words[4]))
+            r.with_window(front) { mut w =>
+                let _ = w.post_event(ui.engine.EV_MOVE, 0, x, y)
+                let _ = w.post_event(ui.engine.EV_DOWN, 0, x, y)
+                for i in 1..9i32 { let _ = w.post_event(ui.engine.EV_MOVE, 0, x + (to_x - x) * i / 8, y + (to_y - y) * i / 8) }
+                let _ = w.post_event(ui.engine.EV_UP, 0, to_x, to_y)
+            }
+            true
+        }
+        "wheel" => {
+            if words.len() < 4 { return true }
+            let (x, y, by) = (place(words[1]), place(words[2]), place(words[3]))
+            r.with_window(front) { mut w =>
+                let _ = w.post_event(ui.engine.EV_MOVE, 0, x, y)
+                let _ = w.post_event(ui.engine.EV_SCROLL, 0, 0, by)
+            }
+            true
+        }
+        "shot" => {
+            if words.len() < 2 { return true }
+            let saved = false
+            r.with_window(front) { mut w => saved = w.screenshot(words[1]) }
+            // Not every system lets a program read its own window. The same screen is then drawn once more without one.
+            if !saved { saved = draw_apart(front, s, words[1]) }
+            if !saved { std.sys.Stdio.eprintln("vein: could not save ${words[1]}") }
+            true
+        }
+        _ => false
+    }
+}
+
+fn draw_apart(front: Win, s: State, path: str) -> bool needs { std.sys.Clock, ui.WindowHost, Native } {
+    let (w, h): (f32, f32) = match front {
+        .Panel | .Hud => (s.skin.width, s.frame_h()), .Settings => (SETTINGS_W, SETTINGS_H), .AiChat => (AI_CHAT_W, AI_CHAT_H)
+        .Notes => (NOTES_WIN_W, NOTES_WIN_H), .Draw => (DRAW_W, DRAW_H), .Sticky { .. } => (STICKY_W, STICKY_H)
+    }
+    let sheet = ui.Window.open(w, h, "look", if s.dark() { .Dark } else { .Light }, .Headless {})
+    defer sheet.close()
+    if !sheet.is_open() { return false }
+    give_symbols(mut sheet)
+    let scene = ui.Scene.open<Msg>(1024, w, h)
+    scene.prefer(.Instant)
+    // Icons load in the background, so it is drawn a few times.
+    for _ in 0..6u64 {
+        scene.pending = .Rebuild(.Msg)
+        let kind = scene.step_host_with(s, mut sheet, { s, mut v => draw(front, s, false, mut v) })
+        let _ = sheet.present_offscreen(mut scene, kind, false)
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    sheet.screenshot(path)
+}
+
+/// Whether an effect would change something on the computer outside Vein, or read the titles of what the user has open. Tests show it and leave it undone.
+fn reaches_out(e: Effect) -> bool {
+    match e {
+        .FetchRates => true
+        .Open { .. } | .OpenFor { .. } | .NewScript | .Reveal { .. } | .Edit { .. } | .SystemAction { .. } | .Shots { work: .PickColour }
+        | .Shots { work: .OpenFolder { .. } } | .PlaceWindow { .. } | .Login { want: 1 } | .Login { want: 0 } => true
+        .OpenRecipes | .OpenScripts | .OpenSkins | .OpenClip { .. } | .Ext { work: .OpenFolder } => true
+        .Day { work: .WatchFront { on: true } } | .Day { work: .MenuText { .. } } => true
+        .Tools { work: .SetFocusApps { .. } } | .Remote { work: .Terminal { .. } } | .Remote { work: .Wake { .. } } | .Moment { work: .OpenTerminal { .. } } => true
+        .Polish { work } => match work {
+            .OpenWithApp { .. } | .OpenSettingsFile | .PlaceWindowRect { .. } | .ApplyLayout { .. } | .FocusWindow { .. } | .ClickMenu { .. } | .QuitNamedApp { .. } | .LoadWindows | .LoadMenus => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+fn outside_name(e: Effect) -> str {
+    match e {
+        .Open { target } | .OpenFor { target, .. } => "open $target"
+        .Day { work: .MenuText { text } } => "show in the menu bar: $text"
+        .FetchRates => "ask for exchange rates"
+        .Reveal { target } => "show $target"
+        .Edit { target } => "edit $target"
+        .SystemAction { code } => sys_label(code)
+        .Polish { work: .OpenWithApp { target, app } } => "open $target with $app"
+        .Remote { work: .Terminal { machine, .. } } => "open a terminal to ${machine.name}"
+        .Polish { work: .LoadWindows } => "list the open windows"
+        .Polish { work: .LoadMenus } => "read the menus of the app in front"
+        .Moment { work: .OpenTerminal { folder, .. } } => "open a terminal in $folder"
+        .Remote { work: .Wake { name, .. } } => "wake $name"
+        _ => "something outside Vein"
+    }
+}

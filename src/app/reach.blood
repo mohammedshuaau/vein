@@ -1,0 +1,130 @@
+/// Carries out what Vein does beyond its own window (`src/core/reach.blood`): pictures of apps, dragging out, keywords in other apps, dictation, and passwords for scripts.
+namespace vein
+
+/// What `Native.ask_secret` answers where nothing can ask.
+const NO_SECRETS: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// Somebody pressed Escape, or another question was still open.
+const NO_ANSWER: u64 = 0xFFFF_FFFF_FFFF_FFFE
+const SECRET_ROOM: u64 = 4096
+/// Later than this the user has typed on, and the letters before the pointer are others.
+const UNFOLD_PATIENCE_NS: u64 = 1_500_000_000
+const SPOKEN_ROOM: u64 = 262_144
+const TABS_ROOM: u64 = 1_048_576
+
+fn carry_reach(work: ReachEffect, runs: std.sync.Channel<Chore>, desk: std.sync.Channel<DeskJob>, mut r: ui.app.Runner<Win, Msg>, s: State)
+    needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost, Native } {
+    match work.clone() {
+        .Pictures { targets } => { let _ = runs.send(.Pictures { targets }) }
+        .DropPictures { images } => for image in images { let _ = r.with_window(.Panel) { mut w => w.release_image(image) } }
+        // The button is still held, so this can neither wait nor go to another thread.
+        .DragOut { kind, data } => if s.aloof { std.sys.Stdio.eprintln("would drag out: $data") } else { let _ = Native.drag_out(kind, std.bytes.of_str(data)) }
+        _ => if s.aloof { std.sys.Stdio.eprintln("would reach out") } else { let _ = desk.send(.Reach { work: work.clone(), asked: std.sys.Clock.now() }) }
+    }
+}
+
+/// On the desk thread, and beginning to listen on the one for what can wait for a question of the system.
+fn reach_job(work: ReachEffect, asked: u64) -> Option<Answer> needs { std.sys.Clock, Native } {
+    match work {
+        .Watch { words, ask } => .Some(.Told { msg: .Reach { msg: .Watching { status: Native.expand_watch(std.bytes.of_str(words), if ask { 1 } else { 0 }) } } })
+        .Unfold { letters, text, back, ignored } => unfold_in_front(letters, text, back, ignored, asked)
+        .Dictate { how, run } => {
+            let status = Native.dictate(how, std.bytes.of_str(""))
+            if how == 1 { .Some(.Told { msg: .Reach { msg: .Listening { run, status } } }) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Nothing is taken back before it is sure that the text can follow.
+fn unfold_in_front(letters: u32, text: str, back: u32, ignored: Vec<str>, asked: u64) -> Option<Answer> needs { std.sys.Clock, Native } {
+    let front = read_front_app()
+    if front.is_empty() || is_snip_app_excluded(front, ignored) || std.sys.Clock.now() > asked + UNFOLD_PATIENCE_NS { return .None }
+    if Native.can_paste(3) != 1 { return .Some(.Said { note: Note { text: "The snippet could not unfold here", ok: false } }) }
+    // It refuses when anything was typed since, or when another app or a password field is in front.
+    if Native.erase(letters) != 1 { return .None }
+    if !copy_out(text, .Judged) { return .Some(.Said { note: Note { text: "The snippet could not be copied", ok: false } }) }
+    let _ = paste_now(back)
+    .None
+}
+
+/// Small pictures of apps, each in a square of its own. Runs on a runner thread, because the system may have to look for them.
+fn fetch_app_pictures(targets: Vec<str>) -> Answer needs { Native } {
+    let out: Vec<AppPicture> = []
+    for t in targets {
+        if stopped() { break }
+        let rgba = Vec.filled<u8>(THUMB_SIDE * THUMB_SIDE * 4, 0)
+        let (w, h) = two(Native.app_picture(std.bytes.of_str(t), THUMB_SIDE.to_u32(), mut rgba.view_of_mut()))
+        if w == 0 || h == 0 || w > THUMB_SIDE || h > THUMB_SIDE { continue }
+        rgba.truncate(w * h * 4)
+        out.push(AppPicture { target: t.clone(), rgba: (Pixels { w, h, rgba }).boxed(THUMB_SIDE) })
+    }
+    .AppPictures { list: out }
+}
+
+/// Gives them to the graphics card.
+fn show_app_pictures(list: Vec<AppPicture>, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    for p in list {
+        let image = ui.ImageId.none()
+        r.with_window(.Panel) { mut w => image = w.upload_image(p.rgba.view_of(), THUMB_SIDE, THUMB_SIDE) }
+        tell(mut r, mut s, .Reach { msg: .Picture { target: p.target.clone(), image } })
+    }
+}
+
+/// Which keyword was typed. The clock is read first, because its text can hold the time.
+fn hear_keyword(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { std.sys.Clock, ui.WindowHost, Native } {
+    let buf: Vec<u8> = [0u8 for _ in 0..512]
+    let got = Native.expand_found(mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { return }
+    let word: Option<str> = try std.text.from_utf8_slice(buf.view_of()[0..got])
+    let .Some(keyword) = word else { return }
+    let (now, offset) = clock_now()
+    tell(mut r, mut s, .Clock { now, tz_offset: offset })
+    tell(mut r, mut s, .Reach { msg: .Typed { keyword } })
+}
+
+fn hear_spoken(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost, Native } {
+    let buf: Vec<u8> = [0u8 for _ in 0..SPOKEN_ROOM]
+    let got = std.num.min<u64>(Native.spoken_words(mut buf.view_of_mut()), SPOKEN_ROOM)
+    if got == 0 { return }
+    let text = std.text.from_utf8_lossy(buf.view_of()[0..got])
+    let end = text.split("\n")[0].len()
+    tell(mut r, mut s, .Reach { msg: .Heard { run: s.reach.runs, state: text[0..end].clone(), words: if end < text.len() { text[end + 1..text.len()].clone() } else { "" } } })
+}
+
+/// Fills the places of the passwords that a script asks for. The system asks, so nothing of Vein ever shows or keeps them.
+/// None when somebody pressed Escape. The script gets them as arguments, as its author expects.
+fn with_passwords(script: Script, values: Vec<str>) -> Result<Vec<str>, str> needs { Native } {
+    let out = values.clone()
+    for i in 0..script.arguments.len() {
+        let a = script.arguments[i].clone()
+        if !a.is_password() || i >= out.len() || !out[i].is_empty() { continue }
+        let room = Vec.filled<u8>(SECRET_ROOM, 0)
+        defer wipe_key_vec(mut room)
+        let got = Native.ask_secret(std.bytes.of_str(script.title), std.bytes.of_str(if a.placeholder.is_empty() { "Password" } else { a.placeholder }), mut room.view_of_mut())
+        if got == NO_SECRETS { return .Err("To ask for a password, Vein needs one of the programs pinentry, zenity or kdialog") }
+        if got == NO_ANSWER { return .Err("Nothing was run") }
+        if got > SECRET_ROOM { return .Err("That password is too long") }
+        let said: Option<str> = try std.text.from_utf8_slice(room.view_of()[0..got])
+        if got == 0 && !a.optional { return .Err("Nothing was run, because the password was empty") }
+        let .Some(word) = said else { return .Err("That password has signs that cannot be passed on") }
+        out[i] = if a.encoded { escape(word) } else { word }
+    }
+    .Ok(out)
+}
+
+/// The addresses of the tabs in the browsers among these apps, the browsers that did not tell, and whether some of the tabs are missing.
+fn open_tabs(apps: Vec<SpaceApp>) -> (Vec<str>, Vec<str>, bool) needs { Native } {
+    let sites: Vec<str> = []
+    let silent: Vec<str> = []
+    let missed = false
+    for a in apps {
+        let buf: Vec<u8> = [0u8 for _ in 0..TABS_ROOM]
+        let got = Native.browser_tabs(std.bytes.of_str(a.path), mut buf.view_of_mut())
+        if got == 0 || got > buf.len() { continue }
+        let lines = std.text.from_utf8_lossy(buf.view_of()[0..got]).split("\n")
+        if lines[0] == "refused" { silent.push(a.name.clone()) }
+        if lines[0] == "part" { missed = true } else if lines[0] != "ok" { continue }
+        for i in 1..lines.len() { if space_site(lines[i]) is .Ok(site) && !sites.contains(site) { sites.push(site) } }
+    }
+    (sites, silent, missed)
+}

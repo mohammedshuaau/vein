@@ -1,0 +1,197 @@
+/// Vein's own files: reading, saving, and keeping what could not be read. A file that was not read is never written over.
+namespace vein
+
+/// The most a data file may hold. Saving refuses more, because the next start could not read it back.
+const DATA_FILE_MAX: u64 = 33_554_432
+
+/// Zeroes a sensitive byte buffer in place before drop.
+fn wipe_key_vec(mut buf: Vec<u8>) {
+    if !buf.is_empty() { let s = buf.view_of_mut(); std.mem.volatile_zero(mut s) }
+}
+
+/// Reads the 32-byte AES-256-GCM vault key from the OS keychain without creating one.
+fn vault_key_read() -> Option<Vec<u8>> needs { Native } {
+    let buf: Vec<u8> = [0u8 for _ in 0..256]
+    defer wipe_key_vec(mut buf)
+    let got = Native.secret_get(std.bytes.of_str(VAULT_KEY_ACCOUNT), mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { return .None }
+    if (try std.text.from_utf8_slice(buf.view_of()[0..got])) is .Ok(b64) {
+        if (try std.enc.base64_decode_vec_with(std.bytes.of_str(b64.trim()), .Standard, .Lenient)) is .Ok(raw) && raw.len() == 32 {
+            return .Some(raw)
+        }
+    }
+    .None
+}
+
+/// Whether a new key may be made. Only when the keychain says there is none: a refused or locked keychain also gives
+/// nothing back, and a new key there would replace the one that opens everything already saved.
+pub fn surely_none(missing: i32) -> bool { missing == 1 }
+
+fn may_make_key() -> bool needs { Native } { surely_none(Native.secret_missing(std.bytes.of_str(VAULT_KEY_ACCOUNT))) }
+
+/// Reads the 32-byte AES-256-GCM vault key from the OS keychain, creating one via OS CSPRNG if there is none.
+fn vault_key_bytes(create: bool) -> Option<Vec<u8>> needs { std.sys.Random, Native } {
+    if vault_key_read() is .Some(k) { return .Some(k) }
+    if !create || !may_make_key() { return .None }
+    let .Ok(raw_key) = try std.sys.Random.bytes(32) else { return .None }
+    if raw_key.len() != 32 { return .None }
+    let b64 = std.enc.base64_str(raw_key.view_of(), .Standard)
+    if Native.secret_set(std.bytes.of_str(VAULT_KEY_ACCOUNT), std.bytes.of_str(b64)) != 1 {
+        wipe_key_vec(mut raw_key)
+        return .None
+    }
+    // Read again before anything is closed with it. A keychain that only says yes would make every file unreadable at the next start.
+    let there = vault_key_read()
+    defer drop_key(mut there)
+    let kept = match there { .Some(k) => k == raw_key, .None => false }
+    if !kept { wipe_key_vec(mut raw_key); return .None }
+    .Some(raw_key)
+}
+
+/// Writes `plain` atomically with `0600` permissions — encrypted with AES-256-GCM when `encrypt == true` (`SAFE-05`, `CLIP-25`).
+fn write_vault_file(path: str, aad: str, plain: [u8], encrypt: bool) -> SaveEnd needs { std.sys.Fs, std.sys.Random, Native } {
+    if !encrypt { return if write_private_atomic(path, plain) is .Ok { .Saved } else { .Disk } }
+    let .Some(key) = vault_key_bytes(true) else { return .Locked }
+    defer wipe_key_vec(mut key)
+    if write_sealed_file(path, aad, plain, key.view_of()) { .Saved } else { .Disk }
+}
+
+fn write_sealed_file(path: str, aad: str, plain: [u8], key: [u8]) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let .Ok(nonce) = try std.sys.Random.bytes(12) else { return false }
+    if nonce.len() != 12 { return false }
+    let .Some(sealed) = vault_seal(key, nonce.view_of(), aad, plain) else { return false }
+    write_private_atomic(path, sealed.view_of()) is .Ok
+}
+
+/// The storage key, asked for once however many files need it. Wiped by whoever made the ring.
+struct KeyRing { asked: bool = false, key: Vec<u8> = [] }
+
+/// Whether the keychain gave the key.
+fn KeyRing.ready(mut k: KeyRing) -> bool needs { Native } {
+    if !k.asked { k.asked = true; k.key = vault_key_read() ?? [] }
+    !k.key.is_empty()
+}
+
+fn KeyRing.wipe(mut k: KeyRing) { wipe_key_vec(mut k.key); k.key = [] }
+
+/// Reads a file that may be encrypted with the key of a ring. Never through a link, and never more than `most` bytes.
+fn read_by_ring(path: str, aad: str, most: u64, mut ring: KeyRing) -> Option<std.bytes.Bytes> needs { std.sys.Fs, Native } {
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, most)
+    let .Some(buf) = raw else { return .None }
+    if !is_vault_blob(buf.view_of()) { return .Some(buf) }
+    if !ring.ready() { return .None }
+    vault_open(ring.key.view_of(), aad, buf.view_of())
+}
+
+/// The same for a single file.
+fn read_vault_file(path: str, aad: str, max_bytes: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs, Native } {
+    let ring = KeyRing {}
+    defer ring.wipe()
+    read_by_ring(path, aad, max_bytes, mut ring)
+}
+
+/// Moves a file that cannot be read out of the way, so that it is never written over. An earlier one is kept too.
+fn keep_unreadable(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    for n in 1..100u64 {
+        let kept = if n == 1 { "$path.broken" } else { "$path.broken-$n" }
+        if std.sys.Fs.exists(kept) ?? true { continue }
+        let moved = (try std.sys.Fs.rename(path, kept)) is .Ok
+        std.sys.Stdio.eprintln(if moved { "vein: could not read $path, so it was kept as $kept" } else { "vein: could not read $path" })
+        return moved
+    }
+    false
+}
+
+/// Puts a copy beside a file that is about to be put in order. The same text is kept once.
+fn keep_copy(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, DATA_FILE_MAX + 64)
+    let .Some(b) = raw else { return false }
+    for n in 1..100u64 {
+        let kept = if n == 1 { "$path.broken" } else { "$path.broken-$n" }
+        if std.sys.Fs.exists(kept) ?? true {
+            let there: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(kept, DATA_FILE_MAX + 64)
+            if there is .Some(t) && t.view_of() == b.view_of() { return true }
+            continue
+        }
+        std.sys.Stdio.eprintln("vein: some of $path cannot be used, so a copy was kept as $kept")
+        return write_private_atomic(kept, b.view_of()) is .Ok
+    }
+    false
+}
+
+/// Reads a plain data file. `.None` when there is none, or when it could not be read and was kept beside it.
+fn load<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs, std.sys.Stdio } { let unread = false; load_or_tell<T>(path, mut unread) }
+
+/// The same, and says whether there was something that could not be read. Afterwards the disk does not tell: it can have been put aside.
+fn load_or_tell<T: std.Json>(path: str, mut unread: bool) -> Option<T> needs { std.sys.Fs, std.sys.Stdio } {
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, DATA_FILE_MAX)
+    let text: Option<str> = match raw { .Some(b) => try b.to_str(), .None => .None }
+    if text is .Some(t) {
+        let value: Option<T> = try std.json.decode<T>(t)
+        if value is .Some(_) { return value }
+        unread = true
+        // Someone may be editing it by hand, so it also stays where it is. Without a copy it goes out of the way, or it would be written over.
+        if !keep_copy(path) { let _ = keep_unreadable(path) }
+        return .None
+    }
+    if std.sys.Fs.exists(path) ?? true { unread = true; let _ = keep_unreadable(path) }
+    .None
+}
+
+/// The same for a file in Vein's own folder, next to others whose state is told together.
+fn load_plain<T: std.Json>(home: str, name: str, mut unopened: Unopened) -> Option<T> needs { std.sys.Fs, std.sys.Stdio } {
+    let unread = false
+    let found = load_or_tell<T>("${data_folder(home)}/$name", mut unread)
+    if unread { unopened.broken.push(name.clone()) }
+    found
+}
+
+/// Whether something of the user lies here encrypted.
+fn has_sealed_files(home: str) -> bool needs { std.sys.Fs } {
+    let places: Vec<str> = ["${data_folder(home)}/$f" for f in VAULT_FILES]
+    for e in std.sys.Fs.list(clips_dir(home)) ?? [] { if places.len() < 200 && e.name.ends_with(".json") { places.push("${clips_dir(home)}/${e.name}") } }
+    for p in places { if is_vault_blob(read_start(p, 64).view_of()) { return true } }
+    false
+}
+
+/// Saves a plain data file. False when nothing was written.
+fn save<T: std.Json>(home: str, name: str, value: T) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let base = data_folder(home)
+    let text = std.json.encode(value)
+    let ok = text.len() <= DATA_FILE_MAX && ensure_private_dir(base) && write_private_atomic("$base/$name", std.bytes.of_str(text)) is .Ok
+    if !ok { std.sys.Stdio.eprintln("vein: could not save $name") }
+    ok
+}
+
+/// Reads a file that may be encrypted. When the keychain does not give the key, the name goes into `unopened` and the file stays as it is.
+fn load_vault<T: std.Json>(home: str, name: str, mut unopened: Unopened) -> Option<T> needs { std.sys.Fs, std.sys.Stdio, Native } {
+    let path = "${data_folder(home)}/$name"
+    if !(std.sys.Fs.exists(path) ?? true) { return .None }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, DATA_FILE_MAX + 64)
+    if raw is .Some(b) {
+        let ring = KeyRing {}
+        defer ring.wipe()
+        let sealed = is_vault_blob(b.view_of())
+        // One answer of the keychain decides everything. A second one could be another, and then a good file would count as broken.
+        if sealed && !ring.ready() {
+            if !may_make_key() { unopened.locked.push(name.clone()); return .None }
+        } else {
+            let plain: Option<std.bytes.Bytes> = if sealed { vault_open(ring.key.view_of(), name, b.view_of()) } else { .Some(b.clone()) }
+            let text: Option<str> = match plain { .Some(p) => try p.to_str(), .None => .None }
+            if text is .Some(t) {
+                let value: Option<T> = try std.json.decode<T>(t)
+                if value is .Some(_) { return value }
+            }
+        }
+    }
+    if keep_unreadable(path) { unopened.broken.push(name.clone()) } else { unopened.locked.push(name.clone()) }
+    .None
+}
+
+/// Saves text to a file that may be encrypted. False when nothing was written.
+fn save_vault_text(home: str, name: str, text: str, encrypt: bool) -> SaveEnd needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
+    let base = data_folder(home)
+    let end: SaveEnd = if text.len() > DATA_FILE_MAX { .TooLarge } else if !ensure_private_dir(base) { .Disk } else { write_vault_file("$base/$name", name, std.bytes.of_str(text), encrypt) }
+    if end != .Saved { std.sys.Stdio.eprintln("vein: could not save $name") }
+    end
+}

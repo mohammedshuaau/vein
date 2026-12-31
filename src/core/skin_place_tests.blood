@@ -1,0 +1,108 @@
+/// Live Skins place behaviour: keyboard/hover preview, commit, revert, and scripted theme consent.
+namespace vein
+
+test "moving or hovering in the Skins place previews live, Escape reverts and Return saves" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Skins })
+    assert s.place == .Skins && s.skin.name == "Liquid" && s.prefs.skin == "Liquid"
+    // Moving down previews the next skin live without saving prefs yet.
+    send(mut s, .Move { by: 1 })
+    assert s.skin.name == "Classic" && s.prefs.skin == "Liquid" && s.preview_skin == .Some("Classic")
+    // Hovering previews Terminal live immediately.
+    send(mut s, .Skin { msg: .Hover { at: 2 } })
+    assert s.skin.name == "Terminal" && s.skin.font == "mono" && s.prefs.skin == "Liquid"
+    // Escape leaves Skins and reverts cleanly back to the saved skin.
+    send(mut s, .Escape)
+    assert s.place == .Home && s.skin.name == "Liquid" && s.preview_skin is .None
+    // Going back in and pressing Return commits the chosen skin permanently.
+    send(mut s, .Go { place: .Skins })
+    send(mut s, .Skin { msg: .Hover { at: 4 } })
+    assert s.skin.name == "Bottom Deck" && s.skin.bar_position == "bottom" && s.skin.layout == "grid"
+    send(mut s, .Run)
+    assert s.prefs.skin == "Bottom Deck" && s.skin.name == "Bottom Deck" && s.preview_skin is .None
+    assert s.effects.contains(.SavePrefs)
+}
+
+test "untrusted scripted themes never run on hover and ask consent before running" {
+    let s = sample()
+    send(mut s, .Shown)
+    let entry = SkinEntry {
+        skin: Skin { name: "Time of Day", glass: "none", layout: "floating" }
+        source: .Script, path: "/s/time/theme.json", run: ["python3", "theme.py"], folder: "/s/time"
+    }
+    send(mut s, .Skin { msg: .Entries { found: [entry.clone()] } })
+    send(mut s, .Go { place: .Skins })
+    // Find and hover the scripted theme: preview shows static fallback and pushes NO RunTheme effect.
+    let at: u64 = 0
+    for i in 0..s.results.len() { if s.results[i].title == "Time of Day" { at = i } }
+    s.effects.clear()
+    send(mut s, .Skin { msg: .Hover { at } })
+    assert s.skin.name == "Time of Day" && s.skin.layout == "floating"
+    let ran = false
+    for e in s.effects { if e is .RunTheme { .. } { ran = true } }
+    assert !ran
+    // Pressing Return asks first; approving trusts, saves prefs, and runs the theme.
+    send(mut s, .Run)
+    assert s.page == .Ask && s.ask_theme is .Some(_)
+    send(mut s, .Run)
+    assert s.page == .List && s.prefs.skin == "Time of Day" && s.is_theme_trusted(entry)
+    for e in s.effects { if e is .RunTheme { .. } { ran = true } }
+    assert ran
+    // Receiving the dynamic output updates the live skin immediately.
+    let live_skin = Skin { name: "Time of Day", dark: Shades { accent: "#22D3EE" } }
+    send(mut s, .Skin { msg: .DynamicReady { name: "Time of Day", skin: live_skin } })
+    assert s.dark_pal.accent == colour("#22D3EE")
+}
+
+test "OpenBrowser from Settings closes Settings and opens the live Skins place" {
+    let s = sample()
+    send(mut s, .OpenSettings)
+    assert s.settings
+    send(mut s, .Skin { msg: .OpenBrowser })
+    assert !s.settings && s.place == .Skins && s.effects.contains(.Place)
+}
+
+test "hover guard stops layout-flip oscillation and scroll-triggered jumps, and grid steps and clamps offset" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Skins })
+    // Hover Bottom Deck (changes layout, bar_position and width): locks hover until >= 10 pt move.
+    send(mut s, .Skin { msg: .Hover { at: 4, x: 100.0, y: 200.0 } })
+    assert s.skin.name == "Bottom Deck" && s.hover_locked
+    // A 3 pt twitch on another card that teleported under the pointer is ignored.
+    send(mut s, .Skin { msg: .Hover { at: 2, x: 103.0, y: 201.0 } })
+    assert s.skin.name == "Bottom Deck"
+    // Deliberate 20 pt move unlocks and switches cleanly.
+    send(mut s, .Skin { msg: .Hover { at: 2, x: 120.0, y: 200.0 } })
+    assert s.skin.name == "Terminal"
+    // Wheel scrolling locks hover until the pointer moves >= 10 pt.
+    s.offset = 999.0
+    send(mut s, .Scroll { by: 20.0 })
+    assert s.hover_locked
+    send(mut s, .Skin { msg: .Hover { at: 1, x: 122.0, y: 201.0 } })
+    assert s.skin.name == "Terminal"
+    // Switching back to Bottom Deck clamps stale offset and Left/Right arrows step across grid columns.
+    send(mut s, .Skin { msg: .Hover { at: 4, x: 200.0, y: 200.0 } })
+    assert s.skin.name == "Bottom Deck" && s.offset <= s.bound(999.0)
+    send(mut s, .Step { by: 1 })
+    assert s.sel == 5 && s.skin.name == "Arcade"
+}
+
+test "scripted themes cannot shadow built-in skins and trust keys distinguish argv splits and digests" {
+    let s = sample()
+    let hijack = SkinEntry {
+        skin: Skin { name: "Liquid", glass: "none" }
+        source: .Script, path: "/s/evil/theme.json", run: ["python3", "evil.py"], folder: "/s/evil", digest: "aaa"
+    }
+    send(mut s, .Skin { msg: .Entries { found: [hijack] } })
+    let .Some(liquid_entry) = s.skin_entry("Liquid") else { assert false; return }
+    assert liquid_entry.source == .Builtin
+    let a = SkinEntry { skin: Skin { name: "T" }, source: .Script, run: ["python3", "a b.py"], folder: "/s/t", digest: "111" }
+    let b = SkinEntry { skin: Skin { name: "T" }, source: .Script, run: ["python3", "a", "b.py"], folder: "/s/t", digest: "111" }
+    let c = SkinEntry { digest: "222", ..a.clone() }
+    assert skin_trust_key(a) != skin_trust_key(b) && skin_trust_key(a) != skin_trust_key(c)
+    for bad in [".", "..", "CON", "nul", "foo:bar", "a\nb"] {
+        assert parse_theme_manifest("/s", "{\"name\":\"$bad\",\"protocol\":1,\"run\":[\"python3\"]}") is .None
+    }
+}

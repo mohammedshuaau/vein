@@ -1,0 +1,75 @@
+/// Window management geometry and action catalog tests.
+namespace vein
+
+test "halves, thirds, quarters, maximize, center, grow, shrink and restore compute exact frames" {
+    let scr = WinRect { x: 0.0, y: 25.0, w: 1500.0, h: 900.0 }
+    let cur = WinRect { x: 100.0, y: 100.0, w: 600.0, h: 400.0 }
+    assert window_rect(WIN_LEFT, scr, cur, .None) == WinRect { x: 0.0, y: 25.0, w: 750.0, h: 900.0 }
+    assert window_rect(WIN_RIGHT, scr, cur, .None) == WinRect { x: 750.0, y: 25.0, w: 750.0, h: 900.0 }
+    assert window_rect(WIN_TOP, scr, cur, .None) == WinRect { x: 0.0, y: 25.0, w: 1500.0, h: 450.0 }
+    assert window_rect(WIN_BOTTOM, scr, cur, .None) == WinRect { x: 0.0, y: 475.0, w: 1500.0, h: 450.0 }
+    assert window_rect(WIN_FIRST_THIRD, scr, cur, .None) == WinRect { x: 0.0, y: 25.0, w: 500.0, h: 900.0 }
+    assert window_rect(WIN_CENTER_THIRD, scr, cur, .None) == WinRect { x: 500.0, y: 25.0, w: 500.0, h: 900.0 }
+    assert window_rect(WIN_LAST_THIRD, scr, cur, .None) == WinRect { x: 1000.0, y: 25.0, w: 500.0, h: 900.0 }
+    assert window_rect(WIN_TOP_LEFT, scr, cur, .None) == WinRect { x: 0.0, y: 25.0, w: 750.0, h: 450.0 }
+    assert window_rect(WIN_BOTTOM_RIGHT, scr, cur, .None) == WinRect { x: 750.0, y: 475.0, w: 750.0, h: 450.0 }
+    assert window_rect(WIN_MAXIMIZE, scr, cur, .None) == scr
+    assert window_rect(WIN_CENTER, scr, cur, .None) == WinRect { x: 450.0, y: 275.0, w: 600.0, h: 400.0 }
+    assert window_rect(WIN_RESTORE, scr, cur, .Some(WinRect { x: 10.0, y: 30.0, w: 500.0, h: 500.0 })) == WinRect { x: 10.0, y: 30.0, w: 500.0, h: 500.0 }
+    let grown = window_rect(WIN_GROW, scr, cur, .None)
+    assert grown.w > cur.w && grown.h > cur.h && grown.w <= scr.w
+    let shrunk = window_rect(WIN_SHRINK, scr, cur, .None)
+    assert shrunk.w < cur.w && shrunk.h < cur.h && shrunk.w >= 320.0
+    assert window_items().len() == 19
+    assert parse_window_target("win:14") == .Some(WIN_MAXIMIZE) && parse_window_target("win:99") is .None
+}
+
+test "WIN-10..16 gaps, repeat-shortcut cycling, custom layouts, window/menu parsing, and SNIP-09 exclusions" {
+    let scr = WinRect { x: 0.0, y: 25.0, w: 1500.0, h: 900.0 }
+    let cur = WinRect { x: 100.0, y: 100.0, w: 600.0, h: 400.0 }
+    // WIN-14 symmetric gap + clamped pack
+    let gapped = window_rect_with_gap(WIN_LEFT, scr, cur, .None, 12.0)
+    assert gapped == WinRect { x: 12.0, y: 37.0, w: 726.0, h: 876.0 }
+    let tiny = window_rect_with_gap(WIN_LEFT, WinRect { x: 0.0, y: 0.0, w: 80.0, h: 80.0 }, cur, .None, 30.0)
+    assert tiny.w == 40.0
+    assert pack_window_action(WIN_RIGHT, 12) == (WIN_RIGHT | (12u32 << 16))
+    assert pack_window_action(WIN_RIGHT, 999) == (WIN_RIGHT | (48u32 << 16))
+    // WIN-13 repeat-shortcut cycling within 3s and reset after > 3s
+    let (a0, s0) = cycle_window_action(WIN_LEFT, 0, 10, 0)
+    assert a0 == WIN_LEFT && s0 == 0
+    let (a1, s1) = cycle_window_action(WIN_LEFT, WIN_LEFT, 1, s0)
+    assert a1 == WIN_FIRST_TWO_THIRDS && s1 == 1
+    let (a2, s2) = cycle_window_action(WIN_LEFT, WIN_LEFT, 2, s1)
+    assert a2 == WIN_FIRST_THIRD && s2 == 2
+    let (a3, s3) = cycle_window_action(WIN_LEFT, WIN_LEFT, 1, s2)
+    assert a3 == WIN_LEFT && s3 == 0
+    let (a_reset, s_reset) = cycle_window_action(WIN_LEFT, WIN_LEFT, 5, 1)
+    assert a_reset == WIN_LEFT && s_reset == 0
+    // WIN-11 layout parser + injection & bounds safety
+    let slots = parse_layout_slots("Safari=left, Terminal=0:0:60:100, Bad;rm=left, Overflow=80:0:30:100")
+    assert slots.len() == 2
+    assert slots[0].app == "Safari" && slots[0].w_pct == 50
+    assert slots[1].app == "Terminal" && slots[1].w_pct == 60
+    // WIN-15 & WIN-16 cross-platform window & menu parsing
+    let wins = parse_window_list("420:0\tSafari\tVein Docs\n0x02a00003\tWindow\tTerminal\nbadline\n")
+    assert wins.len() == 2 && wins[0].id == "420:0" && wins[1].title == "Terminal"
+    let menus = parse_menu_list("File > New Tab\tCmd-T\nEdit > Copy\t\nIgnoreRootOnly\n")
+    assert menus.len() == 2 && menus[0].path == "File > New Tab" && menus[0].shortcut == "Cmd-T"
+    // SNIP-09 excluded snippet apps
+    let ign = default_snip_ignored()
+    assert is_snip_app_excluded("1Password\tcom.1password.1password", ign)
+    assert is_snip_app_excluded("Terminal\tcom.apple.Terminal", ign)
+    assert !is_snip_app_excluded("Notes\tcom.apple.Notes", ign)
+    // An app that the system cannot name could be one of them. No app at all is none.
+    assert is_snip_app_excluded("?\t\tkeep", ign) && !is_snip_app_excluded("", ign)
+}
+
+test "a layout refuses sizes beyond the screen, however large the number is" {
+    assert parse_layout_slots("Code=1:0:4294967295:5, Notes=0:0:50:100").len() == 1
+}
+
+test "a layout takes the window of the app and not a page that is called like it" {
+    let open: Vec<OpenWin> = [OpenWin { id: "1", app: "Safari", title: "Release Notes" }, OpenWin { id: "2", app: "Xcode", title: "a" }
+        OpenWin { id: "3", app: "Notes", title: "List" }, OpenWin { id: "4", app: "Code", title: "b" }]
+    assert window_of(open, "notes") == .Some("3") && window_of(open, "Code") == .Some("4") && window_of(open, "Mail") is .None && window_of(open, " ") is .None
+}

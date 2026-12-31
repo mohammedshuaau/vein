@@ -1,0 +1,109 @@
+/// The project behind a window: which command tests it and which puts its code in order, and what Git is asked.
+namespace vein
+
+/// A program to run in a project. `what` is what a person reads, `inside` the words of the project that it obeys, and
+/// `rest` a whole file when more of it can count.
+@derive(Eq) pub struct ProjectTask { program: str, args: Vec<str>, inside: str = "", rest: str = "" }
+
+@derive(Copy, Eq) pub enum ProjectWork { Changes, Diff, Log, Test, Format, Play, Debug, Build }
+
+/// What waits for a yes. `name` is that of the project when it is not the folder's, and `key` is what gets remembered, empty when it is asked every time.
+@derive(Eq) pub struct ProjectPlan { work: ProjectWork, folder: str, task: ProjectTask, key: str = "", makes: str = "", name: str = "" }
+
+/// A file with one of these names is where a project begins.
+pub const PROJECT_MARKS: [str; 12] = [".git", "package.json", "Cargo.toml", "go.mod", "pyproject.toml", "Package.swift", "package.blood", "composer.json", "Makefile", "justfile", "project.godot", "deno.json"]
+
+pub fn ProjectWork.title(w: ProjectWork) -> str {
+    match w { .Changes => "Git Status", .Diff => "Git Changes", .Log => "Git History", .Test => "Run Tests", .Format => "Format Code", .Play => "Run Project", .Debug => "Debug Project", .Build => "Build Project" }
+}
+
+pub fn ProjectPlan.called(p: ProjectPlan, width: u64) -> str { visible(shorten(if p.name.is_empty() { path_name(p.folder) } else { p.name }, width)) }
+
+pub fn ProjectWork.is_git(w: ProjectWork) -> bool { w == .Changes || w == .Diff || w == .Log }
+
+pub fn ProjectTask.line(t: ProjectTask) -> str {
+    let out = path_name(t.program)
+    for a in t.args { out.push(" "); out.push(if a.contains(" ") || a.is_empty() { "“$a”" } else { a }) }
+    out
+}
+
+fn task(program: str, args: Vec<str>) -> ProjectTask { ProjectTask { program: program.clone(), args: args.clone() } }
+
+/// These only look. Nothing is locked, no pager opens, and no other program is asked to compare or to check a signature.
+pub fn git_task(w: ProjectWork) -> ProjectTask {
+    let args: Vec<str> = ["--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "color.ui=never", "-c", "log.showSignature=false"]
+    let rest: Vec<str> = match w {
+        .Diff => ["diff", "--no-ext-diff", "--no-textconv", "--stat", "--patch", "HEAD"]
+        .Log => ["log", "--date=short", "--pretty=format:%h  %ad  %an  %s", "-n", "60"]
+        _ => ["status", "--short", "--branch"]
+    }
+    for r in rest { args.push(r.clone()) }
+    task("git", args)
+}
+
+@derive(std.Json) struct NodeProject { scripts: Map<str, str> = Map.new() }
+
+/// The command that a project names for its tests, or for its format. `names` are the files in its folder.
+pub fn project_task(w: ProjectWork, names: Vec<str>, read: Map<str, str>) -> Option<ProjectTask> {
+    let tests = w == .Test
+    if names.contains("package.json") {
+        let parsed: Option<NodeProject> = try std.json.decode<NodeProject>(read.get_cloned("package.json") ?? "")
+        if parsed is .Some(node) {
+            let runner = if names.contains("bun.lock") || names.contains("bun.lockb") { "bun" } else if names.contains("pnpm-lock.yaml") { "pnpm" } else if names.contains("yarn.lock") { "yarn" } else { "npm" }
+            let goals: Vec<str> = if tests { ["test"] } else { ["format", "fmt"] }
+            for script in goals {
+                let .Some(body) = node.scripts.get_view(script) else { continue }
+                // What `npm init` writes when there are no tests.
+                if body.contains("no test specified") { continue }
+                // Scripts with these names run too, without being asked for.
+                let lines: Vec<str> = []
+                for name in ["pre$script", script.clone(), "post$script"] { if node.scripts.get_view(name) is .Some(words) { lines.push("$name: $words") } }
+                return .Some(ProjectTask { program: runner, args: ["run", script.clone()], inside: std.text.join(lines, "\n") })
+            }
+        }
+    }
+    if names.contains("artisan") { return .Some(if tests { task("php", ["artisan", "test"]) } else { task("php", ["vendor/bin/pint"]) }) }
+    if names.contains("Cargo.toml") { return .Some(task("cargo", [if tests { "test" } else { "fmt" }])) }
+    if names.contains("go.mod") { return .Some(task("go", [if tests { "test" } else { "fmt" }, "./..."])) }
+    if names.contains("package.blood") && tests { return .Some(task("blood", ["test"])) }
+    if names.contains("Package.swift") { return .Some(if tests { task("swift", ["test"]) } else { task("swift", ["format", "--in-place", "--recursive", "."]) }) }
+    if names.contains("pyproject.toml") || names.contains("pytest.ini") || names.contains("setup.py") {
+        let about = read.get_cloned("pyproject.toml") ?? ""
+        if tests { return .Some(task(python_name(), ["-m", "pytest"])) }
+        if about.contains("[tool.black]") { return .Some(task("black", ["."])) }
+        if about.contains("[tool.ruff") { return .Some(task("ruff", ["format", "."])) }
+    }
+    for (file, program) in [("justfile", "just"), ("Makefile", "make")] {
+        if !names.contains(file) { continue }
+        let goals: Vec<str> = if tests { ["test", "check"] } else { ["format", "fmt"] }
+        for goal in goals {
+            let text = read.get_cloned(file) ?? ""
+            // Named, because `make` would take a file with another name first.
+            if recipe_of(text, goal) is .Some(body) {
+                let flag = if program == "make" { "-f" } else { "--justfile" }
+                return .Some(ProjectTask { program: program.clone(), args: [flag, file.clone(), goal.clone()], inside: body, rest: text })
+            }
+        }
+    }
+    .None
+}
+
+/// The line of `goal` in a makefile with what it needs first, and the lines below it.
+fn recipe_of(text: str, goal: str) -> Option<str> {
+    let body: Option<Vec<str>> = .None
+    for l in text.lines() {
+        if body.clone() is .Some(lines) {
+            if !l.trim().is_empty() && !l.starts_with("\t") && !l.starts_with(" ") { break }
+            if !l.trim().is_empty() { lines.push(l.trim()) }
+            body = .Some(lines)
+        } else if l.starts_with("$goal:") && !l.starts_with("$goal:=") { body = .Some([l.trim()]) }
+    }
+    match body { .Some(lines) => .Some(std.text.join(lines, "\n")), .None => .None }
+}
+
+/// Allowed once for each folder and command. When the project changes what its command does, it is asked again.
+pub fn project_key(folder: str, w: ProjectWork, t: ProjectTask) -> str {
+    if w.is_git() { return "$folder|git" }
+    let about = "${t.program}\n${std.text.join(t.args, "\n")}\n${t.inside}\n${t.rest}"
+    "$folder|${sha256_hex(std.bytes.of_str(about))}"
+}

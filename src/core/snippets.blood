@@ -1,0 +1,107 @@
+/// Managing snippets in state: search, paste/copy with placeholder expansion, CRUD, and JSON import/export.
+namespace vein
+
+/// Messages for snippet loading and JSON import/export.
+pub enum SnipMsg {
+    Loaded { found: Vec<Snippet> }
+    Imported { found: Option<Vec<Snippet>> }
+    ExportExists { path: str, exists: bool }
+    Exported { ok: bool, path: str }
+}
+
+fn State.update_snippets(mut s: State, move msg: SnipMsg) {
+    match move msg {
+        .Loaded { found: read } => { let found = [Snippet { name: x.name.trim(), ..x.clone() } for x in read]; if found != s.snippets { s.snippets = found; s.watch_keywords(false); s.reindex(); s.refresh_kept() } }
+        .Imported { found } => s.imported_snippets(found)
+        .ExportExists { path, exists } => if exists {
+            s.ask_to_overwrite(.ConfirmExportSnippets { path: path.clone() }, path)
+        } else { s.effects.push(.ExportSnippets { path }) }
+        .Exported { ok, path } => s.say_late(if ok { "Exported snippets to $path" } else { "Could not write $path" }, ok)
+    }
+}
+
+pub fn State.snippet_at(s: State, name: str) -> Option<Snippet> {
+    for sn in s.snippets { if sn.name == name { return .Some(sn.clone()) } }
+    .None
+}
+
+fn State.edit_snippet(mut s: State, sn: Snippet, old: str, mut cmds: ui.Cmds<Msg>) {
+    let fields: Vec<Argument> = [
+        Argument { placeholder: "Name" }
+        Argument { placeholder: "Snippet text (supports {date}, {time}, {clipboard}, {uuid}, {argument})" }
+        Argument { placeholder: "Short keyword, such as ;sig", optional: true }
+    ]
+    let values: Vec<str> = [sn.name.clone(), sn.text.clone(), sn.keyword.clone()]
+    s.show_form(.SaveSnippet { old: old.clone() }, if old.is_empty() { "New Snippet" } else { "Edit Snippet" }, move fields, move values, mut cmds)
+}
+
+fn State.save_snippet(mut s: State, old: str) {
+    let name = s.values[0].trim()
+    let text = s.values[1].clone()
+    let kw = lower(s.values[2].trim())
+    if kw.contains(" ") { s.note = .Some(.{ text: "The keyword cannot have spaces", ok: false }); return }
+    for sn in s.snippets {
+        if sn.name == old { continue }
+        if sn.name == name { s.note = .Some(.{ text: "There is already a snippet called $name", ok: false }); return }
+        if !kw.is_empty() && lower(sn.keyword) == kw { s.note = .Some(.{ text: "${sn.name} already uses “$kw”", ok: false }); return }
+    }
+    let icon = match s.snippet_at(old) { .Some(sn) => sn.icon.clone(), .None => "" }
+    let next = Snippet { name: name.clone(), text, keyword: kw, icon }
+    let replaced = false
+    for sn in mut s.snippets { if sn.name == old { sn = next.clone(); replaced = true } }
+    if !replaced { s.snippets.push(next) }
+    s.watch_keywords(false)
+    if replaced && old != name { s.rename_target(snippet_target(old), snippet_target(name)) }
+    s.effects.push(.SaveSnippets)
+    s.settle("$name saved")
+}
+
+fn State.delete_snippet(mut s: State, name: str) {
+    s.snippets.retain({ sn => sn.name != name })
+    s.watch_keywords(false)
+    s.effects.push(.SaveSnippets)
+    s.forget_target(snippet_target(name))
+    s.settle("$name deleted")
+}
+
+/// Opens a snippet: asks for `{argument}` placeholders first if present, then expands and copies/pastes.
+fn State.open_snippet(mut s: State, name: str, paste: bool, mut cmds: ui.Cmds<Msg>) {
+    let .Some(sn) = s.snippet_at(name) else { return }
+    let asked = template_labels(sn.text)
+    if asked.is_empty() { s.use_snippet(sn, [], paste); return }
+    let fields = [Argument { placeholder: a.clone() } for a in asked]
+    let blank = ["" for _ in asked]
+    s.show_form(.UseSnippet { name: name.clone(), paste }, name, move fields, move blank, mut cmds)
+}
+
+fn State.use_snippet(mut s: State, sn: Snippet, values: Vec<str>, paste: bool) {
+    let clip_text_now = s.copied_now()
+    if names_clipboard(sn.text) && clip_text_now.trim().is_empty() { s.say(s.copy_unknown(), false); return }
+    s.remember(snippet_target(sn.name))
+    let expanded = expand_template(sn.text, ExpandCtx {
+        now_s: s.now, tz_offset_s: s.tz_offset, clipboard: clip_text_now, uuid_seed: s.clock + s.now, values: values.clone()
+    })
+    let back = trailing_chars(expanded.text, expanded.cursor)
+    if paste && s.can_paste {
+        s.effects.push(.Polish { work: .PasteSnippetSafe { text: expanded.text, cursor_back: back, ignored: s.prefs.snip_ignored.clone() } })
+    } else {
+        s.effects.push(.CopyText { text: expanded.text.clone() })
+    }
+    s.leave_page()
+    s.hide()
+    if !paste || !s.can_paste { s.hud = .Some(Note { text: "${sn.name} copied" }) }
+}
+
+fn State.imported_snippets(mut s: State, found: Option<Vec<Snippet>>) {
+    let .Some(list) = found else { s.say_late("Could not read snippets JSON", false); return }
+    if list.is_empty() { s.say_late("No valid snippets found in that file", false); return }
+    let (merged, count) = merge_snippets(s.snippets, list)
+    let skipped = list.len() - count
+    if count == 0 { s.say_late("All $skipped snippets already exist and were kept", true); return }
+    s.snippets = merged
+    s.watch_keywords(false)
+    s.effects.push(.SaveSnippets)
+    let msg = if skipped > 0 { "Imported $count snippets ($skipped existing kept)" } else { "Imported $count snippets" }
+    s.reindex()
+    s.say_late(msg, true)
+}

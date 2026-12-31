@@ -1,0 +1,116 @@
+/// `--selftest-media`: chooses a real picture, makes it smaller, renames it and back, packs, encrypts and opens it again, all in its own folder.
+namespace vein
+
+const MEDIA_STEP: u64 = 1790
+
+fn seed_media_test(home: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = ensure_private_dir(data_folder(home))
+    let _ = save(home, "settings.json", Prefs { asked_permissions: true, files: false })
+}
+
+/// Finds a tool by typing, as a person would, and opens it.
+fn find_tool(words: str, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    tell(mut r, mut s, .Typed { text: words.clone() })
+    tell(mut r, mut s, .Run)
+}
+
+fn self_test_media(home: str, mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.WindowHost, Native } {
+    let ok = true
+    let note = match s.note.clone() { .Some(n) => n.text, .None => "" }
+    let can = s.media.can ?? 0
+    match step - MEDIA_STEP {
+        1 => tell(mut r, mut s, .Summon)
+        6 => tell(mut r, mut s, .Typed { text: "media:" })
+        9 => {
+            ok = check("media: opens the file tools, and the computer was asked what it can do", s.place == .Media && s.media.can is .Some(_))
+            let saved = false
+            r.with_window(.Panel) { mut w => saved = w.screenshot("$home/panel.png") }
+            ok = ok && check("a picture to work on was saved", saved || draw_apart(.Panel, s, "$home/panel.png"))
+            find_tool("choose files", mut r, mut s)
+        }
+        11 => { tell(mut r, mut s, .Value { at: 0, text: "panel.png" }); tell(mut r, mut s, .Run) }
+        13 => { ok = check("half a path keeps the form open", s.page == .Arguments && note.contains("full path")); tell(mut r, mut s, .Value { at: 0, text: "~/panel.png" }); tell(mut r, mut s, .Run) }
+        18 => {
+            ok = check("the picture is chosen", s.page == .List && s.media.files.len() == 1 && s.media.files[0].size > 0)
+            if !MediaTool.Resize.works(can) { step += 8; return 0 }
+            find_tool("resize", mut r, mut s)
+        }
+        20 => { tell(mut r, mut s, .Value { at: 0, text: "50%" }); tell(mut r, mut s, .Run) }
+        25 => {
+            ok = check("a smaller copy is beside it, and listed first", (std.sys.Fs.exists("$home/panel-resized.png") ?? false) && s.results[0].target == "$home/panel-resized.png" && note == "Saved panel-resized.png")
+            ok = ok && check("the original is untouched", (try std.sys.Fs.lstat("$home/panel.png")) is .Ok(st) && st.len == s.media.files[0].size)
+        }
+        27 => find_tool("rename", mut r, mut s)
+        29 => { tell(mut r, mut s, .Value { at: 0, text: "{name} {n}" }); tell(mut r, mut s, .Run) }
+        34 => {
+            ok = check("the new name is shown before anything is renamed", s.page == .Ask && s.media.plan_text.contains("panel 1.png") && (std.sys.Fs.exists("$home/panel.png") ?? false))
+            tell(mut r, mut s, .Run)
+        }
+        39 => {
+            ok = check("it was renamed, and stays chosen", (std.sys.Fs.exists("$home/panel 1.png") ?? false) && !(std.sys.Fs.exists("$home/panel.png") ?? true) && s.media.files[0].path == "$home/panel 1.png")
+            find_tool("undo last", mut r, mut s)
+        }
+        44 => {
+            ok = check("undo gives its old name back", (std.sys.Fs.exists("$home/panel.png") ?? false) && !(std.sys.Fs.exists("$home/panel 1.png") ?? true))
+            if !MediaTool.Pack.works(can) { step += 7; return 0 }
+            find_tool("create archive", mut r, mut s)
+        }
+        46 => tell(mut r, mut s, .Run)
+        51 => ok = check("an archive was made", (std.sys.Fs.exists("$home/panel.zip") ?? false) && note == "Saved panel.zip")
+        53 => find_tool("encrypt", mut r, mut s)
+        55 => tell(mut r, mut s, .Run)
+        64 => {
+            ok = check("an encrypted copy was made, and its password copied", (std.sys.Fs.exists("$home/panel.png.age") ?? false) && note.contains("Keep the copied password"))
+            tell(mut r, mut s, .Media { msg: .Chosen { choice: s.media.choices, files: [MediaFile { path: "$home/panel.png.age" }], missing: [], copied: false } })
+        }
+        66 => find_tool("decrypt", mut r, mut s)
+        75 => {
+            let (a, b): (Option<std.bytes.Bytes>, Option<std.bytes.Bytes>) = (try std.sys.Fs.read_regular_bounded("$home/panel.png", 50_000_000), try std.sys.Fs.read_regular_bounded("$home/panel-2.png", 50_000_000))
+            ok = check("the copied password opens it, and it is the same picture", a is .Some(x) && b is .Some(y) && x.len() > 0 && x.view_of() == y.view_of())
+            let left = for n in names_beside(home) { if n.starts_with(".vein") { break n.clone() } } else { "" }
+            ok = ok && check("nothing half made is left", left.is_empty())
+            step = LAST_STEP + 1
+        }
+        _ => {}
+    }
+    if ok { 0 } else { 9 }
+}
+
+fn names_beside(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    [e.name.clone() for e in list ?? []]
+}
+
+/// Pictures of the file tools for `--shot polish-media*`.
+fn seed_media_shot(name: str, mut s: State) {
+    let cmds = ui.Cmds.new<Msg>()
+    s.media.can = .Some(if name.contains("bare") { 0 } else { 2047 })
+    s.reindex()
+    s.go(.Media)
+    let long = "/photos/A photograph with a name that goes on for much longer than anyone would ever like to read.jpg"
+    if name.contains("chosen") || name.contains("form") || name.contains("rename") || name.contains("busy") {
+        let first = MediaFile { path: if name.contains("long") { long.clone() } else { "/photos/Beach.jpg" }, size: 4_200_000 }
+        s.media.files = [first, MediaFile { path: "/photos/Reef.jpg", size: 3_100_000 }, MediaFile { path: "/photos/Boat.jpg", size: 2_900_000 }]
+    }
+    if name.contains("made") { s.media.made = [MediaFile { path: "/photos/Beach-small.jpg", size: 810_000 }, MediaFile { path: long, size: 640_000 }]; s.media.moved = [FileMove { from: "/a", to: "/b" }] }
+    s.refresh()
+    if name.contains("form-crop") { s.ask_media(.Crop, mut cmds) }
+    else if name.contains("form-rename") { s.ask_media(.Rename, mut cmds) }
+    else if name.contains("rename") {
+        s.media.plan = [FileMove { from: "/photos/${n}.jpg", to: "/photos/Trip-$n.jpg" } for n in ["Beach", "Reef", "Boat"]]
+        s.media.plan_text = moves_text(s.media.plan, "")
+        s.heading = "Rename Files"; s.purpose = .Media { op: .Moves }; s.page = .Ask
+    }
+    else if name.contains("busy") { s.shown = true; s.start_media(.CompressFilm, 1, "Compress Video"); s.media.working = .Some(MediaRun { run: 1, tool: .CompressFilm, count: 1, part: .Some(42) }) }
+    else if name.contains("facts") {
+        let f = PictureFacts { w: 4032, h: 3024, lines: [("Camera", "Orchid One"), ("Taken", "2026:01:02 15:04:05"), ("Place", "4.17500 N, 73.50000 E"), ("Made with", "26.1")] }
+        let text = facts_text("Beach.jpg", 4_200_000, f)
+        s.show_dev_output("Show Photo Details", DevOut { ok: true, text: text.clone(), copy: text })
+    }
+    else if name.contains("trouble") {
+        let t = "Saved 2 files\n\n• Reef.jpg: It is already as small as it gets\n• Boat.jpg: It could not be read as a picture"
+        s.show_dev_output("Compress Pictures", DevOut { ok: false, text: t.clone(), copy: t })
+    }
+    else if name.contains("more") { s.media.can = .Some(1024); s.begin_media("media:more", mut cmds) }
+    else if name.contains("search") { s.query = "convert"; s.refresh() }
+}

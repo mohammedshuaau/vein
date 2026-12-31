@@ -1,0 +1,105 @@
+/// Reading and writing settings, use counts, skins, private folders, logs and child environments.
+namespace vein
+
+const LOG_MAX: u64 = 524_288
+
+/// Creates `dir` and any missing parents with owner-only `0700` permissions on the leaf directory.
+pub fn ensure_private_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    if std.sys.Fs.exists(dir) ?? false { return true }
+    if (try std.path.parent(dir)) is .Ok(parent) && !parent.is_empty() && parent != dir {
+        if (try std.sys.Fs.make_dir_all(parent)) is .Err { return false }
+    }
+    (try std.sys.Fs.create_dir_mode(dir, ONLY_OWNER)) is .Ok || (std.sys.Fs.exists(dir) ?? false)
+}
+
+/// Ensures a child stderr log file exists with `0600` permissions and caps its size to `LOG_MAX`.
+pub fn prepare_log_file(path: str) needs { std.sys.Fs } {
+    let os = std.path.OsPath.from_str(path)
+    if (try std.sys.Fs.stat_os(os)) is .Ok(st) {
+        if st.kind == .File && st.len > LOG_MAX {
+            if (try std.sys.Fs.open_os(os, .WriteOnlyNoFollow)) is .Ok(fd) {
+                let truncated = try std.sys.Fs.truncate(fd, 0)
+                std.sys.Fs.close_quiet(move fd)
+                if truncated is .Err { return }
+            }
+        }
+        return
+    }
+    if (try std.sys.Fs.open_mode_os(os, .CreateNew, ONLY_OWNER_FILE)) is .Ok(fd) {
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Builds an allowlisted child environment: never forwards API keys, tokens, SSH sockets or DYLD/LD vars.
+pub fn safe_child_env(full_path: str, env_vars: Vec<(str, str)>, extras: Vec<str>) -> Vec<str> {
+    let allowed: [str; 30] = [
+        "HOME", "USER", "LOGNAME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT",
+        "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "PROGRAMDATA", "HOMEDRIVE", "HOMEPATH",
+        "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "COLORTERM", "SHELL",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
+    ]
+    let out: Vec<str> = []
+    for pair in env_vars {
+        let k = pair.0.clone()
+        let keep = for ok in allowed { if same_env_name(ok, k) { break true } } else { false }
+        if keep { out.push("$k=${pair.1}") }
+    }
+    // The first of two counts, so what this computer says itself comes first.
+    for word in system_env() { out.push(word.clone()) }
+    out.push("PATH=$full_path")
+    for extra in extras { out.push(extra.clone()) }
+    out
+}
+
+/// For an app that the user opens and that stays: everything of the session, as if it was started from the desktop. Never for code of others.
+fn own_app_env(full_path: str, env_vars: Vec<(str, str)>, extras: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["$k=$v" for (k, v) in env_vars if !same_env_name(k, "PATH")]
+    out.push("PATH=$full_path")
+    for extra in extras { out.push(extra.clone()) }
+    out
+}
+
+/// The program of this name in `search_path`, or nothing. A name that was not found is never started: the system would then look for it in places of
+/// its own. Folders that are not named in full are left out, because they mean another one wherever Vein happens to run.
+pub fn resolve_program(given: str, search_path: str) -> str needs { std.sys.Fs } {
+    let program = local_program(given)
+    if program.contains("/") || program.contains("\\") { return program.clone() }
+    let exts = path_exts()
+    for dir in search_path.split(path_sep()) {
+        if !is_abs_path(dir) || only_stands_in(dir, program) { continue }
+        let base = "$dir/$program"
+        // Where programs have an ending, a file without one is a script for another system.
+        let ended = exts.is_empty() || (for ext in exts { if lower(program).ends_with(ext) { break true } } else { false })
+        if ended && is_executable_file(base) { return base }
+        for ext in exts {
+            let cand = "$base$ext"
+            if is_executable_file(cand) { return cand }
+        }
+    }
+    ""
+}
+
+fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    let .Ok(st) = st_res else {
+        // Windows Terminal and other apps of the Store have a name here that only starting can follow.
+        return !has_modes() && lower(path.replace("\\", "/")).contains("/microsoft/windowsapps/") && (try std.sys.Fs.stat_os(std.path.OsPath.from_str(path))) is .Ok(it) && it.kind != .Dir
+    }
+    if st.kind != .File { return false }
+    // Without rights of that kind, the end of the name says what is a program.
+    if !has_modes() { let low = lower(path); return for ext in path_exts() { if low.ends_with(ext) { break true } } else { false } }
+    st.mode == 0 || (st.mode & 73) != 0
+}
+
+fn skins_dir(home: str) -> str { "${data_folder(home)}/skins" }
+
+/// Makes the skins folder, with an example in it the first time. False when it could not be made.
+fn make_skins_folder(home: str) -> bool needs { std.sys.Fs } {
+    let dir = skins_dir(home)
+    if std.sys.Fs.exists(dir) ?? true { return true }
+    let example = Skin { name: "My skin", author: "You", ..liquid() }
+    let text = std.json.format_pretty(std.json.encode(example)) ?? ""
+    ensure_private_dir(dir) && write_private_atomic("$dir/my-skin.json", std.bytes.of_str(text)) is .Ok
+}
+

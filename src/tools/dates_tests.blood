@@ -1,0 +1,142 @@
+/// Calendars, contacts, cities and days as other programs write them.
+namespace vein
+
+const WINTER: u64 = 1_767_225_600
+const SUMMER: u64 = 1_782_864_000
+
+fn one_event(lines: str) -> str { "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n$lines\r\nEND:VEVENT\r\nEND:VCALENDAR" }
+
+test "an event in UTC stands at the hour it has here" {
+    let got = read_ics(std.bytes.of_str(one_event("UID:a\r\nSUMMARY:Call\r\nDTSTART:20260701T220000Z\r\nDTEND:20260701T230000Z")), fixed_zone(3 * 3600)).events
+    assert got.len() == 1 && got[0].date == "2026-07-02" && got[0].start_hm == "01:00"
+}
+
+test "a long line keeps its rest, and an alarm keeps its words to itself" {
+    let got = read_ics(std.bytes.of_str(one_event("UID:a\r\nSUMMARY:Plan the \r\n garden\r\nDTSTART:20260701T100000\r\nBEGIN:VALARM\r\nDESCRIPTION:Reminder\r\nSUMMARY:Ding\r\nEND:VALARM")), fixed_zone(0)).events
+    assert got.len() == 1 && got[0].title == "Plan the garden" && got[0].notes.is_empty()
+}
+
+test "an event cannot be on a day that does not exist" {
+    assert !is_valid_iso_date("2026-02-31") && is_valid_iso_date("2028-02-29") && !is_valid_iso_date("2026-02-29")
+    assert read_ics(std.bytes.of_str(one_event("UID:a\r\nSUMMARY:x\r\nDTSTART:20260231T100000")), fixed_zone(0)).events.is_empty()
+}
+
+test "a meeting that is over is not the next one" {
+    let old = CalEvent { id: "1", title: "Past", date: "2026-07-01", start_hm: "09:00", end_hm: "09:30", meeting_url: "https://zoom.us/j/1" }
+    let next = CalEvent { id: "2", title: "Next", date: "2026-07-01", start_hm: "11:00", end_hm: "12:00", meeting_url: "https://zoom.us/j/2" }
+    let got = next_joinable_meeting([old, next], "2026-07-01", "10:00")
+    assert(match got { .Some(e) => e.title == "Next", .None => false })
+}
+
+test "contacts of an address book with groups and pictures keep their mail address" {
+    let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\nitem1.EMAIL;type=INTERNET:ada@example.org\r\nPHOTO;ENCODING=b:QUJD\r\n REVG\r\nEND:VCARD"
+    let got = parse_vcard_contacts(std.bytes.of_str(card))
+    assert got.len() == 1 && got[0].email == "ada@example.org"
+}
+
+fn city_time(q: str, now: u64) -> str { match convert_time(q, now) { .Some(r) => r.title, .None => "" } }
+
+test "times in cities follow summer time, on both halves of the world" {
+    assert city_time("time in london", WINTER) == "12:00 AM" && city_time("time in london", SUMMER) == "1:00 AM"
+    assert city_time("time in sydney", WINTER) == "11:00 AM" && city_time("time in sydney", SUMMER) == "10:00 AM"
+    assert city_time("time in tokyo", WINTER) == city_time("time in tokyo", SUMMER)
+}
+
+test "days since a date look back, and there is no February 31" {
+    let since = convert_date("days since 1 jan", SUMMER)
+    assert(match since { .Some(r) => r.title.starts_with("181"), .None => false })
+    assert convert_date("days until 31 feb", SUMMER) is .None
+}
+
+test "a timestamp with an offset is moved to UTC" {
+    assert parse_iso_timestamp("2026-07-01T02:00:00+02:00") == .Some(SUMMER.to_i64())
+    assert parse_iso_timestamp("2026-06-30T19:00:00-05:00") == .Some(SUMMER.to_i64())
+    assert parse_iso_timestamp("2026-07-01T00:00:00Z") == .Some(SUMMER.to_i64())
+}
+
+/// Berlin: an hour ahead, and two between March 29 and October 25, 2026.
+fn berlin() -> LocalZone { LocalZone { turns: [(0, 3_600), (1_774_746_000, 7_200), (1_792_890_000, 3_600)] } }
+
+test "an event keeps its hour, whichever side of a clock change it is on" {
+    let two = read_ics(std.bytes.of_str(one_event("UID:a\r\nSUMMARY:x\r\nDTSTART;TZID=Europe/Berlin:20260701T100000")), berlin()).events
+    assert two[0].start_hm == "10:00"
+    assert read_ics(std.bytes.of_str(one_event("UID:a\r\nSUMMARY:x\r\nDTSTART:20260701T080000Z")), berlin()).events[0].start_hm == "10:00"
+    assert read_ics(std.bytes.of_str(one_event("UID:a\r\nSUMMARY:x\r\nDTSTART:20261201T080000Z")), berlin()).events[0].start_hm == "09:00"
+}
+
+test "an event of several days, one that lasts so long, and one that is off" {
+    let long = read_ics(std.bytes.of_str(one_event("UID:a\r\nSUMMARY:Fair\r\nDTSTART;VALUE=DATE:20260701\r\nDTEND;VALUE=DATE:20260704")), fixed_zone(0))
+    assert long.events.len() == 1 && long.long == 1
+    let day = read_ics(std.bytes.of_str(one_event("UID:a\r\nSUMMARY:Off\r\nDTSTART;VALUE=DATE:20260701\r\nDTEND;VALUE=DATE:20260702")), fixed_zone(0))
+    let night = read_ics(std.bytes.of_str(one_event("UID:a\r\nSUMMARY:Party\r\nDTSTART:20260701T220000\r\nDTEND:20260702T020000")), fixed_zone(0))
+    assert day.long == 0 && night.long == 0 && night.events[0].end_hm == "02:00"
+    let span = read_ics(std.bytes.of_str(one_event("UID:a\r\nSUMMARY:Talk\r\nDTSTART:20260701T233000\r\nDURATION:PT1H45M")), fixed_zone(0))
+    assert span.events[0].end_hm == "01:15" && span.long == 0
+    assert read_ics(std.bytes.of_str(one_event("UID:a\r\nSUMMARY:Talk\r\nDTSTART:20260701T100000\r\nSTATUS:CANCELLED")), fixed_zone(0)).events.is_empty()
+}
+
+test "what Vein writes into a calendar or address book comes back as it was" {
+    let odd = "C:\\new\\notes, one; two\nnext \\, line"
+    let back = read_ics(std.bytes.of_str(export_ics_events([CalEvent { id: "a", title: "Tea; cake, \\n", date: "2026-07-01", notes: odd.clone(), location: "Room 1, left" }], 0)), fixed_zone(0)).events
+    assert back.len() == 1 && back[0].notes == odd && back[0].title == "Tea; cake, \\n" && back[0].location == "Room 1, left"
+    let who = parse_vcard_contacts(std.bytes.of_str(export_vcard_contacts([Contact { id: "a", name: "Doe, Jo", company: "A; B", notes: odd.clone() }])))
+    assert who[0].name == "Doe, Jo" && who[0].company == "A; B" && who[0].notes == odd
+}
+
+test "a place is called by the name that was typed, and has its own clock" {
+    let winter: u64 = 1_798_675_200
+    let summer: u64 = 1_782_864_000
+    let places: Vec<(str, i64, i64)> = [("cairo", 120, 180), ("vancouver", -420, -420), ("istanbul", 180, 180), ("dublin", 0, 60)]
+    for (name, w, s) in places {
+        let .Some(z) = zone_of(name) else { assert false; return }
+        assert z.ahead(winter.to_i64()) == w && z.ahead(summer.to_i64()) == s && lower(z.label) == name
+    }
+    // Clocks in Cairo change on April 24 and in the night after October 29, 2026.
+    let .Some(cairo) = zone_of("cairo") else { assert false; return }
+    assert cairo.ahead(1_776_981_599) == 120 && cairo.ahead(1_776_981_600) == 180 && cairo.ahead(1_793_307_599) == 180 && cairo.ahead(1_793_307_600) == 120
+}
+
+test "a flight of an airline that is not known is not said to stay on the ground" {
+    assert lookup_airline("FR").1.is_empty() && format_flight_report(FlightId { full: "FR1234", iata: "FR", num: "1234" }, "x").contains("does not know this airline")
+}
+
+test "a zone with a colon in its name does not lose the event, and one without a date is counted" {
+    let got = read_ics(std.bytes.of_str(one_event("UID:a\r\nSUMMARY:Call\r\nDTSTART;TZID=\"(UTC-05:00) Eastern Time (US & Canada)\":20261231T090000\r\nDESCRIPTION;ALTREP=\"data:text/html,x\":Plain")), fixed_zone(0))
+    assert got.events.len() == 1 && got.events[0].date == "2026-12-31" && got.events[0].notes == "Plain" && got.undated == 0
+    assert read_ics(std.bytes.of_str(one_event("UID:a\r\nSUMMARY:Call\r\nDTSTART:soon")), fixed_zone(0)).undated == 1
+}
+
+test "a letter that was cut by the end of a line is whole again" {
+    let raw = std.bytes.of_str("BEGIN:VEVENT\r\nSUMMARY:Gr\u{c3}")
+    let text = std.bytes.of_str("SUMMARY:Grüße")
+    let cut = std.bytes.Bytes.new()
+    for i in 0..text.len() { if i == 11 { cut.push_str("\r\n ") }; cut.push_byte(text[i]) }
+    assert unfolded(cut.view_of()) == "SUMMARY:Grüße" && raw.len() > 0
+}
+
+test "two moved meetings with long names stay two" {
+    let start = "040000008200E00074C5B7101A82E00800000000"
+    let one = "BEGIN:VEVENT\r\nUID:${start}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nRECURRENCE-ID:20260701T100000\r\nSUMMARY:A\r\nDTSTART:20260701T110000\r\nEND:VEVENT"
+    let both = read_ics(std.bytes.of_str("$one\r\n${one.replace("aaaa", "bbbb").replace("SUMMARY:A", "SUMMARY:B")}"), fixed_zone(0)).events
+    assert both.len() == 2 && both[0].id != both[1].id && both[0].id.len() <= 64
+}
+
+test "an exported night ends on the next day, and says when it was written" {
+    let ics = export_ics_events([CalEvent { id: "a", title: "Party", date: "2026-12-31", start_hm: "22:00", end_hm: "02:00" }], 1_790_000_000)
+    assert ics.contains("DTEND:20270101T020000") && ics.contains("DTSTAMP:20260921T") && ics.contains("Z\r\nDTSTART")
+}
+
+test "a translation service that says no is not quoted" {
+    for status in ["403", "\"403\"", "\"QUOTA\""] { assert parse_mymemory_json("{\"responseStatus\":$status,\"responseData\":{\"translatedText\":\"LIMIT\"}}") is .None }
+    for status in ["200", "\"200\""] { assert parse_mymemory_json("{\"responseStatus\":$status,\"responseData\":{\"translatedText\":\"Hallo\"}}") == .Some("Hallo") }
+}
+
+test "ticking an item below another one leaves it there" {
+    assert note_toggle_todo("- [ ] a\n  - [ ] b", 1) == "- [ ] a\n  - [x] b" && note_toggle_todo("\t- [x] b", 0) == "\t- [ ] b"
+}
+
+test "one strange letter in a file does not spoil the others, and joined files are read whole" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("FN:J"); raw.push_byte(252); raw.push_str("rgen\r\nFN:Müller\r\n\u{FEFF}BEGIN:VCARD\nFN:Grü\n ße")
+    assert unfolded(raw.view_of()) == "FN:Jürgen\nFN:Müller\nBEGIN:VCARD\nFN:Grüße"
+}

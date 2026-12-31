@@ -1,0 +1,312 @@
+/// Message reducer and Focus Session / Floating Notes / Calendar / Contacts confirmation handlers (`TOOLS`).
+namespace vein
+
+pub fn State.tools_items(s: State) -> Vec<Item> {
+    let today = local_iso_date(s.now, s.tz_offset)
+    let out = tools_place_items(s.tools.notes, s.tools.focus, s.tools.events, s.tools.contacts, s.now, today, s.prefs.panel_widgets, if s.now == 0 { "" } else { local_hm(s.now, s.tz_offset) })
+    for shot in s.tools.screenshots {
+        out.push(Item {
+            kind: .Tool, title: shot.title.clone(), detail: "Screenshot · ${shot.detail}"
+            target: "tool:shot:${shot.target}", symbol: "photo.fill", words: "screenshot image preview ${shot.title}"
+        })
+    }
+    out
+}
+
+/// A name of its own for something new. The time and a number alone come up again after something was deleted.
+fn free_id(start: str, taken: Vec<str>) -> str {
+    let n: u64 = 1
+    while taken.contains("${start}_$n") { n += 1 }
+    "${start}_$n"
+}
+
+fn State.new_note_id(s: State) -> str { free_id("note_${s.now}", [n.id.clone() for n in s.tools.notes]) }
+
+/// Whether what is written here cannot be saved, because the keychain did not open the file with the notes.
+pub fn State.notes_locked(s: State) -> bool { s.locked.contains("notes.json") }
+
+/// What stands above a note.
+pub fn State.note_state(s: State, words: u64) -> str {
+    if s.notes_locked() { "Not saved. Allow the keychain and reopen Vein" }
+    else if s.tools.note_full { "This note is full. Put the line into another one" } else if s.tools.note_copied { "Copied to clipboard" } else { "$words words · Saved" }
+}
+
+pub fn State.current_note(s: State) -> Option<NoteDoc> {
+    for n in s.tools.notes { if n.id == s.tools.active_note_id { return .Some(n.clone()) } }
+    if s.tools.notes.is_empty() { .None } else { .Some(s.tools.notes[0].clone()) }
+}
+
+fn State.ensure_active_note(mut s: State) {
+    if !s.tools.active_note_id.is_empty() {
+        for n in s.tools.notes { if n.id == s.tools.active_note_id { return } }
+    }
+    if !s.tools.notes.is_empty() { s.tools.active_note_id = s.tools.notes[0].id.clone(); return }
+    let id = s.new_note_id()
+    upsert_note(mut s.tools.notes, NoteDoc { id: id.clone(), title: "Scratchpad", body: "", pinned: true, updated_at: s.now })
+    s.tools.active_note_id = id
+    s.effects.push(.Tools { work: .SaveNotes })
+}
+
+/// Activates one of the 3 Home Panel Widgets by index (`0` = Calendar, `1` = Focus, `2` = Floating Notes).
+fn State.activate_home_widget(mut s: State, at: u64, mut cmds: ui.Cmds<Msg>) {
+    s.widget = .None
+    let visible = s.prefs.visible_tools()
+    if at >= visible.len() { return }
+    match visible[at] {
+        0 => {
+            let today = local_iso_date(s.now, s.tz_offset)
+            let next_ev = upcoming_events(s.tools.events, today, 1, local_hm(s.now, s.tz_offset))
+            if !next_ev.is_empty() && !next_ev[0].meeting_url.is_empty() {
+                s.effects.push(.Open { target: next_ev[0].meeting_url.clone() })
+                s.hide()
+            } else if !next_ev.is_empty() {
+                let txt = format_calendar_view(s.tools.events, today)
+                s.show_dev_output("Calendar", DevOut { ok: true, text: txt.clone(), copy: txt })
+            } else {
+                s.show_form(.Tools { op: .CalNew }, "Create Calendar Event", [
+                    Argument { placeholder: "Event title" }
+                    Argument { placeholder: "Date, such as 2026-12-31" }
+                    Argument { placeholder: "Start time, such as 3:00 PM. Empty means all day", optional: true }
+                    Argument { placeholder: "Location or https:// meeting URL", optional: true }
+                ], ["", today, "10:00 AM", ""], mut cmds)
+            }
+        }
+        1 => {
+            if s.tools.focus.active { s.stop_focus_session(false) }
+            else { s.start_focus_session("Deep work", s.tools.focus_cfg.default_minutes, mut cmds); s.reindex(); s.refresh() }
+        }
+        _ => {
+            // A line that was typed there and not added yet stays.
+            s.tools.notes_open = true
+            s.ensure_active_note()
+            s.hide()
+        }
+    }
+}
+
+/// Another note is shown. A new line that was typed goes along, one of the old note that was being changed does not.
+fn ToolsState.show_note(mut t: ToolsState, id: str) {
+    t.active_note_id = id.clone()
+    // A question that was open was about the other one.
+    t.confirm_delete_note = false
+    t.leave_line()
+    t.note_copied = false
+}
+
+/// No line is being changed any more, and one that was begun before comes back.
+fn ToolsState.leave_line(mut t: ToolsState) {
+    if t.note_edit_line is .Some(_) { t.note_edit_line = .None; t.note_draft = std.mem.take(mut t.note_aside) }
+    t.note_full = false
+}
+
+/// The notes as another computer left them. When the open one is gone or has other lines now, a line that was being changed here becomes a new one,
+/// because its place may hold something else.
+fn ToolsState.replace_notes(mut t: ToolsState, next: Vec<NoteDoc>) {
+    let before = for n in t.notes { if n.id == t.active_note_id { break n.body.clone() } } else { "" }
+    let after: Option<str> = for n in next { if n.id == t.active_note_id { break .Some(n.body.clone()) } } else { .None }
+    t.notes = next.clone()
+    if after is .None { t.active_note_id = if next.is_empty() { "" } else { next[0].id.clone() }; t.confirm_delete_note = false }
+    if after != .Some(before) { t.note_edit_line = .None }
+}
+
+/// Puts the typed line into the open note. False when the note has no room for it, and then it stays in its field.
+fn State.keep_note_line(mut s: State) -> bool {
+    // Nothing is open after the last note went.
+    s.ensure_active_note()
+    for n in mut s.tools.notes {
+        if n.id != s.tools.active_note_id { continue }
+        let next = note_set_line(n.body, s.tools.note_edit_line, s.tools.note_draft)
+        if next.len() > NOTE_BODY_MAX { s.tools.note_full = true; return false }
+        n.body = next
+        n.updated_at = s.now
+        break
+    }
+    s.effects.push(.Tools { work: .SaveNotes })
+    // A line that was begun before comes back, also when the edited one became a new one meanwhile.
+    s.tools.note_edit_line = .None; s.tools.note_full = false; s.tools.note_draft = std.mem.take(mut s.tools.note_aside)
+    true
+}
+
+fn kept_words(kept: u64, all: u64, what: str, most: u64) -> str {
+    let some = "Imported $kept ${if kept == 1 { what } else { "${what}s" }}"
+    if kept == all { some } else { "$some of $all. Vein holds $most of them" }
+}
+
+fn State.confirm_tools_ask(mut s: State, op: ToolsForm) -> bool {
+    match op {
+        .DeleteEvent { id } => {
+            s.tools.events.retain({ e => e.id != id })
+            s.effects.push(.Tools { work: .SaveCalendar })
+            s.settle("Event deleted")
+            true
+        }
+        .DeleteContact { id } => {
+            s.tools.contacts.retain({ c => c.id != id })
+            s.effects.push(.Tools { work: .SaveContacts })
+            s.settle("Contact deleted")
+            true
+        }
+        .ConfirmExportIcs { path } => { s.leave_page(); s.effects.push(.Tools { work: .ExportIcs { path: path.clone() } }); true }
+        .ConfirmExportVcf { path } => { s.leave_page(); s.effects.push(.Tools { work: .ExportVcf { path: path.clone() } }); true }
+        _ => false
+    }
+}
+
+fn State.update_tools(mut s: State, move msg: ToolsMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Loaded { notes, focus, events, contacts } => {
+            s.tools.notes = notes; s.tools.focus_cfg = focus; s.tools.events = events; s.tools.contacts = contacts
+            s.reindex(); s.refresh()
+            s.effects.push(.ReadScheduleClock)
+        }
+        .EventAdded { event } => {
+            if !upsert_event(mut s.tools.events, event) { s.say_late("“${shorten(event.title, 40)}” was not added. Vein holds $CAL_EVENTS_MAX events. Delete some first", false); return }
+            s.effects.push(.Tools { work: .SaveCalendar })
+            s.reindex(); s.refresh_kept()
+        }
+        .AppBlockedByFocus { app } => if s.tools.focus.active {
+            s.tools.focus_cfg.blocked_hits += 1
+            s.effects.push(.Tools { work: .SaveFocus })
+            s.hud = .Some(Note { text: "$app hidden — Focus active (${focus_remaining_label(s.tools.focus, s.now)})", ok: false })
+        }
+        .ScreenshotsFound { run, items } => {
+            if !s.awaits(run) { return }
+            s.tools.screenshots = items.clone()
+            s.reindex(); s.refresh()
+            if items.is_empty() {
+                s.show_dev_output("Recent Screenshots", DevOut { ok: true, text: "No recent screenshots found in your Screenshots/Desktop folders.", copy: "" })
+                return
+            }
+            let lines: Vec<str> = ["Recent Screenshots (${items.len()}) — also listed in Tools for instant preview:", ""]
+            for it in items { lines.push("• ${it.title}  (${it.detail})\n  ${it.target}") }
+            s.show_dev_output("Recent Screenshots", DevOut { ok: true, text: std.text.join(lines, "\n"), copy: items[0].target.clone() })
+        }
+        .ScreenshotImage { run, title, image, w, h, path } => {
+            if !s.awaits(run) { return }
+            s.heading = title; s.picture = .Some(image); s.picture_w = w; s.picture_h = h; s.output = path; s.page = .Picture
+            s.note = .Some(Note { text: "Press ${together(.Main, "C")} to copy screenshot path" })
+        }
+        .IcsImported { why, events, left } => {
+            if !why.is_empty() { s.say_late(why, false); return }
+            let kept = add_events(mut s.tools.events, [event_with_own_id(e) for e in events])
+            s.effects.push(.Tools { work: .SaveCalendar })
+            s.reindex()
+            s.say_late("${kept_words(kept, events.len(), "event", CAL_EVENTS_MAX)}$left", kept == events.len())
+        }
+        .ExportExists { path, is_vcf, exists } => if exists {
+            s.ask_to_overwrite(.Tools { op: if is_vcf { .ConfirmExportVcf { path: path.clone() } } else { .ConfirmExportIcs { path: path.clone() } } }, path)
+        } else if is_vcf { s.effects.push(.Tools { work: .ExportVcf { path } }) }
+        else { s.effects.push(.Tools { work: .ExportIcs { path } }) }
+        .IcsExported { ok, path } => s.say_late(if ok { "Exported to $path" } else { "Could not export to $path" }, ok)
+        .VcfImported { why, contacts } => {
+            if !why.is_empty() { s.say_late(why, false); return }
+            let kept = add_contacts(mut s.tools.contacts, [contact_with_own_id(c) for c in contacts])
+            s.effects.push(.Tools { work: .SaveContacts })
+            s.reindex()
+            s.say_late(kept_words(kept, contacts.len(), "contact", CONTACTS_MAX), kept == contacts.len())
+        }
+        .OutputReady { run, title, out } => {
+            if !s.awaits(run) { return }
+            s.show_dev_output(title, out)
+        }
+        // The window has to be drawn once before its field can take the keyboard, so it is asked twice.
+        .FocusDraft { again } => if s.tools.notes_open {
+            cmds.focus(notes_draft_field_id())
+            if again { cmds.after(std.time.millis(60), .Tools { msg: .FocusDraft { again: false } }) }
+        }
+        .CloseNotesWindow => { s.tools.notes_open = false; s.tools.note_copied = false; s.tools.confirm_delete_note = false; s.tools.leave_line(); s.tools.note_draft = "" }
+        .SelectNote { id } => s.tools.show_note(id)
+        .NewBlankNote => {
+            if s.tools.notes.len() >= NOTES_MAX { s.hud = .Some(Note { text: "Vein holds $NOTES_MAX notes. Delete one first", ok: false }); return }
+            let id = s.new_note_id()
+            upsert_note(mut s.tools.notes, NoteDoc { id: id.clone(), title: "Untitled Note", body: "", updated_at: s.now })
+            s.tools.show_note(id)
+            s.effects.push(.Tools { work: .SaveNotes })
+            s.reindex(); s.refresh()
+            cmds.focus(notes_draft_field_id())
+        }
+        .NoteTitleTyped { text } => {
+            s.tools.note_copied = false
+            s.ensure_active_note()
+            for n in mut s.tools.notes { if n.id == s.tools.active_note_id { n.title = text.clone(); n.updated_at = s.now; break } }
+            s.effects.push(.Tools { work: .SaveNotes })
+        }
+        .NoteBodyTyped { text } => {
+            s.tools.note_copied = false
+            for n in mut s.tools.notes { if n.id == s.tools.active_note_id { n.body = text.clone(); n.updated_at = s.now; break } }
+            s.effects.push(.Tools { work: .SaveNotes })
+        }
+        .NoteSearchTyped { text } => s.tools.note_search = text
+        .NoteDraftTyped { text } => { s.tools.note_draft = text; s.tools.note_copied = false; s.tools.note_full = false }
+        .NoteSubmitLine => {
+            if s.tools.note_draft.trim().is_empty() && s.tools.note_edit_line is .None { return }
+            if s.keep_note_line() { cmds.focus(notes_draft_field_id()) }
+        }
+        .NoteEditLine { line } => {
+            // Another line that was being changed is kept first, as with Return.
+            if s.tools.note_edit_line is .Some(at) && (at == line || !s.keep_note_line()) { cmds.focus(notes_draft_field_id()); return }
+            if s.current_note() is .Some(n) {
+                let lines = note_lines(n.body)
+                if line < lines.len() {
+                    s.tools.note_aside = s.tools.note_draft.clone()
+                    s.tools.note_full = false
+                    s.tools.note_edit_line = .Some(line)
+                    s.tools.note_draft = lines[line].clone()
+                    cmds.focus(notes_draft_field_id())
+                }
+            }
+        }
+        .NoteCancelEdit => { s.tools.leave_line(); cmds.focus(notes_draft_field_id()) }
+        .NoteToggleTodo { line } => {
+            for n in mut s.tools.notes {
+                if n.id == s.tools.active_note_id { n.body = note_toggle_todo(n.body, line); n.updated_at = s.now; break }
+            }
+            s.effects.push(.Tools { work: .SaveNotes })
+        }
+        .NoteDeleteLine { line } => {
+            for n in mut s.tools.notes {
+                if n.id == s.tools.active_note_id { n.body = note_remove_line(n.body, line); n.updated_at = s.now; break }
+            }
+            s.tools.note_full = false
+            // The line that is being edited moves up when one above it goes.
+            if s.tools.note_edit_line is .Some(at) {
+                if at == line { s.tools.leave_line() } else if at > line { s.tools.note_edit_line = .Some(at - 1) }
+            }
+            s.effects.push(.Tools { work: .SaveNotes })
+        }
+        .NotePrefix { prefix } => {
+            if !s.tools.note_draft.starts_with(prefix) { s.tools.note_draft = "$prefix${s.tools.note_draft}" }
+            cmds.focus(notes_draft_field_id())
+        }
+        .TogglePinNote => {
+            for n in mut s.tools.notes { if n.id == s.tools.active_note_id { n.pinned = !n.pinned; n.updated_at = s.now; break } }
+            let cur = s.current_note()
+            if cur is .Some(cn) { upsert_note(mut s.tools.notes, cn) }
+            s.effects.push(.Tools { work: .SaveNotes })
+        }
+        .CopyActiveNote => if s.current_note() is .Some(n) { s.effects.push(.CopyText { text: n.body }); s.tools.note_copied = true }
+        .AskDeleteNote => s.tools.confirm_delete_note = true
+        .CancelDeleteNote => s.tools.confirm_delete_note = false
+        .DeleteActiveNote => {
+            let id = s.tools.active_note_id.clone()
+            s.tools.confirm_delete_note = false
+            if id.is_empty() { return }
+            s.tools.notes.retain({ n => n.id != id })
+            s.tools.show_note(if s.tools.notes.is_empty() { "" } else { s.tools.notes[0].id.clone() })
+            s.effects.push(.Tools { work: .SaveNotes })
+            s.reindex(); s.refresh()
+        }
+        .ActivateWidget { at } => s.activate_home_widget(at, mut cmds)
+        .FocusTick { gen, read } => if s.tools.focus.active && gen == s.tools.focus_gen {
+            if !read { s.effects.push(.ReadClock); cmds.after(std.time.millis(200), .Tools { msg: .FocusTick { gen, read: true } }) }
+            else if s.tools.focus.ends_at > 0 && s.now >= s.tools.focus.ends_at { s.stop_focus_session(true) }
+            else { s.wait_for_focus(mut cmds) }
+        }
+        .FocusUiTick { gen } => if s.shown && s.tools.focus.active && gen == s.tools.focus_ui_gen {
+            s.now += 1
+            if s.tools.focus.ends_at > 0 && s.now >= s.tools.focus.ends_at { s.stop_focus_session(true) }
+            else { cmds.after(std.time.millis(1_000), .Tools { msg: .FocusUiTick { gen } }) }
+        }
+        .TogglePanelWidgets => { s.widget = .None; s.prefs.panel_widgets = !s.prefs.panel_widgets; s.effects.push(.SavePrefs); s.reindex(); s.refresh() }
+    }
+}

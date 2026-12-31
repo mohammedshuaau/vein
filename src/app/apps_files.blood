@@ -1,0 +1,153 @@
+/// The files of apps: what belongs to one, what was left by those that are gone, and moving it to the trash and back.
+namespace vein
+
+/// What is directly in a folder, by name.
+fn entries_of(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let out: Vec<str> = [e.name.clone() for e in list ?? []]
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+/// Whether an app with this identifier, or a longer one that `stem` could belong to, is somewhere on this computer.
+fn someone_has(stem: str, longer_than: u64) -> bool needs { Native } {
+    for id in ids_within(stem) { if id.len() > longer_than && Native.app_known(std.bytes.of_str(id), std.bytes.of_str("")) == 1 { return true } }
+    false
+}
+
+/// `title` is what the user sees. Files are matched with the name of the app's own file, which the app cannot choose.
+fn find_belongings(room: MediaRoom, path: str, title: str, alone: bool, others: Vec<(str, str)>) -> Result<Removal, str> needs { std.sys.Fs, Native } {
+    let name = program_name(path)
+    let short = visible(shorten(title, 40))
+    if !is_removable_app(room.home, path) || never_end(path) { return .Err("$short is not in a folder for apps, so Vein leaves it alone") }
+    if !(std.sys.Fs.exists(path) ?? false) { return .Err("$short is not there any more") }
+    let parts: Vec<AppPart> = [AppPart { path: path.clone(), size: .Some(tree_size(path)) }]
+    let running = !app_processes(path).is_empty()
+    let id = look_at_app(path, name, 0).facts.id
+    if alone || is_own_maker(maker_of(id)) { return .Ok(Removal { name: title.clone(), app: path.clone(), parts, running }) }
+    // Another copy still needs the files, wherever it is. A link is not the app.
+    let link: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let copy = !id.is_empty() && Native.app_known(std.bytes.of_str(id), std.bytes.of_str(path)) == 1
+    if copy || !(link is .Some(st) && st.kind == .Dir) { return .Ok(Removal { name: title.clone(), app: path.clone(), parts, running, shared: true }) }
+    let rest: Vec<(str, str)> = [(look_at_app(o.0, o.1, 0).facts.id, o.1.clone()) for o in others]
+    for folder in app_part_folders(room.home) {
+        for entry in entries_of(folder.path) {
+            if !belongs_to(entry, folder.by, (id.clone(), name.clone()), rest) { continue }
+            // Another app with a longer identifier can be in a place where Vein does not look for apps.
+            if folder.by != .Group && someone_has(part_stem(entry), id.len()) { continue }
+            let full = inside(folder.path, entry)
+            parts.push(AppPart { path: full, size: if folder.closed { .None } else { .Some(tree_size(full)) } })
+        }
+    }
+    .Ok(Removal { name: title.clone(), app: path.clone(), parts, running })
+}
+
+fn find_remains(room: MediaRoom, ids: Vec<str>) -> Vec<Remains> needs { std.sys.Clock, std.sys.Fs, Native } {
+    let makers: Vec<str> = []
+    for i in ids { let m = maker_of(i); if !makers.contains(m) { makers.push(m) } }
+    // Without any app there is nothing to compare with, and everything would look left over.
+    if makers.is_empty() { return [] }
+    let now = std.sys.Clock.wall().ns / SECOND
+    let found: Vec<Remains> = []
+    let used: Vec<str> = []
+    for folder in app_part_folders(room.home) {
+        // What starts by itself is often made by hand, and groups belong to several apps.
+        if folder.by == .Group || folder.by_hand { continue }
+        for entry in entries_of(folder.path) {
+            if stopped() { return found }
+            let .Some(id) = orphan_id(entry, makers) else { continue }
+            if used.contains(id) { continue }
+            let full = inside(folder.path, entry)
+            let (size, newest) = left_facts(full, folder.closed)
+            if newest + LEFT_DAYS * 86_400 > now || someone_has(part_stem(entry), 0) { used.push(id); continue }
+            let part = AppPart { path: full, size }
+            let known = false
+            for i in 0..found.len() { if found[i].id == id { found[i].parts.push(part.clone()); known = true } }
+            if !known { found.push(Remains { id, parts: [part] }) }
+        }
+    }
+    let out = [r.clone() for r in found if !used.contains(r.id)]
+    out.sort_by { a, b => parts_size(b.parts).cmp(parts_size(a.parts)) }
+    out
+}
+
+/// The size of something left over, and when anything in it last changed.
+fn left_facts(path: str, closed: bool) -> (Option<u64>, i64) needs { std.sys.Fs, Native } {
+    if !closed { let t = walk_tree(path); return (.Some(t.size), t.newest) }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    (.None, match st { .Some(x) => x.modified.ns / SECOND, .None => 0 })
+}
+
+/// The list can be old by the time of the yes: the app can be back, or something can have used the files again.
+fn is_still_left(path: str, closed: bool) -> bool needs { std.sys.Clock, std.sys.Fs, Native } {
+    let (_, newest) = left_facts(path, closed)
+    newest + LEFT_DAYS * 86_400 <= std.sys.Clock.wall().ns / SECOND && !someone_has(part_stem(path_name(path)), 0)
+}
+
+/// Whether Vein may move this: an app in a folder for apps, or something directly in a folder where apps keep files.
+fn is_removable(room: MediaRoom, path: str, app: str) -> bool {
+    if !may_change(room, path) || has_control_chars(path) { return false }
+    if path == app { return is_removable_app(room.home, path) && !never_end(path) }
+    let name = path_name(path)
+    if name.is_empty() || name.starts_with(".") { return false }
+    for f in app_part_folders(room.home) { if path == inside(f.path, name) { return true } }
+    false
+}
+
+/// The app goes first. When it cannot, its files stay, because it still needs them.
+fn remove_things(room: MediaRoom, plan: Removal) -> (Vec<FileMove>, Vec<str>) needs { std.sys.Clock, std.sys.Fs, Native } {
+    let moves: Vec<FileMove> = []
+    let name = visible(shorten(plan.name, 40))
+    for p in plan.parts { if !is_removable(room, p.path, plan.app) { return (moves, ["Vein does not remove ${shorten(visible(p.path), 100)}"]) } }
+    if plan.app.is_empty() { for p in plan.parts { if (std.sys.Fs.exists(p.path) ?? false) && !is_still_left(p.path, p.size is .None) { return (moves, ["$name is in use again. Nothing was removed"]) } } }
+    if !plan.app.is_empty() {
+        if !(std.sys.Fs.exists(plan.app) ?? false) { return (moves, ["$name was gone already"]) }
+        let why = quit_politely(plan.app, name, 10)
+        if !why.is_empty() { return (moves, ["$why. Nothing was removed"]) }
+    }
+    let problems: Vec<str> = []
+    for p in plan.parts {
+        match to_trash(room, p.path) {
+            .Ok(to) => if !to.is_empty() { moves.push(FileMove { from: p.path.clone(), to }) }
+            .Err(why) => {
+                if p.path == plan.app && !why.is_empty() { return (moves, ["$name was not removed. $why"]) }
+                if !why.is_empty() { problems.push("${home_relative(visible(p.path))}: $why") }
+            }
+        }
+    }
+    if moves.is_empty() && problems.is_empty() { problems.push("$name was gone already") }
+    (moves, problems)
+}
+
+/// Where it is now. An empty reason means that it was gone already.
+fn to_trash(room: MediaRoom, path: str) -> Result<str, str> needs { std.sys.Fs, Native } {
+    if !room.only_in.is_empty() { return to_test_trash(room, path) }
+    let said = ask_apps(.Bin { path: path.clone() }).split("\t")
+    match said[0] {
+        "1" => .Ok(if said.len() > 1 { said[1].clone() } else { "" })
+        "0" => .Err("")
+        "-2" => .Err(NOT_HERE)
+        _ => .Err(removal_advice())
+    }
+}
+
+/// A test has a trash of its own, so that the user's stays as it is.
+fn to_test_trash(room: MediaRoom, path: str) -> Result<str, str> needs { std.sys.Fs, Native } {
+    let folder = inside(room.only_in, "Gone")
+    if (try std.sys.Fs.make_dir_all(folder)) is .Err { return .Err(removal_advice()) }
+    for n in 1..100u64 {
+        let to = inside(folder, "$n ${path_name(path)}")
+        match Native.move_new(std.bytes.of_str(path), std.bytes.of_str(to)) { 1 => return .Ok(to), 0 => {}, _ => return .Err(removal_advice()) }
+    }
+    .Err(removal_advice())
+}
+
+/// Puts things back where they were, never over something new. Gives back what stayed in the trash.
+fn put_back(room: MediaRoom, moves: Vec<FileMove>) -> Vec<FileMove> needs { Native } {
+    let left: Vec<FileMove> = []
+    for m in moves {
+        let done = may_change(room, m.to) && Native.move_new(std.bytes.of_str(m.from), std.bytes.of_str(m.to)) == 1
+        if !done { left.push(FileMove { from: m.to.clone(), to: m.from.clone() }) }
+    }
+    left
+}

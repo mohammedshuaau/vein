@@ -1,0 +1,21 @@
+/// What Vein does when it is started by hand or by another program with words behind its name, without opening its windows for the user.
+namespace vein
+
+/// What the program ends with, or nothing when it should start as usual.
+fn run_command(args: Vec<str>) -> Option<u8> needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, Native } {
+    if args.contains("--mcp") { return .Some(run_mcp_server()) }
+    if args.contains("--bench") { return .Some(bench()) }
+    if args.len() < 2 { return .None }
+    match args[0] {
+        "--shot" => if args.len() == 3 { .Some(shot(args[1], args[2])) } else { .None }
+        // What a screen reader finds on the same screens. Fails when something there has no name.
+        "--read" => if args.len() == 2 { .Some(shot(args[1], "")) } else { .None }
+        "--check-extension" => .Some(check_extension(args[1]))
+        "--read-pictures" => .Some(read_for_vein(args[1]))
+        "--check-skin" => .Some(check_skin(args[1]))
+        "--check-index" => .Some(check_index(args[1], if args.len() > 2 { args[2].clone() } else { "https://example.org/index" }))
+        "--open-url" => .Some(live(.Show, args[1]))
+        "--look" => .Some(live(.Look, args[1]))
+        _ => .None
+    }
+}

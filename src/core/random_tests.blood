@@ -1,0 +1,207 @@
+/// Broken text and bytes, made at random but always the same way for each seed, for everything that reads what others wrote. None of it may stop Vein.
+/// More of it: `blood test src/core/random_tests.blood --seeds 0:200`
+namespace vein
+
+const HOSTILE: [str; 32] = ["\"", "{", "}", "[", "]", ":", ",", "\\", "\\u00", "\n", "\r\n", "\0", "\t", " ", "-", "9223372036854775807", "-9223372036854775808"
+    "18446744073709551616", "1e999", "é", "日", "🇲🇻", "\u{202e}"
+    "\u{301}", "%", "%zz", "<", "&#x110000;", "..", "null", "nan", "inf"]
+
+@derive(Copy) struct Dice { now: u64 }
+
+fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.now = (d.now * 1_103_515_245 + 12_345) % 2_147_483_648
+    if sides == 0 { 0 } else { d.now / 8 % sides }
+}
+
+fn Dice.spot(mut d: Dice, text: str) -> u64 { std.text.floor_char_boundary(text, d.roll(text.len() + 1)) }
+
+/// The text with a few pieces cut, doubled, or put in from elsewhere.
+fn Dice.spoil(mut d: Dice, text: str) -> str {
+    let out = text.clone()
+    for _ in 0..(1 + d.roll(4)) {
+        let (a, b) = (d.spot(out), d.spot(out))
+        let (from, to) = if a < b { (a, b) } else { (b, a) }
+        out = match d.roll(6) {
+            0 => out[0..a].clone()
+            1 => "${out[0..from]}${out[to..out.len()]}"
+            2 => if out.len() < 20_000 { "${out[0..to]}${out[from..out.len()]}" } else { out[from..to].clone() }
+            3 => "${out[0..a]}${HOSTILE[d.roll(HOSTILE.len())].repeat(1 + d.roll(40))}${out[a..out.len()]}"
+            _ => "${out[0..a]}${HOSTILE[d.roll(HOSTILE.len())]}${out[a..out.len()]}"
+        }
+    }
+    out
+}
+
+fn Dice.spoil_bytes(mut d: Dice, good: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [b for b in good]
+    for _ in 0..(1 + d.roll(6)) {
+        if out.is_empty() { return out }
+        let at = d.roll(out.len())
+        match d.roll(4) {
+            0 => out.truncate(at)
+            1 => { out[at] = 255 }
+            2 => { out[at] = 0 }
+            _ => { out[at] = d.roll(256).to_u8() }
+        }
+    }
+    out
+}
+
+const ROUNDS: u64 = 700
+
+/// Each sample is read whole and spoiled, as often as `ROUNDS` says for all of them.
+fn feed(samples: Vec<str>, seed: u64, read: fn(str) -> u64) -> u64 {
+    let d = Dice { now: seed }
+    let sum: u64 = 0
+    for s in samples { sum = (sum + read(s)) % 1_000_003 }
+    for i in 0..ROUNDS { sum = (sum + read(d.spoil(samples[i % samples.len()]))) % 1_000_003 }
+    sum
+}
+
+const SOME_JSON: str = r##"{"name":"a","version":1,"items":[{"id":"x","title":"T","n":-3.5e2,"on":true}],"error":null,
+    "jsonrpc":"2.0","id":7,"result":{"view":"list","content":[{"type":"text","text":"é"}]}}"##
+
+test "broken JSON of every kind is refused or read" (seed: u64) {
+    let samples: Vec<str> = [SOME_JSON.clone()
+        "{\"extensions\":[{\"name\":\"a\",\"repo\":\"https://example.org/r\",\"commit\":\"0123456789012345678901234567890123456789\"}],\"skins\":[{\"name\":\"s\",\"look\":{\"width\":700}}]}"
+        r##"{"choices":[{"message":{"content":"hi","tool_calls":[{"id":"1","function":{"name":"f","arguments":"{}"}}]}}],
+            "usage":{"prompt_tokens":9,"completion_tokens":2},"data":[{"id":"m","embedding":[0.1,2]}]}"##
+        "[{\"name\":\"a\",\"link\":\"https://a.b/{query}\",\"text\":\"t\",\"keyword\":\"k\"}]"
+        "{\"device_code\":\"d\",\"user_code\":\"u\",\"verification_uri\":\"https://a.b\",\"expires_in\":900,\"interval\":5,\"access_token\":\"t\",\"refresh_token\":\"r\"}"
+        "{\"states\":[[\"abc\",\"KLM1 \",\"NL\",1,2,3.5,4.5,1000.0,false,200.0,90.0,0.0]],\"rates\":{\"EUR\":0.9},\"base\":\"USD\",\"date\":\"2026-12-30\"}"]
+    let seen = feed(samples, 11 + seed * 1_009, { t =>
+        let n: u64 = 0
+        if read_index(t, "https://example.org/i") is .Ok { n += 1 }
+        if read_team_file(t) is .Ok { n += 1 }
+        if read_sync_file(t) is .Some(_) { n += 1 }
+        if read_clips_file(t, "a") is .Some(_) { n += 1 }
+        if parse_settings_json(t) is .Some(_) { n += 1 }
+        if parse_links_json(t) is .Some(_) { n += 1 }
+        if parse_snippets_json(t) is .Some(_) { n += 1 }
+        if parse_manifest("/x", t) is .Some(_) { n += 1 }
+        if parse_theme_manifest("/x", t) is .Some(_) { n += 1 }
+        if read_recipe(t) is .Some(_) { n += 1 }
+        if read_code(t) is .Ok { n += 1 }
+        if read_store(t) is .Some(_) { n += 1 }
+        if parse_mymemory_json(t) is .Some(_) { n += 1 }
+        if parse_opensky_state(t, "KLM1") is .Some(_) { n += 1 }
+        if parse_comfyui_history(t, "a") is .Some(_) { n += 1 }
+        n += parse_model_list(t).len() + parse_embeddings_reply(t).len() + parse_mcp_tools_reply("s", 7, t).len()
+        n += parse_chat_reply(.OpenAi, t).text.len() + parse_chat_reply(.Anthropic, t).text.len() + parse_chat_reply(.Gemini, t).text.len()
+        let _ = (parse_reply(t), parse_mcp_call_reply(7, t), parse_mcp_server_req(t), parse_image_gen_reply(t))
+        n + dev_json_format(t).text.len() + dev_json_minify(t).text.len() + dev_json_compare(t, SOME_JSON).text.len()
+    })
+    assert seen > 0
+}
+
+test "broken web pages, notes and calendars are refused or read" (seed: u64) {
+    let samples: Vec<str> = [
+        "<?xml version=\"1.0\"?><rss><channel><item><title>1.2</title><enclosure url=\"https://a.b/c\" sparkle:version=\"12\"/></item></channel></rss>"
+        "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/vein/a%20b.json</d:href></d:response></d:multistatus>"
+        "<div class=\"result\"><a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.b\">Tï&amp;tle &#8364;</a><a class=\"result__snippet\">words</a></div>"
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nSUMMARY:Dïner\\, late\r\nDTSTART;TZID=Europe/Paris:20261230T190000\r\nDTEND:20261230T200000Z\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\nEND:VCALENDAR"
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Aïsha\r\nN:X;Y;;;\r\nTEL;TYPE=CELL:+1 2\r\nEMAIL:a@b.c\r\nBDAY:19900230\r\nEND:VCARD"
+        "# Title\n\n- [ ] a **b** `c` [d](https://e.f)\n\n```blood\nfn a() { \"é\" }\n```\n> q\n1. x\n| a | b |\n|---|---|\n![i](j)"]
+    let seen = feed(samples, 23 + seed * 1_009, { t =>
+        let n = read_ics(std.bytes.of_str(t), fixed_zone(0)).events.len() + parse_vcard_contacts(std.bytes.of_str(t)).len() + names_from_server(t).len() + parse_ddg_html(t, 9).len()
+        let _ = read_feed(t)
+        n + parse_markdown(t, 40).len() + dev_xml_format(t, false).text.len() + dev_xml_format(t, true).text.len() + note_title_from_body(t).len()
+    })
+    assert seen > 0
+}
+
+test "broken answers of system programs are refused or read" (seed: u64) {
+    let samples: Vec<str> = [
+        std.text.join(["COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nnode 12 me 23u IPv4 0x1 0t0 TCP 127.0.0.1:3000 (LISTEN)"
+            "  TCP    0.0.0.0:135  0.0.0.0:0  LISTENING  900\nLISTEN 0 128 [::]:22 [::]:* users:((\"sshd\",pid=1,fd=3))"], "\n")
+        "drwxr-xr-x 2 me me 4096 Dec 30 10:00 a b\n-rw-r--r--    1 0  0   18446744073709551615 Jan  1  1970 日.txt\nsftp> pwd\nRemote working directory: /home/me"
+        "Host web\n  HostName 10.0.0.1\n  User me\n  Port 99999\nMatch all\n Include x\n# é"
+        "cpu 1 2 3 4 5\nmemory 17179869184 8589934592 1 2\ndisk / 100 50\nnet 4294967295 1\nbattery 80 1 300 90\n"
+        std.text.join(["Input #0, mov, from 'x.mp4':\n  Duration: 00:01:02.50, start: 0.0, bitrate: 900 kb/s"
+            "    Stream #0:0: Video: h264, yuv420p, 1920x1080, 30 fps\nframe= 10 time=00:00:09.10 speed=2x\n[Parsed_volumedetect] max_volume: -3.0 dB"], "\n")
+        std.text.join(["inet 10.0.0.9 netmask 0xffffff00\n   IPv4 Address. . . : 10.0.0.2"
+            "    inet6 fe80::1/64 scope link\n12 1 0.5 1.2 /usr/bin/é thing\n\"vein.exe\",\"1\",\"Console\",\"1\",\"9,999 K\""], "\n")
+        "[Desktop Entry]\nType=Application\nName=É\nExec=env A=b /usr/bin/x %U --y=\"a b\"\nIcon=x\nTerminal=false"
+        ": 1700000000:0;ls -la\n- cmd: git push\n  when: 1\nssh me@host\\\ncontinued"]
+    let seen = feed(samples, 37 + seed * 1_009, { t =>
+        let n: u64 = 0
+        for form in ["lsof", "netstat", "ss", "ifconfig", "ipconfig", "ip", "ps", "tasklist"] { n += parse_open_ports(t, form).text.len() + parse_local_ips(t, form).text.len() + parse_processes(t, form).text.len() }
+        n += parse_ssh_config(t).text.len() + format_docker_output(t, t).text.len() + format_git_repo_line("/a", t).len() + format_http_response("GET", "https://a.b", t).text.len()
+        n += read_listing(t).1.len() + read_boxes(t).len() + read_services(t).len() + read_machines(t).len()
+        n += read_running(t).len() + read_starters(t).len() + parse_window_list(t).len() + parse_menu_list(t).len() + parse_gitignore("/a", t).len()
+        let _ = (read_machine_facts(t), read_reach(t), read_sample(t), read_film(t), film_progress(t, 9), read_loudness(1, t), film_problem(t), read_magick(t),
+            read_facts(t), read_app_facts(t), read_moment(t), read_setup(t))
+        let _ = (parse_desktop_entry("/a.desktop", t), parse_script("/a.sh", t), read_packages(t), read_processes(t))
+        n += read_history(t, .Zsh).len() + read_history(t, .Plain).len() + read_history(t, .Fish).len()
+        n
+    })
+    assert seen > 0
+}
+
+test "anything typed into a tool is refused or answered" (seed: u64) {
+    let samples: Vec<str> = ["(2+3)*4^2 - sqrt(9)% of 5!", "12.5 kg in lb", "100 usd to eur", "9:30 pm pst in tokyo", "days until 2026-12-31", "#ff8800aa"
+        "oklch(0.7 0.1 200)", "rgb(1, 2, 3)", "hsl(200 10% 5%)", "*/5 1-3,7 * jan mon-fri", "@daily"
+        "2026-12-30T10:00:00.123+05:00", "1766750400", "550e8400-e29b-41d4-a716-446655440000", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.x", "aGVsbG8=", "https://u:p@a.b:99/c?token=x&y=%C3%A9#f"
+        "(a|b)*c{2,300}[^a-z\\d]+$\\1", "select a, b from t where x = 'é' and y in (1,2) -- c", "1200x800", "50%", "0:10-1:20, 90", "1-3, 7, 9-", "10,20,300,400"
+            "tomorrow 9:30 pm every 2 weeks", "12.50 lunch #food", "size:>10mb kind:pdf modified:today"]
+    let seen = feed(samples, 53 + seed * 1_009, { t =>
+        let now: u64 = 1_766_750_400
+        let n: u64 = 0
+        if calculate(t) is .Some(x) { n += show_number(x).len() }
+        if convert(t, now, 18_000, RateTable {}) is .Some(_) { n += 1 }
+        if convert_time(t, now) is .Some(_) { n += 1 }; if convert_date(t, now) is .Some(_) { n += 1 }; if convert_timestamp(t, now, fixed_zone(-18_000)) is .Some(_) { n += 1 }
+        n += dev_colour_convert(t).text.len() + dev_cron_explain(t, now, 0).text.len() + dev_timestamp(t, now, fixed_zone(0)).text.len() + dev_hashes(t).text.len()
+        n += dev_uuid_inspect(t).text.len() + dev_ulid_inspect(t).text.len()
+        n += dev_diff_texts(t, "a\nb").text.len() + dev_sql_format(t).text.len() + dev_jwt_read(t, now).text.len() + dev_base64_decode(t).text.len() + dev_url_decode(t).text.len() + dev_url_inspect(t).text.len()
+        n += dev_regex_test(t, "aabbcc é 12", "i").text.len() + dev_regex_test("(a+)+$", t, "").text.len()
+        if validate_http_request("GET", t, t) is .Some(_) { n += 1 }
+        let _ = (read_size(t), read_area(t), read_time(t), read_spans(t), read_pages(t, 20), read_timed(t, now, fixed_zone(0)), read_expense(t), read_day(t, 20_000),
+            read_hm(t), read_cents(t), read_every(t), read_card(t), read_paths(t))
+        let _ = (parse_find_query(t, now), parse_place_prefix(t), parse_deep_link(t), parse_ext_target(t), parse_layout_slots(t), parse_size_spec(t), parse_refresh(t),
+            read_index_address(t), read_skin_address(t), read_sync_code(t))
+        let _ = (parse_semantic_query(t), parse_emoji_query(t), parse_clip_tags(t), parse_tags_csv(t), decode_url_segment(t), expand_template(t, ExpandCtx { now_s: now }))
+        n
+    })
+    assert seen > 0
+}
+
+test "whatever is typed at Home or in a place, Vein goes on" (seed: u64) {
+    let d = Dice { now: 71 + seed * 1_009 }
+    let words: Vec<str> = ["ext: a", "file: *.pdf size:>1gb", "clip: é", "dev: json", "calc: 1/3", "ai: hello", "emoji: cat", ":laugh", "win: left", "day: x"
+        "more:", "vein://ext/a/b?c=d", "~/Down", "C:\\Users\\", "\\\\host\\x", "tomorrow 9:30 pm water", "12 usd"]
+    let s = sample()
+    for i in 0..600u64 {
+        let text = d.spoil(words[i % words.len()])
+        send(mut s, .Typed { text: text.clone() })
+        match d.roll(6) { 0 => send(mut s, .Move { by: 1 }), 1 => send(mut s, .Move { by: -7 }), 2 => send(mut s, .Escape), 3 => send(mut s, .Menu), 4 => send(mut s, .Complete), _ => {} }
+        // What is chosen is always there.
+        assert s.sel == 0 || s.sel < s.results.len() || s.page != .List
+    }
+}
+
+test "broken pictures, archives, documents and indexes are refused or read" (seed: u64) {
+    let d = Dice { now: 97 + seed * 1_009 }
+    let red: Vec<u8> = [if i % 4 == 0 || i % 4 == 3 { 255 } else { 0 } for i in 0..(12u64 * 9 * 4)]
+    let .Some(picture) = png_of(Pixels { w: 12, h: 9, rgba: red }) else { assert false; return }
+    let idx = FindIndex.new()
+    let dir = idx.add_dir("/home/é", 5)
+    for n in 0..9u64 { assert idx.add_entry(dir, "file é $n.pdf", n * 1_000, 7, 0) }
+    let packed = encode_find_index(idx)
+    let .Ok(plain) = try std.compress.zstd.decompress(packed.view_of(), 1_048_576) else { assert false; return }
+    let pdf = std.bytes.of_str("%PDF-1.4\n1 0 obj << /Length 40 /Filter /FlateDecode >>\nstream\nxxBT (Hello \\303\\251) Tj [(a) -20 (b)] TJ ET\nendstream endobj\n")
+    let zip: Vec<u8> = [80, 75, 3, 4, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0, 97, 104, 101, 108, 108, 111]
+    for _ in 0..ROUNDS {
+        if pixels_of_png(d.spoil_bytes(picture.view_of()).view_of()) is .Some(p) { assert p.shrunk(5).w <= 5 }
+        let _ = decode_find_index(d.spoil_bytes(packed.view_of()).view_of())
+        // Spoiled inside, so that the unpacking itself succeeds.
+        let again = std.compress.zstd.compress(d.spoil_bytes(plain.view_of()).view_of())
+        if decode_find_index(again.view_of()) is .Some(read) { let _ = read.stats() }
+        let _ = decode_semantic_index(again.view_of())
+        let _ = decode_word_book(again.view_of())
+        let _ = read_pdf(d.spoil_bytes(pdf).view_of())
+        // Spoiled inside its packed parts, and outside them.
+        let _ = read_pdf(modern_pdf(std.text.from_utf8_lossy(d.spoil_bytes(std.bytes.of_str(TABLE)).view_of()), std.text.from_utf8_lossy(d.spoil_bytes(std.bytes.of_str(PAGE)).view_of()), 4).view_of())
+        let _ = read_pdf(d.spoil_bytes(modern_pdf(TABLE, PAGE, 4).view_of()).view_of())
+        let _ = search_zip_bytes(d.spoil_bytes(zip.view_of()).view_of(), std.bytes.of_str("hello"), 9)
+    }
+}

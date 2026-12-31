@@ -1,0 +1,262 @@
+/// The launcher: the search field, the footer and the keys. Layout, typography and colours come from the skin.
+namespace vein
+
+pub fn draw_panel(s: State, glass: bool, mut v: ui.View<Msg>) {
+    let p = s.pal()
+    let k = s.skin.clone()
+    // Where the glass has corners of its own, two different ones would show.
+    let round = if glass && glass_fills_window() { glass_corner(k.radius) } else { k.radius }
+    let base = ui.Style { radius: round, corners: k.corner_shape(glass), clip_children: true }
+    let rim_c = if s.panel_dragging && s.panel_snapped { p.accent } else { p.rim }
+    let rim_w = if s.panel_dragging && s.panel_snapped { 2.0 } else { k.border_w }
+    let root = v.style(if glass && glass_tint() > 0.0 {
+        let over = ui.Gradient { from: p.solid.with_alpha(glass_tint()), to: p.solid_low.with_alpha(glass_tint()), vertical: k.gradient_angle != "horizontal" }
+        ui.Style { gradient: .Some(over), border_w: if rim_w > 1.0 { rim_w } else { 0.0 }, border: .Some(rim_c), ..base }
+    } else if glass {
+        ui.Style { bg: .Some(p.fill), border_w: if rim_w > 1.0 { rim_w } else { 0.0 }, border: .Some(rim_c), ..base }
+    } else {
+        ui.Style {
+            gradient: .Some(ui.Gradient { from: p.solid, to: p.solid_low, vertical: k.gradient_angle != "horizontal" })
+            border_w: rim_w, border: .Some(rim_c), ..base
+        }
+    })
+    let glided = glide(s, "height", s.panel_h(), ui.motion.GLIDE, mut v)
+    let h = if s.hugs_panel() || glided > s.frame_h() { s.frame_h() } else { glided }
+    let bottom_bar = k.bar_position == "bottom" && s.open()
+    v.col("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("panel", ui.Box { w: .Fill, h: .Fixed(h), style: root }) { mut v =>
+            if !bottom_bar { over_grip("top", k.head, mut v) { mut v => draw_head(s, p, mut v) } }
+            if s.open() {
+                if !bottom_bar { rule(mut v, "r1", k, p) }
+                if s.at_home() { draw_tiles(s, p, mut v); draw_panel_widgets(s, p, mut v) }
+                draw_page(s, p, mut v)
+                if bottom_bar { rule(mut v, "r1", k, p); over_grip("top", k.head, mut v) { mut v => draw_head(s, p, mut v) } }
+                if k.footer != "hidden" { rule(mut v, "r2", k, p); over_grip("bottom", k.foot, mut v) { mut v => draw_foot(s, p, mut v) } }
+            }
+        }
+        v.rect("outside", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.Outside)
+        v.decorative()
+    }
+    bind(s, mut v)
+}
+
+/// Every key the panel knows. Those that depend on what shows are bound only then.
+fn bind(s: State, mut v: ui.View<Msg>) {
+    v.key(.Hotkey { id: 1 }, ui.Mods {}, .Summon)
+    v.key(.Escape, ui.Mods {}, .Escape)
+    v.key(.Enter, ui.Mods {}, .Run)
+    v.key(.Enter, ui.Mods { cmd: true }, .RunAlt)
+    v.key(.Down, ui.Mods {}, .Move { by: 1 })
+    v.key(.Up, ui.Mods {}, .Move { by: -1 })
+    v.key(.Down, ui.Mods { opt: true }, .Polish { msg: .JumpSection { by: 1 } })
+    v.key(.Up, ui.Mods { opt: true }, .Polish { msg: .JumpSection { by: -1 } })
+    v.key(.PageDown, ui.Mods {}, .Polish { msg: .PageBy { by: 1 } })
+    v.key(.PageUp, ui.Mods {}, .Polish { msg: .PageBy { by: -1 } })
+    v.key(.Down, ui.Mods { cmd: true }, .Jump { last: true })
+    v.key(.Up, ui.Mods { cmd: true }, .Jump { last: false })
+    v.key(.Tab, ui.Mods {}, if s.page == .List && is_path(s.query) { .Complete } else { .Move { by: 1 } })
+    v.key(.Tab, ui.Mods { shift: true }, .Move { by: -1 })
+    v.key(.Char { ch: 'n' }, ui.Mods { ctrl: true }, .Move { by: 1 })
+    v.key(.Char { ch: 'p' }, ui.Mods { ctrl: true }, .Move { by: -1 })
+    if s.prefs.key_mode == "emacs" {
+        v.key(.Char { ch: 'a' }, ui.Mods { ctrl: true }, .Jump { last: false })
+        v.key(.Char { ch: 'e' }, ui.Mods { ctrl: true }, .Jump { last: true })
+    } else if s.prefs.key_mode == "vim" {
+        v.key(.Char { ch: 'j' }, letter_mods(), .Move { by: 1 })
+        v.key(.Char { ch: 'k' }, letter_mods(), .Move { by: -1 })
+        v.key(.Char { ch: 'h' }, letter_mods(), .Step { by: -1 })
+        v.key(.Char { ch: 'l' }, letter_mods(), .Step { by: 1 })
+    }
+    let ext_lr = s.page == .Ext && (s.ext_top_view() is .Some(.Grid { .. }) || s.ext_top_view() is .Some(.Form { .. }))
+    if s.day.month is .Some(_) || (s.at_home() && (s.tile is .Some(_) || s.widget is .Some(_))) || ext_lr || (s.page == .Arguments && choosing(s)) || (s.page == .List && s.skin.layout == "grid" && s.query.is_empty()) {
+        v.key(.Left, ui.Mods {}, .Step { by: -1 })
+        v.key(.Right, ui.Mods {}, .Step { by: 1 })
+    }
+    if s.page == .List && s.place != .Home && s.query.is_empty() { v.key(.Backspace, ui.Mods {}, .Back) }
+    if s.page == .Output || (s.page == .Ai && !s.can_follow_up() && !s.ai.panel_waiting) || (s.page == .Picture && !s.output.is_empty()) { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyOutput) }
+    if s.page == .Ext && s.ext_top_view() is .Some(.Detail { .. }) { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Ext { msg: .CopyDetail }) }
+    let digits: [u32; 9] = ['1', '2', '3', '4', '5', '6', '7', '8', '9']
+    let tiles = s.tiles()
+    for i in 0..std.num.min<u64>(tiles.len(), 9) { v.key(.Char { ch: digits[i] }, ui.Mods { cmd: true }, .Go { place: tiles[i] }) }
+    v.key(.Char { ch: '0' }, ui.Mods { cmd: true }, .Panel { msg: .Reset })
+    v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .OpenSettings)
+    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true, shift: true }, .Quick { deed: .Favour })
+    for i in 0..s.prefs.shortcuts.len() { v.key(.Hotkey { id: SHORTCUT_ID + i.to_u32() }, ui.Mods {}, .HotKey { at: i }) }
+    if s.place == .Clipboard {
+        v.key(.Char { ch: 'y' }, ui.Mods { cmd: true }, .Quick { deed: .Preview })
+        v.key(.Char { ch: '.' }, ui.Mods { cmd: true }, .Quick { deed: .Pin })
+        v.key(.Char { ch: 'x' }, ui.Mods { ctrl: true }, .Quick { deed: .DeleteClip })
+    } else {
+        v.key(.Char { ch: 'y' }, ui.Mods { cmd: true }, .Quick { deed: .PreviewFile })
+    }
+    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Menu)
+    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true, opt: true }, .Quick { deed: .CopyPath })
+    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true }, .Quick { deed: .CopyName })
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Hide)
+}
+
+fn rule(mut v: ui.View<Msg>, key: str, k: Skin, p: Pal) {
+    if !k.lines { return }
+    let st = v.style(ui.Style { bg: .Some(p.line) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: st })
+}
+
+/// A bar that moves the panel when it is dragged. What moves it lies under what is on the bar: inside, all of the bar would count as one button
+/// without a name, and a screen reader would not reach the search field.
+fn over_grip(key: str, high: f32, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let g = v.open_stack(key, ui.Box { w: .Fill, h: .Fixed(high) })
+    defer v.end(move g)
+    v.rect("grip", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+    v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+        match ev.kind {
+            .Move => .Some(.Panel { msg: .Drag { dx: ev.dx, dy: ev.dy } })
+            .End | .Cancel => .Some(.Panel { msg: .End })
+            _ => .None
+        }
+    })
+    v.decorative()
+    body(mut v)
+}
+
+fn choosing(s: State) -> bool {
+    s.value_at < s.fields.len() && s.fields[s.value_at].kind == "dropdown"
+}
+
+fn draw_head(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let k = s.skin.clone()
+    let sign = s.place.sign()
+    v.row("head", ui.Box { h: .Fixed(k.head), align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+        if s.page == .Ext { draw_ext_head(s, p, mut v); return }
+        if s.page != .List { draw_page_title(s, p, mut v); if s.page == .Actions { draw_menu_field(s, p, mut v) }; return }
+        if s.place == .Home {
+            if !s.prefs.search_icon.is_empty() {
+                if s.prefs.search_icon.byte(0) >= 128 {
+                    v.text("sico", s.prefs.search_icon, v.style(type_of(k.query * 0.9, k.face(ui.FACE_REGULAR), p.text)))
+                } else {
+                    draw_symbol(mut v, "sico", s.prefs.search_icon, 24.0, k.query * 0.9, 1, p.accent)
+                }
+            } else if !k.prompt.is_empty() {
+                v.text("prompt", drawable(k.prompt), v.style(type_of(k.query * 0.9, k.face(ui.FACE_BOLD), p.accent)))
+            } else {
+                draw_symbol(mut v, "glass", "magnifyingglass", 24.0, k.query * 0.9, 1, p.soft)
+            }
+        } else { draw_chip(sign, k, p, mut v) }
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(k.query, k.face(ui.FACE_REGULAR)), color: .Some(if s.query.is_empty() { p.faint } else { p.text })
+            caret_ink: .Some(p.accent), bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 2.0, top: 0.0, right: 0.0, bottom: 0.0 }, border: .Some(ui.Color.clear())
+        })
+        v.field("query", sign.hint, s.query, ui.FieldSpec { h: .Fixed(k.query * 1.3), style: st }) { move text => .Typed { text } }
+        name_field(mut v, sayable(sign.hint))
+        if !s.open() {
+            v.text("browse", "Browse", v.style(type_of(12.5, k.face(ui.FACE_MEDIUM), p.faint)))
+            caps(mut v, "down", "", ["↓"], 4.0, p)
+        }
+    }
+}
+
+/// The place Vein is in. A click goes home.
+fn draw_chip(sign: Sign, k: Skin, p: Pal, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(p.chip), hover_bg: .Some(p.pick), corners: if k.corners == "sharp" { .Sharp } else { .Capsule } })
+    v.row("chip", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 7.0, pad: ui.Insets { left: 6.0, top: 0.0, right: 10.0, bottom: 0.0 }, style: st }) { mut v =>
+        v.on_click(.Go { place: .Home })
+        tile(mut v, "i", sign.symbol, 21.0, sign.top, sign.bottom)
+        v.text("t", sign.title, v.style(type_of(13.5, k.face(ui.FACE_SEMIBOLD), p.text)))
+        named_symbol(mut v, "x", "Back to Home", "xmark", 13.0, 9.5, 2, p.soft)
+    }
+}
+
+fn draw_page_title(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let k = s.skin.clone()
+    let st = v.style(ui.Style { bg: .Some(p.chip), hover_bg: .Some(p.pick), corners: .Circle })
+    v.row("back", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(.Escape)
+        named_symbol(mut v, "i", "Back", "chevron.left", 18.0, 13.0, 2, p.soft)
+    }
+    let title_st = v.style(type_of(k.query * 0.82, k.face(ui.FACE_SEMIBOLD), p.text))
+    if s.page == .Actions { v.text("title", shorten(s.heading, 28), title_st) } else { v.text_box("title", drawable(s.heading), .Fill, .Fixed(k.query * 1.2), title_st) }
+}
+
+fn draw_menu_field(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let k = s.skin.clone()
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(k.query * 0.82, k.face(ui.FACE_REGULAR)), color: .Some(if s.menu_query.is_empty() { p.faint } else { p.text })
+        caret_ink: .Some(p.accent), bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 2.0, top: 0.0, right: 0.0, bottom: 0.0 }, border: .Some(ui.Color.clear())
+    })
+    v.field("action", "Find an action", s.menu_query, ui.FieldSpec { h: .Fixed(k.query * 1.1), style: st }) { move text => .MenuTyped { text } }
+}
+
+fn draw_foot(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let k = s.skin.clone()
+    v.row("foot", ui.Box { h: .Fixed(k.foot), align: .Center, gap: 4.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        if s.note is .Some(note) {
+            v.row("note", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                note_mark(note.ok, p, mut v)
+                v.text_box("t", note.text, .Fill, .Fixed(18.0), v.style(type_of(13.0, k.face(ui.FACE_MEDIUM), p.text)))
+            }
+        } else {
+            if k.footer != "minimal" {
+                v.row("gear", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: foot_button(s, p, mut v) }) { mut v =>
+                    v.on_click(.OpenSettings)
+                    tile(mut v, "mark", "drop.fill", 18.0, 0xff6b78, 0xd92c43)
+                    v.text("t", "Vein Settings", v.style(type_of(12.5, k.face(ui.FACE_MEDIUM), p.soft)))
+                }
+            }
+            v.space()
+        }
+        match s.page {
+            .Busy | .Keys => {}
+            .Actions => {
+                hint(s, "close", "Close", [held(.Main), "K"], false, .Menu, p, mut v)
+                if s.can_run_action() { hint(s, "go", "Do It", ["↩"], true, .Run, p, mut v) }
+            }
+            .Ask => hint(s, "go", s.ask_verb(), ["↩"], true, .Run, p, mut v)
+            .Arguments => hint(s, "go", s.form_verb(), ["↩"], true, .Run, p, mut v)
+            .Picture => {
+                if !s.output.is_empty() { hint(s, "copy", "Copy", [held(.Main), "C"], false, .CopyOutput, p, mut v) }
+                hint(s, "go", "Done", ["↩"], true, .Run, p, mut v)
+            }
+            .Ext => draw_ext_foot(s, p, mut v)
+            .Output => {
+                if s.day.month is .Some(_) { hint(s, "along", "Month", ["←", "→"], false, .Step { by: 1 }, p, mut v) }
+                if s.takes_dictation() { hint(s, "stop", "Throw Away", ["Esc"], false, .Escape, p, mut v); hint(s, "go", "Finish", ["↩"], true, .Run, p, mut v) }
+                else { hint(s, "copy", "Copy", [held(.Main), "C"], false, .CopyOutput, p, mut v); hint(s, "go", "Done", ["↩"], true, .Run, p, mut v) }
+            }
+            .Ai => if s.ai.panel_waiting {
+                hint(s, "stop", "Stop", ["Esc"], true, .Escape, p, mut v)
+            } else {
+                hint(s, "chat", "Open Chat", [], false, .Ai { msg: .OpenChatWindow }, p, mut v)
+                hint(s, "copy", "Copy", if s.can_follow_up() { [] } else { [held(.Main), "C"] }, false, .CopyOutput, p, mut v)
+                hint(s, "go", if s.can_follow_up() { "Send" } else { "Done" }, ["↩"], true, .Run, p, mut v)
+            }
+            .List => if s.at_home() && (s.tile is .Some(_) || s.widget is .Some(_)) {
+                hint(s, "along", "Choose", ["←", "→"], false, .Step { by: 1 }, p, mut v)
+                let wlbl = match s.selected_tool() {
+                    .Some(1) => if s.tools.focus.active { "Stop Focus" } else { "Start Focus" }
+                    _ => "Open"
+                }
+                hint(s, "go", wlbl, ["↩"], true, .Run, p, mut v)
+            } else if s.sel < s.results.len() {
+                if is_path(s.query) { hint(s, "tab", "Go In", ["⇥"], false, .Complete, p, mut v) }
+                hint(s, "menu", "Actions", [held(.Main), "K"], false, .Menu, p, mut v)
+                hint(s, "go", s.verb(s.results[s.sel]), ["↩"], true, .Run, p, mut v)
+            }
+        }
+    }
+}
+
+fn foot_button(s: State, p: Pal, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { radius: s.skin.pick_radius * 0.8, corners: s.skin.pick_shape(), bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover) })
+}
+
+/// What a key does, which is also a button that does it.
+fn hint(s: State, key: str, label: str, keys: Vec<str>, main: bool, move msg: Msg, p: Pal, mut v: ui.View<Msg>) {
+    let k = s.skin.clone()
+    let st = v.style(if main { type_of(12.5, k.face(ui.FACE_SEMIBOLD), p.text) } else { type_of(12.5, k.face(ui.FACE_MEDIUM), p.soft) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(8.0, 0.0), style: foot_button(s, p, mut v) }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", label, st)
+        v.spacer("g", .Fixed(2.0), .Fixed(1.0))
+        caps(mut v, "k", "", keys, 5.0, p)
+    }
+}

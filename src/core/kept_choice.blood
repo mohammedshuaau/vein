@@ -1,0 +1,29 @@
+/// What is chosen stays chosen when a list is made again, wherever its line goes.
+namespace vein
+
+/// For lists where the first line is the best answer: whoever has not moved gets the new first one.
+fn State.refresh_kept(mut s: State) {
+    let chosen = if s.sel > 0 && s.sel < s.results.len() { s.results[s.sel].target.clone() } else { "" }
+    s.refresh()
+    if chosen.is_empty() { return }
+    let _ = s.choose_again(chosen)
+    if s.page == .List && !s.wheel { s.follow() }
+}
+
+/// Also the first line. False when what was chosen is gone.
+fn State.refresh_chosen(mut s: State) -> bool {
+    let chosen = if s.sel < s.results.len() { s.results[s.sel].target.clone() } else { "" }
+    s.refresh()
+    s.choose_again(chosen)
+}
+
+/// For news that arrives while the user looks at the list.
+fn State.refresh_followed(mut s: State) {
+    let _ = s.refresh_chosen()
+    if s.page == .List && !s.wheel { s.follow() }
+}
+
+fn State.choose_again(mut s: State, target: str) -> bool {
+    for i in 0..s.results.len() { if s.results[i].target == target { s.sel = i; return true } }
+    false
+}

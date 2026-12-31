@@ -1,0 +1,51 @@
+/// Nothing the user saved may be lost because it could not be read.
+namespace vein
+
+test "a file that cannot be read is kept beside the new one, every time" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-vault")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let base = data_folder(home)
+        assert ensure_private_dir(base)
+        for round in 1..3u64 {
+            std.sys.Fs.write("$base/notes.json", std.bytes.of_str("not json $round"))?
+            let unopened = Unopened {}
+            assert load_vault<Vec<NoteDoc>>(home, "notes.json", mut unopened) is .None && unopened.locked.is_empty()
+            let fresh: Vec<NoteDoc> = [NoteDoc { id: "a", title: "New" }]
+            assert save_vault_text(home, "notes.json", std.json.encode(fresh), false) == .Saved
+        }
+        assert std.sys.Fs.read_text("$base/notes.json.broken")? == "not json 1"
+        assert std.sys.Fs.read_text("$base/notes.json.broken-2")? == "not json 2"
+    }
+}
+
+test "many long notes come back after a restart" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-vault")?
+        defer { let _ = try dir.close() }
+        let notes: Vec<NoteDoc> = [NoteDoc { id: "n$i", title: "N", body: "word ".repeat(6000) } for i in 0..100]
+        assert save_vault_text(dir.path(), "notes.json", std.json.encode(notes), false) == .Saved
+        let unopened = Unopened {}
+        let back = load_vault<Vec<NoteDoc>>(dir.path(), "notes.json", mut unopened) ?? []
+        assert back.len() == 100
+    }
+}
+
+test "a refused keychain never makes a new key" {
+    assert surely_none(1) && !surely_none(0) && !surely_none(-1) && !surely_none(2)
+}
+
+test "a stray picture is cleared and an entry's own files stay" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-stray")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        assert ready_clips(home)
+        let folder = clips_dir(home)
+        for name in ["100.png", "100.thumb", "200.json", "200.png", "300.txt", "keep.me.png"] { std.sys.Fs.write("$folder/$name", std.bytes.of_str("x"))? }
+        drop_stray_clips(home, 0)
+        let left = [e.name.clone() for e in std.sys.Fs.list(folder)?]
+        assert left == ["200.json", "200.png", "keep.me.png"]
+    }
+}

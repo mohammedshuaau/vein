@@ -1,0 +1,45 @@
+/// Pictures of the dashboard for `--shot polish-day*`, with a made-up day.
+namespace vein
+
+fn seed_day_shot(name: str, mut s: State) {
+    s.now = 1_798_621_800
+    s.tz_offset = 18_000
+    let day = s.today()
+    let long = "A task with a name that goes on for much longer than anyone would like to read while looking for something else"
+    s.shown = true
+    s.tools.events = [CalEvent { id: "e", title: "Standup", date: iso_day(day), start_hm: "16:00", meeting_url: "https://meet.example.org/a" }]
+    if !name.contains("-none") {
+        s.day.book = DayBook {
+            count: 60
+            tasks: [DayTask { id: 1, text: "Send the invoice", day }, DayTask { id: 2, text: long, day: day - 2 }, DayTask { id: 3, text: "Buy milk" }, DayTask { id: 4, text: "Book the flight", day: day + 3 }
+                DayTask { id: 5, text: "Call the bank", done: s.now - 4000 }]
+            reminders: [Reminder { id: 10, text: "Take the tea out", day, minute: 860, due: true }, Reminder { id: 11, text: "Water the plants", day, minute: 1080, repeat: "daily" }]
+            habits: [Habit { id: 20, name: "Run", days: [day, day - 1, day - 2, day - 4] }, Habit { id: 21, name: "Read ten pages", days: [day - 1] }]
+            dates: [BigDay { id: 30, name: "Ada's birthday", day: day + 12, yearly: true }, BigDay { id: 31, name: "Moved in", day: day - 40 }]
+            projects: [Project { id: 40, name: "Website", goal: 10 }, Project { id: 41, name: "Book" }]
+            stretches: [Stretch { project: 40, from: s.now - 90_000, to: s.now - 80_000 }, Stretch { project: 41, from: s.now - 70_000, to: s.now - 68_000 }, Stretch { project: 40, from: s.now - 1200 }]
+            expenses: [Expense { id: 50, cents: 1250, what: "Lunch", tag: "food", day }, Expense { id: 51, cents: 129_900, what: "Train to the coast", tag: "travel", day: day - 3 }]
+            stickies: [Sticky { id: 60, text: "Call the bank\nand ask about the card.\n\nThe number is on the back of the old one, in the drawer with all the other papers from last year.", colour: "yellow" }]
+            pomodoro: Pomodoro { phase: "work", ends: s.now + 754, rounds: 2, day }
+        }
+        s.prefs.day.currency = "MVR"
+        s.prefs.day.app_use = true
+        s.day.use = [AppDay { day, apps: [AppTime { name: "Editor", seconds: 9200 }, AppTime { name: "Browser", seconds: 5100 }, AppTime { name: "Mail", seconds: 640 }] }]
+    }
+    if name.contains("-pink") { for n in mut s.day.book.stickies { n.colour = "pink" } }
+    s.reindex()
+    s.go(.Day)
+    s.focused = true
+    let cmds = ui.Cmds.new<Msg>()
+    for (word, view) in [("-tasks", DayView.Tasks), ("-reminders", .Reminders), ("-habits", .Habits), ("-time", .Time), ("-dates", .Dates), ("-expenses", .Expenses), ("-apps", .Apps), ("-stickies", .Stickies)] {
+        if name.contains(word) { s.day.view = view; s.refresh() }
+    }
+    if name.contains("-add") { s.query = "call mum tomorrow 5pm"; s.refresh() }
+    if name.contains("-month") { s.show_month(.Overview, month_first(day, 0)) }
+    if name.contains("-money") { s.show_month(.Expenses, month_first(day, 0)) }
+    if name.contains("-week") { s.begin_day("day:report:time", mut cmds) }
+    if name.contains("-form") { s.ask_day(.Reminder { id: 11 }, mut cmds) }
+    if name.contains("-ask") { s.ask_about(.Day { op: .Delete { id: 40, name: "Website" } }, "Website") }
+    if name.contains("-menu") { s.sel = 1; s.open_menu() }
+    if name.contains("-home") { s.go(.Home) }
+}

@@ -1,0 +1,244 @@
+/// Built-in & custom AI commands with placeholder expansion (`AI-11`..`AI-18`, `AI-36`, `AI-08`, `AI-09`, `AI-40`).
+namespace vein
+
+pub const AI_COMMANDS_MAX: u64 = 100
+
+/// A user-defined or built-in reusable AI prompt command (`AI-11`..`AI-18`).
+@derive(Eq, std.Json) pub struct AiCommand {
+    id: str = ""
+    title: str = ""
+    detail: str = ""
+    symbol: str = "sparkles"
+    system_prompt: str = ""
+    /// Prompt template supporting Vein placeholders (`{clipboard}`, `{argument}`, `{date}`, `{time}`, pipe filters).
+    template: str = ""
+    /// Optional model override (empty = use active provider's default model).
+    model: str = ""
+    /// Built-in commands cannot be deleted; custom commands are persisted in `ai-commands.json`.
+    builtin: bool = false
+    /// When true, attaches web-search results before calling the model (`AI-10`).
+    use_web: bool = false
+}
+
+/// Built-in AI commands (`AI-12`..`AI-17`), always ready once a provider is configured.
+pub fn builtin_ai_commands() -> Vec<AiCommand> {
+    [
+        AiCommand {
+            id: "fix-grammar", title: "Fix Grammar & Spelling", detail: "Correct grammar, spelling and clarity without changing meaning"
+            symbol: "textformat.abc", builtin: true
+            system_prompt: "Fix grammar, spelling, and punctuation. Preserve the original tone and meaning. Return only the improved text."
+            template: "{argument name=\"Text (or leave empty for clipboard)\"}"
+        }
+        AiCommand {
+            id: "summarize", title: "Summarize Text", detail: "Distill long text into concise bullet points"
+            symbol: "doc.plaintext", builtin: true
+            system_prompt: "Summarize the following text into clear, concise bullet points capturing the key takeaways."
+            template: "{argument name=\"Text to summarize (or leave empty for clipboard)\"}"
+        }
+        AiCommand {
+            id: "change-tone", title: "Change Tone", detail: "Rewrite text in a professional, casual, friendly, or concise tone"
+            symbol: "waveform", builtin: true
+            system_prompt: "Rewrite the text in the requested tone while preserving the core message. Return only the rewritten text."
+            template: "Tone: {argument name=\"Tone (professional, casual, friendly, concise, academic)\"}\n\nText:\n{argument name=\"Text to rewrite\"}"
+        }
+        AiCommand {
+            id: "write-code", title: "Write Code", detail: "Generate clean, idiomatic code for any language and task"
+            symbol: "chevron.left.forwardslash.chevron.right", builtin: true
+            system_prompt: "Write clean, well-structured, production-ready code. Keep explanations brief and show the code clearly."
+            template: "Language: {argument name=\"Language\"}\nTask: {argument name=\"What to build\"}"
+        }
+        AiCommand {
+            id: "explain-code", title: "Explain Code", detail: "Explain what a snippet of code does, step by step"
+            symbol: "book.fill", builtin: true
+            system_prompt: "Explain what the following code does clearly and concisely, including edge cases and complexity."
+            template: "{argument name=\"Code to explain (or leave empty for clipboard)\"}"
+        }
+        AiCommand {
+            id: "find-bugs", title: "Find Bugs & Security Issues", detail: "Audit code for bugs, edge cases, and security flaws"
+            symbol: "ant.fill", builtin: true
+            system_prompt: "Review the code for bugs, race conditions, edge cases, and security vulnerabilities. List each issue with a concrete fix."
+            template: "{argument name=\"Code to review (or leave empty for clipboard)\"}"
+        }
+    ]
+}
+
+/// Expands a custom or built-in AI command template using Vein's shared placeholder engine (`src/snippets/placeholder.blood`).
+pub fn render_ai_command(cmd: AiCommand, ctx: ExpandCtx) -> str {
+    let expanded = expand_template(cmd.template, ctx)
+    let text = expanded.text.trim()
+    if text.is_empty() && !ctx.clipboard.trim().is_empty() { return ctx.clipboard.trim() }
+    text
+}
+
+/// Builds the prompt for `AI-36` ("Suggest Commands"): asks the active model to recommend Vein commands for a goal.
+pub fn build_suggest_commands_prompt(goal: str, index_titles: Vec<str>) -> (str, str) {
+    let sys = "You are inside Vein, a cross-platform keyboard launcher. Given the user's goal and the list of available Vein commands, suggest the best 3 to 5 matching commands with a 1-line reason for each."
+    let sample: Vec<str> = []
+    for i in 0..std.num.min<u64>(index_titles.len(), 120) { sample.push("- ${index_titles[i]}") }
+    let user = "User goal: $goal\n\nAvailable Vein commands:\n${std.text.join(sample, "\n")}"
+    (sys, user)
+}
+
+/// Validates and sanitizes a custom AI command before saving (`AI-11`).
+pub fn validate_ai_command(title: str, template: str) -> Option<str> {
+    if title.trim().is_empty() { return .Some("Enter a name for the AI command.") }
+    if title.trim().len() > 80 { return .Some("Command name is too long (80 characters max).") }
+    if template.trim().is_empty() { return .Some("Enter a prompt template (you can use {clipboard} or {argument}).") }
+    if template.len() > 8192 { return .Some("Prompt template is too long (8 KB max).") }
+    .None
+}
+
+/// Builds the full list of `Item`s displayed inside `Place.Ai` (or searchable from Home).
+pub fn ai_place_items(
+    providers: Vec<AiProvider>,
+    active_id: str,
+    chats: Vec<AiChat>,
+    custom_cmds: Vec<AiCommand>,
+    memories: Vec<AiMemory>,
+    mcp_servers: Vec<McpServer>,
+) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let active: Option<AiProvider> = for p in providers { if p.id == active_id { break .Some(p.clone()) } } else {
+        if providers.is_empty() { .None } else { .Some(providers[0].clone()) }
+    }
+    let ready = active is .Some(_)
+    let active_label = match active {
+        .Some(p) => "${p.name} · ${p.model}"
+        .None => "Off — add a provider (Ollama, LM Studio, LAN, OpenAI, Anthropic, Gemini)"
+    }
+    if ready {
+        out.push(Item {
+            kind: .Ai, title: "Ask AI", detail: "Quick answer in the panel ($active_label)"
+            target: "ai:ask", symbol: "sparkles", words: "ai ask quick answer chat question"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Open AI Chat Window", detail: "Multi-turn chat with history, files & tools (${chats.len()} chats)"
+            target: "ai:chat-window", symbol: "bubble.left.and.bubble.right.fill", words: "ai chat window conversation history"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Ask AI with Web Search", detail: "Search the web on demand and answer with citations"
+            target: "ai:web-ask", symbol: "globe", words: "ai web search browse internet citations"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Summarize Web Page", detail: "Fetch an http/https page and summarize it"
+            target: "ai:summarize-url", symbol: "doc.text.magnifyingglass", words: "ai summarize web page url article"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Ask AI with Attached File", detail: "Attach local code, text, PDF, or image to a question"
+            target: "ai:attach-ask", symbol: "paperclip", words: "ai attach file pdf image document"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Ask AI About Screen", detail: "Captures your screen (asks every time) and analyzes it"
+            target: "ai:screen-ask", symbol: "rectangle.dashed.badge.record", words: "ai screen screenshot vision look"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Generate Image (AI)", detail: "Generate an image with your configured provider"
+            target: "ai:gen-image", symbol: "photo.fill", words: "ai generate image picture draw"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Generate Image (ComfyUI)", detail: "Run a text-to-image workflow on a ComfyUI server"
+            target: "ai:comfyui", symbol: "wand.and.stars", words: "ai comfyui stable diffusion flux image"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Suggest Vein Commands", detail: "Describe what you want to do and AI picks matching Vein commands"
+            target: "ai:suggest-cmds", symbol: "lightbulb.fill", words: "ai suggest recommend commands help"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Hand Off to Coding Agent", detail: "Delegate a coding task to Claude, Codex, OpenCode, or Aider"
+            target: "ai:coding-agent", symbol: "terminal.fill", words: "ai coding agent hand off claude codex opencode aider"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Draft Automation", detail: "Review a JSON recipe without saving or running it"
+            target: "ai:draft-automation", symbol: "sparkles", words: "ai generate workflow recipe"
+        })
+        for c in builtin_ai_commands() {
+            out.push(Item {
+                kind: .Ai, title: c.title.clone(), detail: c.detail.clone()
+                target: "ai:cmd:${c.id}", symbol: c.symbol.clone(), words: "ai command ${c.id}"
+            })
+        }
+        for c in custom_cmds {
+            out.push(Item {
+                kind: .Ai, title: c.title.clone(), detail: if c.detail.is_empty() { "Custom AI command" } else { c.detail.clone() }
+                target: "ai:cmd:${c.id}", symbol: if c.symbol.is_empty() { "sparkles" } else { c.symbol.clone() }
+                words: "ai custom command ${c.id}"
+            })
+        }
+        for ch in chats {
+            out.push(Item {
+                kind: .Ai, title: ch.title.clone(), detail: "${ch.turns.len()} messages · ${ch.model}"
+                target: "ai:open-chat:${ch.id}", symbol: "clock.arrow.circlepath", words: "ai chat history conversation"
+            })
+        }
+    }
+    // Management & setup commands are always reachable so the user can opt in anytime.
+    out.push(Item {
+        kind: .Ai, title: "Add AI Provider", detail: active_label
+        target: "ai:add-provider", symbol: "plus.circle.fill", words: "ai provider ollama lm studio openai anthropic gemini lan setup"
+    })
+    if ready {
+        out.push(Item {
+            kind: .Ai, title: "Switch AI Model", detail: "Change active provider or model, or fetch available models"
+            target: "ai:switch-model", symbol: "arrow.triangle.2.circlepath", words: "ai switch model provider ollama"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Save API Key from Clipboard", detail: "Stores copied key in the OS keychain (never in settings.json)"
+            target: "ai:save-key-clip", symbol: "key.fill", words: "ai api key keychain clipboard secret"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Delete API Key from Keychain", detail: "Remove active provider's API key from the OS keychain"
+            target: "ai:del-key", symbol: "key.slash", words: "ai delete remove api key keychain"
+        })
+        out.push(Item {
+            kind: .Ai, title: "New Custom AI Command", detail: "Create a reusable prompt with {clipboard} and {argument}"
+            target: "ai:new-cmd", symbol: "plus.bubble.fill", words: "ai custom command placeholder"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Edit Personal AI Profile", detail: "Set your name, role, and preferred answer style"
+            target: "ai:edit-profile", symbol: "person.crop.circle.fill", words: "ai personal profile bio instructions"
+        })
+        out.push(Item {
+            kind: .Ai, title: "AI Memory (${memories.len()})", detail: "View, add, or edit transparent AI memory notes"
+            target: "ai:memories", symbol: "brain.head.profile", words: "ai memory notes remember"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Add AI Memory Note", detail: "Save one visible fact for AI to remember"
+            target: "ai:add-memory", symbol: "note.text.badge.plus", words: "ai add memory note"
+        })
+        out.push(Item {
+            kind: .Ai, title: "AI Usage & Cost", detail: "View tokens and estimated spend per provider"
+            target: "ai:usage", symbol: "chart.bar.fill", words: "ai usage tokens cost spend"
+        })
+        out.push(Item {
+            kind: .Ai, title: "MCP Servers (${mcp_servers.len()})", detail: "Add or inspect stdio MCP tool servers for AI agents"
+            target: "ai:add-mcp", symbol: "server.rack", words: "ai mcp server tools agent"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Tool Approval Rules", detail: "Set Allow, Ask, or Deny policy per agent tool"
+            target: "ai:approvals", symbol: "checkmark.shield.fill", words: "ai approval rules permissions safety agent"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Build Semantic File Index", detail: "Embed indexed files with your local model for meaning: search"
+            target: "ai:build-semantic", symbol: "magnifyingglass.circle.fill", words: "find semantic embeddings meaning local model ai"
+        })
+        out.push(Item {
+            kind: .Ai, title: "Clear AI Chat History", detail: "Delete all saved AI conversations (asks first)"
+            target: "ai:clear-chats", symbol: "trash.fill", words: "ai clear delete chat history"
+        })
+        for m in memories {
+            out.push(Item {
+                kind: .Ai, title: "Memory: ${shorten(m.text, 48)}"
+                detail: if m.enabled { "Active · Return to pause · ${together(.Main, "K")} to delete" } else { "Paused · Return to enable · ${together(.Main, "K")} to delete" }
+                target: "ai:mem:${m.id}", symbol: "brain.head.profile", words: "ai memory note ${m.text}"
+            })
+        }
+        for srv in mcp_servers {
+            out.push(Item {
+                kind: .Ai, title: "MCP: ${srv.name}"
+                detail: "Return to connect/refresh · ${together(.Main, "K")} to remove"
+                target: "ai:mcp:${srv.name}", symbol: "server.rack", words: "ai mcp server ${srv.name}"
+            })
+        }
+    }
+    out
+}

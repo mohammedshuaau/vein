@@ -1,0 +1,153 @@
+/// Cross-platform vCard 3.0/4.0 Contacts (`TOOLS-06`): local `0600` storage, search, email validation, `.vcf` import/export.
+namespace vein
+
+pub const CONTACTS_MAX: u64 = 5000
+
+/// One contact persisted in `contacts.json` (`0600`, `TOOLS-06`).
+@derive(Eq, std.Json) pub struct Contact {
+    id: str = ""
+    name: str = ""
+    email: str = ""
+    phone: str = ""
+    company: str = ""
+    notes: str = ""
+}
+
+/// Validates an email address safely so `mailto:` cannot inject headers (`?bcc=`, `\r`, `\n`).
+pub fn is_safe_email(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() { return true }
+    if s.len() > 254 || has_control_chars(s) || s.contains(" ") || s.contains("?") || s.contains("&") || s.contains("#") { return false }
+    let parts = s.split("@")
+    parts.len() == 2 && !parts[0].is_empty() && parts[1].contains(".") && !parts[1].starts_with(".") && !parts[1].ends_with(".")
+}
+
+/// Inserts or updates a contact alphabetically and takes nothing new above `CONTACTS_MAX`.
+/// False when there was no room.
+pub fn upsert_contact(mut contacts: Vec<Contact>, c: Contact) -> bool {
+    contacts.retain({ x => x.id != c.id })
+    if contacts.len() >= CONTACTS_MAX { return false }
+    contacts.push(c.clone())
+    contacts.sort_by { a, b => lower(a.name).cmp(lower(b.name)) }
+    true
+}
+
+/// Takes in many at once, each in the place of the one with its number. Says how many had room.
+pub fn add_contacts(mut contacts: Vec<Contact>, news: Vec<Contact>) -> u64 {
+    let places: Map<str, u64> = Map.new()
+    for i in 0..contacts.len() { places.insert(contacts[i].id.clone(), i) }
+    let kept: u64 = 0
+    for c in news {
+        if places.get_cloned(c.id) is .Some(i) { contacts[i] = c.clone(); kept += 1 }
+        else if contacts.len() < CONTACTS_MAX { places.insert(c.id.clone(), contacts.len()); contacts.push(c.clone()); kept += 1 }
+    }
+    contacts.sort_by { a, b => lower(a.name).cmp(lower(b.name)) }
+    kept
+}
+
+/// Formats a contact card for display & copy (`TOOLS-06`).
+pub fn format_contact_card(c: Contact) -> str {
+    let lines: Vec<str> = [c.name.clone(), ""]
+    if !c.company.is_empty() { lines.push("Company: ${c.company}") }
+    if !c.email.is_empty() { lines.push("Email:   ${c.email}") }
+    if !c.phone.is_empty() { lines.push("Phone:   ${c.phone}") }
+    if !c.notes.is_empty() { lines.push(""); lines.push(c.notes.clone()) }
+    std.text.join(lines, "\n")
+}
+
+/// Text of older cards, where `=C3=89` stands for the bytes of a letter.
+fn unquoted(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '=' && i + 2 < raw.len() && hex_digit(raw[i + 1]) is .Some(high) && hex_digit(raw[i + 2]) is .Some(low) { out.push((high * 16 + low).to_u8()); i += 3; continue }
+        out.push(raw[i])
+        i += 1
+    }
+    words_of_file(out.view_of())
+}
+
+/// In older cards a line that ends with `=` goes on in the next, as it stands there: a space at its start belongs to the text. So this comes before `unfolded`,
+/// for which such a space only says that a line goes on.
+fn without_soft_breaks(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let goes_on = false
+    while at < raw.len() {
+        let end = at
+        while end < raw.len() && raw[end] != '\n' { end += 1 }
+        let words = if end > at && raw[end - 1] == '\r' { end - 1 } else { end }
+        if !goes_on {
+            let head = at
+            while head < words && raw[head] != ':' { head += 1 }
+            goes_on = upper_ascii(std.text.from_utf8_lossy(raw[at..head])).contains("QUOTED-PRINTABLE")
+        }
+        let soft = goes_on && words > at && raw[words - 1] == '=' && end < raw.len()
+        out.push_bytes(raw[at..if soft { words - 1 } else { std.num.min<u64>(end + 1, raw.len()) }])
+        goes_on = soft
+        at = end + 1
+    }
+    out
+}
+
+/// Parses `.vcf` contact cards (`TOOLS-06`): vCard 3.0 and 4.0, and what phones still write of 2.1.
+pub fn parse_vcard_contacts(raw: [u8]) -> Vec<Contact> {
+    let out: Vec<Contact> = []
+    let in_card = false
+    let cur = Contact {}
+    let idx: u64 = 0
+    // The family name and the given name, for cards that give no whole one.
+    let parts_of_name = ""
+    for written_line in unfolded(without_soft_breaks(raw).view_of()).split("\n") {
+        let line = written_line.trim()
+        let up = upper_ascii(line)
+        if up == "BEGIN:VCARD" { in_card = true; cur = Contact { id: "vcf_$idx" }; parts_of_name = ""; idx += 1; continue }
+        if up == "END:VCARD" {
+            if cur.name.is_empty() { cur.name = parts_of_name.clone() }
+            if in_card && !cur.name.is_empty() {
+                out.push(cur.clone())
+                if out.len() >= CONTACTS_MAX { break }
+            }
+            in_card = false
+            continue
+        }
+        if !in_card { continue }
+        let .Some((head, written)) = head_and_value(line) else { continue }
+        // Some programs put a group before the name, such as `item1.EMAIL`.
+        let parts = head.split(";")[0].split(".")
+        let key = upper_ascii(parts[parts.len() - 1])
+        if upper_ascii(head).contains("QUOTED-PRINTABLE") { written = unquoted(written) }
+        let val = plain_value(written)
+        match key {
+            "N" => {
+                let names = written.split(";")
+                parts_of_name = plain_value(if names.len() > 1 { "${names[1]} ${names[0]}" } else { names[0].clone() }).replace("\n", " ").trim()
+            }
+            "FN" => cur.name = val.replace("\n", " ")
+            "EMAIL" => if cur.email.is_empty() && is_safe_email(val) { cur.email = val }
+            "TEL" => if cur.phone.is_empty() && !has_control_chars(val) { cur.phone = if lower(val).starts_with("tel:") { val[4..val.len()].clone() } else { val } }
+            // Its departments stand behind marks that are not part of a name.
+            "ORG" => cur.company = plain_value(written.replace("\\;", "\u{2}").replace(";", " ").replace("\u{2}", "\\;")).trim()
+            "NOTE" => cur.notes = val
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Exports contacts to standard vCard 3.0 `.vcf` format (`TOOLS-06`).
+pub fn export_vcard_contacts(contacts: Vec<Contact>) -> str {
+    let lines: Vec<str> = []
+    for c in contacts {
+        lines.push("BEGIN:VCARD")
+        lines.push("VERSION:3.0")
+        lines.push("FN:${marked_value(c.name)}")
+        if !c.company.is_empty() { lines.push("ORG:${marked_value(c.company)}") }
+        if !c.email.is_empty() { lines.push("EMAIL:${c.email}") }
+        if !c.phone.is_empty() { lines.push("TEL:${c.phone}") }
+        if !c.notes.is_empty() { lines.push("NOTE:${marked_value(c.notes)}") }
+        lines.push("END:VCARD")
+    }
+    std.text.join(lines, "\r\n")
+}

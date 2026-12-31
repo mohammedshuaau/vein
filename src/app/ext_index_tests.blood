@@ -1,0 +1,130 @@
+/// Indexes, signatures and extensions that use each other, on a real disk with real repositories.
+namespace vein
+
+fn entry_for(home: str, folder: str) -> IndexEntry needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let .Ok(new) = stage_extension(home, "", [], folder) else { return IndexEntry {} }
+    remove_dir_safe(new.folder)
+    IndexEntry { name: new.manifest.name.clone(), title: new.manifest.title.clone(), version: new.manifest.version.clone(), path: path_name(folder), digest: new.digest.clone(), key: new.signer.clone(),
+        permissions: new.manifest.permissions.clone(), needs: new.manifest.needs.clone() }
+}
+
+fn write_index(dir: str, entries: Vec<IndexEntry>) -> bool needs { std.sys.Fs } { put(dir, "index.json", std.json.encode(IndexFile { format: INDEX_FORMAT, name: "Acme", extensions: entries.clone() })) }
+
+fn keep_indexes(home: str, list: Vec<ExtIndex>) -> bool needs { std.sys.Fs, std.sys.Stdio } { save(home, INDEXES_FILE, list) }
+
+fn room_of(home: str) -> MediaRoom { MediaRoom { home: home.clone(), paths: tool_path(home, ""), env_vars: [], only_in: "" } }
+
+fn sign_with(seed: str, home: str, folder: str) -> bool needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    if std.sys.Fs.exists("$folder/$SIGNATURE_FILE") ?? true { if (try std.sys.Fs.remove("$folder/$SIGNATURE_FILE")) is .Err { return false } }
+    let .Ok(new) = stage_extension(home, "", [], folder) else { return false }
+    remove_dir_safe(new.folder)
+    put(folder, SIGNATURE_FILE, sign_extension(key_of(seed.repeat(32)), new.manifest.name, new.manifest.version, new.digest))
+}
+
+test "an extension from an index is exactly what the index describes, and updates with it" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-index")?
+        defer { let _ = try dir.close() }
+        let (home, index) = (dir.path(), "${dir.path()}/index")
+        assert write_ext("$index/echo", "echo", "1.0", "one") && write_index(index, [entry_for(home, "$index/echo")])
+        let .Ok(x) = fetch_index(room_of(home), index) else { assert false; return }
+        assert x.entries.len() == 1 && x.read > 0 && keep_indexes(home, [x])
+        assert put("$index/echo", "main.py", "changed after it was looked at")
+        assert install_extension(home, "", [], "index:acme/echo") is .Err(_) && the_ext(home).name.is_empty()
+        assert put("$index/echo", "main.py", "one") && install_extension(home, "", [], "index:acme/echo") is .Ok(_)
+        assert the_ext(home).source == "index:acme/echo"
+        assert install_extension(home, "", [], "index:acme/none") is .Err(_) && install_extension(home, "", [], "index:../echo") is .Err(_)
+        // The next version is found, because the index is read again first.
+        assert write_ext("$index/echo", "echo", "1.1", "two") && write_index(index, [entry_for(home, "$index/echo")])
+        let .ExtsUpdated { results, .. } = update_extensions_job(home, "", [], 1, [the_ext(home)]) else { assert false; return }
+        assert results[0].end == .Updated { version: "1.1" } && left_behind(home) == 0
+    }
+}
+
+test "an entry that hides a permission or a signature is refused" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-hide")?
+        defer { let _ = try dir.close() }
+        let (home, index) = (dir.path(), "${dir.path()}/index")
+        assert write_ext("$index/echo", "echo", "1.0", "one") && sign_with("07", home, "$index/echo")
+        let good = entry_for(home, "$index/echo")
+        assert is_hex_of(good.key, 64)
+        for bad in [IndexEntry { key: "", ..good.clone() }, IndexEntry { key: "00".repeat(32), ..good.clone() }, IndexEntry { permissions: ["run"], ..good.clone() }] {
+            assert keep_indexes(home, [ExtIndex { slug: "acme", source: index.clone(), entries: [bad.clone()] }])
+            assert install_extension(home, "", [], "index:acme/echo") is .Err(_)
+        }
+        assert keep_indexes(home, [ExtIndex { slug: "acme", source: index.clone(), entries: [good] }]) && install_extension(home, "", [], "index:acme/echo") is .Ok(_)
+    }
+}
+
+test "the exact commit is fetched, however the repository went on" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-commit")?
+        defer { let _ = try dir.close() }
+        let (home, repo) = (dir.path(), "${dir.path()}/repo")
+        assert write_ext(repo, "echo", "1.0", "one") && commit_all(home, repo)
+        let first = text_at("$repo/.git/refs/heads/${path_name(text_at("$repo/.git/HEAD").trim())}").trim()
+        assert is_hex_of(first, 40) && put(repo, "main.py", "two") && commit_all(home, repo)
+        assert ensure_private_dir("$home/a") && git_copy(home, "file://$repo", first, "$home/a") && text_at("$home/a/main.py") == "one"
+        assert ensure_private_dir("$home/b") && git_copy(home, "file://$repo", "", "$home/b") && text_at("$home/b/main.py") == "two"
+        assert !git_copy(home, "file://$repo", "0".repeat(40), "$home/c")
+    }
+}
+
+test "a signed extension takes updates only from its signer" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-signed")?
+        defer { let _ = try dir.close() }
+        let (home, src) = (dir.path(), "${dir.path()}/src")
+        assert write_ext(src, "echo", "1.0", "one") && sign_with("07", home, src) && install_extension(home, "", [], src) is .Ok(_)
+        let known = KnownCode {}
+        assert is_hex_of(find_extensions(home, mut known)[0].signer, 64)
+        // Changed after it was signed.
+        assert put(src, "main.py", "two") && update_extension(home, "", [], the_ext(home)) is .Failed { .. }
+        // Not signed any more, and signed by someone else.
+        std.sys.Fs.remove("$src/$SIGNATURE_FILE")?
+        assert update_extension(home, "", [], the_ext(home)) is .Failed { .. }
+        assert sign_with("09", home, src) && update_extension(home, "", [], ExtUpdate { replace: true, ..the_ext(home) }) is .Failed { .. }
+        assert text_at("${the_ext(home).folder}/main.py") == "one"
+        assert sign_with("07", home, src) && update_extension(home, "", [], the_ext(home)) is .Updated { .. }
+        // A file that is changed here takes the signature away.
+        assert put(the_ext(home).folder, "main.py", "three") && find_extensions(home, mut known)[0].signer == SIGNER_BROKEN
+    }
+}
+
+test "an extension does not start when one that it uses has changed" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-needs")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let base = extensions_dir(home)
+        assert write_ext("$base/lib", "lib", "1.0", "x = 1") && write_ext("$base/app", "app", "1.0", "print(1)")
+        assert put("$base/app", "vein.json", r#"{"name":"app","title":"App","protocol":1,"run":["python3","main.py"],"commands":[{"name":"go"}],"needs":{"extensions":["lib"]}}"#)
+        let known = KnownCode {}
+        let app = find_extensions(home, mut known)[0]
+        assert app.name == "app" && app.beside.len() == 1 && app.beside[0].name == "lib"
+        assert put("$base/lib", "main.py", "x = 2")
+        let (live, _, answer) = call_ext(.None, home, "", [], ExtCall { req: 1, ext: app.clone(), payload: encode_open(1, "go"), push: false, dark: true })
+        stop_ext(move live)
+        assert answer is .ExtFailed { reason, .. } && reason.contains("lib")
+        assert trust_key(find_extensions(home, mut known)[0]) != trust_key(app)
+    }
+}
+
+test "a signer counts without a record too, and an account does not pass to the next extension of that name" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-heir")?
+        defer { let _ = try dir.close() }
+        let (home, src) = (dir.path(), "${dir.path()}/src")
+        assert write_ext(src, "echo", "1.0", "one") && sign_with("07", home, src) && install_extension(home, "", [], src) is .Ok(_)
+        std.sys.Fs.remove("${data_folder(home)}/$EXT_SOURCES")?
+        std.sys.Fs.remove("$src/$SIGNATURE_FILE")?
+        assert update_extension(home, "", [], ExtUpdate { source: src.clone(), replace: true, ..the_ext(home) }) is .Failed { .. }
+        // Nothing is in the keychain for these names, so forgetting them works anywhere.
+        let accounts: Vec<str> = ["echo/hub", "other/hub"]
+        assert save(home, SIGN_INS, accounts)
+        remove_dir_safe(the_ext(home).folder)
+        assert install_extension(home, "", [], src) is .Ok(_)
+        assert known_sign_ins(home) == ["other/hub"]
+    }
+}

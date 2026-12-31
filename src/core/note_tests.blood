@@ -1,0 +1,86 @@
+/// Floating Notes: what was typed is never lost, whatever happens to the note or the line it belongs to.
+namespace vein
+
+fn noted(mut s: State, move msg: ToolsMsg) { send(mut s, .Tools { msg }) }
+
+/// A new note with these lines, open in the window.
+fn with_note(mut s: State, body: str) -> str {
+    noted(mut s, .NewBlankNote)
+    noted(mut s, .NoteBodyTyped { text: body.clone() })
+    s.tools.active_note_id.clone()
+}
+
+fn body_of(s: State, id: str) -> str { for n in s.tools.notes { if n.id == id { break n.body.clone() } } else { "" } }
+
+test "a line that was begun comes back after another one was changed and saved" {
+    let s = sample()
+    let id = with_note(mut s, "one\ntwo")
+    noted(mut s, .NoteDraftTyped { text: "begun" })
+    noted(mut s, .NoteEditLine { line: 0 })
+    noted(mut s, .NoteDraftTyped { text: "uno" })
+    noted(mut s, .NoteSubmitLine)
+    assert body_of(s, id) == "uno\ntwo" && s.tools.note_draft == "begun" && s.tools.note_edit_line is .None
+    noted(mut s, .NoteSubmitLine)
+    assert body_of(s, id) == "uno\ntwo\nbegun" && s.tools.note_draft.is_empty()
+}
+
+test "a click on another line keeps the change of the one before" {
+    let s = sample()
+    let id = with_note(mut s, "one\ntwo")
+    noted(mut s, .NoteDraftTyped { text: "begun" })
+    noted(mut s, .NoteEditLine { line: 0 })
+    noted(mut s, .NoteDraftTyped { text: "uno" })
+    // A second click on the same line changes nothing.
+    noted(mut s, .NoteEditLine { line: 0 })
+    assert s.tools.note_draft == "uno"
+    noted(mut s, .NoteEditLine { line: 1 })
+    assert body_of(s, id) == "uno\ntwo" && s.tools.note_draft == "two"
+    noted(mut s, .NoteCancelEdit)
+    assert s.tools.note_draft == "begun"
+}
+
+test "a yes to deleting is only for the note that was asked about" {
+    let s = sample()
+    let _ = with_note(mut s, "one")
+    noted(mut s, .AskDeleteNote)
+    noted(mut s, .NewBlankNote)
+    assert !s.tools.confirm_delete_note
+    noted(mut s, .NoteDraftTyped { text: "begun" })
+    noted(mut s, .NoteBodyTyped { text: "x" })
+    noted(mut s, .NoteEditLine { line: 0 })
+    noted(mut s, .DeleteActiveNote)
+    assert s.tools.note_draft == "begun" && s.tools.note_edit_line is .None
+}
+
+test "when another computer takes the open note away, the next one is open and can be changed" {
+    let s = sample()
+    let kept = with_note(mut s, "kept")
+    let gone = with_note(mut s, "gone")
+    noted(mut s, .AskDeleteNote)
+    noted(mut s, .NoteEditLine { line: 0 })
+    noted(mut s, .NoteDraftTyped { text: "typed" })
+    s.tools.replace_notes([n.clone() for n in s.tools.notes if n.id == kept])
+    assert s.tools.active_note_id == kept && gone != kept && !s.tools.confirm_delete_note
+    // It would have replaced a line of the other note.
+    noted(mut s, .NoteSubmitLine)
+    assert body_of(s, kept) == "kept\ntyped"
+}
+
+test "a line is not written over one that another computer put in its place" {
+    let s = sample()
+    let id = with_note(mut s, "one\ntwo")
+    noted(mut s, .NoteDraftTyped { text: "begun" })
+    noted(mut s, .NoteEditLine { line: 1 })
+    noted(mut s, .NoteDraftTyped { text: "TWO" })
+    s.tools.replace_notes([NoteDoc { body: "zero\none\ntwo", ..n.clone() } for n in s.tools.notes])
+    noted(mut s, .NoteSubmitLine)
+    assert body_of(s, id) == "zero\none\ntwo\nTWO" && s.tools.note_draft == "begun"
+}
+
+test "a title typed after the last note went is not lost" {
+    let s = sample()
+    s.tools.notes = []
+    s.tools.active_note_id = ""
+    noted(mut s, .NoteTitleTyped { text: "Plans" })
+    assert s.tools.notes.len() == 1 && s.tools.notes[0].title == "Plans"
+}

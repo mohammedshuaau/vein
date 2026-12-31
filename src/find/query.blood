@@ -1,0 +1,263 @@
+/// Smart query & plain-language parser for Vein's search index (`FIND-06`..`FIND-13`, `FIND-15`..`FIND-17`).
+namespace vein
+
+@derive(Copy, Eq) pub enum FindMode { Names, Content, Pdf, Zip, Regex, Duplicates, Pictures }
+
+/// Parsed query combining filename terms, size/date bounds, extension groups, folder hints, and search mode.
+@derive(Eq) pub struct FindQuery {
+    mode: FindMode = .Names
+    terms: Vec<str> = []
+    /// Every word as it was typed, when some of them were taken for a filter: `week 12 report` can be the name of a file.
+    typed: Vec<str> = []
+    content_needle: str = ""
+    exts: Vec<str> = []
+    folder_hint: str = ""
+    min_size: u64 = 0
+    max_size: u64 = 0
+    min_mtime: i64 = 0
+    max_mtime: i64 = 0
+    only_files: bool = false
+    only_git: bool = false
+    sort_by_size: bool = false
+    sort_by_mtime: bool = false
+}
+
+/// Parses structured filters (`>10mb`, `modified:today`, `in:foo`, `regex:pat`, `pdf:q`, `zip:q`) and plain English.
+/// Long, because it is a list of cases: one for each word that means something.
+pub fn parse_find_query(raw: str, now_s: u64) -> FindQuery {
+    let q = FindQuery {}
+    let t = raw.trim()
+    if t.is_empty() { return q }
+    let low = lower(t)
+    if low == "duplicate files" || low == "duplicates" || low == "find duplicates" {
+        q.mode = .Duplicates
+        return q
+    }
+    if low == "git repos" || low == "git repositories" || low == "git:" {
+        q.only_git = true
+        q.sort_by_mtime = true
+        return q
+    }
+    if low == "projects changed this week" || low == "git changed this week" {
+        q.only_git = true
+        q.sort_by_mtime = true
+        if now_s > 604_800 { q.min_mtime = (now_s - 604_800).to_i64() }
+        return q
+    }
+    if low.starts_with("in:") || low.starts_with("content:") || low.starts_with("grep:") {
+        let cut = first_colon(t)
+        q.mode = .Content
+        q.content_needle = t[cut + 1..t.len()].trim()
+        q.only_files = true
+        return q
+    }
+    if low.starts_with("pdf:") {
+        q.mode = .Pdf
+        q.content_needle = t[4..t.len()].trim()
+        q.exts = [".pdf"]
+        q.only_files = true
+        return q
+    }
+    if low.starts_with("zip:") {
+        q.mode = .Zip
+        q.content_needle = t[4..t.len()].trim()
+        q.exts = [".zip"]
+        q.only_files = true
+        return q
+    }
+    if picture_query(t) is .Some(typed) {
+        q.mode = .Pictures
+        q.content_needle = typed
+        q.only_files = true
+        return q
+    }
+    if low.starts_with("regex:") || low.starts_with("re:") {
+        let cut = first_colon(t)
+        q.mode = .Regex
+        q.content_needle = t[cut + 1..t.len()].trim()
+        q.only_files = true
+        return q
+    }
+    let words = [w.clone() for w in folded(t).replace("\t", " ").split(" ") if !w.is_empty()]
+    // A filename such as "VS Code" must never add the entire source-code group.
+    if words_have_suffix(words) {
+        for word in words {
+            if apply_structured_token(word, now_s, mut q) { continue }
+            if word == "downloads" || word == "desktop" || word == "documents" { q.folder_hint = word.clone() }
+            else { q.terms.push(word.clone()) }
+        }
+        return q
+    }
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].clone()
+        if w == "i" || w == "the" || w == "a" || w == "an" || w == "my" || w == "files" || w == "file" || w == "that" || w == "were" || w == "in" || w == "on" || w == "from" {
+            i += 1; continue
+        }
+        if w == "git" && i + 1 < words.len() && (words[i + 1] == "repos" || words[i + 1] == "repositories" || words[i + 1] == "projects") {
+            q.only_git = true; q.sort_by_mtime = true; i += 2; continue
+        }
+        if (w == "projects" || w == "repos") && i + 1 < words.len() && (words[i + 1] == "changed" || words[i + 1] == "modified" || words[i + 1] == "updated") {
+            q.only_git = true; q.sort_by_mtime = true; i += 2; continue
+        }
+        if w == "this" && i + 1 < words.len() && words[i + 1] == "week" {
+            if now_s > 604_800 { q.min_mtime = (now_s - 604_800).to_i64() }
+            q.sort_by_mtime = true; i += 2; continue
+        }
+        if w == "last" && i + 2 < words.len() && words[i + 2] == "days" {
+            let days_o: Option<u64> = try std.num.parse_u64(words[i + 1])
+            if days_o is .Some(d) && d > 0 && d <= 3650 {
+                let back = d * 86_400
+                if now_s > back { q.min_mtime = (now_s - back).to_i64() }
+                q.sort_by_mtime = true; i += 3; continue
+            }
+        }
+        if w == "over" || w == "above" || w == "larger" || w == "bigger" {
+            let next_i = if i + 1 < words.len() && words[i + 1] == "than" { i + 2 } else { i + 1 }
+            if next_i < words.len() && parse_size_spec(words[next_i]) is .Some(sz) {
+                q.min_size = sz; q.only_files = true; q.sort_by_size = true; i = next_i + 1; continue
+            }
+        }
+        if w == "under" || w == "below" || w == "smaller" {
+            let next_i = if i + 1 < words.len() && words[i + 1] == "than" { i + 2 } else { i + 1 }
+            if next_i < words.len() && parse_size_spec(words[next_i]) is .Some(sz) {
+                q.max_size = sz; q.only_files = true; i = next_i + 1; continue
+            }
+        }
+        if apply_structured_token(w, now_s, mut q) { i += 1; continue }
+        if apply_plain_token(w, now_s, mut q) { i += 1; continue }
+        q.terms.push(w)
+        i += 1
+    }
+    let plain = for w in words { let probe = FindQuery {}; if apply_structured_token(w, now_s, mut probe) { break false } } else { true }
+    if plain && q.terms != words { q.typed = words }
+    // Without a word there is nothing to judge a name by.
+    if q.terms.is_empty() && !q.sort_by_size { q.sort_by_mtime = true }
+    q
+}
+
+/// Whether anything was asked for. `the` and `my file` name nothing.
+pub fn FindQuery.asks(q: FindQuery) -> bool {
+    !q.terms.is_empty() || !q.exts.is_empty() || !q.folder_hint.is_empty() || q.only_git || q.only_files || q.min_size > 0 || q.max_size > 0 || q.min_mtime > 0 || q.max_mtime > 0
+}
+
+/// Whether `raw` uses explicit Find smart syntax or plain-language filters worth triggering directly.
+pub fn is_smart_find_query(raw: str) -> bool {
+    let low = lower(raw.trim())
+    low.starts_with("in:") || low.starts_with("content:") || low.starts_with("grep:") || picture_query(low) is .Some(_)
+        || low.starts_with("pdf:") || low.starts_with("zip:") || low.starts_with("regex:") || low.starts_with("re:")
+        || low.starts_with("size:") || low.starts_with("modified:") || low.starts_with("after:") || low.starts_with("before:")
+        || low.starts_with(">") || low.starts_with("<")
+        || low == "duplicate files" || low == "duplicates" || low == "git repos" || low == "projects changed this week"
+}
+
+fn first_colon(s: str) -> u64 {
+    for i in 0..s.len() { if s.byte(i) == ':' { return i } }
+    0
+}
+
+fn apply_structured_token(w: str, now_s: u64, mut q: FindQuery) -> bool {
+    if w.starts_with("size:>") || w.starts_with(">") {
+        let s = if w.starts_with("size:>") { w[6..w.len()].clone() } else { w[1..w.len()].clone() }
+        if parse_size_spec(s) is .Some(sz) { q.min_size = sz; q.only_files = true; q.sort_by_size = true; return true }
+    }
+    if w.starts_with("size:<") || w.starts_with("<") {
+        let s = if w.starts_with("size:<") { w[6..w.len()].clone() } else { w[1..w.len()].clone() }
+        if parse_size_spec(s) is .Some(sz) { q.max_size = sz; q.only_files = true; return true }
+    }
+    if suffix_word(w) {
+        let start: u64 = if w.starts_with("*.") { 1 } else { 4 }
+        let e = w[start..w.len()].clone()
+        q.exts.push(if e.starts_with(".") { e } else { ".$e" })
+        q.only_files = true
+        return true
+    }
+    if w.starts_with("modified:") || w.starts_with("date:") {
+        let val = w[first_colon(w) + 1..w.len()].clone()
+        return apply_date_word(val, now_s, mut q)
+    }
+    if w.starts_with("after:") {
+        if parse_iso_day(w[6..w.len()].clone()) is .Some(ts) { q.min_mtime = ts; q.sort_by_mtime = true; return true }
+    }
+    if w.starts_with("before:") {
+        if parse_iso_day(w[7..w.len()].clone()) is .Some(ts) { q.max_mtime = ts; q.sort_by_mtime = true; return true }
+    }
+    false
+}
+
+fn apply_plain_token(w: str, now_s: u64, mut q: FindQuery) -> bool {
+    if w == "changed" || w == "modified" || w == "updated" || w == "created" { return true }
+    if apply_date_word(w, now_s, mut q) { return true }
+    match w {
+        "large" | "big" | "huge" => { q.min_size = 50_000_000; q.only_files = true; q.sort_by_size = true; true }
+        "downloaded" | "downloads" => { q.folder_hint = "downloads"; true }
+        "desktop" => { q.folder_hint = "desktop"; true }
+        "documents" => { q.folder_hint = "documents"; true }
+        "pdf" | "pdfs" => { add_exts(mut q, [".pdf"]); true }
+        "image" | "images" | "photo" | "photos" | "picture" | "pictures" => { add_exts(mut q, [".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".svg"]); true }
+        "video" | "videos" | "movie" | "movies" => { add_exts(mut q, [".mp4", ".mov", ".mkv", ".webm", ".avi"]); true }
+        "audio" | "music" | "songs" => { add_exts(mut q, [".mp3", ".wav", ".flac", ".m4a", ".ogg"]); true }
+        "archive" | "archives" | "zip" | "zips" => { add_exts(mut q, [".zip", ".tar", ".gz", ".7z", ".rar", ".zst"]); true }
+        "code" | "source" => { add_exts(mut q, [".blood", ".rs", ".ts", ".tsx", ".js", ".py", ".go", ".c", ".h", ".m", ".swift", ".java", ".sql"]); true }
+        "doc" | "docs" | "markdown" => { add_exts(mut q, [".md", ".txt", ".pdf", ".docx", ".rtf"]); true }
+        _ => false
+    }
+}
+
+fn add_exts(mut q: FindQuery, exts: [str]) {
+    q.only_files = true
+    for e in exts { if !q.exts.contains(e) { q.exts.push(e.clone()) } }
+}
+
+fn apply_date_word(w: str, now_s: u64, mut q: FindQuery) -> bool {
+    if now_s == 0 { return false }
+    let day_start = (now_s / 86_400) * 86_400
+    match w {
+        "today" => { q.min_mtime = day_start.to_i64(); q.sort_by_mtime = true; true }
+        "yesterday" => {
+            if day_start >= 86_400 { q.min_mtime = (day_start - 86_400).to_i64() }
+            q.max_mtime = day_start.to_i64()
+            q.sort_by_mtime = true
+            true
+        }
+        "week" | "recent" => {
+            if now_s > 604_800 { q.min_mtime = (now_s - 604_800).to_i64() }
+            q.sort_by_mtime = true
+            true
+        }
+        "month" => {
+            if now_s > 2_592_000 { q.min_mtime = (now_s - 2_592_000).to_i64() }
+            q.sort_by_mtime = true
+            true
+        }
+        _ => false
+    }
+}
+
+/// Parses byte size expressions like `500kb`, `10mb`, `2gb`, `1024b`.
+pub fn parse_size_spec(s: str) -> Option<u64> {
+    let t = lower(s.trim())
+    if t.is_empty() { return .None }
+    let mult: u64 = if t.ends_with("gb") || t.ends_with("g") { 1_073_741_824 }
+        else if t.ends_with("mb") || t.ends_with("m") { 1_048_576 }
+        else if t.ends_with("kb") || t.ends_with("k") { 1024 }
+        else if t.ends_with("b") { 1 }
+        else { return .None }
+    let num_str = t.replace("gb", "").replace("mb", "").replace("kb", "").replace("g", "").replace("m", "").replace("k", "").replace("b", "")
+    let n = read_number(num_str)
+    let .Some(val) = n else { return .None }
+    // Asked this way round, "nan" is refused too.
+    if !(val >= 0.0 && val <= 100_000.0) { return .None }
+    .Some((val * mult.to_f64()).to_u64())
+}
+
+fn parse_iso_day(s: str) -> Option<i64> {
+    let parts = s.split("-")
+    if parts.len() != 3 { return .None }
+    let yo: Option<i64> = try std.num.parse_i64(parts[0])
+    let mo: Option<i64> = try std.num.parse_i64(parts[1])
+    let do_: Option<i64> = try std.num.parse_i64(parts[2])
+    let (.Some(y), .Some(m), .Some(d)) = (yo, mo, do_) else { return .None }
+    if y < 1 || y > 9999 || real_date(y, m, d) is .None { return .None }
+    .Some(days_from_civil(y, m, d) * 86_400)
+}

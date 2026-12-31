@@ -1,0 +1,217 @@
+/// Custom window positions (`WIN-10`), multi-window layouts (`WIN-11`), repeat-shortcut cycling (`WIN-13`),
+/// window gaps (`WIN-14`), open window switcher (`WIN-15`), menu bar search (`WIN-16`), and snippet exclusions (`SNIP-09`).
+namespace vein
+
+@derive(Eq, std.Json) pub struct CustomWinPos {
+    name: str = ""
+    x_pct: u32 = 0
+    y_pct: u32 = 0
+    w_pct: u32 = 50
+    h_pct: u32 = 100
+}
+
+@derive(Eq, std.Json) pub struct WinLayoutSlot {
+    app: str = ""
+    x_pct: u32 = 0
+    y_pct: u32 = 0
+    w_pct: u32 = 50
+    h_pct: u32 = 100
+}
+
+@derive(Eq, std.Json) pub struct CustomWinLayout {
+    name: str = ""
+    slots: Vec<WinLayoutSlot> = []
+}
+
+@derive(Eq) pub struct OpenWin { id: str = "", app: str = "", title: str = "" }
+
+@derive(Eq) pub struct MenuBarItem { path: str = "", shortcut: str = "" }
+
+/// Packs a standard `WIN_*` action and optional `gap_px` (0..48) into one `u32` for `Native.window_place` (`WIN-14`).
+pub fn pack_window_action(action: u32, gap_px: u32) -> u32 {
+    let g = if gap_px > 48 { 48 } else { gap_px }
+    (action & 0xFFFF) | (g << 16)
+}
+
+/// Applies symmetric screen gap (`WIN-14`) around a computed `window_rect` without collapsing small windows.
+pub fn window_rect_with_gap(action: u32, screen: WinRect, cur: WinRect, prev: Option<WinRect>, gap: f64) -> WinRect {
+    let r = window_rect(action, screen, cur, prev)
+    if gap <= 0.0 || action == WIN_CENTER || action == WIN_RESTORE || action == WIN_GROW || action == WIN_SHRINK || action == WIN_NEXT_DISPLAY {
+        return r
+    }
+    if r.w <= gap * 2.0 + 4.0 || r.h <= gap * 2.0 + 4.0 { return r }
+    WinRect { x: r.x + gap, y: r.y + gap, w: r.w - gap * 2.0, h: r.h - gap * 2.0 }
+}
+
+/// Cycles window sizes when the same placement shortcut is repeated within 3 seconds (`WIN-13`).
+/// Returns `(effective_action, next_cycle_step)`.
+pub fn cycle_window_action(action: u32, last_action: u32, elapsed_s: u64, step: u32) -> (u32, u32) {
+    let next = if action == last_action && elapsed_s <= 3 { (step + 1) % 3 } else { 0 }
+    let eff = match action {
+        WIN_LEFT => match next { 1 => WIN_FIRST_TWO_THIRDS, 2 => WIN_FIRST_THIRD, _ => WIN_LEFT }
+        WIN_RIGHT => match next { 1 => WIN_LAST_TWO_THIRDS, 2 => WIN_LAST_THIRD, _ => WIN_RIGHT }
+        WIN_TOP => match next { 1 => WIN_TOP_LEFT, 2 => WIN_TOP_RIGHT, _ => WIN_TOP }
+        WIN_BOTTOM => match next { 1 => WIN_BOTTOM_LEFT, 2 => WIN_BOTTOM_RIGHT, _ => WIN_BOTTOM }
+        WIN_MAXIMIZE => if next % 2 == 1 { WIN_CENTER } else { WIN_MAXIMIZE }
+        _ => action
+    }
+    (eff, next)
+}
+
+/// Parses `vein_list_windows` tab-delimited output (`id\tapp\ttitle`) into structured `OpenWin` entries (`WIN-15`).
+pub fn parse_window_list(raw: str) -> Vec<OpenWin> {
+    let out: Vec<OpenWin> = []
+    for line in raw.lines() {
+        let parts = line.split("\t")
+        if parts.len() < 3 { continue }
+        let id = parts[0].trim()
+        let app = parts[1].trim()
+        let title = parts[2].trim()
+        if id.is_empty() || title.is_empty() { continue }
+        out.push(OpenWin { id, app, title })
+        if out.len() >= 64 { break }
+    }
+    out
+}
+
+/// More than this is no list any more that somebody looks through.
+pub const MENU_ITEMS_MAX: u64 = 400
+
+/// Parses `vein_list_menus` tab-delimited output (`Menu > Item\tShortcut`) into `MenuBarItem` entries (`WIN-16`).
+pub fn parse_menu_list(raw: str) -> Vec<MenuBarItem> {
+    let out: Vec<MenuBarItem> = []
+    for line in raw.lines() {
+        let parts = line.split("\t")
+        if parts.is_empty() { continue }
+        let path = parts[0].trim()
+        if path.is_empty() || !path.contains(" > ") { continue }
+        let shortcut = if parts.len() > 1 { parts[1].trim() } else { "" }
+        out.push(MenuBarItem { path, shortcut })
+        if out.len() >= MENU_ITEMS_MAX { break }
+    }
+    out
+}
+
+/// Whether a place in percent lies on the screen. Compared one by one, so that no sum can overflow.
+pub fn fits_screen(x: u32, y: u32, w: u32, h: u32) -> bool { x <= 95 && y <= 95 && w > 0 && h > 0 && w <= 100 && h <= 100 && x + w <= 100 && y + h <= 100 }
+
+/// Parses a human-friendly layout spec like `"Safari=left, Terminal=right"` or `"Code=0:0:60:100, Notes=60:0:40:100"` (`WIN-11`).
+pub fn parse_layout_slots(spec: str) -> Vec<WinLayoutSlot> {
+    let out: Vec<WinLayoutSlot> = []
+    for entry in spec.split(",") {
+        let t = entry.trim()
+        let .Ok(eq) = try t.find("=") else { continue }
+        let app = t[0..eq].trim()
+        let pos = lower(t[eq + 1..t.len()].trim())
+        if app.is_empty() || !is_safe_open_app(app) || pos.is_empty() { continue }
+        let (x, y, w, h): (u32, u32, u32, u32) = match pos {
+            "left" => (0, 0, 50, 100)
+            "right" => (50, 0, 50, 100)
+            "top" => (0, 0, 100, 50)
+            "bottom" => (0, 50, 100, 50)
+            "max" | "full" => (0, 0, 100, 100)
+            "left-third" | "first-third" => (0, 0, 33, 100)
+            "center-third" => (33, 0, 34, 100)
+            "right-third" | "last-third" => (67, 0, 33, 100)
+            "left-two-thirds" => (0, 0, 67, 100)
+            "right-two-thirds" => (33, 0, 67, 100)
+            "top-left" => (0, 0, 50, 50)
+            "top-right" => (50, 0, 50, 50)
+            "bottom-left" => (0, 50, 50, 50)
+            "bottom-right" => (50, 50, 50, 50)
+            _ => {
+                let nums = pos.split(":")
+                if nums.len() != 4 { continue }
+                let px: Option<u32> = try std.num.parse_u32(nums[0].trim())
+                let py: Option<u32> = try std.num.parse_u32(nums[1].trim())
+                let pw: Option<u32> = try std.num.parse_u32(nums[2].trim())
+                let ph: Option<u32> = try std.num.parse_u32(nums[3].trim())
+                let (xv, yv, wv, hv) = (px ?? 101, py ?? 101, pw ?? 0, ph ?? 0)
+                if !fits_screen(xv, yv, wv, hv) { continue }
+                (xv, yv, wv, hv)
+            }
+        }
+        out.push(WinLayoutSlot { app, x_pct: x, y_pct: y, w_pct: w, h_pct: h })
+        if out.len() >= 8 { break }
+    }
+    out
+}
+
+/// Built-in custom window, switcher, menu search, and gap items for `Place.Windows` and Home search.
+pub fn extra_window_items(positions: Vec<CustomWinPos>, layouts: Vec<CustomWinLayout>, open_wins: Vec<OpenWin>, menus: Vec<MenuBarItem>, gap: u32) -> Vec<Item> {
+    let out: Vec<Item> = [
+        Item { kind: .Command, title: "Switch Open Window", detail: "Search and jump to any open window across all apps"
+            target: "pol:win-switch", symbol: "macwindow.on.rectangle", words: "window switcher focus open apps" }
+        Item { kind: .Command, title: "Search Menu Bar Items", detail: "Run any menu command of the frontmost app from the keyboard"
+            target: "pol:win-menus", symbol: "menubar.rectangle", words: "menu bar command search frontmost app" }
+        Item { kind: .Command, title: "New Custom Window Position", detail: "Save a reusable X/Y/Width/Height screen position"
+            target: "pol:win-new-pos", symbol: "plus.rectangle.on.rectangle", words: "custom window position size percent" }
+        Item { kind: .Command, title: "New Multi-Window Layout", detail: "Arrange multiple apps side-by-side in one command"
+            target: "pol:win-new-layout", symbol: "rectangle.3.group.fill", words: "window layout multi app workspace arrange" }
+        Item { kind: .Command, title: "Window Gaps & Spacing"
+            detail: if gap == 0 { "Currently 0 px (edge-to-edge)" } else { "Currently $gap px around tiled windows" }
+            target: "pol:win-gap", symbol: "square.dashed", words: "window gap margin padding spacing" }
+    ]
+    for p in positions {
+        out.push(Item {
+            kind: .Window, title: p.name.clone(), detail: "Custom position: ${p.x_pct}%, ${p.y_pct}% · ${p.w_pct}% × ${p.h_pct}%"
+            target: "winpos:${p.name}", symbol: "rectangle.inset.filled", words: "custom window position ${p.name}"
+        })
+    }
+    for l in layouts {
+        out.push(Item {
+            kind: .Window, title: l.name.clone(), detail: "Window layout (${l.slots.len()} apps)"
+            target: "winlay:${l.name}", symbol: "rectangle.3.group.fill", words: "window layout ${l.name}"
+        })
+    }
+    for w in open_wins {
+        out.push(Item {
+            kind: .Window, title: w.title.clone(), detail: "Window · ${w.app}"
+            target: "winopen:${w.id}", symbol: "macwindow", words: "switch window ${w.app} ${w.title}"
+        })
+    }
+    for m in menus {
+        out.push(Item {
+            kind: .Window, title: m.path.clone(), detail: if m.shortcut.is_empty() { "Menu Bar Command" } else { "Menu · ${m.shortcut}" }
+            target: "winmenu:${m.path}", symbol: "menubar.rectangle", words: "menu bar ${m.path}"
+        })
+    }
+    out
+}
+
+/// The window of this app: the first one whose app has exactly this name, or else has it in its name. Titles do not count, because a page in a
+/// browser can be called anything.
+pub fn window_of(open: Vec<OpenWin>, app: str) -> Option<str> {
+    let want = lower(app.trim())
+    for w in open { if lower(w.app.trim()) == want { return .Some(w.id.clone()) } }
+    for w in open { if !want.is_empty() && lower(w.app).contains(want) { return .Some(w.id.clone()) } }
+    .None
+}
+
+/// Computes the scaled rectangle of a saved custom position inside `(iw, ih)` for UI preview glyphs.
+pub fn custom_pos_rect(positions: Vec<CustomWinPos>, name: str, iw: f64, ih: f64) -> Option<WinRect> {
+    for wp in positions {
+        if wp.name == name {
+            return .Some(WinRect { x: iw * wp.x_pct.to_f64() / 100.0, y: ih * wp.y_pct.to_f64() / 100.0, w: iw * wp.w_pct.to_f64() / 100.0, h: ih * wp.h_pct.to_f64() / 100.0 })
+        }
+    }
+    .None
+}
+
+/// Default apps where snippets are copied instead of auto-pasted (`SNIP-09`).
+pub fn default_snip_ignored() -> Vec<str> {
+    ["1password", "bitwarden", "keepassxc", "keychain", "terminal", "iterm", "ghostty", "wezterm", "alacritty"]
+}
+
+/// Whether `front_app` (`"Name\tBundleId"`) matches any excluded app pattern (`SNIP-09`).
+pub fn is_snip_app_excluded(front_app: str, ignored: Vec<str>) -> bool {
+    let low = lower(front_app.trim())
+    if low.is_empty() { return false }
+    // There is an app in front, and the system does not say which. It could be one of them.
+    if low.starts_with("?") { return true }
+    for pat in ignored {
+        let p = lower(pat.trim())
+        if !p.is_empty() && low.contains(p) { return true }
+    }
+    false
+}

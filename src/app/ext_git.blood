@@ -1,0 +1,123 @@
+/// Fetching repositories with the system's Git: public ones over `https`, private ones over the user's own SSH or with a saved token (`EXT-38`).
+/// Nothing of a repository runs, and no question of Git reaches anyone.
+namespace vein
+
+const GIT_HOSTS: str = "git-hosts.json"
+
+/// `commit` names the exact state to get. Without it, it is the newest.
+struct GitAsk { url: str, commit: str = "", clone: str, pin: str = "" }
+
+fn known_git_hosts(home: str) -> Vec<GitHost> needs { std.sys.Fs, std.sys.Stdio } { load<Vec<GitHost>>("${data_folder(home)}/$GIT_HOSTS") ?? [] }
+
+/// Fetches what an address leads to into `clone`. An address over `https` has to be a public one.
+fn fetch_repository(room: MediaRoom, source: InstallSource, commit: str, clone: str) -> Result<(), str>
+    needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    match source {
+        .GitHttps { url } => match public_pin(url) { .None => .Err("Could not find a public Git host at that address."), .Some(pin) => git_get(room, GitAsk { url: url.clone(), commit: commit.clone(),
+            clone: clone.clone(), pin }) }
+        .GitSsh { url } => git_get(room, GitAsk { url: url.clone(), commit: commit.clone(), clone: clone.clone() })
+        .Folder { .. } => .Err("That is a folder.")
+    }
+}
+
+fn git_get(room: MediaRoom, ask: GitAsk) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let answering = match git_answering(room, ask.url) { .Ok(a) => a, .Err(why) => return .Err(why) }
+    defer wipe_ephemeral_file(answering.file)
+    let steps: Vec<Vec<str>> = if ask.commit.is_empty() {
+        [["clone", "-q", "--template=", "--depth", "1", "--single-branch", "--no-tags", "--", ask.url.clone(), ask.clone.clone()]]
+    } else {
+        [["init", "-q", "--template=", "--", ask.clone.clone()], ["-C", ask.clone.clone(), "fetch", "-q", "--depth", "1", "--no-tags", "--", ask.url.clone(), ask.commit.clone()]
+            ["-C", ask.clone.clone(), "checkout", "-q", "--detach", "FETCH_HEAD"]]
+    }
+    for step in steps { if run_git(room, ask, answering, step) is .Err(why) { return .Err(why) } }
+    .Ok(())
+}
+
+/// Lines stay as they were written, because the files have to be the same everywhere.
+const GIT_RULES: [str; 5] = ["core.symlinks=false", "core.fsmonitor=false", "core.autocrlf=false", "protocol.http.allow=never", "protocol.git.allow=never"]
+
+fn run_git(room: MediaRoom, ask: GitAsk, answering: Answering, step: Vec<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command(resolve_program("git", room.paths))
+    for rule in GIT_RULES { cmd.args.push("-c"); cmd.args.push(rule.clone()) }
+    let ssh = validate_install_source(ask.url) is .Ok(.GitSsh { .. })
+    // Only the address that was checked, whatever the server or the user's own rewriting of addresses say.
+    if !ssh { for rule in ["http.followRedirects=false", "protocol.ssh.allow=never", "http.curloptResolve=${ask.pin}"] { if !rule.ends_with("=") { cmd.args.push("-c"); cmd.args.push(rule.clone()) } } }
+    // Otherwise a helper of the user's would keep a copy of the token.
+    if !answering.file.is_empty() { cmd.args.push("-c"); cmd.args.push("credential.helper=") }
+    for word in step { cmd.args.push(word.clone()) }
+    let more: Vec<str> = ["GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_LFS_SKIP_SMUDGE=1"]
+    for word in answering.env { more.push(word.clone()) }
+    if ssh {
+        more.push("GIT_SSH_COMMAND=${git_ssh_command(own_settings(room))}")
+        if room.only_in.is_empty() { for pair in room.env_vars { if pair.0 == "SSH_AUTH_SOCK" { more.push("SSH_AUTH_SOCK=${pair.1}") } } }
+    }
+    cmd.env = .Some(safe_child_env(room.paths, room.env_vars, more))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false, detached: false }
+    let .Ok(child) = try std.sys.spawn_io(cmd, opts) else { return .Err("Git could not be started. Check that it is installed.") }
+    let done = try child.wait_within(GIT_TIMEOUT_NS)
+    child.abort()
+    match done {
+        .Ok(.Some(.Code { code: 0 })) => .Ok(())
+        .Ok(.Some(_)) => .Err(if ssh { "Git could not fetch it over SSH. Try “git ls-remote” with this address in a terminal, where it can also ask about a new server." }
+            else if answering.file.is_empty() { "Git could not fetch it. Check the address and your connection. For a private repository, save a Git token first." }
+            else { "Git could not fetch it. Check the address, and whether the saved token is still valid for it." })
+        _ => .Err("Git took too long. Check your connection.")
+    }
+}
+
+/// Lets Git ask Vein for the token of this server, when one is saved. The token waits in a file of the user's own until Git is done.
+fn git_answering(room: MediaRoom, url: str) -> Result<Answering, str> needs { std.sys.Fs, std.sys.Stdio, Native } {
+    let .Some(host) = token_host(url) else { return .Ok(Answering {}) }
+    let .Some(known) = (for h in known_git_hosts(room.home) { if h.host == host { break Option.Some(h.clone()) } } else { Option.None }) else { return .Ok(Answering {}) }
+    let secret = read_secret(git_account(host))
+    let program = own_program()
+    if secret.is_empty() || program.is_empty() { return .Err("The keychain did not give the token for $host.") }
+    let .Some(file) = write_ephemeral_curl_cfg(room.home, secret) else { return .Err("The saved token could not be handed to Git.") }
+    .Ok(Answering { file: file.clone(), env: ["GIT_ASKPASS=$program", "VEIN_ASK_FILE=$file", "VEIN_ASK_KIND=git", "VEIN_ASK_WHO=${known.user}@$host"] })
+}
+
+/// A secret of Vein's own from the keychain, or nothing.
+fn read_secret(account: str) -> str needs { Native } {
+    let buf: Vec<u8> = [0u8 for _ in 0..16_384u64]
+    defer wipe_key_vec(mut buf)
+    let got = Native.secret_get(std.bytes.of_str(account), mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { return "" }
+    let text: Option<str> = try std.text.from_utf8_slice(buf.view_of()[0..got])
+    text ?? ""
+}
+
+fn token_on_clipboard() -> Result<str, str> needs { Native } {
+    let token = ai_read_clipboard_secret().trim()
+    if token.len() < 8 || token.len() > 4000 || has_control_chars(token) || token.contains(" ") || !token.is_ascii() { .Err("The clipboard does not hold a token. Copy it first, then try again") } else { .Ok(token) }
+}
+
+/// Answers why it could not be kept, or nothing.
+fn keep_git_token(home: str, h: GitHost, token: str) -> str needs { std.sys.Fs, std.sys.Stdio, Native } {
+    if Native.secret_set(std.bytes.of_str(git_account(h.host)), std.bytes.of_str(token)) != 1 { return "The keychain did not take the token" }
+    // Two of these at once would each write the list without the other.
+    let .Some(held) = hold_file(home, "hosts.lock") else { return "Vein cannot write in its folder" }
+    let why = add_git_host(home, h)
+    std.sys.Fs.close_quiet(move held)
+    why
+}
+
+fn add_git_host(home: str, h: GitHost) -> str needs { std.sys.Fs, std.sys.Stdio, Native } {
+    let list = known_git_hosts(home)
+    list.retain({ x => x.host != h.host })
+    if list.len() >= GIT_HOSTS_MAX { let _ = Native.secret_del(std.bytes.of_str(git_account(h.host))); return "Vein keeps tokens for $GIT_HOSTS_MAX servers. Forget one first" }
+    list.push(h.clone())
+    if save(home, GIT_HOSTS, list) { return "" }
+    // Without its name nobody could forget it later.
+    let _ = Native.secret_del(std.bytes.of_str(git_account(h.host)))
+    "The token could not be saved. Check that the disk has free space"
+}
+
+fn forget_git_token(home: str, host: str) -> str needs { std.sys.Fs, std.sys.Stdio, Native } {
+    if Native.secret_del(std.bytes.of_str(git_account(host))) != 1 { return "The keychain did not let go of the token" }
+    let .Some(held) = hold_file(home, "hosts.lock") else { return "Vein cannot write in its folder" }
+    let list = known_git_hosts(home)
+    list.retain({ x => x.host != host })
+    let ok = save(home, GIT_HOSTS, list)
+    std.sys.Fs.close_quiet(move held)
+    if ok { "" } else { "Could not be saved. Check that the disk has free space" }
+}

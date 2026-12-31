@@ -1,0 +1,217 @@
+/// Colour format conversion (`#hex`, `rgb(...)`, `hsl(...)`, `oklch(...)`) and WCAG 2.1 contrast (`CALC-16`, `DEV-12`).
+namespace vein
+
+/// Parses a colour expression and returns HEX, RGB, HSL, OKLCH, and WCAG contrast against white & black.
+pub fn convert_colour(query: str) -> Option<ConvResult> {
+    let t = query.trim()
+    let .Some((r, g, b)) = parse_colour_rgb(t) else { return .None }
+    let hex = rgb_to_hex(r, g, b)
+    let (h, s, l) = rgb_to_hsl(r, g, b)
+    let oklch = rgb_to_oklch_str(r, g, b)
+    let cr_w = contrast_ratio(r, g, b, 255, 255, 255)
+    let cr_b = contrast_ratio(r, g, b, 0, 0, 0)
+    let best = if cr_w >= cr_b { "white ${ratio_words(cr_w)}:1 ${wcag_badge(cr_w)}" } else { "black ${ratio_words(cr_b)}:1 ${wcag_badge(cr_b)}" }
+    let low = lower(t)
+    let title = if low.starts_with("#") { "rgb($r, $g, $b) · hsl($h, $s%, $l%)" }
+        else if low.starts_with("rgb") { "$hex · hsl($h, $s%, $l%)" }
+        else { "$hex · rgb($r, $g, $b)" }
+    let detail = if low.starts_with("oklch") { "hsl($h, $s%, $l%) · $best" } else { "$oklch · $best" }
+    let copy = if low.starts_with("#") { oklch.clone() } else { hex.clone() }
+    .Some(ConvResult { title, detail, copy, swatch: hex })
+}
+
+/// Detailed multi-line colour conversion report for Developer Tools (`DEV-12`).
+pub fn dev_colour_convert(input: str) -> DevOut {
+    let t = input.trim()
+    let .Some((r, g, b)) = parse_colour_rgb(t) else {
+        return DevOut { ok: false, text: "Unrecognized colour “$t”. Try `#38bdf8`, `rgb(56, 189, 248)`, `hsl(199, 93%, 60%)`, or `oklch(0.75 0.14 232)`.", copy: "" }
+    }
+    let hex = rgb_to_hex(r, g, b)
+    let (h, s, l) = rgb_to_hsl(r, g, b)
+    let oklch = rgb_to_oklch_str(r, g, b)
+    let cr_w = contrast_ratio(r, g, b, 255, 255, 255)
+    let cr_b = contrast_ratio(r, g, b, 0, 0, 0)
+    let lines: Vec<str> = [
+        "HEX:      $hex"
+        "RGB:      rgb($r, $g, $b)"
+        "HSL:      hsl($h, $s%, $l%)"
+        "OKLCH:    $oklch"
+        ""
+        "WCAG 2.1 Contrast:"
+        "  On white: ${ratio_words(cr_w)}:1 (${wcag_badge(cr_w)})"
+        "  On black: ${ratio_words(cr_b)}:1 (${wcag_badge(cr_b)})"
+    ]
+    DevOut { ok: true, text: std.text.join(lines, "\n"), copy: oklch }
+}
+
+fn parse_colour_rgb(t: str) -> Option<(u64, u64, u64)> {
+    if t.starts_with("#") && (t.len() == 4 || t.len() == 7) {
+        for i in 1..t.len() { if hex_digit(t.byte(i)) is .None { return .None } }
+        let full = if t.len() == 4 { full_hex(t) } else { t.clone() }
+        let .Some(r) = hex_byte(full[1..3].clone()) else { return .None }
+        let .Some(g) = hex_byte(full[3..5].clone()) else { return .None }
+        let .Some(b) = hex_byte(full[5..7].clone()) else { return .None }
+        return .Some((r, g, b))
+    }
+    let low = lower(t)
+    if low.starts_with("rgb(") && low.ends_with(")") {
+        let inner = low[4..low.len() - 1].clone()
+        let parts = [p.trim() for p in inner.split(",")]
+        if parts.len() != 3 { return .None }
+        let ro: Option<u64> = try std.num.parse_u64(parts[0])
+        let go: Option<u64> = try std.num.parse_u64(parts[1])
+        let bo: Option<u64> = try std.num.parse_u64(parts[2])
+        let (.Some(r), .Some(g), .Some(b)) = (ro, go, bo) else { return .None }
+        if r > 255 || g > 255 || b > 255 { return .None }
+        return .Some((r, g, b))
+    }
+    if low.starts_with("hsl(") && low.ends_with(")") {
+        let inner = low[4..low.len() - 1].clone()
+        let parts = [p.trim().replace("%", "") for p in inner.split(",")]
+        if parts.len() != 3 { return .None }
+        let ho: Option<f64> = read_number(parts[0])
+        let so: Option<f64> = read_number(parts[1])
+        let lo: Option<f64> = read_number(parts[2])
+        let (.Some(h), .Some(s), .Some(l)) = (ho, so, lo) else { return .None }
+        // Asked this way round, "nan" and an endless number are refused too.
+        if !(is_angle(h) && s >= 0.0 && s <= 100.0 && l >= 0.0 && l <= 100.0) { return .None }
+        return .Some(hsl_to_rgb(h, s / 100.0, l / 100.0))
+    }
+    if low.starts_with("oklch(") && low.ends_with(")") {
+        let inner = low[6..low.len() - 1].clone().replace(",", " ").trim()
+        let parts = [p.clone() for p in inner.split(" ") if !p.is_empty()]
+        if parts.len() != 3 { return .None }
+        let l_pct = parts[0].ends_with("%")
+        let lo: Option<f64> = read_number(parts[0].replace("%", ""))
+        let co: Option<f64> = read_number(parts[1])
+        let ho: Option<f64> = read_number(parts[2].replace("deg", ""))
+        let (.Some(lv_raw), .Some(c), .Some(h)) = (lo, co, ho) else { return .None }
+        let lv = if l_pct { lv_raw / 100.0 } else { lv_raw }
+        if !(is_angle(h) && lv >= 0.0 && lv <= 1.0 && c >= 0.0 && c <= 0.5) { return .None }
+        return .Some(oklch_to_rgb(lv, c, h))
+    }
+    .None
+}
+
+fn is_angle(h: f64) -> bool { h > -1_000_000.0 && h < 1_000_000.0 }
+
+fn rgb_to_oklch_str(r: u64, g: u64, b: u64) -> str {
+    let lr = lin_ch(r)
+    let lg = lin_ch(g)
+    let lb = lin_ch(b)
+    let l = std.f64.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb)
+    let m = std.f64.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb)
+    let s = std.f64.cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb)
+    let ok_l = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+    let ok_a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+    let ok_b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    let c = std.f64.sqrt(ok_a * ok_a + ok_b * ok_b)
+    let h_rad = std.f64.atan2(ok_b, ok_a)
+    let h_deg = std.f64.rem_euclid(h_rad * 180.0 / 3.14159265358979323846, 360.0)
+    let h_clean = if c < 0.0005 { 0.0 } else { h_deg }
+    // With fewer digits every fifth colour would come back as another one.
+    "oklch(${fixed(ok_l, 4)} ${fixed(c, 4)} ${fixed(h_clean, 2)})"
+}
+
+fn oklch_to_rgb(ok_l: f64, c: f64, h_deg: f64) -> (u64, u64, u64) {
+    let rad = h_deg * 3.14159265358979323846 / 180.0
+    let ok_a = c * std.f64.cos(rad)
+    let ok_b = c * std.f64.sin(rad)
+    let l_ = ok_l + 0.3963377774 * ok_a + 0.2158037573 * ok_b
+    let m_ = ok_l - 0.1055613458 * ok_a - 0.0638541728 * ok_b
+    let s_ = ok_l - 0.0894841775 * ok_a - 1.2914855480 * ok_b
+    let l = l_ * l_ * l_
+    let m = m_ * m_ * m_
+    let s = s_ * s_ * s_
+    let lr = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+    let lg = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+    let lb = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    (srgb_byte(lr), srgb_byte(lg), srgb_byte(lb))
+}
+
+fn srgb_byte(lin: f64) -> u64 {
+    let clamped = if lin <= 0.0 { 0.0 } else if lin >= 1.0 { 1.0 } else { lin }
+    let enc = if clamped <= 0.0031308 { clamped * 12.92 } else { 1.055 * std.f64.pow(clamped, 1.0 / 2.4) - 0.055 }
+    std.f64.round(enc * 255.0).to_u64()
+}
+
+fn hex_byte(s: str) -> Option<u64> {
+    if s.len() != 2 { return .None }
+    let .Some(hi) = hex_digit(s.byte(0)) else { return .None }
+    let .Some(lo) = hex_digit(s.byte(1)) else { return .None }
+    .Some(hi * 16 + lo)
+}
+
+fn rgb_to_hex(r: u64, g: u64, b: u64) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = "#"
+    for v in [r, g, b] {
+        out.push(hex[v / 16..v / 16 + 1])
+        out.push(hex[v % 16..v % 16 + 1])
+    }
+    out
+}
+
+fn rgb_to_hsl(r: u64, g: u64, b: u64) -> (u64, u64, u64) {
+    let rf = r.to_f64() / 255.0
+    let gf = g.to_f64() / 255.0
+    let bf = b.to_f64() / 255.0
+    let hi = std.f64.max(rf, std.f64.max(gf, bf))
+    let lo = std.f64.min(rf, std.f64.min(gf, bf))
+    let l = (hi + lo) / 2.0
+    let d = hi - lo
+    if d < 0.00001 { return (0, 0, std.f64.round(l * 100.0).to_u64()) }
+    let s = if l > 0.5 { d / (2.0 - hi - lo) } else { d / (hi + lo) }
+    let h_raw = if hi == rf { (gf - bf) / d + (if gf < bf { 6.0 } else { 0.0 }) }
+        else if hi == gf { (bf - rf) / d + 2.0 }
+        else { (rf - gf) / d + 4.0 }
+    let h = std.f64.round(h_raw * 60.0).to_u64() % 360
+    (h, std.f64.round(s * 100.0).to_u64(), std.f64.round(l * 100.0).to_u64())
+}
+
+fn hsl_to_rgb(h_deg: f64, s: f64, l: f64) -> (u64, u64, u64) {
+    let h = std.f64.rem_euclid(h_deg, 360.0) / 60.0
+    let c = (1.0 - std.f64.abs(2.0 * l - 1.0)) * s
+    let x = c * (1.0 - std.f64.abs(std.f64.rem_euclid(h, 2.0) - 1.0))
+    let m = l - c / 2.0
+    let (r1, g1, b1): (f64, f64, f64) = if h < 1.0 { (c, x, 0.0) }
+        else if h < 2.0 { (x, c, 0.0) }
+        else if h < 3.0 { (0.0, c, x) }
+        else if h < 4.0 { (0.0, x, c) }
+        else if h < 5.0 { (x, 0.0, c) }
+        else { (c, 0.0, x) }
+    (std.f64.round((r1 + m) * 255.0).to_u64(), std.f64.round((g1 + m) * 255.0).to_u64(), std.f64.round((b1 + m) * 255.0).to_u64())
+}
+
+fn rel_lum(r: u64, g: u64, b: u64) -> f64 {
+    0.2126 * lin_ch(r) + 0.7152 * lin_ch(g) + 0.0722 * lin_ch(b)
+}
+
+fn lin_ch(v: u64) -> f64 {
+    let s = v.to_f64() / 255.0
+    if s <= 0.03928 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+fn contrast_ratio(r1: u64, g1: u64, b1: u64, r2: u64, g2: u64, b2: u64) -> f64 {
+    let l1 = rel_lum(r1, g1, b1)
+    let l2 = rel_lum(r2, g2, b2)
+    let hi = std.f64.max(l1, l2)
+    let lo = std.f64.min(l1, l2)
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn wcag_badge(ratio: f64) -> str {
+    if ratio >= 7.0 { "AAA" } else if ratio >= 4.5 { "AA" } else if ratio >= 3.0 { "AA Large" } else { "Low" }
+}
+
+/// Cut and not rounded, because 4.48 is not the 4.5 that a text needs.
+fn ratio_words(x: f64) -> str { let n = std.f64.floor(x * 100.0 + 0.000001).to_u64(); "${n / 100}.${pad2((n % 100).to_i64())}" }
+
+/// Never below nought, with so many digits behind the point.
+fn fixed(x: f64, places: u64) -> str {
+    let scale: u64 = 1
+    for _ in 0..places { scale *= 10 }
+    let all = std.f64.round(std.f64.max(x, 0.0) * scale.to_f64()).to_u64()
+    let behind = "${all % scale}"
+    "${all / scale}.${"0".repeat(places - behind.len())}$behind"
+}

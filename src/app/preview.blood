@@ -1,0 +1,333 @@
+/// Draws screens to pictures with no window, for looking at the design: `vein --shot NAME FILE`.
+namespace vein
+
+/// Draws a screen to a PNG with no window, for looking at the design: `vein --shot NAME FILE`.
+fn shot(name: str, path: str) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Native } {
+    let home = user_home(std.sys.Env.var("HOME") ?? "", std.sys.Env.var("USERPROFILE") ?? "")
+    let skin_name = if name.contains("-classic") { "Classic" }
+        else if name.contains("-terminal") { "Terminal" }
+        else if name.contains("-brutalist") { "Brutalist" }
+        else if name.contains("-bottom") { "Bottom Deck" }
+        else if name.contains("-arcade") { "Arcade" }
+        else { "Liquid" }
+    let s = State.new(Prefs { look: if name.contains("-light") { 2 } else { 1 }, skin: skin_name }, [])
+    s.apps = find_apps(home)
+    s.apps.push(Item { kind: .App, title: "Saffron", target: "sample:browser", detail: "Browser" })
+    s.apps.push(Item { kind: .App, title: "Notes", target: "sample:notes", detail: "Notes" })
+    s.reindex()
+    if name == "icon" { return draw_app_icon(path) }
+    let settings = name.starts_with("settings")
+    if settings { s.give_icon_keys(); s.prefs.show_icon = !name.contains("-hidden") }
+    let find_card = name.starts_with("find-card")
+    let ai_card = name.starts_with("ai-card")
+    let ai_chat = name.starts_with("ai-chat")
+    let notes_win = name.starts_with("notes")
+    if name.starts_with("settings-find") || find_card {
+        s.prefs.find_index = true
+        s.find_stats = FindStats { entries: 48_320, dirs: 2_910, git_repos: 19, disk_bytes: 1_540_000, updated_at: 1766750400, build_ms: 82, ready: true }
+        s.prefs.find_roots = ["~/Projects", "~/Archive"]
+        s.prefs.find_excludes = ["dist", "~/Downloads/Scratch"]
+    }
+    if name.starts_with("settings-provider") {
+        let provider = ai_provider_presets()[0].clone()
+        s.settings_tab = .Data; s.ai.editor = .Some(ProviderEditor { original: provider.clone(), draft: provider })
+    }
+    if name.starts_with("settings-quick") { s.settings_tab = .Quick }
+    if name.starts_with("settings-drag") || name.starts_with("settings-tiles") { s.settings_tab = .Tiles }
+    if name.starts_with("settings-find") { s.settings_tab = .Search }
+    if name.starts_with("settings-drag") {
+        s.tile_drag = .Some(TileDrag { key: "clipboard", start_index: 2, dy: -WHAT_ROW_H * 0.85, lifted: true, before: s.prefs.home_tiles.clone() })
+        s.place_tile_at("clipboard", 1)
+    }
+    if name.starts_with("search") { s.query = "sa" }
+    if name.starts_with("sum") { s.query = "1299 * 12 + 7.5%" }
+    if name.starts_with("files-index") {
+        s.prefs.find_index = true
+        s.find_stats = FindStats { entries: 48_320, dirs: 2_910, git_repos: 19, disk_bytes: 1_540_000, updated_at: 1766750400, build_ms: 82, ready: true }
+        s.reindex()
+        s.go(.Files)
+    } else if name.starts_with("files") { s.query = "game"; s.files = find_files(home, "game") }
+    preview_suffix(mut s, name); preview_pictures(mut s, name)
+    s.refresh()
+    if name.starts_with("scripts") || name.starts_with("ask") || name.starts_with("arguments") || name.starts_with("output") {
+        let k = Script { path: "${data_folder(home)}/scripts/translate.py", title: "Translate", detail: "Between English and Dhivehi", icon: "🌍", mode: .Full
+            arguments: [Argument { placeholder: "Text" }, Argument { placeholder: "To", kind: "dropdown", data: [Choice { title: "Dhivehi", value: "dv" }] }] }
+        s.scripts = [k.clone(), Script { path: "/s/dns.sh", title: "Flush DNS", detail: "Clears the DNS cache" }, Script { path: "/s/rig.sh", title: "Rig", icon: "🖥️", detail: "RTX 5080 · 36 °C · idle" }]
+        s.reindex()
+        s.go(.Scripts)
+        s.script = .Some(k)
+        if name.starts_with("ask") { s.page = .Ask }
+        if name.starts_with("arguments") {
+            s.fields = [Argument { placeholder: "Text" }, Argument { placeholder: "To", kind: "dropdown", data: [Choice { title: "Dhivehi", value: "dv" }] }]
+            s.heading = "Translate"
+            s.values = ["Good morning", "dv"]
+            s.page = .Arguments
+        }
+        if name.starts_with("output") {
+            s.page = .Output
+            s.lines = wrap("Name:     Vein\nStatus:   running\nMemory:   39 MB\n\nEverything is fine.", 80)
+        }
+    }
+    if name.starts_with("home-all") {
+        s.prefs.home_tiles = [t.key() for t in TILES]
+        s.uses = [Use { target: "sample:browser", count: 3, last: 3 }, Use { target: "sample:notes", count: 2, last: 2 }]
+        s.refresh()
+    } else if name.starts_with("home-widgets") {
+        s.now = 1_766_750_400
+        s.prefs.panel_widgets = true
+        s.tools.notes = [NoteDoc { id: "n1", title: "Release checklist", body: "Verify dark, light & Classic skins", pinned: true, updated_at: 1_766_750_400 }]
+        s.tools.events = [CalEvent { id: "e1", title: "Design Review", date: "2026-12-26", start_hm: "15:00", meeting_url: "https://meet.google.com/abc-defg-hij" }]
+        s.tools.focus = FocusSession { active: true, goal: "Ship v0.15", started_at: 1_766_750_100, ends_at: 1_766_751_600, duration_min: 25 }
+        s.uses = [Use { target: "sample:browser", count: 3, last: 3 }, Use { target: "sample:notes", count: 2, last: 2 }]
+        s.reindex()
+        s.refresh()
+    } else if name.starts_with("home") {
+        s.uses = [Use { target: "sample:browser", count: 3, last: 3 }, Use { target: "sample:notes", count: 2, last: 2 }]
+        s.refresh()
+    }
+    if name.starts_with("more") { s.go(.More) }
+    if name.starts_with("menu-empty") { s.query = "7-2"; s.refresh(); s.open_menu(); s.filter_menu("zzz") }
+    else if name.starts_with("menu") { s.query = "saffron"; s.uses = [Use { target: "sample:browser", count: 3, last: 3 }]; s.refresh(); s.open_menu() }
+    if name.starts_with("links") { s.go(.Links) }
+    if name.starts_with("snippets") { s.go(.Snippets) }
+    if name.starts_with("windows") { s.go(.Windows) }
+    if name.starts_with("sys") { s.go(.Panes) }
+    if name.starts_with("colour") { s.query = "#38bdf8"; s.refresh() }
+    if name.starts_with("oklch") { s.query = "oklch(0.75 0.14 232)"; s.refresh() }
+    if name.starts_with("dev-output") {
+        s.go(.Dev)
+        s.heading = "Hash Text (MD5 / SHA-256 / SHA-512)"
+        let out = dev_hashes("hello vein")
+        s.show_dev_output("Hash Text (MD5 / SHA-256 / SHA-512)", out)
+    } else if name.starts_with("dev") && !name.starts_with("dev-qr") { s.go(.Dev) }
+    if name.starts_with("ai") {
+        let p0 = ai_provider_presets()[0].clone()
+        let p1 = ai_provider_presets()[3].clone()
+        s.prefs.ai_providers = [p0.clone(), p1]
+        s.prefs.ai_active = p0.id.clone()
+        s.ai.has_key.insert("openai", true)
+        s.ai.semantic = SemanticStats { docs: 184, dim: 768, disk_bytes: 512_000 }
+        let simd_md = "## Fast SIMD Cosine\n\nUsing `std.simd.f32x4.fma` processes **4 floats per cycle** with zero GC pauses:\n\n"
+        simd_md.push("- Pre-normalize vectors on insert\n- Scan flat packed `Vec<f32>` contiguously\n- Compress on disk with `zstd` (`0600`)")
+        s.ai.chats = [
+            AiChat {
+                id: "c1", title: "SIMD cosine similarity in Blood", provider_id: "ollama", model: "llama3.2", updated_at: 1766750400
+                turns: [
+                    AiTurn { role: "user", text: "How fast is 4-wide f32x4 SIMD dot product?", model: "llama3.2" }
+                    AiTurn { role: "assistant", model: "llama3.2", text: simd_md }
+                ]
+            }
+            AiChat { id: "c2", title: "Review keychain FFI security", provider_id: "openai", model: "gpt-4o-mini", updated_at: 1766749000, turns: [AiTurn { role: "user", text: "Check keychain" }] }
+        ]
+        s.ai.active_chat_id = "c1"
+        if name.starts_with("ai-chat-stream") { preview_chat_stream(mut s) }
+        s.reindex()
+        if name.starts_with("ai-draft") {
+            s.go(.Ai)
+            s.review_recipe(r#"{"name":"Count","steps":[{"script":"Echo Text","inputs":["{iteration}"],"repeat":2}]}"#, true)
+        } else if name.starts_with("ai-answer") {
+            s.go(.Ai)
+            s.heading = "Ask AI"
+            s.ai.panel_chat_id = "chat_preview"; s.ai.panel_provider = .Some(p0.clone())
+            let md = "## Sourdough, day by day\n\n"
+            md.push("- **Day 1:** equal parts flour and water, stirred once\n")
+            md.push("- **Days 2 to 6:** throw half away, feed the rest\n")
+            md.push("- **Day 7:** it doubles in four hours. Bake!")
+            s.ai.panel_md = parse_markdown(md, 74)
+            s.output = md
+            s.worked = true
+            s.page = .Ai
+        } else if !ai_card && !ai_chat { s.go(.Ai) }
+    }
+    if name.starts_with("tools") || notes_win {
+        s.now = 1_766_750_400
+        let sample_note = "# Vein v0.15.0\n- [x] Ship Everyday Tools & Focus Mode\n- [x] Audit AI & OS Keychain security\n"
+        sample_note.push("- [ ] Test interactive Floating Notes checklists\n")
+        sample_note.push("> Click any line to edit, or press Return below to add a new line.\n")
+        sample_note.push("- Fast SIMD file search ready\n`blood test && ./scripts/finish.sh`")
+        s.tools.notes = [
+            NoteDoc { id: "n1", title: "Release checklist", body: sample_note, pinned: true, updated_at: 1_766_750_400 }
+            NoteDoc { id: "n2", title: "Ideas", body: "- Try local Ollama model for Translate\n- [ ] Add custom workspace layouts", pinned: false, updated_at: 1_766_749_000 }
+        ]
+        s.tools.active_note_id = "n1"
+        s.tools.events = [CalEvent { id: "e1", title: "Design Review", date: "2026-12-26", start_hm: "15:00", meeting_url: "https://meet.google.com/abc-defg-hij" }]
+        s.tools.contacts = [Contact { id: "c1", name: "Nadia Hassan", email: "nadia@example.org", company: "Vein Labs" }]
+        s.reindex()
+        if !notes_win { s.go(.Tools) }
+    }
+    if name.starts_with("skins") { s.go(.Skins) }
+    if name.starts_with("keyword") { s.query = "gh laravel"; s.refresh() }
+    if name.starts_with("taken") { s.query = "visual"; s.refresh(); s.page = .Keys; s.heading = "Visual Studio Code"; s.key_problem = "Blender already uses ⌃ ⌥ B. Press different keys." }
+    if name.starts_with("ext-ask") || name.starts_with("ext-list") || name.starts_with("ext-detail") || name.starts_with("ext-loading") {
+        let ext = ExtManifest {
+            name: "blood-reference", title: "Blood Reference", version: "1.0.0", protocol: 1, icon: "🩸"
+            description: "Interactive Blood language reference", run: ["python3", "main.py"]
+            commands: [ExtCommand { name: "guide", title: "Blood Reference", description: "Search topics" }]
+            permissions: ["clipboard:write", "network:blood-lang.org"], folder: "/ext/blood-reference"
+        }
+        s.extensions = [ext.clone()]
+        s.reindex()
+        if name.starts_with("ext-ask") {
+            s.ask_ext = .Some(ext)
+            s.purpose = .RunExt { name: "blood-reference", cmd: "guide" }
+            s.heading = "Blood Reference"
+            s.page = .Ask
+        } else {
+            let items: Vec<ExtItem> = [
+                ExtItem { id: "own", title: "Ownership & Zero-RC Memory", subtitle: "Borrows, mut/move at call sites, linear types", icon: "🔑", accessory: "★ Core"
+                    actions: [ExtAction { title: "Read Guide", kind: "push", target: "detail:own" }, ExtAction { title: "Copy Snippet", kind: "copy", target: "move x" }] }
+                ExtItem { id: "eff", title: "Effects, Errors & Defer", subtitle: "needs, fails, provide, try/catch, errdefer", icon: "⚡", accessory: "Core" }
+                ExtItem { id: "con", title: "Scoped Concurrency & Channels", subtitle: "scope, fork, PoolTasks, Channel, IoChild", icon: "🧵", accessory: "Runtime" }
+                ExtItem { id: "ui", title: "Native UI & Motion", subtitle: "ui.app.Runner, View<Msg>, virtual lists, glide", icon: "🎨", accessory: "UI" }
+            ]
+            let frame = if name.starts_with("ext-detail") {
+                let md = """
+# Ownership & Zero-RC Memory
+
+Blood has **no lifetime syntax** and no hidden reference counting.
+
+## Everyday Rules
+
+- `let` bindings are mutable by default
+- `linear` types must be consumed once
+
+> A slice `s[a..b]` is a view.
+
+---
+
+```blood
+let next = std.mem.take(mut slot)
+```
+"""
+                let acts: Vec<ExtAction> = [ExtAction { title: "Copy Snippet", kind: "copy", target: "let next = std.mem.take(mut slot)" }]
+                ExtFrame { view: .Detail { title: "Ownership & Zero-RC Memory", markdown: md.clone(), actions: acts }, md: parse_markdown(md, 76) }
+            } else {
+                ExtFrame { view: .List { title: "Blood Reference", placeholder: "Search Blood & Vein topics", empty: "", live: true, items } }
+            }
+            let is_loading = name.starts_with("ext-loading")
+            s.shown = true
+            let busy: ExtBusy = if is_loading { .Running { label: "Send Request…" } } else { .Idle }
+            s.ext = .Some(ExtSession { ext, command: "guide", stack: [frame], loading: is_loading, busy })
+            s.page = .Ext
+        }
+    }
+    if name.starts_with("code-json") {
+        let md = """
+# 🟢 200 OK
+
+**HTTPBin Echo GET** · `GET https://httpbin.org/get`
+
+## Response
+
+```json
+{
+  "status": 200,
+  "ok": true,
+  "args": {},
+  "headers": {
+    "Accept": "application/json",
+    "Host": "httpbin.org"
+  },
+  "error": null
+}
+```
+"""
+        let ext = ExtManifest { name: "api-playground", title: "API Playground", protocol: 1, commands: [ExtCommand { name: "endpoints", title: "API Playground" }] }
+        let actions: Vec<ExtAction> = [ExtAction { title: "Copy Response Body", kind: "copy", target: "{}" }]
+        let frame = ExtFrame { view: .Detail { title: "200 · HTTPBin Echo GET", markdown: md.clone(), actions }, md: parse_markdown(md, 68) }
+        s.shown = true; s.page = .Ext; s.ext = .Some(ExtSession { ext, command: "endpoints", stack: [frame], loading: false, busy: .Idle })
+    }
+    if name.starts_with("auto") {
+        let recipe = Recipe { name: "Count and repeat", steps: [RecipeStep { script: "Echo Text", inputs: ["{iteration}"], repeat: 2 }, RecipeStep { script: "Echo Text", inputs: ["{previous}"] }] }
+        s.scripts = [Script { title: "Echo Text", path: "scripts/echo.py", exec: ["python3"], hash: "preview", arguments: [Argument { placeholder: "Text" }] }]
+        if name.contains("-long") { recipe.name = "Prepare the weekly engineering report and share it with the entire project team" }
+        if name.starts_with("auto-due") {
+            s.prefs.daily = [DailyReview { name: recipe.name.clone(), digest: recipe.digest(), minute: 540, due: true }]
+        }
+        if !name.starts_with("auto-empty") { s.automations.list = [recipe.clone()] }
+        s.automations.battery_available = name.starts_with("auto-battery")
+        s.reindex()
+        s.go(.Automations)
+        if name.starts_with("auto-battery") {
+            let commands = ui.Cmds.new<Msg>()
+            if !name.contains("-list") { s.choose_device(.Battery, mut commands) }
+        }
+        if name.starts_with("auto-webhook") && !name.contains("-list") {
+            let commands = ui.Cmds.new<Msg>()
+            s.choose_device(.Webhook, mut commands)
+        }
+        if name.starts_with("auto-network") {
+            let commands = ui.Cmds.new<Msg>()
+            s.choose_device(.Network, mut commands)
+        }
+        if name.starts_with("auto-launch") {
+            let commands = ui.Cmds.new<Msg>()
+            s.choose_launch(mut commands)
+        }
+        if name.starts_with("auto-watch") {
+            let commands = ui.Cmds.new<Msg>()
+            s.choose_watch(mut commands)
+        }
+        if name.starts_with("auto-schedule") {
+            let commands = ui.Cmds.new<Msg>()
+            s.choose_schedule(false, mut commands)
+        }
+        if name.starts_with("auto-review") { s.review_step(RecipeProgress { recipe }) }
+    }
+    if name.starts_with("polish-") { seed_polish_shot(name, mut s) }
+    if name.starts_with("fresh") { s.go(.Home) }
+    if name.starts_with("search") { s.sel = 1 }
+    let (w, h): (f32, f32) = if ai_chat { (AI_CHAT_W, AI_CHAT_H) } else if name.contains("-sticky") { (STICKY_W, STICKY_H) }
+        else if notes_win { (NOTES_WIN_W, NOTES_WIN_H) }
+        else if ai_card { (SETTINGS_W, 430.0) }
+        else if find_card { (SETTINGS_W, 400.0) }
+        else if settings { (SETTINGS_W, SETTINGS_H) }
+        else { (s.skin.width, s.window_h()) }
+    let sh = ui.Window.open(w, h, "shot", if s.dark() { .Dark } else { .Light }, .Headless {})
+    defer sh.close()
+    if !sh.is_open() { return 2 }; give_symbols(mut sh)
+    if name.starts_with("dev-qr") {
+        if qr_encode("https://vein.dev") is .Some(qr) {
+            let (qw, qh, rgba) = qr_to_rgba(qr, 220)
+            let img = sh.upload_image(rgba.view_of()[0..qw * qh * 4], qw, qh)
+            if !img.is_none() {
+                s.go(.Dev)
+                s.heading = "Generate QR Code"
+                s.picture = .Some(img)
+                s.picture_w = qw.to_f32()
+                s.picture_h = qh.to_f32()
+                s.output = "https://vein.dev"
+                s.page = .Picture
+            }
+        }
+    }
+    let scene = ui.Scene.open<Msg>(1024, w, h)
+    scene.prefer(.Instant)
+    // Icons load in the background, so draw a few times.
+    for i in 0..12u64 {
+        scene.pending = .Rebuild(.Msg)
+        let kind = scene.step_host_with(s, mut sh, { s, mut v =>
+            if ai_chat { draw_ai_chat(s, s.pal(), mut v) } else if name.contains("-sticky") { draw_sticky(s, 60, mut v) }
+            else if notes_win { draw_notes_window(s, s.pal(), mut v) }
+            else if ai_card {
+                let p = s.pal()
+                let root = v.style(ui.Style { bg: .Some(if p.dark { ink(0x1b1b1f, 1.0) } else { ink(0xf1f1f4, 1.0) }) })
+                v.col("ac", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(24.0), style: root }) { mut v =>
+                    heading(mut v, "hai", "AI", p)
+                    group(mut v, "ai", p) { mut v => draw_ai_settings(s, p, mut v) }
+                }
+            } else if find_card {
+                let p = s.pal()
+                let root = v.style(ui.Style { bg: .Some(if p.dark { ink(0x1b1b1f, 1.0) } else { ink(0xf1f1f4, 1.0) }) })
+                v.col("fc", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(24.0), style: root }) { mut v =>
+                    heading(mut v, "hf", "Fast File Index", p)
+                    group(mut v, "find", p) { mut v => draw_find_settings(s, p, mut v) }
+                }
+            } else if settings { draw_settings(s, s.pal(), mut v) } else { draw_panel(s, false, mut v) }
+        })
+        if path.is_empty() { if i < 2 { continue } else { return print_heard(scene) } }
+        let _ = sh.present_offscreen(mut scene, kind, false)
+        std.sys.Clock.sleep(std.time.millis(60))
+    }
+    if sh.screenshot(path) { 0 } else { 3 }
+}

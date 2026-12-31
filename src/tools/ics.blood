@@ -1,0 +1,189 @@
+/// Calendar files (`TOOLS-03`, `TOOLS-04`) as other programs write and read them, and what they have in common with files of contacts.
+namespace vein
+
+/// The text of a calendar or contact file. A long line goes on in the next, which then begins with a space or a tab. They are joined before the letters are
+/// read, because some programs cut a line inside a letter.
+pub fn unfolded(raw: [u8]) -> str {
+    let all = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let cr = if raw[i] == '\r' && i + 1 < raw.len() && raw[i + 1] == '\n' { 1 } else { 0 }
+        if raw[i + cr] == '\n' {
+            i += cr + 1
+            if i < raw.len() && (raw[i] == ' ' || raw[i] == '\t') { i += 1 } else { all.push_str(words_of_file(out.view_of())); all.push_byte('\n'); out = std.bytes.Bytes.new() }
+            continue
+        }
+        out.push_byte(raw[i])
+        i += 1
+    }
+    all.push_str(words_of_file(out.view_of()))
+    all.to_str() ?? ""
+}
+
+/// The words in one line. Each is looked at by itself, because address books of different programs are often joined into one file. Files of older
+/// programs are not in UTF-8 but in the letters of Windows, which only differ behind the first 128. The mark that
+/// some programs put before everything is no part of the text.
+fn words_of_file(raw: [u8]) -> str {
+    let start = if raw.len() >= 3 && raw[0] == 239 && raw[1] == 187 && raw[2] == 191 { 3 } else { 0 }
+    let whole: Option<str> = try std.text.from_utf8_slice(raw[start..raw.len()])
+    if whole is .Some(text) { return text }
+    let out = std.bytes.Bytes.new()
+    for b in raw[start..raw.len()] { if b < 128 { out.push_byte(b) } else { out.push_str(std.text.from_scalar(std.text.windows_1252_char(b))) } }
+    out.to_str() ?? ""
+}
+
+/// What stands before the first colon of a line, and what behind it. One inside quotation marks belongs to a name, such as `TZID="(UTC-05:00) Eastern Time"`.
+fn head_and_value(line: str) -> Option<(str, str)> {
+    let quoted = false
+    for i in 0..line.len() {
+        if line.byte(i) == '"' { quoted = !quoted }
+        if line.byte(i) == ':' && !quoted { return .Some((line[0..i].clone(), line[i + 1..line.len()].trim())) }
+    }
+    .None
+}
+
+/// A name for an event that fits. The long ones of some programs all begin with the same signs.
+fn short_id(id: str, most: u64) -> str { if id.len() <= most { id.clone() } else { "long-${sha256_hex(std.bytes.of_str(id))[0..24]}" } }
+
+/// A value without the marks that such files put before commas, semicolons and line breaks.
+fn plain_value(val: str) -> str {
+    if !val.contains("\\") { return val.clone() }
+    val.replace("\\\\", "\u{1}").replace("\\n", "\n").replace("\\N", "\n").replace("\\,", ",").replace("\\;", ";").replace("\u{1}", "\\")
+}
+
+/// The opposite, for a file that Vein writes.
+fn marked_value(val: str) -> str { val.replace("\\", "\\\\").replace("\r\n", "\n").replace("\n", "\\n").replace(",", "\\,").replace(";", "\\;") }
+
+/// What a calendar file holds, and how much of it could not be taken over as it is.
+pub struct IcsFile { events: Vec<CalEvent> = [], repeats: u64 = 0, strange_zones: u64 = 0, long: u64 = 0, undated: u64 = 0 }
+
+/// Reads events of a calendar file (`TOOLS-03`). Times of other zones become those of this computer.
+pub fn read_ics(raw: [u8], home: LocalZone) -> IcsFile {
+    let out = IcsFile {}
+    let in_ev = false
+    // Alarms and other parts inside an event have descriptions and names of their own.
+    let inner: u64 = 0
+    let cur = CalEvent {}
+    let (repeats, moved, last, lasts, off): (bool, str, str, str, bool) = (false, "", "", "", false)
+    let idx: u64 = 0
+    for line_raw in unfolded(raw).split("\n") {
+        let line = line_raw.trim()
+        let up = upper_ascii(line)
+        if up == "BEGIN:VEVENT" { in_ev = true; inner = 0; repeats = false; moved = ""; last = ""; lasts = ""; off = false; cur = CalEvent { id: "ics_$idx" }; idx += 1; continue }
+        if !in_ev { continue }
+        if up == "END:VEVENT" {
+            if !off && !cur.title.is_empty() && is_valid_iso_date(cur.date) {
+                if last.is_empty() && !lasts.is_empty() { let (day, hm) = after_span(cur.date, cur.start_hm, lasts); last = day; cur.end_hm = hm }
+                if stands_longer(cur, last) { out.long += 1 }
+                // One day of a series that was moved has the name of the series, and must not take its place.
+                if !moved.is_empty() { cur.id = "${short_id(cur.id, 40)}@$moved" }
+                if cur.meeting_url.is_empty() { cur.meeting_url = extract_meeting_url("", cur.location, cur.notes) }
+                if repeats { out.repeats += 1 }
+                out.events.push(cur.clone())
+                if out.events.len() >= CAL_EVENTS_MAX * 2 { break }
+            }
+            else if !off && !cur.title.is_empty() { out.undated += 1 }
+            in_ev = false
+            continue
+        }
+        if up.starts_with("BEGIN:") { inner += 1; continue }
+        if up.starts_with("END:") { if inner > 0 { inner -= 1 }; continue }
+        if inner > 0 { continue }
+        let .Some((head, val)) = head_and_value(line) else { continue }
+        let key = upper_ascii(head.split(";")[0].clone())
+        match key {
+            "UID" => if !val.is_empty() { cur.id = short_id(val, 64) }
+            "SUMMARY" => cur.title = plain_value(val).replace("\n", " ")
+            "LOCATION" => cur.location = plain_value(val).replace("\n", " ")
+            "DESCRIPTION" => cur.notes = plain_value(val)
+            "URL" => if validate_event_https_url(val) is .Some(u) { cur.meeting_url = u }
+            "RRULE" => repeats = true
+            "RECURRENCE-ID" => moved = cap_str(val.replace(":", ""), 20)
+            "DTSTART" => {
+                let (d, hm, known) = ics_moment(head, val, home)
+                cur.date = d; cur.start_hm = hm
+                if !known { out.strange_zones += 1 }
+            }
+            "DTEND" => { let (d, hm, _) = ics_moment(head, val, home); last = d; cur.end_hm = hm }
+            "DURATION" => lasts = upper_ascii(val)
+            // It does not take place.
+            "STATUS" => off = upper_ascii(val) == "CANCELLED"
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether an event goes on after its first day, and not only past midnight. Of a whole day the file names the day after.
+fn stands_longer(e: CalEvent, last: str) -> bool {
+    if last.is_empty() || last <= e.date || !is_valid_iso_date(last) { return false }
+    let days = day_number(last) - day_number(e.date)
+    days > 1 || (days == 1 && !e.start_hm.is_empty() && e.end_hm > e.start_hm)
+}
+
+fn day_number(iso: str) -> i64 { days_from_civil(digits_value(iso[0..4]), digits_value(iso[5..7]), digits_value(iso[8..10])) }
+
+/// The end of something that lasts `PT1H30M` or `P2D`.
+fn after_span(date: str, start_hm: str, span: str) -> (str, str) {
+    let (total, n): (i64, i64) = (0, 0)
+    for b in std.bytes.of_str(span) {
+        if b >= '0' && b <= '9' { if n < 100_000 { n = n * 10 + (b - '0').to_i64() }; continue }
+        total += n * match b { 'W' => 10_080i64, 'D' => 1440, 'H' => 60, 'M' => 1, _ => 0 }
+        n = 0
+    }
+    let from = if start_hm.is_empty() { 0 } else { digits_value(start_hm[0..2]) * 60 + digits_value(start_hm[3..5]) }
+    let end = day_number(date) * 1440 + from + total
+    (format_iso_date(civil_from_days(end / 1440)), if start_hm.is_empty() { "" } else { "${pad2(end % 1440 / 60)}:${pad2(end % 60)}" })
+}
+
+/// A date and time of the file as they are here. False when its zone is not known, and the time stays as it was written.
+fn ics_moment(head: str, val: str, home: LocalZone) -> (str, str, bool) {
+    let (date, hm) = parse_ics_dt(val)
+    if date.is_empty() || !is_valid_hm(hm) { return ("", "", true) }
+    if hm.is_empty() { return (date, "", true) }
+    let named = for p in head.split(";") { if upper_ascii(p).starts_with("TZID=") { break p[5..p.len()].clone().replace("\"", "").clone() } } else { "" }
+    let utc = val.trim().ends_with("Z")
+    if !utc && named.is_empty() { return (date, hm, true) }
+    let .Some(z) = zone_of(if utc { "utc" } else { named }) else { return (date, hm, false) }
+    let there = days_from_civil(digits_value(date[0..4]), digits_value(date[5..7]), digits_value(date[8..10])) * 86400 + digits_value(hm[0..2]) * 3600 + digits_value(hm[3..5]) * 60
+    let at = std.num.max<i64>(z.moment(there), 0).to_u64()
+    (local_iso_date(at, home.ahead(at.to_i64())), local_hm(at, home.ahead(at.to_i64())), true)
+}
+
+fn digits_value(digits: str) -> i64 { let n: Option<i64> = try std.num.parse_i64(digits); n ?? 0 }
+
+fn digits_between(s: str, from: u64, to: u64) -> bool { for i in from..to { if s.byte(i) < '0' || s.byte(i) > '9' { break false } } else { true } }
+
+fn parse_ics_dt(val: str) -> (str, str) {
+    let s = val.trim()
+    // Anything can stand here, and cutting a text inside a letter stops Vein.
+    if s.len() < 8 || !digits_between(s, 0, 8) { return ("", "") }
+    let d = "${s[0..4]}-${s[4..6]}-${s[6..8]}"
+    let hm = if s.len() >= 13 && s.byte(8) == 'T' && digits_between(s, 9, 13) { "${s[9..11]}:${s[11..13]}" } else { "" }
+    (d, hm)
+}
+
+/// Exports Vein's local calendar to standard RFC 5545 `.ics` text (`TOOLS-04`).
+pub fn export_ics_events(events: Vec<CalEvent>, now_s: u64) -> str {
+    let written = "${iso_utc_from_unix(now_s.to_i64()).replace("-", "").replace(":", "")}"
+    let lines: Vec<str> = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Vein//Calendar//EN"]
+    for e in events {
+        let d = e.date.replace("-", "")
+        let st = if e.start_hm.is_empty() { "DTSTART;VALUE=DATE:$d" } else { "DTSTART:${d}T${e.start_hm.replace(":", "")}00" }
+        lines.push("BEGIN:VEVENT")
+        lines.push("UID:${e.id}")
+        lines.push("SUMMARY:${marked_value(e.title)}")
+        lines.push("DTSTAMP:$written")
+        lines.push(st)
+        // One that ends earlier than it begins goes on past midnight.
+        let last = if e.end_hm < e.start_hm && is_valid_iso_date(e.date) { format_iso_date(civil_from_days(day_number(e.date) + 1)).replace("-", "") } else { d }
+        if !e.end_hm.is_empty() { lines.push("DTEND:${last}T${e.end_hm.replace(":", "")}00") }
+        if !e.location.is_empty() { lines.push("LOCATION:${marked_value(e.location)}") }
+        if !e.meeting_url.is_empty() { lines.push("URL:${e.meeting_url}") }
+        if !e.notes.is_empty() { lines.push("DESCRIPTION:${marked_value(e.notes)}") }
+        lines.push("END:VEVENT")
+    }
+    lines.push("END:VCALENDAR")
+    std.text.join(lines, "\r\n")
+}

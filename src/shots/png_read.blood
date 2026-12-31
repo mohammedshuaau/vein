@@ -1,0 +1,197 @@
+/// Reads a PNG into pixels, for systems that have no code of their own for it. It comes from other programs, so every size is checked.
+namespace vein
+
+@derive(Copy) struct PngHead { w: u64, h: u64, depth: u64, kind: u8, laced: bool }
+
+const PNG_SIGN: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+/// Where the pixels of each of the seven passes begin, and how far apart they are.
+const PASSES: [(u64, u64, u64, u64); 7] = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+
+fn number_at(b: [u8], at: u64) -> u64 { b[at].to_u64() << 24 | b[at + 1].to_u64() << 16 | b[at + 2].to_u64() << 8 | b[at + 3].to_u64() }
+
+fn named(b: [u8], at: u64, name: str) -> bool {
+    for i in 0..4u64 { if b[at + i] != name.byte(i) { return false } }
+    true
+}
+
+fn read_head(b: [u8]) -> Option<PngHead> {
+    if b.len() < 33 || !named(b, 12, "IHDR") { return .None }
+    for i in 0..8u64 { if b[i] != PNG_SIGN[i] { return .None } }
+    let h = PngHead { w: number_at(b, 16), h: number_at(b, 20), depth: b[24].to_u64(), kind: b[25], laced: b[28] == 1 }
+    let fits = match h.kind {
+        0 => h.depth == 1 || h.depth == 2 || h.depth == 4 || h.depth == 8 || h.depth == 16
+        3 => h.depth == 1 || h.depth == 2 || h.depth == 4 || h.depth == 8
+        2 | 4 | 6 => h.depth == 8 || h.depth == 16
+        _ => false
+    }
+    if !fits || h.w == 0 || h.h == 0 || h.w > 65_535 || h.h > 65_535 || b[26] != 0 || b[27] != 0 || b[28] > 1 { .None } else { .Some(h) }
+}
+
+/// How many numbers one pixel has.
+fn PngHead.parts(h: PngHead) -> u64 { match h.kind { 2 => 3, 4 => 2, 6 => 4, _ => 1 } }
+
+fn PngHead.row_bytes(h: PngHead, w: u64) -> u64 { (w * h.parts() * h.depth + 7) / 8 }
+
+/// Pixels in one direction of a pass.
+fn reach(all: u64, first: u64, step: u64) -> u64 { if all <= first { 0 } else { (all - first + step - 1) / step } }
+
+fn PngHead.passes(h: PngHead) -> Vec<(u64, u64, u64, u64)> { if h.laced { [p for p in PASSES] } else { [(0u64, 0u64, 1u64, 1u64)] } }
+
+/// What is opened here at most: a screen of 8K. A few bytes can claim to be much more.
+const PNG_PIXELS_MAX: u64 = 34_000_000
+const PNG_BYTES_MAX: u64 = 140_000_000
+
+/// The bytes of all rows, each with the one that says how it is written.
+fn PngHead.unpacked(h: PngHead) -> u64 {
+    let need: u64 = 0
+    for (x, y, dx, dy) in h.passes() {
+        let wide = reach(h.w, x, dx)
+        if wide > 0 { need += (h.row_bytes(wide) + 1) * reach(h.h, y, dy) }
+    }
+    need
+}
+
+/// A picture that is in order as far as its beginning says, but too large to open here.
+pub fn png_too_large(b: [u8]) -> bool {
+    match read_head(b) { .Some(h) => h.w * h.h > PNG_PIXELS_MAX || h.unpacked() > PNG_BYTES_MAX, .None => false }
+}
+
+/// All pixels, or `.None` when it is broken, unknown or too large.
+pub fn pixels_of_png(b: [u8]) -> Option<Pixels> {
+    let h = read_head(b)?
+    if png_too_large(b) { return .None }
+    let packed = Vec.filled<u8>(b.len(), 0)
+    let full: u64 = 0
+    let colours: Vec<u8> = []
+    let clear: Vec<u8> = []
+    let at: u64 = 33
+    while at + 12 <= b.len() {
+        let size = number_at(b, at)
+        if size > b.len() - at - 12 { return .None }
+        let data = b[at + 8..at + 8 + size]
+        if named(b, at + 4, "IDAT") { packed.copy_from_slice(full, data, 0, size); full += size }
+        else if named(b, at + 4, "PLTE") { colours = [x for x in data] }
+        else if named(b, at + 4, "tRNS") { clear = [x for x in data] }
+        else if named(b, at + 4, "IEND") { break }
+        at += size + 12
+    }
+    let need = h.unpacked()
+    // Packed data grows by about a thousand times at most. Less than that cannot be the whole picture.
+    if need / 1040 > full { return .None }
+    let how = std.compress.deflate.Options { max_out: need, size_hint: std.num.min<u64>(need, full * 8), ..std.compress.deflate.Options {} }
+    let raw: Vec<u8> = match try std.compress.deflate.inflate_zlib(packed.view_of()[0..full], how) { .Ok(all) => all, .Err(_) => return .None }
+    if raw.len() != need { return .None }
+    let rgba = Vec.filled<u8>(h.w * h.h * 4, 255)
+    let from: u64 = 0
+    for (x, y, dx, dy) in h.passes() {
+        let (wide, high) = (reach(h.w, x, dx), reach(h.h, y, dy))
+        if wide == 0 { continue }
+        let row = h.row_bytes(wide)
+        if !unfilter(mut raw, from, row, high, std.num.max<u64>(h.parts() * h.depth / 8, 1)) { return .None }
+        for r in 0..high {
+            let line = from + r * (row + 1) + 1
+            let to = ((y + r * dy) * h.w + x) * 4
+            for c in 0..wide {
+                if !h.put_pixel(raw, line, c, colours, clear, mut rgba, to + c * dx * 4) { return .None }
+            }
+        }
+        from += (row + 1) * high
+    }
+    .Some(Pixels { w: h.w, h: h.h, rgba })
+}
+
+/// Each row says how it differs from its neighbours. Turns `rows` rows at `from` into plain bytes.
+fn unfilter(mut raw: Vec<u8>, from: u64, row: u64, rows: u64, each: u64) -> bool {
+    for r in 0..rows {
+        let line = from + r * (row + 1) + 1
+        let how = raw[line - 1]
+        if how > 4 { return false }
+        if how == 0 { continue }
+        for i in 0..row {
+            let left: u8 = if i >= each { raw[line + i - each] } else { 0 }
+            let above: u8 = if r > 0 { raw[line + i - row - 1] } else { 0 }
+            let add: u8 = match how {
+                1 => left
+                2 => above
+                3 => ((left.to_u32() + above.to_u32()) / 2).to_u8()
+                _ => nearest(left, above, if r > 0 && i >= each { raw[line + i - each - row - 1] } else { 0 })
+            }
+            raw[line + i] = raw[line + i].wrapping_add(add)
+        }
+    }
+    true
+}
+
+/// The one of three neighbours that is closest to left + above - corner.
+fn nearest(left: u8, above: u8, corner: u8) -> u8 {
+    let (a, b, c) = (left.to_i64(), above.to_i64(), corner.to_i64())
+    let (pa, pb, pc) = (far(b, c), far(a, c), far(a + b, c * 2))
+    if pa <= pb && pa <= pc { left } else if pb <= pc { above } else { corner }
+}
+
+fn far(a: i64, b: i64) -> i64 { if a > b { a - b } else { b - a } }
+
+/// Writes one pixel. False when it names a colour that the palette does not have.
+fn PngHead.put_pixel(h: PngHead, raw: Vec<u8>, line: u64, c: u64, colours: Vec<u8>, clear: Vec<u8>, mut out: Vec<u8>, to: u64) -> bool {
+    if h.kind == 0 || h.kind == 3 {
+        // Several of these can share a byte. With sixteen bits the first eight are enough.
+        let value: u64 = if h.depth >= 8 { raw[line + c * h.depth / 8].to_u64() }
+            else { raw[line + c * h.depth / 8].to_u64() >> (8 - h.depth - c * h.depth % 8) & ((1u64 << h.depth) - 1) }
+        if h.kind == 0 {
+            let grey = (if h.depth < 8 { value * 255 / ((1u64 << h.depth) - 1) } else { value }).to_u8()
+            for k in 0..3u64 { out[to + k] = grey }
+            return true
+        }
+        if value * 3 + 2 >= colours.len() { return false }
+        for k in 0..3u64 { out[to + k] = colours[value * 3 + k] }
+        if value < clear.len() { out[to + 3] = clear[value] }
+        return true
+    }
+    let step = h.depth / 8
+    let at = line + c * h.parts() * step
+    if h.kind == 4 {
+        for k in 0..3u64 { out[to + k] = raw[at] }
+        out[to + 3] = raw[at + step]
+        return true
+    }
+    for k in 0..h.parts() { out[to + k] = raw[at + k * step] }
+    true
+}
+
+/// Fewer pixels, with the longer side at most `side`. Each new one is the mean of those it stands for, and clear ones do not count.
+pub fn Pixels.shrunk(p: Pixels, side: u64) -> Pixels {
+    let longer = std.num.max<u64>(p.w, p.h)
+    if longer <= side || side == 0 { return Pixels { w: p.w, h: p.h, rgba: p.rgba.clone() } }
+    let (w, h) = (std.num.max<u64>(p.w * side / longer, 1), std.num.max<u64>(p.h * side / longer, 1))
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        let (y0, y1) = (y * p.h / h, (y + 1) * p.h / h)
+        for x in 0..w {
+            let (x0, x1) = (x * p.w / w, (x + 1) * p.w / w)
+            let (red, green, blue, seen) = (0u64, 0u64, 0u64, 0u64)
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let at = (sy * p.w + sx) * 4
+                    let a = p.rgba[at + 3].to_u64()
+                    red += p.rgba[at].to_u64() * a
+                    green += p.rgba[at + 1].to_u64() * a
+                    blue += p.rgba[at + 2].to_u64() * a
+                    seen += a
+                }
+            }
+            let some = std.num.max<u64>(seen, 1)
+            for part in [red, green, blue] { out.push((part / some).to_u8()) }
+            out.push((seen / ((y1 - y0) * (x1 - x0))).to_u8())
+        }
+    }
+    Pixels { w, h, rgba: out }
+}
+
+/// In the middle of a square of `side` pixels, for a list.
+pub fn Pixels.boxed(p: Pixels, side: u64) -> Vec<u8> {
+    let small = p.shrunk(side)
+    let out = Vec.filled<u8>(side * side * 4, 0)
+    let (left, top) = ((side - small.w) / 2, (side - small.h) / 2)
+    for y in 0..small.h { for i in 0..small.w * 4 { out[((y + top) * side + left) * 4 + i] = small.rgba[y * small.w * 4 + i] } }
+    out
+}

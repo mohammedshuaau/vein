@@ -1,0 +1,80 @@
+/// The words in pictures: what is kept of them, what is read next, and what a search finds.
+namespace vein
+
+fn shown_in(name: str, mtime: i64) -> PictureJob { PictureJob { path: "/home/ada/$name", size: 9_000, mtime } }
+
+test "only an image: search looks in pictures" {
+    assert picture_query("image: orchid invoice") == .Some("orchid invoice") && picture_query(" Photo:Tax ") == .Some("Tax") && picture_query("picture:") == .Some("")
+    assert picture_query("images from today") is .None && picture_query("in:image:") is .None && picture_query("") is .None
+    assert parse_find_query("image: *.png", 0).mode == .Pictures && !is_suffix_search("image: *.png") && is_smart_find_query("photo: tax")
+    // The prefix alone still leaves plain words to the names.
+    assert parse_find_query("photos", 0).mode == .Names
+}
+
+test "lines that look like a secret are never kept" {
+    let kept = words_to_keep("Orchid invoice\n\n  482 910  \nTotal 12\nsk-abcdefghijklmnop1234567890\nTr0ub4dor&3xyz!")
+    assert kept == "Orchid invoice\nTotal 12"
+    assert words_to_keep("Notes\n-----BEGIN ${"PRIVATE"} KEY-----\nMIIabc\n").is_empty()
+    assert words_to_keep("é".repeat(5000)).len() <= PICTURE_WORDS_MAX
+    assert words_to_keep(" \n ").is_empty()
+}
+
+test "every typed word has to be in the picture, on any line, and the newest comes first" {
+    let b = WordBook {}
+    assert b.keep(shown_in("old.png", 1), "Orchid Garden\nInvoice 4821") && b.keep(shown_in("new.png", 5), "INVOICE for the orchid") && b.keep(shown_in("none.png", 9), "")
+    let both = b.search(" Invoice  ORCHID ", 10)
+    assert [h.job.path.clone() for h in both] == ["/home/ada/new.png", "/home/ada/old.png"] && both[1].line == "Invoice 4821"
+    assert b.search("orchid", 1).len() == 1 && b.search("orchid zebra", 10).is_empty() && b.search("  ", 10).is_empty()
+    assert b.keep(shown_in("dv.png", 2), "ދިވެހި Ünal") && b.search("ünal", 5).len() == 1
+}
+
+test "a changed picture is read again, and one without words is not" {
+    let b = WordBook {}
+    let _ = b.keep(shown_in("a.png", 1), "")
+    assert b.knows(shown_in("a.png", 1)) && !b.knows(shown_in("a.png", 2)) && !b.knows(shown_in("b.png", 1))
+    let _ = b.keep(shown_in("a.png", 2), "Later")
+    assert b.list.len() == 1 && b.search("later", 5).len() == 1 && b.bytes == "/home/ada/a.png".len() + 5
+}
+
+test "pictures that are gone are forgotten" {
+    let b = WordBook {}
+    for i in 0..5i64 { let _ = b.keep(shown_in("$i.png", i), "word $i") }
+    let wanted: Map<str, bool> = Map.new()
+    wanted.insert("/home/ada/3.png", true)
+    assert b.keep_only(wanted) && b.list.len() == 1 && b.knows(shown_in("3.png", 3)) && b.search("word", 9).len() == 1
+    assert !b.keep_only(wanted)
+}
+
+test "when it is full, a newer picture takes the place of the oldest" {
+    let b = WordBook {}
+    let long = "x".repeat(6000)
+    let i: i64 = 0
+    while b.oldest_when_full() is .None { assert b.keep(shown_in("$i.png", i), long); i += 1 }
+    let count = b.list.len()
+    assert count > 1_500 && b.bytes <= PICTURE_TEXT_MAX && b.list[0].text.len() == PICTURE_WORDS_MAX && b.oldest_when_full() == .Some(0)
+    assert !b.keep(shown_in("older.png", -5), long) && b.list.len() == count
+    assert b.keep(shown_in("newer.png", 90_000), "orchid") && b.bytes <= PICTURE_TEXT_MAX
+    assert !b.knows(shown_in("0.png", 0)) && b.knows(shown_in("newer.png", 90_000)) && b.knows(shown_in("${i - 1}.png", i - 1)) && b.search("orchid", 5).len() == 1
+}
+
+test "the newest pictures come first, without icons, folders and what is left out" {
+    let idx = FindIndex.new()
+    let home = idx.add_dir("/home/ada", 1)
+    let app = idx.add_dir("/home/ada/Secret", 1)
+    assert idx.add_entry(home, "old.JPG", 50_000, 10, 0) && idx.add_entry(home, "new.png", 50_000, 20, 0) && idx.add_entry(home, "icon.png", 900, 30, 0)
+    assert idx.add_entry(home, "folder.png", 50_000, 40, FIND_FLAG_DIR) && idx.add_entry(home, "png.txt", 50_000, 50, 0) && idx.add_entry(app, "in.png", 50_000, 60, 0)
+    assert idx.add_entry(home, "huge.tiff", 900_000_000, 70, 0)
+    let files = picture_files(idx, { path => path.contains("/Secret/") })
+    assert [f.path.clone() for f in files] == ["/home/ada/new.png", "/home/ada/old.JPG"]
+}
+
+test "the file with the words comes back whole, and a damaged one is refused" {
+    let b = WordBook {}
+    let _ = b.keep(shown_in("a.png", -7), "Ünal\nދިވެހި")
+    let _ = b.keep(shown_in("b.png", 8), "")
+    let packed = encode_word_book(b)
+    let .Some(back) = decode_word_book(packed.view_of()) else { assert false; return }
+    assert back.list.len() == 2 && back.knows(shown_in("a.png", -7)) && back.knows(shown_in("b.png", 8)) && back.search("ünal", 5).len() == 1
+    assert decode_word_book(packed.view_of()[0..packed.len() - 3]) is .None && decode_word_book(std.bytes.of_str("junk")) is .None && decode_word_book([]) is .None
+    assert decode_word_book(encode_semantic_index(SemanticIndex {}).view_of()) is .None
+}

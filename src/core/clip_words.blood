@@ -1,0 +1,103 @@
+/// Finding copied pictures by the words in them (`CLIP-16`): the switch, and one picture after the other.
+namespace vein
+
+const CLIP_WORDS_SWITCH: str = "clip-words"
+
+/// Everything an entry is found by, in small letters.
+fn clip_key(c: Clip) -> str {
+    let tags = std.text.join(["#$t" for t in c.tags], " ")
+    std.text.lower("${c.text} ${c.app} ${c.from} ${c.kind} ${c.collection} $tags ${c.sensitive}${if c.words.is_empty() { "" } else { "\n${c.words}" }}")
+}
+
+/// Reads the newest copied picture that was not read yet. Only while the user wants to search them.
+fn State.learn_clips(mut s: State) {
+    if !s.prefs.clipboard || !s.prefs.clip_words || s.deleting || s.clip_reading != 0 || !s.can_read_pictures() { return }
+    for h in s.clips {
+        if h.clip.kind != "image" || h.clip.read || s.clip_unread.contains(h.clip.id) { continue }
+        s.clip_reading = h.clip.id
+        s.effects.push(.ReadClipWords { id: h.clip.id })
+        return
+    }
+}
+
+fn State.clip_words_read(mut s: State, id: u64, words: Option<str>) {
+    if s.clip_reading == id { s.clip_reading = 0 }
+    // It was switched off meanwhile, or everything is being deleted, so nothing is kept.
+    if !s.prefs.clip_words || s.deleting { return }
+    if words is .Some(found) {
+        for h in mut s.clips {
+            if h.clip.id != id || h.clip.read { continue }
+            h.clip.words = found.clone()
+            h.clip.read = true
+            h.low = clip_key(h.clip)
+            s.effects.push(.SaveClip { clip: h.clip.clone() })
+        }
+    } else { s.clip_unread.push(id) }
+    if s.shown && s.place == .Clipboard && s.page == .List && !s.query.trim().is_empty() { s.refresh() }
+    s.learn_clips()
+}
+
+fn State.set_clip_words(mut s: State, on: bool) {
+    s.prefs.clip_words = on
+    s.effects.push(.SavePrefs)
+    s.clip_unread = []
+    // Without the history they are only on disk. They are read once more, so that their words can go.
+    if on { s.clip_forgets = []; s.learn_clips() } else if s.clips.is_empty() { s.effects.push(.ReadClips) } else { s.strip_clips() }
+    s.reindex()
+    s.refresh()
+}
+
+/// Takes the words out of every entry, while searching them is off.
+fn State.strip_clips(mut s: State) {
+    if s.prefs.clip_words { return }
+    for h in mut s.clips {
+        if !h.clip.read && h.clip.words.is_empty() { continue }
+        h.clip.words = ""
+        h.clip.read = false
+        h.low = clip_key(h.clip)
+        s.clip_forgets.push(h.clip.id)
+    }
+}
+
+/// Writes the entries without their words, a few at a time, so that a long history does not hold up the window.
+fn State.save_forgotten(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    for _ in 0..8u64 {
+        let next: Option<u64> = try s.clip_forgets.pop()
+        let .Some(id) = next else { return }
+        if s.clip_at(clip_target(id)) is .Some(c) { s.effects.push(.SaveClip { clip: c }) }
+    }
+    if !s.clip_forgets.is_empty() { cmds.after(std.time.millis(20), .ClipsForget) }
+}
+
+/// The switch as a command, where it can do something.
+fn State.clip_words_commands(s: State) -> Vec<Item> {
+    if !s.prefs.clip_words && (!s.prefs.clipboard || !s.can_read_pictures()) { return [] }
+    let (title, detail) = if s.prefs.clip_words { ("Turn Off Text Search in Copied Pictures", "Forgets the words that were read") }
+        else { ("Turn On Text Search in Copied Pictures", "Finds them by their words. Stays on this computer") }
+    [Item { kind: .Command, title, detail, target: CLIP_WORDS_SWITCH, symbol: "text.viewfinder", words: "ocr clipboard image words read start stop" }]
+}
+
+/// Whether an entry has what was typed. Words of a picture can stand on different lines, so each is looked for by itself.
+fn clip_fits(h: Held, typed: str) -> bool { h.low.contains(typed) || (!h.clip.words.is_empty() && has_words(typed, h.low)) }
+
+/// An entry that was searched for. A picture says which line was found in it.
+fn found_clip(c: Clip, typed: str, now: u64) -> Item {
+    let item = clip_item(c, now)
+    let line = if typed.is_empty() || c.words.is_empty() { "" } else { line_with(typed, c.words) }
+    if !line.is_empty() { item.detail = "“$line” · ${item.detail}" }
+    item
+}
+
+pub fn State.clip_words_status(s: State) -> str {
+    let left: u64 = 0
+    if s.prefs.clip_words { for h in s.clips { if h.clip.kind == "image" && !h.clip.read && !s.clip_unread.contains(h.clip.id) { left += 1 } } }
+    if left > 0 { "Reading. $left to go" } else if s.prefs.clip_words { "On. Search the clipboard for a word that is in a picture" } else { "Finds copied pictures by the words in them" }
+}
+
+/// The switch, as a command.
+fn State.flip_clip_words(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let on = !s.prefs.clip_words
+    s.set_clip_words(on)
+    s.save_forgotten(mut cmds)
+    s.settle(if on { "Reading copied pictures" } else { "Their words are forgotten" })
+}

@@ -1,0 +1,32 @@
+/// Installed apps on the Mac: folders whose name ends in `.app`.
+namespace vein
+
+/// The folders that hold apps.
+fn mac_app_folders(home: str) -> Vec<str> {
+    ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", "$home/Applications"]
+}
+
+/// Every installed app, by the name of its bundle.
+fn mac_find_apps(home: str) -> Vec<Item> needs { std.sys.Fs } {
+    let out: Vec<Item> = [mac_app_item("Finder", "/System/Library/CoreServices/Finder.app")]
+    for folder in mac_app_folders(home) {
+        let names: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+        for entry in names ?? [] {
+            if entry.name.ends_with(".app") && !entry.name.starts_with(".") {
+                out.push(mac_app_item(entry.name[0..entry.name.len() - 4].clone(), "$folder/${entry.name}"))
+            } else if folder == "/Applications" && !entry.name.contains(".") && entry.name != "Utilities" {
+                // Some makers put their app inside a folder of its own.
+                let inner: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("$folder/${entry.name}")
+                for e in inner ?? [] {
+                    if e.name.ends_with(".app") { out.push(mac_app_item(e.name[0..e.name.len() - 4].clone(), "$folder/${entry.name}/${e.name}")) }
+                }
+            }
+        }
+    }
+    out.sort_by { a, b => a.title.cmp(b.title) }
+    out
+}
+
+fn mac_app_item(name: str, path: str) -> Item {
+    Item { kind: .App, title: name.clone(), detail: "", target: path.clone() }
+}

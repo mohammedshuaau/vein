@@ -1,0 +1,238 @@
+/// The boundary to the operating system. Every platform implements this interface.
+namespace vein
+
+pub shareable extern service Native {
+    fn battery_level() -> i32 = "vein_battery_level"
+    fn watch_webhook(fingerprint: [u8], id: u32) -> i32 = "vein_watch_webhook"
+    fn watch_battery(id: u32) -> i32 = "vein_watch_battery"
+    fn watch_network(id: u32) -> i32 = "vein_watch_network"
+    fn watch_launch(target: [u8], id: u32) -> i32 = "vein_watch_launch"
+    fn watch_file(path: [u8], id: u32) -> i32 = "vein_watch_file"
+    fn watch_file_end() = "vein_watch_file_end"
+    fn wake_fd() -> i32 = "vein_wake_fd"
+    fn post(event: u32) = "vein_post"
+    fn next() -> u32 = "vein_next"
+    /// Gives the panel the keyboard, on systems that do not do so when it is shown. 0 while it is not on the screen yet.
+    fn take_front() -> u32 = "vein_take_front"
+    fn start() = "vein_start"
+    /// An open file with Vein's own icon font, or -1 where the system has one.
+    fn symbol_font() -> i32 = "vein_symbol_font"
+    fn is_dark() -> u32 = "vein_is_dark"
+    /// 1 while a screen reader runs that takes messages from programs.
+    fn reader_on() -> u32 = "vein_reader_on"
+    /// Gives words to the screen reader where the window cannot. 0 where the window does it.
+    fn say(words: [u8]) -> i32 = "vein_say"
+    fn open(target: [u8]) -> i32 = "vein_open"
+    fn reveal(path: [u8]) -> i32 = "vein_reveal"
+    /// Opens a text file for editing, never running it.
+    fn edit(path: [u8]) -> i32 = "vein_edit"
+    fn copy(text: [u8]) -> i32 = "vein_copy"
+    /// The same with the marks that keep it out of the clipboard histories of the system and other programs.
+    fn copy_secret(text: [u8]) -> i32 = "vein_copy_secret"
+    /// Closes a folder to every other user, where rights are lists and not numbers. 1 when that holds, or when the numbers do it, 2 on a disk that
+    /// knows no rights.
+    fn own_folder(path: [u8], hidden: u32) -> i32 = "vein_own_folder"
+    /// Draws the system's glass behind the launcher; 0 when it has none.
+    fn glass(kind: u32, dark: u32, height: f32, radius: f32, animate: u32) -> u32 = "vein_glass"
+    /// Tells when something is copied (event 8).
+    fn clip_watch(on: u32) = "vein_clip_watch"
+    /// 0 not known, 1 the system asks each time, 2 allowed, 3 refused, 4 this desktop shows it to no program.
+    fn clip_access() -> u32 = "vein_clip_access"
+    /// Reads what was copied: 0 nothing to keep, 1 text, 2 files, 3 an image, 4 a copy that is not kept, of which nothing is told.
+    fn clip_take() -> u32 = "vein_clip_take"
+    /// The text (0), app name (1), bundle/process id (2), or the app that was left just before or did the copying (3). Returns the length needed.
+    fn clip_get(which: u32, mut out: [u8]) -> u64 = "vein_clip_get"
+    /// Saves the oldest picture that is waiting. With empty paths it lets go of the newest one instead.
+    /// The small picture is missing afterwards where the system cannot decode pictures (src/app/pictures.blood makes it then).
+    fn clip_save_image(path: [u8], thumb: [u8]) -> u64 = "vein_clip_save_image"
+    /// Decodes a picture. 0 where the system cannot: use `picture_pixels`, which then reads a PNG itself.
+    fn clip_picture(path: [u8], side: u32, mut out: [u8]) -> u64 = "vein_clip_picture"
+    fn clip_put_files(paths: [u8]) -> i32 = "vein_clip_put_files"
+    fn clip_put_image(path: [u8]) -> i32 = "vein_clip_put_image"
+    /// Whether Vein may move windows and press keys in other apps. 0 checks, 1 prompts, 2 prompts and opens OS settings,
+    /// 3 asks about the app in front, which can have more rights than Vein. 4 says that a shortcut was pressed: the app in front now is the one it is meant for.
+    fn can_paste(ask: u32) -> u32 = "vein_can_paste"
+    /// Pastes into the frontmost app, then moves the cursor left `back` characters (for `{cursor}`).
+    fn paste(back: u32) = "vein_paste"
+    /// Opening at login: 1 turns it on, 0 off, 2 only asks. Answers 0 off, 1 on, 2 waiting for approval, 3 not possible.
+    fn login(want: u32) -> u32 = "vein_login"
+    /// 1 when no other copy uses this lock file; otherwise the other copy is asked to open.
+    fn only(path: [u8]) -> i32 = "vein_only"
+    fn record(on: u32) = "vein_record"
+    fn recorded() -> u32 = "vein_recorded"
+    /// Sends a key press to Vein's own windows only (for `--selftest`).
+    fn press(key: u32, mods: u32, letter: u32) = "vein_press"
+    /// Places/resizes the frontmost window (`WIN-01`..`WIN-09`, `WIN-14`). Low 16 bits = action, high 16 bits = gap px. Returns 1 ok, 0 failed,
+    /// -1 without the permission, -2 when there is no earlier place to go back to, -3 when there is only one display.
+    fn window_place(action: u32) -> i32 = "vein_window_place"
+    /// Places/resizes the frontmost window to basis-points (0..10000) with optional `gap_px` (`WIN-10`, `WIN-14`). Returns as `window_place`.
+    fn window_place_rect(x_bp: u32, y_bp: u32, w_bp: u32, h_bp: u32, gap_px: u32) -> i32 = "vein_window_place_rect"
+    /// Lists open windows (`id\tapp\ttitle` lines) for the window switcher (`WIN-15`). Returns byte length needed.
+    fn list_windows(mut out: [u8]) -> u64 = "vein_list_windows"
+    /// Focuses and raises a window by its `vein_list_windows` id (`WIN-15`). Returns 1 ok, 0 failed.
+    fn focus_window(wid: [u8]) -> i32 = "vein_focus_window"
+    /// Lists menu bar items (`Menu > Item\tShortcut` lines) of the frontmost app (`WIN-16`). Returns byte length needed.
+    fn list_menus(mut out: [u8]) -> u64 = "vein_list_menus"
+    /// What is open: `path\tname\tdisplay\tx\ty\tw\th` for each window, places in hundredths of a percent of the display, and an empty
+    /// display for an app without a window. Needs no permission. Returns the length needed, 0 where this is not possible.
+    fn list_setup(mut out: [u8]) -> u64 = "vein_list_setup"
+    /// Puts the next window of the app at `path` that has no place yet on `display`, or on the main one when that is gone. `begins` is 1 for the first call
+    /// of a workspace.
+    /// Returns 1 done, 0 no such window yet, -1 not allowed, -2 not possible here.
+    fn place_setup(path: [u8], display: [u8], begins: u32, x: u32, y: u32, w: u32, h: u32) -> i32 = "vein_place_setup"
+    /// Asks the app at `path` to quit, which it may answer with a question about unsaved work.
+    /// Returns 1 asked, 0 not running, -1 refused, -2 not possible here.
+    fn quit_setup(path: [u8]) -> i32 = "vein_quit_setup"
+    /// What the computer is doing: lines of a kind and its values with tabs between, as src/platform/mac/monitor.m describes. `parts` are the
+    /// bits of `src/monitor/sample.blood`. What a system does not tell is left out. Returns the length needed.
+    fn monitor(parts: u32, mut out: [u8]) -> u64 = "vein_monitor"
+    /// Every process: `number\tstart\tprocessor nanoseconds\tmemory\tpath\tname`, after a line with the time. -1 is not told. Returns the length needed.
+    fn processes(mut out: [u8]) -> u64 = "vein_processes"
+    /// The memory of a program that Vein started, with everything that it started itself, in bytes. 0 when nobody can tell.
+    fn family_memory(number: u32) -> u64 = "vein_family_memory"
+    /// Triggers a menu bar item path (`Menu > Item`) in the frontmost app (`WIN-16`). Returns 1 ok, 0 failed.
+    fn click_menu(path: [u8]) -> i32 = "vein_click_menu"
+    /// The app in front, or behind Vein while that is in front: its name, tab, its id. Windows adds what its maker calls it and the title of its window, Linux how
+    /// its window calls itself
+    /// (`SNIP-09`, `SYS-23..25`).
+    fn front_app(mut out: [u8]) -> u64 = "vein_front_app"
+    /// Runs a system control (`SYS-01`..`SYS-25`), and can take long. Returns 1 ok, 0 failed or not there, 2 when the display sleeps but may not be locked,
+    /// 3 when the user did not allow Vein to control that app, 4 without the permission for windows and keys, 5 nothing to eject, 6 a disk is in use, 7 the app stays open,
+    /// 8 when the program for it is not installed.
+    fn system_action(action: u32) -> i32 = "vein_system_action"
+    /// Politely quits a named non-Vein application (`SYS-23`, `SYS-26`). Returns 1 ok, 0 not running/refused.
+    fn quit_app(name: [u8]) -> i32 = "vein_quit_app"
+    /// Stores a secret in the OS keychain (`V3`). Returns 1 ok, 0 failed.
+    fn secret_set(account: [u8], value: [u8]) -> i32 = "vein_secret_set"
+    /// Reads a secret from the OS keychain into `out`. Returns full byte length (0 if absent).
+    fn secret_get(account: [u8], mut out: [u8]) -> u64 = "vein_secret_get"
+    /// Non-interactive key status. 1 present, 0 missing, -1 unknown.
+    fn secret_status(account: [u8]) -> i32 = "vein_secret_status"
+    /// 1 only when the keychain is sure that it holds none, not even a locked one. For making a new key. May take a moment.
+    fn secret_missing(account: [u8]) -> i32 = "vein_secret_missing"
+    /// Deletes a secret from the OS keychain. Returns 1 ok, 0 failed.
+    fn secret_del(account: [u8]) -> i32 = "vein_secret_del"
+    /// Reads current plain-text clipboard directly for secure Keychain import (never logs or stores in history).
+    fn clip_read_secret(mut out: [u8]) -> u64 = "vein_clip_read_secret"
+    /// Enables/disables OS event-driven Focus Mode app hiding (`TOOLS-02`); empty slice turns it off (0.00 s idle).
+    fn focus_apps(names: [u8]) -> i32 = "vein_focus_apps"
+    /// Reads the display name of the last app hidden by Focus Mode (event 9). Returns byte length needed.
+    fn focus_blocked_name(mut out: [u8]) -> u64 = "vein_focus_blocked_name"
+    /// Prompts OS biometric/passcode authentication (Touch ID / Windows Hello / polkit, `SAFE-07`). Returns 1 ok, 0 denied.
+    fn authenticate(reason: [u8]) -> i32 = "vein_authenticate"
+    /// Shows or hides Vein's own icon. 0 where there is none.
+    fn show_icon(on: u32) -> i32 = "vein_show_icon"
+    /// Sets a custom menu bar / tray icon (SF Symbol name, emoji, or empty for default, `LOOK-08`).
+    fn set_menu_icon(icon: [u8]) -> i32 = "vein_set_menu_icon"
+    /// A short text beside the icon in the menu bar, or in the hint of the icon where there is no room for text. Empty takes it away. 0 not possible here.
+    fn set_menu_text(text: [u8]) -> i32 = "vein_set_menu_text"
+    /// Lines for Vein's own menu, each a kind, a tab and the words: `h` a heading, `i` one that can be chosen, `t` only text. `gen` below 4096 comes back
+    /// with a choice. 0 not possible here.
+    fn set_menu_lines(lines: [u8], gen: u32) -> i32 = "vein_set_menu_lines"
+    /// What was chosen, after event 14: `gen` in the upper bits, and the number of the line in the lowest eight.
+    fn menu_picked() -> u32 = "vein_menu_picked"
+    /// Tells with event 13 when another app comes to the front, and when the screen goes off, is locked or comes back. 1 when it does, 0 not possible here.
+    fn watch_front(on: u32) -> i32 = "vein_watch_front"
+    /// The changes since the last call, a line each: when, in seconds since 1970, a tab, and the name of the app that came to the front. The name is
+    /// empty while nobody can see the screen, and for Vein itself. Returns the length needed, and forgets them once they were handed over.
+    fn front_take(mut out: [u8]) -> u64 = "vein_front_take"
+    /// Reads the latest `vein://` deep-link URL delivered by the OS (`EV_OPEN_URL = 10`, `EXT-23`).
+    fn open_url_get(mut out: [u8]) -> u64 = "vein_open_url_get"
+    /// What the system does by itself for files: the bits of `src/media/tool.blood`. For the rest there are the user's own programs.
+    fn media_can() -> u32 = "vein_media_can"
+    /// Stops the file work that is going on: 1 asks for it, 0 forgets it for the next, 2 only looks. Answers whether it was asked for.
+    /// 3 makes the thread that calls it listen to that. Others only hear that Vein quits.
+    /// 4 says that Vein quits, which ends the work of every thread.
+    fn media_stop(how: u32) -> u32 = "vein_media_stop"
+    /// The files on the clipboard now, one path a line, without taking part in the history. Returns the length needed.
+    fn copied_files(mut out: [u8]) -> u64 = "vein_copied_files"
+    /// `size\twidth\theight\tcount\thas see-through parts`, then `fact\tlabel\tvalue` lines. Returns the length needed, 0 when it is no picture.
+    fn picture_facts(path: [u8], mut out: [u8]) -> u64 = "vein_picture_facts"
+    /// The next five make the new file `to`, which must not be there. They return 1 done, 2 there was nothing to find, 0 cannot be read,
+    /// -1 cannot be written, -2 not possible here, -3 stopped, -4 locked with a password. `plan` is `PicturePlan.text`.
+    fn picture_make(from: [u8], to: [u8], plan: [u8]) -> i32 = "vein_picture_make"
+    /// `from` has a path on each line. `plan` is `merge`, `small`, or `pages` with their numbers counted from 0.
+    fn pdf_make(from: [u8], to: [u8], plan: [u8]) -> i32 = "vein_pdf_make"
+    /// Writes the words of a PDF or a picture as text. Pages without text are looked at like pictures.
+    fn words_make(from: [u8], to: [u8]) -> i32 = "vein_words_make"
+    /// Lets everything else go first from now on, for a thread whose work can take its time.
+    fn step_back() = "vein_step_back"
+    /// Whether what is in a file is on this computer: 1 yes, 0 it is not there, or reading it would fetch it from the internet.
+    fn file_here(path: [u8]) -> u32 = "vein_file_here"
+    /// Draws a rich text file onto the pages of a PDF.
+    fn document_make(from: [u8], to: [u8]) -> i32 = "vein_document_make"
+    /// Marks all that came out of the file `from` as coming from where that came from, so that the system still warns about it.
+    fn carry_origin(from: [u8], to: [u8]) -> i32 = "vein_carry_origin"
+    /// Moves or renames, and never over something that is there: 1 done, 0 the name is taken, -1 refused, -2 the other place is on another disk.
+    fn move_new(from: [u8], to: [u8]) -> i32 = "vein_move_new"
+    /// The same for something Vein made. A copy can be read-only or locked, which would keep it from moving, so that is lifted for the moment.
+    fn land_new(from: [u8], to: [u8]) -> i32 = "vein_land_new"
+    /// Makes a folder of Vein's own with all in it writable and unlocked, so that it can be removed. Links are not followed.
+    fn loosen(path: [u8]) -> i32 = "vein_loosen"
+    /// How many pages a PDF has, or one of the answers above.
+    fn pdf_pages(path: [u8]) -> i32 = "vein_pdf_pages"
+    /// What the system does by itself for captures: the bits of `src/shots/shot.blood`.
+    fn shot_can() -> u32 = "vein_shot_can"
+    /// Whether Vein may read the screen. 0 only looks, 1 lets the system ask. Answers 1 yes, 0 no.
+    fn shot_access(ask: u32) -> u32 = "vein_shot_access"
+    /// The window in front that is not Vein's, as `x y w h` from the top left of the main display. Returns the length needed.
+    fn shot_front(mut out: [u8]) -> u64 = "vein_shot_front"
+    /// What the codes in a picture say, such as QR, a line each. Returns the length needed, 0 when there are none.
+    fn picture_codes(path: [u8], mut out: [u8]) -> u64 = "vein_picture_codes"
+    /// Lets the user pick a colour on the screen, then sends event 12. Returns 1 when it began.
+    fn pick_colour() -> i32 = "vein_pick_colour"
+    /// The colour in its low 24 bits: bit 24 when there is one, bit 25 when nothing was picked. Forgets it.
+    fn picked_colour() -> u32 = "vein_picked_colour"
+    /// Records the screen, or only `area` as above, into a new MP4. 1 it began, 0 failed, -1 not allowed, -2 not possible here.
+    fn film_start(path: [u8], area: [u8]) -> i32 = "vein_film_start"
+    /// 1 while it records. The system can end it too.
+    fn film_on() -> u32 = "vein_film_on"
+    /// Ends it, and waits until the file is whole: 1 when it is.
+    fn film_stop() -> i32 = "vein_film_stop"
+    /// What an app says about itself, as src/platform/mac/apps.m describes. `deep` adds what it may ask for. Returns the length needed, 0 when it does not tell.
+    fn app_facts(path: [u8], deep: u32, mut out: [u8]) -> u64 = "vein_app_facts"
+    /// Whether the system knows an app with this identifier, wherever it is, other than the one at `except`: 1 yes, 0 no.
+    fn app_known(id: [u8], except: [u8]) -> i32 = "vein_app_known"
+    /// Apps that run: `number\tkind\tpath\tname`. Kind 0 is an ordinary app, 1 one that mostly stays out of the way, 2 is never seen.
+    fn running_apps(mut out: [u8]) -> u64 = "vein_running_apps"
+    /// Apps that the system keeps in no folder: "id, tab, name" for each.
+    fn store_apps(mut out: [u8]) -> u64 = "vein_store_apps"
+    /// What starts by itself: `who\twhen\tname\tprogram\tfile`, as `src/apps/app.blood` reads it.
+    fn login_programs(home: [u8], mut out: [u8]) -> u64 = "vein_login_programs"
+    /// Ends a process while it is still the program at `path`, an app by asking it unless `force` is 1: 1 asked or done, 0 it is gone, -1 refused, -2 not possible here.
+    fn end_process(number: u32, path: [u8], force: u32) -> i32 = "vein_end_process"
+    /// Moves something to the system's trash. Answers 1 done, 0 not there, -1 refused, -2 not possible here, then a tab and where it is now.
+    fn trash(path: [u8], mut out: [u8]) -> u64 = "vein_trash"
+    /// Sends the call that wakes the network card with these six bytes to every network this computer is on. Answers on how many.
+    fn wake_card(card: [u8]) -> i32 = "vein_wake_card"
+    /// The file of the program that runs now, which is Vein. Returns the length needed.
+    fn own_program(mut out: [u8]) -> u64 = "vein_own_program"
+    /// The app in front, or the one that was given the number `at`, and what it shows: the lines of `src/moment/front.blood`, as src/platform/mac/moment.m writes
+    /// them. `parts` are the numbers there. Only the app itself may be asked for on the main thread. Returns the length needed, 0 when there is nothing to tell.
+    fn moment(at: u64, parts: u32, mut out: [u8]) -> u64 = "vein_moment"
+    /// Brings a tab of that app to the front, the one at this place if it still has this title. 1 done, 0 it is gone, -1 not allowed, -2 not possible here, -3 it takes too long to answer.
+    fn moment_tab(at: u64, place: u32, title: [u8]) -> i32 = "vein_moment_tab"
+    /// The own picture of an app or a file, at most `side` wide and high, as RGBA. Answers like `clip_picture`. 0 where Blood draws it, or when there is none.
+    fn app_picture(target: [u8], side: u32, mut out: [u8]) -> u64 = "vein_app_picture"
+    /// Drags something out of the window while the button is held: 1 files, a path a line, or 2 a text. 1 it began, 0 failed, -2 not possible here.
+    fn drag_out(kind: u32, data: [u8]) -> i32 = "vein_drag_out"
+    /// Asks for a password in a window of the system that hides it, and waits. Its length, `NO_ANSWER` when nobody gave one, or `NO_SECRETS` where
+    /// this is not possible.
+    fn ask_secret(title: [u8], words: [u8], mut out: [u8]) -> u64 = "vein_ask_secret"
+    /// Watches for these keywords, one a line, in other apps, and tells with event 15. Empty stops it. 1 it watches, 0 failed, -1 not allowed, -2 not possible here.
+    fn expand_watch(words: [u8], ask: u32) -> i32 = "vein_expand_watch"
+    /// The keyword that was typed, once. 0 when it is too late for it.
+    fn expand_found(mut out: [u8]) -> u64 = "vein_expand_found"
+    /// Takes back so many letters in the app in front. 1 done, 0 the app changed, -1 not allowed, -2 not possible here.
+    fn erase(count: u32) -> i32 = "vein_erase"
+    /// Writes down what is said, on this computer only: 1 begins, 0 ends, 2 throws away. Tells with event 16. 1 done, 0 failed, -1 not allowed, -2 not possible
+    /// here, -3 the language is not on this computer.
+    fn dictate(how: u32, language: [u8]) -> i32 = "vein_dictate"
+    /// `on`, `done` or `bad`, then the words so far from the second line on. Returns the length needed.
+    fn spoken_words(mut out: [u8]) -> u64 = "vein_spoken_words"
+    /// The tabs of a browser that runs: `ok`, `part` when some are missing, `refused` or `none`, then an address a line. 0 not possible here.
+    fn browser_tabs(path: [u8], mut out: [u8]) -> u64 = "vein_browser_tabs"
+    /// Asks the desktop for the shortcut that opens Vein, where programs cannot take one. 1 asked for, 0 it offers none now, -1 the user
+    /// said no, -2 not needed here.
+    fn desk_shortcut(keys: [u8]) -> i32 = "vein_desk_shortcut"
+}

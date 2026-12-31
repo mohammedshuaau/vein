@@ -1,0 +1,23 @@
+/// Names of Windows virtual-key codes (`VK_*`).
+namespace vein
+
+pub fn win_key_name(code: u32) -> str {
+    if code >= 65 && code <= 90 {
+        let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        let idx = (code - 65).to_u64()
+        return letters[idx..idx + 1].clone()
+    }
+    if code >= 48 && code <= 57 {
+        let digits = "0123456789"
+        let idx = (code - 48).to_u64()
+        return digits[idx..idx + 1].clone()
+    }
+    if code >= 112 && code <= 123 { return "F${code - 111}" }
+    match code {
+        8 => "Backspace", 9 => "Tab", 13 => "Return", 27 => "Escape", 32 => "Space"
+        37 => "←", 38 => "↑", 39 => "→", 40 => "↓", 46 => "Delete"
+        186 => ";", 187 => "=", 188 => ",", 189 => "-", 190 => ".", 191 => "/", 192 => "`"
+        219 => "[", 220 => "\\", 221 => "]", 222 => "'"
+        _ => "Key $code"
+    }
+}

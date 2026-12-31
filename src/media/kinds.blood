@@ -1,0 +1,90 @@
+/// What a file is, by the end of its name. The programs that open it still check for themselves.
+namespace vein
+
+@derive(Copy, Eq) pub enum MediaKind { Picture, Pdf, Document, Video, Sound, Archive, Locked, Folder, Other }
+
+/// One chosen file, looked up on disk.
+@derive(Eq) pub struct MediaFile { path: str, folder: bool = false, size: u64 = 0 }
+
+const PICTURE_ENDS: [str; 15] = ["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "gif", "bmp", "webp", "avif", "jp2", "dng", "cr2", "nef"]
+const DOCUMENT_ENDS: [str; 9] = ["docx", "doc", "rtf", "odt", "html", "htm", "txt", "md", "text"]
+const VIDEO_ENDS: [str; 12] = ["mp4", "mov", "m4v", "mkv", "webm", "avi", "mpg", "mpeg", "wmv", "flv", "3gp", "mts"]
+const SOUND_ENDS: [str; 11] = ["mp3", "m4a", "wav", "flac", "aac", "ogg", "oga", "opus", "aif", "aiff", "wma"]
+const ARCHIVE_ENDS: [str; 14] = ["zip", "tar", "tgz", "tbz", "txz", "7z", "rar", "cbz", "cbr", "jar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst"]
+
+fn is_one_of(word: str, list: [str]) -> bool { for w in list { if w == word { break true } } else { false } }
+
+/// The last part of a path. `path_name` also ends at a backslash, which is an ordinary letter in names on most systems.
+pub fn file_name(path: str) -> str {
+    let cut: u64 = 0
+    for i in 0..path.len() { if folder_mark(path.byte(i)) { cut = i + 1 } }
+    if cut == path.len() { path_name(path) } else { path[cut..path.len()].clone() }
+}
+
+/// The ending of a name in small letters, without the dot. `backup.tar.gz` ends in `tar.gz`. A hidden name such as `.env` has none.
+pub fn file_end(path: str) -> str {
+    let name = file_name(path)
+    let low = lower(name)
+    for two in ["tar.gz", "tar.bz2", "tar.xz", "tar.zst"] { if low.ends_with(".$two") && low.len() > two.len() + 1 { return two.clone() } }
+    let cut: u64 = 0
+    for i in 1..name.len() { if name.byte(i) == '.' { cut = i } }
+    if cut == 0 || cut + 1 == name.len() || name[cut..name.len()].contains(" ") { return "" }
+    lower(name[cut + 1..name.len()].clone())
+}
+
+/// The ending as it is written, `JPG` for `IMG_1.JPG`. On some disks `main.C` and `main.c` are two files.
+pub fn written_end(path: str) -> str {
+    let name = file_name(path)
+    let end = file_end(path)
+    name[name.len() - end.len()..name.len()].clone()
+}
+
+/// The name without its folder and ending.
+pub fn file_stem(path: str) -> str {
+    let name = file_name(path)
+    let end = file_end(path)
+    if end.is_empty() { name } else { name[0..name.len() - end.len() - 1].clone() }
+}
+
+/// The folder a path is in, without a separator at the end, except for the top of a disk.
+pub fn folder_of(path: str) -> str {
+    let cut: u64 = 0
+    let found = false
+    for i in 0..path.len() { if folder_mark(path.byte(i)) { cut = i; found = true } }
+    if !found { return "" }
+    if cut == 0 || (cut == 2 && path.byte(1) == ':') { path[0..cut + 1].clone() } else { path[0..cut].clone() }
+}
+
+/// A name inside a folder.
+pub fn inside(folder: str, name: str) -> str { if !folder.is_empty() && folder_mark(folder.byte(folder.len() - 1)) { "$folder$name" } else { "$folder/$name" } }
+
+pub fn MediaFile.kind(f: MediaFile) -> MediaKind {
+    if f.folder { return .Folder }
+    let end = file_end(f.path)
+    if end == "pdf" { return .Pdf }
+    if end == "age" { return .Locked }
+    if is_one_of(end, PICTURE_ENDS) { return .Picture }
+    if is_one_of(end, DOCUMENT_ENDS) { return .Document }
+    if is_one_of(end, VIDEO_ENDS) { return .Video }
+    if is_one_of(end, SOUND_ENDS) { return .Sound }
+    if is_one_of(end, ARCHIVE_ENDS) { return .Archive }
+    .Other
+}
+
+/// "1 picture", "3 files": one word when all are of one kind.
+pub fn count_files(files: Vec<MediaFile>) -> str {
+    if files.is_empty() { return "No files" }
+    let kind = files[0].kind()
+    for f in files { if f.kind() != kind { return how_many(files.len(), "file", "files") } }
+    let (one, more): (str, str) = match kind {
+        .Picture => ("picture", "pictures"), .Pdf => ("PDF", "PDFs"), .Document => ("document", "documents"), .Video => ("video", "videos")
+        .Sound => ("sound", "sounds"), .Archive => ("archive", "archives"), .Locked => ("encrypted file", "encrypted files"), .Folder => ("folder", "folders"), .Other => ("file", "files")
+    }
+    how_many(files.len(), one, more)
+}
+
+pub fn total_size(files: Vec<MediaFile>) -> u64 {
+    let sum: u64 = 0
+    for f in files { if sum < 1u64 << 62 && f.size < 1u64 << 62 { sum += f.size } }
+    sum
+}

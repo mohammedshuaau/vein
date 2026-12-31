@@ -1,0 +1,52 @@
+/// Reads the icon of a web site (`.ico`) into pixels, for systems that have no code of their own for it. It comes from the internet, so every number is checked.
+namespace vein
+
+const ICON_HEAD: u64 = 6
+const ICON_ENTRY: u64 = 16
+/// Of the older kind inside: its head, and the only depth that carries how clear each dot is.
+const BITMAP_HEAD: u64 = 40
+const BITMAP_BITS: u64 = 32
+/// Sites give a handful of sizes. A file that names thousands wants to keep somebody busy.
+const ICON_PICTURES_MAX: u64 = 32
+const ICON_SIDE_MAX: u64 = 1024
+
+fn low_number(b: [u8], at: u64, bytes: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..bytes { n = n | b[at + i].to_u64() << (8 * i) }
+    n
+}
+
+/// The largest picture in it that can be read. Icons with few colours are not.
+pub fn pixels_of_icon(b: [u8]) -> Option<Pixels> {
+    if b.len() < ICON_HEAD || low_number(b, 0, 2) != 0 || low_number(b, 2, 2) != 1 { return .None }
+    let best: Option<Pixels> = .None
+    for i in 0..std.num.min<u64>(low_number(b, 4, 2), ICON_PICTURES_MAX) {
+        let at = ICON_HEAD + i * ICON_ENTRY
+        if at + ICON_ENTRY > b.len() { break }
+        let (size, from) = (low_number(b, at + 8, 4), low_number(b, at + 12, 4))
+        if size > b.len() || from > b.len() - size { continue }
+        let inside = b[from..from + size]
+        // How large it is stands at its beginning, before anything is unpacked.
+        let small = match read_head(inside) { .Some(head) => head.w <= ICON_SIDE_MAX && head.h <= ICON_SIDE_MAX, .None => false }
+        let read: Option<Pixels> = if small { pixels_of_png(inside) } else { pixels_of_bitmap(inside) }
+        let .Some(p) = read else { continue }
+        let wider = match best { .Some(old) => p.w > old.w, .None => true }
+        if wider { best = .Some(p) }
+    }
+    best
+}
+
+/// Rows from the bottom up, blue first. The height counts a mask below the picture that is not needed here.
+fn pixels_of_bitmap(b: [u8]) -> Option<Pixels> {
+    if b.len() < BITMAP_HEAD || low_number(b, 0, 4) != BITMAP_HEAD || low_number(b, 14, 2) != BITMAP_BITS || low_number(b, 16, 4) != 0 { return .None }
+    let (w, h) = (low_number(b, 4, 4), low_number(b, 8, 4) / 2)
+    if w == 0 || h == 0 || w > 256 || h > 256 || b.len() < BITMAP_HEAD + w * h * 4 { return .None }
+    let out = Vec.filled<u8>(w * h * 4, 0)
+    for y in 0..h {
+        for x in 0..w {
+            let (from, to) = (BITMAP_HEAD + ((h - 1 - y) * w + x) * 4, (y * w + x) * 4)
+            out[to] = b[from + 2]; out[to + 1] = b[from + 1]; out[to + 2] = b[from]; out[to + 3] = b[from + 3]
+        }
+    }
+    .Some(Pixels { w, h, rgba: out })
+}

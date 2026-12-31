@@ -1,0 +1,9 @@
+/// How large the launcher and its window are.
+namespace vein
+
+pub fn State.panel_h(s: State) -> f32 { if s.open() { s.skin.head + s.tiles_h() + s.widgets_h() + s.list_h() + s.foot_h() + s.rules_h() } else { s.skin.head } }
+
+/// Whether the window is exactly as high as the panel. Elsewhere it keeps one height, so that nothing is resized while typing.
+pub fn State.hugs_panel(s: State) -> bool { glass_fills_window() && s.skin.glass != "none" }
+pub fn State.frame_h(s: State) -> f32 { if s.hugs_panel() { s.panel_h() } else { s.window_h() } }
+pub fn State.window_h(s: State) -> f32 { s.skin.head + s.skin.list + s.skin.foot + if s.skin.lines { 2.0 } else { 0.0 } }

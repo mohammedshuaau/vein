@@ -1,0 +1,41 @@
+/// What the launcher does with AI commands, servers, models and use that are out of the ordinary.
+namespace vein
+
+test "a second AI command never takes the place of another" {
+    let s = State.new(Prefs {}, [])
+    for title in ["翻訳", "要約", "C++ help", "C help"] {
+        s.values = [title.clone(), "", "Do {selection}", ""]
+        s.save_new_ai_command()
+    }
+    assert s.ai.commands.len() == 4
+    for a in 0..4u64 { for b in 0..a { assert s.ai.commands[a].id != s.ai.commands[b].id } }
+    s.values = ["c HELP", "", "Do {selection}", ""]
+    s.save_new_ai_command()
+    assert s.ai.commands.len() == 4 && s.note is .Some(n) && !n.ok
+}
+
+test "a new MCP server does not remove one with its name before the yes" {
+    let s = State.new(Prefs {}, [])
+    s.ai.mcp_servers = [McpServer { name: "My Files", run: ["a"] }]
+    s.values = ["my files", "b", ""]
+    s.save_added_mcp()
+    assert s.ai.mcp_servers.len() == 1 && s.ai.mcp_servers[0].run == ["a"] && s.note is .Some(n) && !n.ok
+}
+
+test "what a request took is counted also when it failed or nobody waits any more" {
+    let s = State.new(Prefs {}, [])
+    let p = ai_provider_presets()[0].clone()
+    send(mut s, .Ai { msg: .Replied { run: 99, chat_id: "gone", in_window: false, text: "Stopped", usage: AiTokenUsage { input_tokens: 7 }, ok: false, provider: p.clone() } })
+    assert s.ai.usage.len() == 1 && s.ai.usage[0].input_tokens == 7
+    send(mut s, .Ai { msg: .Replied { run: 99, chat_id: "gone", in_window: false, text: "Stopped", usage: AiTokenUsage {}, ok: false, provider: p.clone() } })
+    assert s.ai.usage[0].requests == 1
+}
+
+test "a model that is not offered any more is replaced with a word about it" {
+    let p = ai_provider_presets()[0].clone()
+    let s = State.new(Prefs { ai_providers: [p.clone()] }, [])
+    send(mut s, .Ai { msg: .ModelsFetched { provider: p.clone(), models: ["llama3.2:latest"] } })
+    assert s.prefs.ai_providers[0].model == p.model && s.hud is .None
+    send(mut s, .Ai { msg: .ModelsFetched { provider: p.clone(), models: ["mistral:7b"] } })
+    assert s.prefs.ai_providers[0].model == "mistral:7b" && s.hud is .Some(n) && n.text.contains("mistral:7b")
+}

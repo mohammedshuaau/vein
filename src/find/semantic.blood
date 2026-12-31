@@ -1,0 +1,206 @@
+/// Semantic file search with a local embedding model (`FIND-14`): flat float32 arena, `std.simd.f32x4` cosine similarity, and `zstd` persistence.
+namespace vein
+
+pub const SEMANTIC_DOCS_MAX: u64 = 10_000
+pub const SEMANTIC_DIM_MAX: u64 = 2_048
+pub const SEMANTIC_ZSTD_MAX: u64 = 33_554_432
+pub const SEMANTIC_RAW_MAX: u64 = 134_217_728
+const SEMANTIC_MAGIC: [u8; 4] = ['V', 'S', 'E', 'M']
+const SEMANTIC_VER: u32 = 1
+
+/// Metadata for one embedded document in `SemanticIndex`.
+@derive(Eq) pub struct SemanticDoc {
+    path: str = ""
+    title: str = ""
+    snippet: str = ""
+    mtime: i64 = 0
+}
+
+/// One ranked semantic match returned by `SemanticIndex.search`.
+@derive(Eq) pub struct SemanticHit {
+    path: str = ""
+    title: str = ""
+    snippet: str = ""
+    /// Cosine similarity scaled to 0..1000 (1000 = identical direction).
+    score_milli: i64 = 0
+}
+
+/// Flat contiguous embedding arena owned by the background worker (zero per-doc heap vectors).
+pub struct SemanticIndex {
+    model: str = ""
+    dim: u64 = 0
+    docs: Vec<SemanticDoc> = []
+    /// Packed L2-normalized vectors: `docs.len() * dim` floats contiguous in memory for `f32x4` SIMD scans.
+    vectors: Vec<f32> = []
+}
+
+/// Lightweight Copy summary sent to UI `State`.
+@derive(Copy, Eq) pub struct SemanticStats {
+    docs: u64 = 0
+    dim: u64 = 0
+    disk_bytes: u64 = 0
+    building: bool = false
+}
+
+pub fn SemanticIndex.new() -> SemanticIndex { SemanticIndex {} }
+
+pub fn SemanticIndex.stats(idx: SemanticIndex, disk_bytes: u64) -> SemanticStats {
+    SemanticStats { docs: idx.docs.len(), dim: idx.dim, disk_bytes, building: false }
+}
+
+/// Computes `dot(a, b)` using 4-wide `std.simd.f32x4` fused multiply-add lanes (100% cross-platform).
+pub fn simd_dot_f32(a: [f32], b: [f32]) -> f32 {
+    let n = std.num.min<u64>(a.len(), b.len())
+    let acc = std.simd.f32x4.splat(0.0)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let va = std.simd.f32x4.load_slice(a, i)
+        let vb = std.simd.f32x4.load_slice(b, i)
+        acc = std.simd.f32x4.fma(va, vb, acc)
+        i += 4
+    }
+    let sum = std.simd.f32x4.reduce_add(acc)
+    while i < n {
+        sum += a[i] * b[i]
+        i += 1
+    }
+    sum
+}
+
+/// L2-normalizes a float32 vector in place so cosine similarity becomes a pure SIMD dot product.
+pub fn normalize_f32(vec: Vec<f32>) -> Vec<f32> {
+    let sq = simd_dot_f32(vec.view_of(), vec.view_of())
+    if sq <= 1e-12 { return vec.clone() }
+    let inv = 1.0 / sq.sqrt()
+    let out: Vec<f32> = []
+    for x in vec { out.push(x * inv) }
+    out
+}
+
+/// Inserts a normalized embedding vector into the flat arena (enforces hard ceiling `SEMANTIC_DOCS_MAX`).
+pub fn SemanticIndex.add(mut idx: SemanticIndex, doc: SemanticDoc, raw_vec: Vec<f32>) -> bool {
+    let d = raw_vec.len()
+    if d == 0 || d > SEMANTIC_DIM_MAX || idx.docs.len() >= SEMANTIC_DOCS_MAX { return false }
+    if idx.dim == 0 { idx.dim = d }
+    if idx.dim != d { return false }
+    let unit = normalize_f32(raw_vec)
+    for x in unit { idx.vectors.push(x) }
+    idx.docs.push(doc.clone())
+    true
+}
+
+/// Finds the top `limit` semantically closest documents using SIMD `f32x4` dot products.
+pub fn SemanticIndex.search(idx: SemanticIndex, query_vec: Vec<f32>, limit: u64) -> Vec<SemanticHit> {
+    if idx.dim == 0 || idx.docs.len() == 0 || query_vec.len() != idx.dim || limit == 0 { return [] }
+    let q = normalize_f32(query_vec)
+    let q_slice = q.view_of()
+    let all = idx.vectors.view_of()
+    let best: Vec<(i64, u64)> = []
+    for i in 0..idx.docs.len() {
+        let off = i * idx.dim
+        let sim = simd_dot_f32(q_slice, all[off..off + idx.dim])
+        let milli = (sim * 1000.0).to_i64()
+        if milli <= 120 { continue }
+        if best.len() < limit {
+            best.push((milli, i))
+        } else {
+            let min_at: u64 = 0
+            for j in 1..best.len() { if best[j].0 < best[min_at].0 { min_at = j } }
+            if milli > best[min_at].0 { best[min_at] = (milli, i) }
+        }
+    }
+    best.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<SemanticHit> = []
+    for (score_milli, i) in best {
+        let d = idx.docs[i].clone()
+        out.push(SemanticHit { path: d.path, title: d.title, snippet: d.snippet, score_milli })
+    }
+    out
+}
+
+/// Parses a `meaning: <query>` or `semantic: <query>` smart query (`FIND-14`).
+pub fn parse_semantic_query(raw: str) -> Option<str> {
+    let q = raw.trim()
+    let low = lower(q)
+    if low.starts_with("meaning:") {
+        let rest = q[8..q.len()].trim()
+        return if rest.is_empty() { .None } else { .Some(rest) }
+    }
+    if low.starts_with("semantic:") {
+        let rest = q[9..q.len()].trim()
+        return if rest.is_empty() { .None } else { .Some(rest) }
+    }
+    .None
+}
+
+/// Encodes `SemanticIndex` into compact `zstd`-compressed binary format for `0600` persistence (`find-embeddings.zst`).
+pub fn encode_semantic_index(idx: SemanticIndex) -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    for b in SEMANTIC_MAGIC { raw.push_byte(b) }
+    raw.push_u32_le(SEMANTIC_VER)
+    push_str_len(mut raw, idx.model)
+    raw.push_u32_le(idx.dim.to_u32())
+    raw.push_u32_le(idx.docs.len().to_u32())
+    for d in idx.docs {
+        push_str_len(mut raw, d.path)
+        push_str_len(mut raw, d.title)
+        push_str_len(mut raw, d.snippet)
+        raw.push_u64_le(d.mtime.to_u64())
+    }
+    for f in idx.vectors {
+        raw.push_u32_le(f.to_bits())
+    }
+    std.compress.zstd.compress(raw.view_of())
+}
+
+/// Decodes a `zstd`-compressed `find-embeddings.zst` payload with strict bounds & decompression-bomb protection.
+pub fn decode_semantic_index(compressed: [u8]) -> Option<SemanticIndex> {
+    if compressed.is_empty() || compressed.len() > SEMANTIC_ZSTD_MAX { return .None }
+    let raw = match try std.compress.zstd.decompress(compressed, SEMANTIC_RAW_MAX) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let b = raw.view_of()
+    if b.len() < 16 || b.len() > SEMANTIC_RAW_MAX { return .None }
+    for i in 0..4u64 { if b[i] != SEMANTIC_MAGIC[i] { return .None } }
+    let at: u64 = 4
+    let ver = read_u32_le(b, mut at)
+    if ver != SEMANTIC_VER { return .None }
+    let model = read_str_len(b, mut at, 256)?
+    if at + 8 > b.len() { return .None }
+    let dim = read_u32_le(b, mut at).to_u64()
+    let count = read_u32_le(b, mut at).to_u64()
+    if dim > SEMANTIC_DIM_MAX || count > SEMANTIC_DOCS_MAX { return .None }
+    let idx = SemanticIndex { model, dim }
+    for _ in 0..count {
+        let path = read_str_len(b, mut at, 4096)?
+        let title = read_str_len(b, mut at, 512)?
+        let snippet = read_str_len(b, mut at, 512)?
+        if at + 8 > b.len() { return .None }
+        let mtime = read_u64_le(b, mut at).to_i64()
+        idx.docs.push(SemanticDoc { path, title, snippet, mtime })
+    }
+    let need = count * dim
+    if at + need * 4 > b.len() { return .None }
+    for _ in 0..need {
+        let bits = read_u32_le(b, mut at)
+        idx.vectors.push(f32.from_bits(bits))
+    }
+    .Some(idx)
+}
+
+fn push_str_len(mut buf: std.bytes.Bytes, s: str) {
+    let bytes = std.bytes.of_str(s)
+    buf.push_u32_le(bytes.len().to_u32())
+    buf.push_bytes(bytes)
+}
+
+fn read_str_len(b: [u8], mut at: u64, max_len: u64) -> Option<str> {
+    if at + 4 > b.len() { return .None }
+    let n = read_u32_le(b, mut at).to_u64()
+    if n > max_len || at + n > b.len() { return .None }
+    let tmp = std.bytes.Bytes.new()
+    tmp.push_bytes(b[at..at + n])
+    at += n
+    match try tmp.to_str() { .Ok(s) => .Some(s), .Err(_) => .None }
+}

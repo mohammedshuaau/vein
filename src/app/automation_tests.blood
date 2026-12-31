@@ -1,0 +1,22 @@
+/// Test recipe persistence and change detection in a disposable profile.
+namespace vein
+
+test "automation saves never overwrite and a changed script loses approval" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-recipes")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let recipe = Recipe { name: "Demo", steps: [RecipeStep { script: "Echo" }] }
+        assert create_recipe(home, recipe)
+        assert !create_recipe(home, recipe)
+        let path = "$home/demo.py"
+        let source = "# @vein.title Echo\nprint(42)\n"
+        std.sys.write_text(path, source)?
+        let script = parse_script(path, source) ?? Script { path: "", title: "" }
+        assert unchanged_script(script)
+        std.sys.write_text(path, "# changed")?
+        assert !unchanged_script(script)
+        std.sys.write_text("${recipe_folder(home)}/invalid.json", "invalid")?
+        assert scan_recipes(home, 1) is .Loaded { found, skipped: 1, .. } && found.len() == 1 && found[0] == recipe
+    }
+}

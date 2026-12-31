@@ -1,0 +1,85 @@
+/// What other machines are asked, by the system they have, and how this one opens a terminal to them.
+/// The scripts are fixed. What a user picked is read from standard input as a line of its own, so it can never become part of a command.
+/// They hold no single quote, backslash or line break, so that every login shell hands them on unchanged.
+namespace vein
+
+const REMOTE_PATHS: str = "LC_ALL=C; export LC_ALL; PATH=\"$$PATH:/usr/local/bin:/opt/homebrew/bin:/usr/sbin:/sbin:/snap/bin\"; export PATH; "
+
+/// The question as the login shell there is given it.
+fn shell_script(body: str) -> str { "sh -c '$REMOTE_PATHS$body'" }
+
+/// Marks before each part, because a login shell can say something of its own first.
+pub fn facts_script() -> str {
+    let linux = "echo ==stat; head -n 1 /proc/stat; sleep 1; head -n 1 /proc/stat; echo ==mem; head -n 5 /proc/meminfo; echo ==load; cat /proc/loadavg; echo ==up; cat /proc/uptime; "
+    linux.push("echo ==cores; grep -c ^processor /proc/cpuinfo; echo ==name; grep ^PRETTY_NAME= /etc/os-release; echo ==cards; cat /sys/class/net/e*/address /sys/class/net/w*/address; ")
+    let mac = "echo ==cores; sysctl -n hw.ncpu; echo ==total; sysctl -n hw.memsize; echo ==load; sysctl -n vm.loadavg; echo ==boot; sysctl -n kern.boottime; date +%s; "
+    mac.push("echo ==name; sw_vers -productName; sw_vers -productVersion; echo ==vm; vm_stat; echo ==top; top -l 2 -n 0 -s 1 | grep \"CPU usage\"; echo ==cards; ifconfig en0 | grep ether; ")
+    shell_script("(echo ==vein; uname -sr; if [ -r /proc/stat ]; then $linux else if [ -x /usr/bin/sw_vers ]; then $mac fi; fi; echo ==disk; df -Pk; echo ==end) 2>/dev/null")
+}
+
+pub fn containers_script() -> str {
+    shell_script("echo ==vein; command -v docker >/dev/null || { echo ==none; exit 0; }; docker ps -a --format \"{{.Names}}|{{.Image}}|{{.Status}}\" && echo ==end")
+}
+
+/// `start`, `stop`, `restart` or `logs`. The name follows on standard input.
+pub fn container_script(verb: str) -> str {
+    let run = match verb { "logs" => "docker logs --tail 300 -- \"$$n\"", "start" => "docker start -- \"$$n\"", "stop" => "docker stop -- \"$$n\"", _ => "docker restart -- \"$$n\"" }
+    shell_script("IFS= read -r n; echo ==vein; $run 2>&1 && { echo; echo ==end; }")
+}
+
+pub fn services_script() -> str {
+    shell_script("echo ==vein; command -v systemctl >/dev/null || { echo ==none; exit 0; }; systemctl list-units --type=service --all --no-legend --plain --no-pager && echo ==end")
+}
+
+/// The same for a service. Changing one needs all rights, so it asks for them without a password and says when that is refused.
+pub fn service_script(verb: str) -> str {
+    if verb == "status" { return shell_script("IFS= read -r n; echo ==vein; systemctl status --no-pager --lines=40 -- \"$$n\" 2>&1; echo ==end") }
+    let word = match verb { "start" => "start", "stop" => "stop", _ => "restart" }
+    shell_script("IFS= read -r n; echo ==vein; if [ \"$$(id -u)\" = 0 ]; then systemctl $word -- \"$$n\" 2>&1; else sudo -n systemctl $word -- \"$$n\" 2>&1; fi && echo ==end")
+}
+
+/// Program, arguments and a web-like address. Where there is an address, the system opens the terminal that belongs to it.
+pub fn remote_terminal(m: Machine, app: str) -> (str, Vec<str>, str) {
+    let host = if m.configured || m.host.is_empty() { m.name.clone() } else { m.host.clone() }
+    let who = if m.configured || m.user.is_empty() { "" } else { m.user.clone() }
+    let port = if m.configured { 0 } else { m.port }
+    match std.os.target() {
+        .MacOs => {
+            let at = "ssh://${if who.is_empty() { "" } else { "${escape(who)}@" }}${if host.contains(":") { "[$host]" } else { host }}${if port == 0 { "" } else { ":$port" }}"
+            if app.is_empty() { ("", [], at) } else { ("/usr/bin/open", ["-a", app.clone(), "--", at], "") }
+        }
+        _ => {
+            let args = all_of([runs_in(app), ["ssh"]])
+            if port != 0 { args.push("-p"); args.push("$port") }
+            if !who.is_empty() { args.push("-l"); args.push(terminal_word(who)) }
+            args.push("--")
+            args.push(terminal_word(host))
+            let windows = std.os.target() is .Windows
+            // The names of machines and people have no sign that a shell would understand (`valid_host`, `valid_user`).
+            if windows && needs_console(app) { return ("ssh", [args[i].clone() for i in 1..args.len()], "") }
+            (if !app.is_empty() { program_called(app) } else if windows { "wt.exe" } else { "x-terminal-emulator" }, args, "")
+        }
+    }
+}
+
+/// How a terminal is told which program to run in it. On Linux most know `-e`, the others would take the rest for options of their own. That of Windows and
+/// its console take the program as it is.
+fn runs_in(app: str) -> Vec<str> {
+    if std.os.target() is .Windows {
+        return match app_file_name(app) { "alacritty" | "mintty" => ["-e"], "wezterm" | "wezterm-gui" => ["start", "--"], _ => [] }
+    }
+    match path_name(program_called(app)) { "gnome-terminal" | "ptyxis" | "kgx" => ["--"], "xfce4-terminal" | "mate-terminal" | "terminator" => ["-x"], "wezterm" => ["start", "--"], _ => ["-e"] }
+}
+
+/// The word for `ssh` that names are written in the letters people use, not as numbers.
+pub fn letters_setting() -> str { if std.os.target() is .MacOs { "LC_CTYPE=UTF-8" } else { "LC_CTYPE=C.UTF-8" } }
+
+/// Whether this number of the system means that a computer is there but nothing listens.
+pub fn is_refused(code: i32) -> bool { match std.os.target() { .MacOs => code == 61, .Windows => code == 10061, _ => code == 111 } }
+
+/// Disks that a system there keeps for itself, which nobody puts files on.
+pub fn is_inner_disk(place: str) -> bool {
+    if place == "/System/Volumes/Data" { return false }
+    for start in ["/System/Volumes/", "/snap/", "/boot", "/private/var/run/", "/Library/Developer/"] { if place.starts_with(start) { break true } } else { false }
+}
+

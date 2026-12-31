@@ -1,0 +1,39 @@
+/// Bounded pure-Blood file search inside a Windows home folder (no shell spawned).
+namespace vein
+
+/// OneDrive takes over some folders of the user on many computers, and then they are in its folder, which can also be called `OneDrive - Company`.
+fn win_cloud_folders(home: str) -> Vec<str> needs { std.sys.Fs } { [e.name.clone() for e in std.sys.Fs.list(home) ?? [] if e.kind == .Dir && e.name.starts_with("OneDrive")] }
+
+/// Searches common user folders inside `home` for filenames containing `query`.
+pub fn win_find_files(home: str, query: str) -> Vec<Item> needs { std.sys.Fs } {
+    if home.is_empty() || query.trim().len() < 2 { return [] }
+    let want = lower(query.trim())
+    let listing = ""
+    let places: Vec<str> = ["Desktop", "Documents", "Downloads", "Pictures", "Projects", "Videos"]
+    for d in win_cloud_folders(home) { for sub in ["Desktop", "Documents", "Pictures"] { places.push("$d/$sub") } }
+    let all: u64 = 0
+    for sub in places {
+        // Each has its own limit, so that a large one does not keep the others from being looked at.
+        let visited: u64 = 0
+        if all < WIN_WALK_ALL { win_walk_files("$home/$sub", want, 0, mut visited, mut listing) }
+        all += visited
+    }
+    pick_files(home, query, listing)
+}
+
+const WIN_WALK_MAX: u64 = 4_000
+/// All together, because each search does it again.
+const WIN_WALK_ALL: u64 = 16_000
+
+fn win_walk_files(dir: str, want: str, depth: u64, mut visited: u64, mut listing: str) needs { std.sys.Fs } {
+    if depth > 4 || visited >= WIN_WALK_MAX { return }
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for e in entries ?? [] {
+        if visited >= WIN_WALK_MAX { return }
+        visited += 1
+        if e.name.starts_with(".") || e.name == "node_modules" || e.name == "AppData" || e.name == "vendor" { continue }
+        let full = "$dir/${e.name}"
+        if lower(e.name).contains(want) { listing.push("$full\n") }
+        if e.kind == .Dir { win_walk_files(full, want, depth + 1, mut visited, mut listing) }
+    }
+}

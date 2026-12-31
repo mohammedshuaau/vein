@@ -1,0 +1,86 @@
+/// What a workspace accepts, how it reads what is open, and when it opens by itself.
+namespace vein
+
+test "folders, websites and containers are checked before they are kept" {
+    assert space_place("~/code/site") == .Ok("~/code/site") && space_place("/tmp/a b, c") is .Ok(_)
+    for bad in ["code/site", "/a/../b", "/a/..", "\\\\server\\share", "file:///etc", "", "/a\nb", "/a; calc"] { assert space_place(bad) is .Err(_) }
+    assert space_site("vein.example/a;b") == .Ok("https://vein.example/a;b") && space_site("127.0.0.1:80/x") == .Ok("http://127.0.0.1:80/x") && space_site("localhost:3000") == .Ok("http://localhost:3000")
+    assert space_site("http://a.example") == .Ok("http://a.example")
+    for bad in ["javascript:alert(1)", "file:///etc/passwd", "ssh://a.b", "two words.com", "word", "https://", "https://me:pw@a.example"] { assert space_site(bad) is .Err(_) }
+    assert space_container("web_db-1.2") is .Ok(_)
+    for bad in ["-v", "--rm", "a b", "a;b", "a/b", "", "$$HOME", "x".repeat(129)] { assert space_container(bad) is .Err(_) }
+}
+
+test "one field holds several things, and the first bad one is named" {
+    assert split_things(" /a ; ;/b;/a ") == ["/a", "/b"] && join_things(["/a", "/b"]) == "/a; /b"
+    assert checked_things("/a; /b", { t => space_place(t) }) == .Ok(["/a", "/b"])
+    assert checked_things("/a; here", { t => space_place(t) }) is .Err(why) && why.contains("here")
+    let many = std.text.join(["/p$i" for i in 0..SPACE_ITEMS_MAX + 1], ";")
+    assert checked_things(many, { t => space_place(t) }) is .Err(_) && checked_things("", { t => space_place(t) }) == .Ok([])
+}
+
+test "what is open becomes apps and window places, whatever the lines hold" {
+    let raw = "/A/Edit.app\tEdit\tMain\t0\t0\t5000\t10000\n/A/Edit.app\tEdit\tSide 2\t100\t200\t300\t400\n/A/Quiet.app\tQuiet\t\t0\t0\t0\t0\n"
+    let (apps, windows) = read_setup(raw)
+    assert apps.len() == 2 && apps[1].name == "Quiet" && windows.len() == 2
+    assert windows[1] == SpaceWindow { app: "/A/Edit.app", order: 1, display: "Side 2", x: 100, y: 200, w: 300, h: 400 }
+    for bad in ["", "x", "rel\tA\tM\t0\t0\t1\t1", "/A\tA\tM\t0\t0\t1", "/A\t\tM\t0\t0\t1\t1"] { assert read_setup(bad).0.is_empty() }
+    for bad in ["/A\tA\tM\t0\t0\t0\t9", "/A\tA\tM\t-1\t0\t9\t9", "/A\tA\tM\t0\t0\t10001\t9", "/A\tA\tM\tx\t0\t1\t9"] { assert read_setup(bad).0.len() == 1 && read_setup(bad).1.is_empty() }
+    assert read_setup("/A/Edit.app\tEdit\tM\t0\t0\t9\t9\n".repeat(200)).1.len() == SPACE_WINDOWS_MAX
+}
+
+test "a file edited by hand cannot bring in what the forms refuse" {
+    let bad = Workspace {
+        name: "Work", apps: [SpaceApp { name: "x", path: "relative" }], places: ["/ok", "/a/../b"], sites: ["https://a.example", "file:///x"], containers: ["db", "--rm"]
+        project: "/a/../b", editor: "x; rm", terminals: ["nope"], windows: [SpaceWindow { app: "/A", w: 0, h: 5 }], at: .Some(SpaceTime { minute: 5000 })
+    }
+    let list = tidy_spaces([bad, Workspace { name: "WORK" }, Workspace { name: "" }, Workspace { name: " x" }])
+    assert list.len() == 1
+    let w = list[0].clone()
+    assert w.apps.is_empty() && w.places == ["/ok"] && w.sites == ["https://a.example"] && w.containers == ["db"] && w.project.is_empty() && w.editor.is_empty() && w.terminals.is_empty()
+    assert w.windows.is_empty() && w.at is .None
+    let old: Option<Workspace> = try std.json.decode<Workspace>(r#"{"name":"Old","later_field":3}"#)
+    assert old is .Some(kept) && kept.name == "Old" && space_summary(kept) == "Nothing in it yet"
+}
+
+test "a summary counts in words" {
+    let w = Workspace { name: "A", project: "/code/site", apps: [SpaceApp {}], places: ["/a", "/b"], at: .Some(SpaceTime { minute: 545, days: "weekdays" }) }
+    assert space_summary(w) == "site · 1 app · 2 places · Weekdays 9:05 AM"
+}
+
+test "a workspace opens at its time, once, and not hours late" {
+    let day: u64 = 86_400
+    // Day 4 was Monday, January 5, 1970.
+    let t = SpaceTime { minute: 540 }
+    assert t.advance(4 * day) == (SpaceDue.No, 9 * 3600) && t.next == .Some(4)
+    assert t.advance(4 * day + 9 * 3600 + 2) == (SpaceDue.Now, day - 2)
+    assert t.advance(4 * day + 9 * 3600 + 3).0 == .No
+    // The clock goes back an hour: it does not open again.
+    assert t.advance(4 * day + 8 * 3600 + 1800).0 == .No && t.next == .Some(5)
+    assert t.advance(5 * day + 13 * 3600).0 == .Missed
+    // A clock that was years ahead does not hold it back, and neither does an impossible day in the file.
+    for far in [9000u64, 18_446_744_073_709_551_615] {
+        t.next = .Some(far)
+        assert t.advance(6 * day) == (SpaceDue.No, 9 * 3600)
+    }
+}
+
+test "weekdays skip the weekend, and changed days never stop Vein" {
+    let day: u64 = 86_400
+    let t = SpaceTime { minute: 540, days: "weekdays" }
+    // Friday, January 9, 1970, after nine: next is Monday.
+    let _ = t.advance(8 * day + 10 * 3600)
+    assert t.next == .Some(11)
+    let rest = SpaceTime { minute: 540, days: "weekends" }
+    let _ = rest.advance(8 * day)
+    assert rest.next == .Some(9)
+    let odd = SpaceTime { minute: 1439, days: "weekdays", next: .Some(9) }
+    assert odd.advance(9 * day + 60).0 == .No
+    assert SpaceTime { minute: 99_999, days: "?" }.label().starts_with("Daily")
+}
+
+test "an app of the store stays in a workspace where there is a store" {
+    let w = Workspace { name: "Work", apps: [SpaceApp { name: "Calculator", path: "${STORE_APP}Calc!App" }] }
+    assert tidy_spaces([w])[0].apps.len() == (if lives_in_store("${STORE_APP}Calc!App") { 1 } else { 0 })
+    assert !lives_in_store("/Applications/X.app")
+}

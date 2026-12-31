@@ -1,0 +1,68 @@
+/// The things that can be found.
+namespace vein
+
+@derive(Copy, Eq) pub enum Kind { App, Pane, File, Calc, Web, Command, Script, Link, Clip, Extension, Skin, Snippet, Window, Dev, Ai, Tool, Place }
+
+/// One thing that can be found. `target` is a path, a web address, a command name or a sum's result.
+@derive(Eq) pub struct Item {
+    kind: Kind
+    title: str
+    detail: str
+    target: str
+    /// An SF Symbol name; empty draws the icon of the file at `target`.
+    symbol: str = ""
+    /// Drawn instead of a symbol.
+    emoji: str = ""
+    /// Optional `#RRGGBB` hex for live colour swatch previews.
+    swatch: str = ""
+    /// Other words that find it.
+    words: str = ""
+    /// The quicklink whose address `target` is, for a line that fills in what was typed.
+    link: str = ""
+}
+
+fn kind_name(k: Kind) -> str {
+    match k {
+        .App => "Application"
+        .Pane => system_settings_name()
+        .File => "File"
+        .Calc => "Result"
+        .Web => "Web"
+        .Command => "Command"
+        .Script => "Script"
+        .Link => "Quicklink"
+        .Clip => "Copied"
+        .Extension => "Extension"
+        .Skin => "Skin"
+        .Snippet => "Snippet"
+        .Window => "Window"
+        .Dev => "Dev Tool"
+        .Ai => "AI"
+        .Tool => "Tool"
+        .Place => "Place"
+    }
+}
+
+/// Whether something needs a permission that Vein does not have.
+fn item_locked(s: State, item: Item) -> bool {
+    (item.kind == .Command && s.moment_locked(item.target)) || (item.kind == .Window && !s.can_paste) || (item.kind == .Place && parse_place_target(item.target) == .Some(.Windows) && !s.can_paste)
+}
+
+fn tile_locked(s: State, place: Place) -> bool {
+    match place {
+        .Windows => !s.can_paste
+        .Clipboard => s.prefs.clipboard && s.clip_access == 3
+        _ => false
+    }
+}
+
+/// The name of a tile at Home, for somebody who does not see the lock on it.
+fn tile_words(sign: Sign, locked: bool) -> str { if locked { "${sign.title}, needs permission" } else { sign.title.clone() } }
+
+/// What a line of a place leads to, and how it looks.
+struct LineLook { key: str, symbol: str, words: str = "" }
+
+/// A command of the place whose targets begin with `place`.
+fn place_line(place: str, title: str, detail: str, k: LineLook) -> Item {
+    Item { kind: .Command, title: title.clone(), detail: detail.clone(), target: "$place:${k.key}", symbol: k.symbol.clone(), words: k.words.clone() }
+}

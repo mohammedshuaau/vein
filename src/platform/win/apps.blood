@@ -1,0 +1,41 @@
+/// Installed apps on Windows: Start Menu shortcuts (`.lnk`) and executables (`.exe`).
+namespace vein
+
+fn win_app_folders(home: str) -> Vec<str> {
+    [
+        "C:/ProgramData/Microsoft/Windows/Start Menu/Programs"
+        "$home/AppData/Roaming/Microsoft/Windows/Start Menu/Programs"
+    ]
+}
+
+/// Scans Windows Start Menu folders up to two levels deep for `.lnk` and `.exe` apps.
+pub fn win_find_apps(home: str) -> Vec<Item> needs { std.sys.Fs } {
+    let out: Vec<Item> = []
+    let seen: Vec<str> = []
+    for root in win_app_folders(home) {
+        win_scan_dir(root, 0, mut seen, mut out)
+    }
+    out.sort_by { a, b => lower(a.title).cmp(lower(b.title)) }
+    out
+}
+
+fn win_scan_dir(dir: str, depth: u64, mut seen: Vec<str>, mut out: Vec<Item>) needs { std.sys.Fs } {
+    if depth > 2 || out.len() >= 400 { return }
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    for e in entries ?? [] {
+        if e.name.starts_with(".") { continue }
+        let full = "$dir/${e.name}"
+        if e.kind == .Dir {
+            win_scan_dir(full, depth + 1, mut seen, mut out)
+        } else {
+            let low = lower(e.name)
+            if !(low.ends_with(".lnk") || low.ends_with(".exe")) { continue }
+            if low.contains("uninstall") { continue }
+            let title = e.name[0..e.name.len() - 4].clone()
+            let key = lower(title)
+            if title.is_empty() || seen.contains(key) { continue }
+            seen.push(key)
+            out.push(Item { kind: .App, title, detail: "", target: full })
+        }
+    }
+}

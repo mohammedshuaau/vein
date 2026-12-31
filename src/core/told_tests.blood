@@ -1,0 +1,46 @@
+/// What people are told: the right thing, at the right time, where they look.
+namespace vein
+
+test "what could not be deleted stays on the screen" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Polish { msg: .EverythingDeleted { ok: true, reason: "Deleted, except the encryption key" } })
+    send(mut s, .Find { msg: .Deleted { ok: true } })
+    assert s.note is .Some(n) && n.text.contains("except") && !n.ok
+}
+
+test "a file that stayed after Settings asked for it to go is told on the screen, and not at the next opening" {
+    let s = sample()
+    s.shown = false
+    send(mut s, .Find { msg: .Deleted { ok: false } })
+    assert s.hud is .Some(h) && !h.ok && s.note is .None
+    s.hud = .None
+    send(mut s, .Find { msg: .Pictures { msg: .NotForgotten } })
+    assert s.hud is .Some(_) && s.note is .None
+    s.toggle_home_tile("dev")
+    send(mut s, .Tiles { msg: .Reset })
+    assert s.note is .None
+}
+
+test "the settings of an extension say what each one is" {
+    let s = with_ext(ExtManifest { preferences: [ExtPref { name: "wait", title: "Seconds to wait", placeholder: "5" }, ExtPref { name: "key", title: "Key" }], ..demo_ext() })
+    send(mut s, .Shown)
+    send(mut s, .Polish { msg: .ExtPrefsLoaded { name: demo_ext().name, values: [] } })
+    assert s.fields[0].placeholder == "Seconds to wait, such as 5" && s.fields[1].placeholder == "Key"
+    assert field_name("Server, such as https://api.example.com") == "Server" && field_name("Start time. Empty means all day") == "Start time" && field_name("Name.") == "Name"
+    assert field_name("Hostname (e.g. example.com)") == "Hostname"
+}
+
+test "the password of the server is only replaced where there is one" {
+    let s = sample()
+    s.sync.setup = SyncSetup { on: true, kind: "server", place: "https://dav.example", user: "" }
+    assert !(for i in s.sync_making() { if i.title == "Replace the Server Password" { break true } } else { false })
+    s.sync.setup.user = "ada"
+    assert (for i in s.sync_making() { if i.title == "Replace the Server Password" { break true } } else { false })
+}
+
+test "one display is said to be the reason when a window cannot go to the next" {
+    let s = sample()
+    send(mut s, .WindowPlaced { status: -3 })
+    assert s.hud is .Some(h) && h.text.contains("one display")
+}

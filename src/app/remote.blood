@@ -1,0 +1,257 @@
+/// Other machines at work. One thread hands the work on: looking around, commands, copying and tunnels each have a thread of their own,
+/// so that a long copy never holds up anything else. All of them sleep until they are needed.
+namespace vein
+
+const LOOK_NS: u64 = 25_000_000_000
+/// Machines that are asked at the same time whether they are up.
+const CHECK_AT_ONCE: u64 = 8
+
+fn carry_remote(home: str, work: RemoteEffect, remote: std.sync.Channel<RemoteEffect>, desk: std.sync.Channel<DeskJob>, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost, Native } {
+    match work {
+        // What was copied is read first, and forgetting it stays behind that.
+        .KeepSecret { machine, kind, .. } => { let _ = desk.send(.KeepMachine { machine: machine.clone(), kind: kind.clone() }) }
+        .DropSecret { .. } => { let _ = desk.send(.ToRemote { work: work.clone() }) }
+        .Save => s.keep_file("remote.json", std.json.encode(s.remote.book))
+        _ => if remote.send(work.clone()) is .Err { tell(mut r, mut s, .Noted { note: Note { text: "Could not start. Reopen Vein.", ok: false } }) }
+    }
+}
+
+fn run_remote(room: MediaRoom, remote: std.sync.Channel<RemoteEffect>, answers: std.sync.Channel<Answer>)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Native } {
+    let looks = std.sync.Channel.new<RemoteEffect>(0)
+    defer std.sync.Channel.release(move looks)
+    let deeds = std.sync.Channel.new<RemoteEffect>(0)
+    defer std.sync.Channel.release(move deeds)
+    let copies = std.sync.Channel.new<RemoteEffect>(0)
+    defer std.sync.Channel.release(move copies)
+    let gates = std.sync.Channel.new<RemoteEffect>(0)
+    defer std.sync.Channel.release(move gates)
+    // What is quick and always done, and what a newer look must not end.
+    let asides = std.sync.Channel.new<RemoteEffect>(0)
+    defer std.sync.Channel.release(move asides)
+    let checks = std.sync.Channel.new<RemoteEffect>(0)
+    defer std.sync.Channel.release(move checks)
+    // The number of the run that is to stop. It can arrive before the run has begun.
+    let cut_deed = std.sync.Mutex.new<Vec<u64>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move cut_deed) }
+    let cut_copy = std.sync.Mutex.new<Vec<u64>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move cut_copy) }
+    scope {
+        let looker = fork { run_looks(room, looks, answers) }
+        let helper = fork { run_asides(room, asides, answers) }
+        let checker = fork { run_checks(room, checks, answers) }
+        let doer = fork { run_deeds(room, deeds, cut_deed, answers) }
+        let copier = fork { run_deeds(room, copies, cut_copy, answers) }
+        let keeper = fork { run_tunnels(room, gates, answers) }
+        loop {
+            let next: Option<RemoteEffect> = try remote.recv()
+            let .Some(work) = move next else { break }
+            match move work {
+                .Check { machines } => { let _ = checks.send(.Check { machines }) }
+                .StopRun { run } => stop_run(cut_deed, run)
+                .StopCopy { run } => stop_run(cut_copy, run)
+                .Fetch { run, machine, from, folder, size } => { let _ = copies.send(.Fetch { run, machine, from, folder, size }) }
+                .Send { run, machine, from, folder } => { let _ = copies.send(.Send { run, machine, from, folder }) }
+                .OpenTunnel { run, tunnel, machine } => { let _ = gates.send(.OpenTunnel { run, tunnel, machine }) }
+                .CloseTunnel { name } => { let _ = gates.send(.CloseTunnel { name }) }
+                .Run { run, machine, title, command } => { let _ = deeds.send(.Run { run, machine, title, command }) }
+                .Change { run, machine, service, name, verb } => { let _ = deeds.send(.Change { run, machine, service, name, verb }) }
+                .Facts { run, machine } => { let _ = looks.send(.Facts { run, machine }) }
+                .List { run, machine, folder } => { let _ = looks.send(.List { run, machine, folder }) }
+                .Boxes { run, machine } => { let _ = looks.send(.Boxes { run, machine }) }
+                .Services { run, machine } => { let _ = looks.send(.Services { run, machine }) }
+                other => { let _ = asides.send(move other) }
+            }
+        }
+        std.sync.Channel.close(looks)
+        std.sync.Channel.close(asides)
+        std.sync.Channel.close(checks)
+        std.sync.Channel.close(deeds)
+        std.sync.Channel.close(copies)
+        std.sync.Channel.close(gates)
+        std.tasks.Task.join_ok(move looker)
+        std.tasks.Task.join_ok(move helper)
+        std.tasks.Task.join_ok(move checker)
+        std.tasks.Task.join_ok(move doer)
+        std.tasks.Task.join_ok(move copier)
+        std.tasks.Task.join_ok(move keeper)
+    }
+}
+
+/// False when Vein quits.
+fn tell_remote(move msg: RemoteMsg, answers: std.sync.Channel<Answer>) -> bool needs { Native } {
+    if answers.send(.Remote { msg: move msg }) is .Err { return false }
+    Native.post(EV_WORK)
+    true
+}
+
+fn run_looks(room: MediaRoom, looks: std.sync.Channel<RemoteEffect>, answers: std.sync.Channel<Answer>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    loop {
+        let next: Option<RemoteEffect> = try looks.recv()
+        let .Some(work) = move next else { return }
+        if !tell_remote(look_there(room, move work, looks), answers) { return }
+    }
+}
+
+/// A newer look means that nobody waits for this one any more.
+fn look_there(room: MediaRoom, move work: RemoteEffect, looks: std.sync.Channel<RemoteEffect>) -> RemoteMsg needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    match move work {
+        .Facts { run, machine } => match ask_there(room, machine, facts_script(), "", looks) {
+            .Ok(said) => .Facts { run, facts: .Some(read_machine_facts(said)), why: "" }
+            .Err(why) => .Facts { run, facts: .None, why }
+        }
+        .List { run, machine, folder } => {
+            let steps = match list_steps(folder) { .Ok(t) => t, .Err(why) => return .Listed { run, place: "", files: [], why } }
+            let end = talk(room, Talk { machine: machine.clone(), files: true, lists: true, said: steps, patience_ns: LOOK_NS }, { _ => looks.len() > 0 })
+            if !end.ok { return .Listed { run, place: "", files: [], why: if end.why.is_empty() { sftp_trouble(end.text, machine) } else { end.why } } }
+            let (place, files) = read_listing(end.text)
+            .Listed { run, place, more: end.cut || files.len() >= REMOTE_FILES_MAX, files, why: "" }
+        }
+        .Boxes { run, machine } => match ask_there(room, machine, containers_script(), "", looks) {
+            .Ok(said) => .Boxes { run, list: read_boxes(said), why: if has_mark(said, "none") { "Docker is not installed on ${machine.name}" } else if has_mark(said,
+                "end") { "" } else { "Docker did not answer: ${shorten(last_line(said_words(said)), 160)}" } }
+            .Err(why) => .Boxes { run, list: [], why }
+        }
+        .Services { run, machine } => match ask_there(room, machine, services_script(), "", looks) {
+            .Ok(said) => .Services { run, list: read_services(said), why: if has_mark(said, "none") { "${machine.name} has no systemd, so Vein cannot list its services" } else if has_mark(said,
+                "end") { "" } else { "The services could not be listed" } }
+            .Err(why) => .Services { run, list: [], why }
+        }
+        _ => .Trouble { why: "Vein cannot look at that" }
+    }
+}
+
+fn run_asides(room: MediaRoom, asides: std.sync.Channel<RemoteEffect>, answers: std.sync.Channel<Answer>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    loop {
+        let next: Option<RemoteEffect> = try asides.recv()
+        let .Some(work) = move next else { return }
+        if work is .Load {
+            let unopened = Unopened {}
+            let raw = load_vault<RemoteBook>(room.home, "remote.json", mut unopened) ?? RemoteBook {}
+            let book = tidy_book(raw)
+            // Something in it was changed by hand and cannot be used. The next save would lose it.
+            if book != raw && !keep_copy("${data_folder(room.home)}/remote.json") { unopened.locked.push("remote.json") }
+            if answers.send(.RemoteLoaded { book, found: read_ssh_settings(room.home), unopened }) is .Err { return }
+            Native.post(EV_WORK)
+            continue
+        }
+        // While Vein quits nobody could write down any more that there is one, and then it would lie in the keychain for ever.
+        if stopped() && work is .KeepSecret { .. } { continue }
+        if !tell_remote(do_aside(room, move work), answers) { return }
+    }
+}
+
+fn do_aside(room: MediaRoom, move work: RemoteEffect) -> RemoteMsg needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    match move work {
+        .Wake { name, card } => .Woken { name, ok: Native.wake_card(card_bytes(card).view_of()) > 0 }
+        .Terminal { machine, app } => {
+            let (program, args, address) = remote_terminal(machine, if is_safe_open_app(app) { app } else { "" })
+            let ok = if address.is_empty() { start_terminal(program, args, room.home, room.paths, room.env_vars) } else { Native.open(std.bytes.of_str(address)) == 1 }
+            // Only a problem is told, because the terminal shows by itself.
+            if ok { .Found { found: read_ssh_settings(room.home) } } else { .Trouble { why: "The terminal could not be opened. Choose another one with Choose Terminal App" } }
+        }
+        .KeepSecret { machine, kind, secret } => keep_secret(room, machine, kind, secret)
+        .DropSecret { name } => .SecretDropped { name: name.clone(), ok: Native.secret_del(std.bytes.of_str(machine_account(name))) == 1 }
+        _ => .Found { found: read_ssh_settings(room.home) }
+    }
+}
+
+/// The secret is saved together with where it belongs, as `ssh` understands the machine now.
+fn keep_secret(room: MediaRoom, m: Machine, kind: str, secret: str) -> RemoteMsg needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let at = reach_of(room, m)
+    let why = if at.host.is_empty() { "ssh does not know where ${m.name} is" }
+        else if has_control_chars(secret) { "What you copied has more than one line" }
+        else if Native.secret_set(std.bytes.of_str(machine_account(m.name)), std.bytes.of_str(secret)) == 1 { "" } else { "The keychain did not take it" }
+    .SecretKept { name: m.name.clone(), kind: kind.clone(), place: at.place(), why }
+}
+
+/// Runs one of Vein's own scripts there. `with` is what the user picked, and arrives as a line of its own.
+fn ask_there(room: MediaRoom, m: Machine, script: str, with: str, looks: std.sync.Channel<RemoteEffect>) -> Result<str, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let end = talk(room, Talk { machine: m.clone(), command: script.clone(), said: with.clone(), patience_ns: LOOK_NS }, { _ => looks.len() > 0 })
+    script_answer(end, m)
+}
+
+fn script_answer(end: TalkEnd, m: Machine) -> Result<str, str> {
+    if !end.why.is_empty() { return .Err(end.why.clone()) }
+    if has_mark(end.text, "vein") { return .Ok(end.text.clone()) }
+    if end.code == 255 { return .Err(explain_ssh(end.text, m)) }
+    .Err("${m.name} answered, but not in a way Vein understands. This needs a system with a Unix shell, such as Linux")
+}
+
+/// The settings of `ssh` with the files they include, a few levels deep.
+fn read_ssh_settings(home: str) -> Vec<Machine> needs { std.sys.Fs } {
+    let left: Vec<str> = ["$home/.ssh/config"]
+    let done: Vec<str> = []
+    let out: Vec<Machine> = []
+    while !left.is_empty() && done.len() < 50 {
+        let next: Option<str> = try left.pop()
+        let path = next ?? ""
+        if done.contains(path) { continue }
+        done.push(path.clone())
+        // Often a link into a folder with other settings, so links are followed.
+        let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, 1_048_576)
+        let .Some(b) = raw else { continue }
+        let text = std.text.from_utf8_lossy(b.view_of())
+        for m in read_machines(text) { out.push(m.clone()) }
+        for name in included_files(text) {
+            let full = if name.starts_with("~/") { "$home${name[1..name.len()]}" } else if is_abs_path(name) { name.clone() } else { "$home/.ssh/$name" }
+            for f in files_like(full) { left.push(f.clone()) }
+        }
+    }
+    out
+}
+
+/// The files that a name with one star in its last part means.
+fn files_like(path: str) -> Vec<str> needs { std.sys.Fs } {
+    if !path.contains("*") { return [path.clone()] }
+    let dir = folder_of(path)
+    let parts = file_name(path).split("*")
+    if parts.len() != 2 || dir.contains("*") { return [] }
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let out = [inside(dir, e.name) for e in entries ?? [] if e.kind != .Dir && !e.name.starts_with(".") && e.name.len() >= parts[0].len() + parts[1].len() && e.name.starts_with(parts[0]) && e.name.ends_with(parts[1])]
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+fn run_checks(room: MediaRoom, checks: std.sync.Channel<RemoteEffect>, answers: std.sync.Channel<Answer>)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks, Native } {
+    loop {
+        let next: Option<RemoteEffect> = try checks.recv()
+        let .Some(work) = move next else { return }
+        if work is .Check { machines } { check_all(room, machines, answers) }
+    }
+}
+
+fn check_all(room: MediaRoom, all: Vec<Machine>, answers: std.sync.Channel<Answer>) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks, Native } {
+    let _ = std.tasks.for_n_bounded(all.len(), CHECK_AT_ONCE, { i =>
+        let _ = tell_remote(.Checked { name: all[i].name.clone(), state: if stopped() { .Silent } else { check_one(room, all[i]) } }, answers)
+    })
+}
+
+/// Asks only whether something takes connections there. Behind another machine that cannot be seen, so then it signs in.
+fn check_one(room: MediaRoom, m: Machine) -> UpState needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, Native } {
+    let at = reach_of(room, m)
+    if at.host.is_empty() { return .Unknown }
+    if at.through {
+        let end = talk(room, Talk { machine: m.clone(), command: "exit 0", patience_ns: LOOK_NS }, { _ => false })
+        let low = lower(end.text)
+        // Being turned away is an answer too.
+        return if end.why.is_empty() && (end.code != 255 || low.contains("permission denied") || low.contains("host key")) { .Up { ms: 0 } } else { .Silent }
+    }
+    let found: Option<Vec<str>> = try std.sys.Dns.resolve(at.host)
+    let addresses: Vec<str> = if (try std.sys.SocketAddr.parse_ip(at.host, 22)) is .Ok(_) { [at.host.clone()] } else { found ?? [] }
+    if addresses.is_empty() { return .Unknown }
+    let refused = false
+    for i in 0..std.num.min<u64>(addresses.len(), 3) {
+        if stopped() { break }
+        // A test asks only this computer.
+        if !room.only_in.is_empty() && addresses[i] != "127.0.0.1" { continue }
+        let .Ok(to) = try std.sys.SocketAddr.parse_ip(addresses[i], at.port.to_u16()) else { continue }
+        let began = std.sys.Clock.now()
+        match try std.sys.Net.connect(to, .Some(std.os.Timespec { sec: 3, nsec: 0 })) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); return .Up { ms: std.num.max<u64>(1, (std.sys.Clock.now() - began) / 1_000_000) } }
+            .Err(e) => if e.kind is .Other { code } && is_refused(code) { refused = true }
+        }
+    }
+    if refused { .NoSsh } else { .Silent }
+}

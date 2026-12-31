@@ -1,0 +1,290 @@
+/// Discovering installed extensions on disk and running each in its own isolated child process.
+namespace vein
+
+const MANIFEST_MAX: u64 = 262144
+const EXT_TIMEOUT_NS: u64 = 10_000_000_000
+const EXT_IDLE_NS: u64 = 60_000_000_000
+/// Storage of 256 KB, preferences and tokens, written as JSON.
+const EXT_SEND_MAX: u64 = 1_048_576
+/// Requests to extensions stand in the same list of what nobody waits for as those to AI, far above them.
+const EXT_CALLS: u64 = 1_152_921_504_606_846_976
+
+/// One JSON-RPC request for the extension host. Without `renews` a token that is too old is left out, where nobody may wait for a service.
+struct ExtCall { req: u64, ext: ExtManifest, payload: str, push: bool, dark: bool, patience_ns: u64 = EXT_TIMEOUT_NS, renews: bool = true, memory: u64 = EXT_MEMORY_MAX }
+
+/// Commands sent to the extension host thread.
+enum ExtJob {
+    Stop { name: str }
+    Call { call: ExtCall }
+    Close { name: str, payload: str }
+}
+
+/// A live extension child process with its line buffer.
+struct LiveExt {
+    name: str
+    folder: str
+    /// What was allowed when it started, with the extensions it uses.
+    key: str
+    child: std.sys.IoChild
+    buf: std.bytes.Bytes
+    weight: Weight = Weight {}
+}
+
+pub fn extensions_dir(home: str) -> str { "${data_folder(home)}/extensions" }
+
+/// Scans `<data>/extensions/` for folders containing a valid `vein.json`, rejecting duplicate names and hashing code.
+pub fn find_extensions(home: str, mut known: KnownCode) -> Vec<ExtManifest> needs { std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<ExtManifest> = []
+    let seen: Vec<str> = []
+    let dir = extensions_dir(home)
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let cut_short: Vec<str> = [e.name.clone() for e in entries ?? [] if e.name.starts_with(PREVIOUS)]
+    if !cut_short.is_empty() {
+        for name in cut_short { restore_previous(home, extensions_dir(home), name) }
+        entries = try std.sys.Fs.list(dir)
+    }
+    let sources = known_sources(home)
+    for e in entries ?? [] {
+        if e.name.starts_with(".") || e.kind != .Dir { continue }
+        let folder = "$dir/${e.name}"
+        let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("$folder/vein.json", MANIFEST_MAX)
+        let .Some(bytes) = raw else { continue }
+        let text: Option<str> = try bytes.to_str()
+        let .Some(src) = text else { continue }
+        if parse_manifest(folder, src) is .Some(m) {
+            if seen.contains(m.name) {
+                std.sys.Stdio.eprintln("vein: skipped duplicate extension name “${m.name}” in ${e.name}")
+                continue
+            }
+            seen.push(m.name.clone())
+            let digest = known.digest(folder, src, m.run)
+            let source = for origin in sources { if origin.name == m.name { break origin.source.clone() } } else { "" }
+            // A signature that does not fit any more says nothing, and the changed files ask again anyway.
+            out.push(ExtManifest { digest, source, signer: known.signer(folder, src, m), ..m })
+        }
+    }
+    for i in 0..out.len() {
+        if out[i].needs.extensions.is_empty() { continue }
+        if needed_extensions(out, out[i].name) is .Ok(list) { out[i].beside = [NeededExt { name: x.name.clone(), folder: x.folder.clone(), run: x.run.clone(), digest: x.digest.clone() } for x in list] }
+    }
+    out.sort_by { a, b => a.title.cmp(b.title) }
+    out
+}
+
+/// Worker loop that owns extension child processes: zero CPU when none is running, stops idle child after `idle_ns`. Long, because the process lives in it
+/// and each kind of job hands it on in another way.
+fn run_extensions(home: str, path_list: str, env_vars: Vec<(str, str)>, idle_ns: u64, jobs: std.sync.Channel<ExtJob>, answers: std.sync.Channel<Answer>,
+    stops: std.sync.Mutex<Vec<u64>>, only_in: str = "", look_ns: u64 = EXT_LOOK_NS)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let live: Option<LiveExt> = .None
+    let warm = false
+    let rested: u64 = 0
+    loop {
+        let next: Option<ExtJob> = if !warm {
+            let got: Option<ExtJob> = try jobs.recv()
+            if got is .None { break }
+            got
+        } else {
+            let rest = std.num.min<u64>(idle_ns - rested, look_ns)
+            let received = jobs.recv_timeout(rest)
+            match received {
+                .Ok(job) => { rested = 0; .Some(job.clone()) }
+                .Err(.Timeout) => {
+                    rested += rest
+                    live = after_rest(move live, home, rested >= idle_ns)
+                    warm = live is .Some(_)
+                    if !warm { rested = 0 }
+                    continue
+                }
+                .Err(.Closed) => break
+            }
+        }
+        let .Some(job) = move next else { continue }
+        match move job {
+            .Stop { name } => {
+                live = match move live {
+                    .Some(p) => if p.name == name { stop_ext(.Some(move p)); warm = false; .None } else { .Some(move p) }
+                    .None => .None
+                }
+            }
+            .Close { name, payload } => {
+                live = match move live {
+                    .Some(p) => {
+                        if p.name == name {
+                            let alive = (try p.child.try_wait()) is .Ok(.None)
+                            if alive && payload.len() <= 4096 {
+                                match try p.child.write_some(std.bytes.of_str("$payload\n")) {
+                                    .Ok(_) => .Some(move p)
+                                    .Err(_) => { stop_ext(.Some(move p)); warm = false; .None }
+                                }
+                            } else {
+                                stop_ext(.Some(move p))
+                                warm = false
+                                .None
+                            }
+                        } else { .Some(move p) }
+                    }
+                    .None => .None
+                }
+            }
+            .Call { call } => {
+                if gave_up(stops, call.req) { continue }
+                let (next_live, is_warm, answer) = call_ext_until(move live, home, path_list, env_vars, call, stops, only_in)
+                live = move next_live
+                warm = is_warm
+                if answers.send(move answer) is .Err { break }
+                Native.post(EV_WORK)
+            }
+        }
+    }
+    stop_ext(move live)
+}
+
+/// Whether nobody waits for this answer any more. Giving one up also gives up all before it.
+fn gave_up(stops: std.sync.Mutex<Vec<u64>>, req: u64) -> bool { stops.with { v => for x in v { if x >= EXT_CALLS + req { break true } } else { false } } }
+
+fn stop_ext(move live: Option<LiveExt>) needs { std.sys.Process } {
+    if move live is .Some(proc) {
+        let LiveExt { child, .. } = move proc
+        child.abort()
+    }
+}
+
+/// One request that is waited for until its time is up.
+fn call_ext(move live: Option<LiveExt>, home: str, path_list: str, env_vars: Vec<(str, str)>, call: ExtCall, only_in: str = "") -> (Option<LiveExt>, bool, Answer)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let stops = std.sync.Mutex.new<Vec<u64>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move stops) }
+    call_ext_until(move live, home, path_list, env_vars, call, stops, only_in)
+}
+
+/// What an extension gets with `open`: its preferences, its storage and its tokens.
+fn opening_line(home: str, ext: str, req: u64, command: str, tokens: Vec<ExtKv>, method: str) -> str needs { std.sys.Fs } {
+    encode_open(req, command, read_ext_prefs(home, ext), read_ext_kv(home, ext), tokens, method)
+}
+
+/// Reuses a healthy matching process or spawns a fresh one, sends one JSON line, and reads one bounded line back.
+priv fn call_ext_until(
+    move live: Option<LiveExt>,
+    home: str,
+    path_list: str,
+    env_vars: Vec<(str, str)>,
+    call: ExtCall,
+    stops: std.sync.Mutex<Vec<u64>>,
+    only_in: str = "",
+) -> (Option<LiveExt>, bool, Answer) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let req = call.req
+    let ext = call.ext.clone()
+    let current: Option<LiveExt> = match move live {
+        .Some(p) => {
+            let alive = p.name == ext.name && p.folder == ext.folder && p.key == trust_key(ext) && (try p.child.try_wait()) is .Ok(.None)
+            if alive { .Some(move p) } else {
+                stop_ext(.Some(move p))
+                .None
+            }
+        }
+        .None => .None
+    }
+    let fresh = false
+    let ready: Option<LiveExt> = match move current {
+        .Some(p) => .Some(move p)
+        .None => match { fresh = true; spawn_ext(home, path_list, env_vars, ext, call.dark) } {
+            .Ok(proc) => .Some(move proc)
+            .Err(reason) => return (.None, false, .ExtFailed { req, name: ext.name.clone(), reason })
+        }
+    }
+    let .Some(proc) = move ready else { return (.None, false, .ExtFailed { req, name: ext.name.clone(), reason: "Could not start ${ext.title}." }) }
+    proc.weight.most = call.memory
+    let payload = call.payload.clone()
+    let (method, command) = request_head(payload)
+    let opens = method == "open" || method == "background"
+    // A process that begins now has to hear who is signed in, whatever it is asked first.
+    let ready = if opens || fresh { tokens_for(MediaRoom { home: home.clone(), paths: tool_path(home, path_list), env_vars: env_vars.clone(), only_in: only_in.clone() }, ext, call.renews) } else { ReadyTokens {} }
+    if opens && !command.is_empty() { payload = opening_line(home, ext.name, req, command, ready.list, method) }
+    let t0 = std.sys.Clock.now()
+    // Both questions share it, or a slow one could take twice as long as it may.
+    let until = t0 + call.patience_ns
+    // One that rested was ended, with everything it was told. It hears that again before it is asked something.
+    let told: Result<str, str> = if fresh && !opens && !command.is_empty() { ask_ext(mut proc, ext.title, opening_line(home, ext.name, req, command, ready.list, "open"), until, call, stops) } else { .Ok("") }
+    let got: Result<str, str> = match told { .Ok(_) => ask_ext(mut proc, ext.title, payload, until, call, stops), .Err(why) => .Err(why) }
+    match got {
+        .Ok(line) => {
+            let answer: Answer = .ExtReplied { req, name: ext.name.clone(), line, push: call.push, ms: (std.sys.Clock.now() - t0) / 1_000_000, memory: proc.weight.bytes, ended: ready.ended.clone() }
+            (.Some(move proc), true, answer)
+        }
+        .Err(reason) => {
+            stop_ext(.Some(move proc))
+            (.None, false, .ExtFailed { req, name: ext.name.clone(), reason, ended: ready.ended.clone() })
+        }
+    }
+}
+
+/// Starts the code that was allowed, and holds off updates until it runs.
+fn spawn_ext(home: str, path_list: str, env_vars: Vec<(str, str)>, ext: ExtManifest, dark: bool) -> Result<LiveExt, str> needs { std.sys.Fs, std.sys.Process } {
+    if !ensure_private_dir(data_folder(home)) { return .Err("Could not create the folder for ${ext.title}.") }
+    let .Some(held) = hold_code(home) else { return .Err("Could not start ${ext.title}. Check the permissions of Vein's folder.") }
+    let started = spawn_unchanged(home, path_list, env_vars, ext, dark)
+    std.sys.Fs.close_quiet(move held)
+    move started
+}
+
+fn spawn_unchanged(home: str, path_list: str, env_vars: Vec<(str, str)>, ext: ExtManifest, dark: bool) -> Result<LiveExt, str> needs { std.sys.Fs, std.sys.Process } {
+    if !unchanged_code(ext.folder, "vein.json", ext.run, ext.digest) { return .Err("${ext.title} changed since you allowed it. Open it again to review it.") }
+    if !ext.needs.extensions.is_empty() && ext.beside.is_empty() { return .Err("${ext.title} needs an extension that is not here.") }
+    for x in ext.beside { if !unchanged_code(x.folder, "vein.json", x.run, x.digest) { return .Err("${x.name}, which ${ext.title} uses, changed since you allowed it. Open it again to review it.") } }
+    let data = "${data_folder(home)}/extension-data/${ext.name}"
+    let logs = "${data_folder(home)}/extensions-logs"
+    if !ensure_private_dir(data) || !ensure_private_dir(logs) {
+        return .Err("Could not create the folder for ${ext.title}.")
+    }
+    let log_path = "$logs/${ext.name}.log"
+    prepare_log_file(log_path)
+    let full_path = tool_path(home, path_list)
+    let program = resolve_program(ext.run[0], full_path)
+    if program.is_empty() { return .Err("${ext.run[0]}, which ${ext.title} needs, was not found. Check that it is installed.") }
+    if !is_real_folder(data) || !ensure_private_dir("$data/tmp") || !is_real_folder("$data/tmp") { return .Err("Could not create the folder for ${ext.title}.") }
+    // A path within its own folder means that folder, also behind the program that keeps the limits.
+    let line = fence_for(home, ext, program, data)
+    line.push(program)
+    for i in 1..ext.run.len() { line.push(ext.run[i].clone()) }
+    let cmd = std.sys.command(line[0].clone())
+    for i in 1..line.len() { cmd.args.push(line[i].clone()) }
+    cmd.cwd = ext.folder.clone()
+    cmd.env = .Some(ext_env(full_path, env_vars, ext, data, .Some(dark)))
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .File { path: log_path, append: true }
+        own_group: true
+        reset_sigpipe: false
+        detached: false
+    }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    match move started {
+        .Ok(child) => .Ok(LiveExt { name: ext.name.clone(), folder: ext.folder.clone(), key: trust_key(ext), child, buf: std.bytes.Bytes.new() })
+        .Err(_) => .Err("Could not start ${ext.title}. Check that “${ext.run[0]}” is installed.")
+    }
+}
+
+fn ext_env(full_path: str, env_vars: Vec<(str, str)>, ext: ExtManifest, data: str, dark: Option<bool>) -> Vec<str> {
+    let needs = std.text.join(["${std.json.encode(x.name)}:${std.json.encode(x.folder)}" for x in ext.beside], ",")
+    let temporary: Vec<str> = ["TMPDIR", "TMP", "TEMP"]
+    let base = [w.clone() for w in safe_child_env(full_path, env_vars, []) if !temporary.contains(w.split("=")[0])]
+    let own: Vec<str> = [
+        "VEIN=1"
+        // Python would write its cache beside the code, and the code would no longer be what was allowed.
+        "PYTHONDONTWRITEBYTECODE=1"
+        VERSION_LINE
+        "VEIN_DATA=$data"
+        "VEIN_PREFS_FILE=$data/prefs.json"
+        "VEIN_STORAGE_FILE=$data/kv.json"
+        "VEIN_EXTENSION=${ext.name}"
+        // The folders of the extensions it needs, by name.
+        "VEIN_NEEDS={$needs}"
+    ]
+    // Only for what is drawn, not for tools of an AI.
+    if dark is .Some(d) { own.push("VEIN_DARK=${if d { "1" } else { "0" }}") }
+    for name in temporary { own.push("$name=$data/tmp") }
+    for w in own { base.push(w.clone()) }
+    base
+}

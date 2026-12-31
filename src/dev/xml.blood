@@ -1,0 +1,312 @@
+/// Checking and formatting XML (`DEV-02`).
+namespace vein
+
+const XML_MAX_DEPTH: u64 = 128
+
+/// Validates and pretty-prints XML (`DEV-02`). Reports exact line/column on mismatch or unclosed tags.
+/// Long, because it is one walk through the text: every kind of mark is a case of the same loop and shares its place, line and depth.
+pub fn dev_xml_format(input: str, check_only: bool) -> DevOut {
+    let raw = input.trim()
+    if raw.is_empty() { return DevOut { ok: false, text: "Paste XML text to format or check.", copy: "" } }
+    let bytes = std.bytes.of_str(raw)
+    let n = bytes.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let col: u64 = 1
+    let stack: Vec<str> = []
+    let lines: Vec<str> = []
+    // For each open element: its line, where its content begins, and whether there are words in it. Then a space more would be another text.
+    let insides: Vec<(u64, u64, bool)> = []
+    let roots: u64 = 0
+    let elems: u64 = 0
+    let own_entities = false
+    // No such sign may stand anywhere in XML, not even written as a number.
+    for at in 0..n {
+        if bytes[at] >= 32 || bytes[at] == '\t' || bytes[at] == '\n' || bytes[at] == '\r' { continue }
+        advance_pos(bytes, 0, at, mut line, mut col)
+        return DevOut { ok: false, text: "Invalid XML at line $line, col $col: a sign that nobody sees, with the number ${bytes[at]}", copy: "" }
+    }
+    while i < n {
+        if bytes[i] == '<' {
+            if i + 4 <= n && starts_bytes(bytes, i, "<!--") {
+                let start_l = line
+                let start_c = col
+                let .Some(end_pos) = find_bytes(bytes, i + 4, "-->") else {
+                    return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: unclosed comment", copy: "" }
+                }
+                let tok = raw[i..end_pos + 3].clone()
+                if raw[i + 4..end_pos].contains("--") || (end_pos > i + 4 && bytes[end_pos - 1] == '-') {
+                    return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: two dashes may only stand at the ends of a comment", copy: "" }
+                }
+                lines.push("${indent_str(stack.len())}$tok")
+                advance_pos(bytes, i, end_pos + 3, mut line, mut col)
+                i = end_pos + 3
+                continue
+            }
+            if i + 9 <= n && starts_bytes(bytes, i, "<![CDATA[") {
+                let start_l = line
+                let start_c = col
+                let .Some(end_pos) = find_bytes(bytes, i + 9, "]]>") else {
+                    return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: unclosed CDATA section", copy: "" }
+                }
+                let tok = raw[i..end_pos + 3].clone()
+                if stack.is_empty() { return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: text outside root element", copy: "" } }
+                insides[insides.len() - 1].2 = true
+                lines.push("${indent_str(stack.len())}$tok")
+                advance_pos(bytes, i, end_pos + 3, mut line, mut col)
+                i = end_pos + 3
+                continue
+            }
+            if i + 2 <= n && bytes[i + 1] == '?' {
+                let start_l = line
+                let start_c = col
+                let .Some(end_pos) = find_bytes(bytes, i + 2, "?>") else {
+                    return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: unclosed processing instruction", copy: "" }
+                }
+                let tok = raw[i..end_pos + 2].clone()
+                if i > 0 && lower(tok).starts_with("<?xml") && (bytes[i + 5] <= 32 || bytes[i + 5] == '?') {
+                    return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: <?xml has to be the very first thing", copy: "" }
+                }
+                lines.push("${indent_str(stack.len())}$tok")
+                advance_pos(bytes, i, end_pos + 2, mut line, mut col)
+                i = end_pos + 2
+                continue
+            }
+            if i + 2 <= n && bytes[i + 1] == '!' {
+                let start_l = line
+                let start_c = col
+                let .Some(end_pos) = find_declaration_end(bytes, i + 2) else {
+                    return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: unclosed declaration", copy: "" }
+                }
+                if roots > 0 { return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: a declaration has to stand before the first element", copy: "" } }
+                let tok = raw[i..end_pos + 1].clone()
+                // It can name entities of its own.
+                own_entities = own_entities || lower(tok).contains("<!entity") || lower(tok).contains("system") || lower(tok).contains("public")
+                lines.push("${indent_str(stack.len())}$tok")
+                advance_pos(bytes, i, end_pos + 1, mut line, mut col)
+                i = end_pos + 1
+                continue
+            }
+            let start_l = line
+            let start_c = col
+            let .Some(end_pos) = find_tag_end(bytes, i + 1) else {
+                return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: unclosed tag", copy: "" }
+            }
+            let inner = raw[i + 1..end_pos].trim()
+            if bytes[i + 1] <= 32 { return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: no space may stand behind <", copy: "" } }
+            if inner.is_empty() {
+                return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: empty tag <>", copy: "" }
+            }
+            if inner.starts_with("/") {
+                if bytes[i + 2] <= 32 { return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: no space may stand behind </", copy: "" } }
+                let close_name = inner[1..inner.len()].trim()
+                if !is_xml_name(close_name) {
+                    return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: bad closing tag </$close_name>", copy: "" }
+                }
+                let expected = match try stack.pop() {
+                    .Ok(name) => name
+                    .Err(_) => return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: unexpected </$close_name>", copy: "" }
+                }
+                if expected != close_name {
+                    return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: expected </$expected>, found </$close_name>", copy: "" }
+                }
+                let (at, from, words) = insides.pop() ?? (0, i, false)
+                if words || from == i {
+                    lines.truncate(at + 1)
+                    lines[at] = "${lines[at]}${raw[from..i]}</$close_name>"
+                } else { lines.push("${indent_str(stack.len())}</$close_name>") }
+            } else {
+                // Nothing may stand between the two signs, so `<br/ >` is none.
+                let self_close = bytes[end_pos - 1] == '/'
+                let body = if self_close { inner[0..inner.len() - 1].trim() } else { inner.clone() }
+                let (tag_name, attrs) = split_xml_tag(body)
+                if !is_xml_name(tag_name) {
+                    return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: bad tag name <$tag_name>", copy: "" }
+                }
+                if !validate_xml_attrs(attrs, own_entities) {
+                    return DevOut { ok: false, text: "Invalid XML at line $start_l, col $start_c: malformed attributes in <$tag_name>", copy: "" }
+                }
+                if stack.is_empty() { roots += 1 }
+                if stack.len() >= XML_MAX_DEPTH {
+                    return DevOut { ok: false, text: "Invalid XML: nesting exceeds $XML_MAX_DEPTH levels", copy: "" }
+                }
+                elems += 1
+                let clean = if attrs.is_empty() { tag_name.clone() } else { "$tag_name $attrs" }
+                lines.push("${indent_str(stack.len())}<$clean${if self_close { "/>" } else { ">" }}")
+                if !self_close { stack.push(tag_name); insides.push((lines.len() - 1, end_pos + 1, false)) }
+            }
+            advance_pos(bytes, i, end_pos + 1, mut line, mut col)
+            i = end_pos + 1
+        } else {
+            let start = i
+            while i < n && bytes[i] != '<' { i += 1 }
+            let text = raw[start..i].trim()
+            if !text.is_empty() {
+                if stack.is_empty() {
+                    return DevOut { ok: false, text: "Invalid XML at line $line, col $col: text outside root element", copy: "" }
+                }
+                if text.contains("]]>") { return DevOut { ok: false, text: "Invalid XML at line $line, col $col: ]]> has to be written as ]]&gt;", copy: "" } }
+                if !good_ampersands(text, own_entities) {
+                    return DevOut { ok: false, text: "Invalid XML at line $line, col $col: an & has to be written as &amp;, and names such as &nbsp; are not known to XML", copy: "" }
+                }
+                insides[insides.len() - 1].2 = true
+                lines.push("${indent_str(stack.len())}$text")
+            }
+            advance_pos(bytes, start, i, mut line, mut col)
+        }
+    }
+    if !stack.is_empty() {
+        let top = stack[stack.len() - 1].clone()
+        return DevOut { ok: false, text: "Invalid XML: unclosed tag <$top>", copy: "" }
+    }
+    if roots == 0 { return DevOut { ok: false, text: "Invalid XML: no root element found", copy: "" } }
+    if roots > 1 { return DevOut { ok: false, text: "Invalid XML: multiple root elements ($roots)", copy: "" } }
+    if check_only {
+        return DevOut { ok: true, text: "Valid XML\nElements: $elems\nBytes: ${raw.len()}", copy: "Valid XML ($elems elements)" }
+    }
+    let formatted = std.text.join(lines, "\n")
+    DevOut { ok: true, text: formatted.clone(), copy: formatted }
+}
+
+fn indent_str(depth: u64) -> str {
+    let out = ""
+    for _ in 0..depth { out.push("  ") }
+    out
+}
+
+fn starts_bytes(hay: [u8], at: u64, pat: str) -> bool {
+    let p = std.bytes.of_str(pat)
+    if at + p.len() > hay.len() { return false }
+    for j in 0..p.len() { if hay[at + j] != p[j] { return false } }
+    true
+}
+
+fn find_bytes(hay: [u8], from: u64, pat: str) -> Option<u64> {
+    let p = std.bytes.of_str(pat)
+    if p.is_empty() || from + p.len() > hay.len() { return .None }
+    let last = hay.len() - p.len()
+    for pos in from..=last {
+        if starts_bytes(hay, pos, pat) { return .Some(pos) }
+    }
+    .None
+}
+
+fn find_tag_end(hay: [u8], from: u64) -> Option<u64> {
+    let quote: u8 = 0
+    for pos in from..hay.len() {
+        let b = hay[pos]
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '<' {
+            return .None
+        } else if b == '>' {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+/// The end of `<!DOCTYPE …>`, which can hold declarations of its own in square brackets.
+fn find_declaration_end(hay: [u8], from: u64) -> Option<u64> {
+    let quote: u8 = 0
+    let inside = false
+    let past = from
+    for pos in from..hay.len() {
+        let b = hay[pos]
+        if pos < past { continue }
+        // An apostrophe in a comment opens nothing.
+        if quote == 0 && starts_bytes(hay, pos, "<!--") { let .Some(end) = find_bytes(hay, pos + 4, "-->") else { return .None }; past = end + 3; continue }
+        if quote != 0 { if b == quote { quote = 0 } }
+        else if b == '"' || b == '\'' { quote = b }
+        else if b == '[' { inside = true } else if b == ']' { inside = false }
+        else if b == '>' && !inside { return .Some(pos) }
+    }
+    .None
+}
+
+/// Whether each `&` begins something like `&amp;` or `&#233;`.
+fn good_ampersands(text: str, own_entities: bool) -> bool {
+    let parts = text.split("&")
+    for i in 1..parts.len() {
+        let .Ok(end) = try parts[i].find(";") else { return false }
+        let name = parts[i][0..end].clone()
+        if name.starts_with("#") {
+            let hex = name.starts_with("#x")
+            let digits = name[if hex { 2 } else { 1 }..name.len()].clone()
+            if digits.is_empty() || digits.len() > 8 { return false }
+            let code: u32 = 0
+            for b in std.bytes.of_str(lower(digits)) {
+                if !((b >= '0' && b <= '9') || (hex && b >= 'a' && b <= 'f')) { return false }
+                code = code * (if hex { 16 } else { 10 }) + (if b >= 'a' { b - 'a' + 10 } else { b - '0' }).to_u32()
+            }
+            // XML knows no other control signs, and no halves of a letter.
+            if !(code == 9 || code == 10 || code == 13 || (code >= 32 && code < 0xD800) || (code >= 0xE000 && code < 0xFFFE) || (code >= 0x10000 && code < 0x110000)) { return false }
+        } else if !is_xml_name(name) { return false }
+        // Only these five are known without a declaration. `&nbsp;` belongs to HTML.
+        else if !own_entities && name != "amp" && name != "lt" && name != "gt" && name != "quot" && name != "apos" { return false }
+    }
+    true
+}
+
+fn advance_pos(bytes: [u8], from: u64, to: u64, mut line: u64, mut col: u64) {
+    for i in from..to {
+        if bytes[i] == '\n' { line += 1; col = 1 } else { col += 1 }
+    }
+}
+
+fn split_xml_tag(body: str) -> (str, str) {
+    let cut = body.len()
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { cut = i; break }
+    }
+    (body[0..cut].clone(), body[cut..body.len()].trim())
+}
+
+fn is_xml_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let first = name.byte(0)
+    let ok_first = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_' || first == ':' || first >= 128
+    if !ok_first { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == ':' || b >= 128
+        if !ok { return false }
+    }
+    true
+}
+
+fn validate_xml_attrs(attrs: str, own_entities: bool) -> bool {
+    let b = std.bytes.of_str(attrs)
+    let n = b.len()
+    let i: u64 = 0
+    let names: Vec<str> = []
+    while i < n {
+        // Something has to stand between one and the next.
+        if !names.is_empty() && b[i] > 32 { return false }
+        while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && b[i] != '=' && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' && b[i] != '\r' { i += 1 }
+        let name = attrs[start..i].clone()
+        // The same one twice is not allowed.
+        if !is_xml_name(name) || names.contains(name) { return false }
+        names.push(name)
+        while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1 }
+        if i >= n || b[i] != '=' { return false }
+        i += 1
+        while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1 }
+        if i >= n || (b[i] != '"' && b[i] != '\'') { return false }
+        let q = b[i]
+        i += 1
+        let from = i
+        while i < n && b[i] != q { i += 1 }
+        if i >= n { return false }
+        let value = attrs[from..i].clone()
+        if value.contains("<") || !good_ampersands(value, own_entities) { return false }
+        i += 1
+    }
+    true
+}

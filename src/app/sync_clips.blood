@@ -1,0 +1,171 @@
+/// The files of the clipboard between computers (`CLIP-27`), on the sync thread. A look reads what the others offer and waits for the loop to save it.
+/// Only then this computer remembers that it has it, and writes its own file.
+namespace vein
+
+const CLIPS_BOOK: str = "sync-clips.json"
+const CLIPS_NO_KEY: str = "The keychain did not give the sync key"
+
+/// What a look found out and the loop has not saved yet. `names` are the files that lay there.
+struct ClipsHeld { run: u64, setup: SyncSetup, book: ClipsBook, names: Vec<str> }
+
+struct ClipsAsk { run: u64, setup: SyncSetup, oldest: u64, read: bool = true, have: Vec<str> = [], key: Option<Vec<u8>> }
+
+/// What this computer offers the others.
+struct ClipsOwn { mine: Vec<Clip>, encrypt: bool }
+
+fn clips_book(home: str) -> Result<ClipsBook, str> needs { std.sys.Fs, std.sys.Stdio, Native } {
+    let unopened = Unopened {}
+    let book = load_vault<ClipsBook>(home, CLIPS_BOOK, mut unopened) ?? ClipsBook {}
+    if unopened.locked.is_empty() { .Ok(book) } else { .Err("Saved items are locked. Allow the keychain and reopen Vein") }
+}
+
+fn keep_clips_book(home: str, book: ClipsBook, encrypt: bool) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } { save_vault_text(home, CLIPS_BOOK, std.json.encode(book), encrypt) == .Saved }
+
+/// Reads what the other computers offer. Pictures are put in their place at once, because they are too large to hand over.
+fn look_at_clips(room: MediaRoom, ask: ClipsAsk, mut held: Option<ClipsHeld>) -> SyncMsg needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let (run, setup) = (ask.run, ask.setup.clone())
+    let .Some(key) = ask.key.clone() else { return .ClipsKept { run, why: CLIPS_NO_KEY } }
+    defer wipe_key_vec(mut key)
+    let book = match clips_book(room.home) { .Ok(b) => b, .Err(why) => return .ClipsKept { run, why } }
+    let names = match list_shared(room, setup) { .Ok(list) => list, .Err(why) => return .ClipsKept { run, why } }
+    let files: Vec<ClipsFile> = []
+    for name in names {
+        if !ask.read || files.len() >= SYNC_COMPUTERS_MAX { break }
+        if !is_clips_file(name) || name == clips_file_name(setup.device) { continue }
+        // A file that is damaged or still on its way is read with the next look.
+        let .Ok(raw) = read_place(room, setup, name) else { continue }
+        let .Some(plain) = vault_open(key.view_of(), clips_seal(name), raw.view_of()) else { continue }
+        let text: Option<str> = try plain.to_str()
+        if text is .Some(t) && read_clips_file(t, name[0..16].clone()) is .Some(f) { files.push(f) }
+    }
+    let news = news_of_clips(book, files, ask.oldest)
+    let now_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    let (came, used, next): (Vec<CameClip>, Vec<u64>, ClipsBook) = ([], [], news.book.clone())
+    if !news.came.is_empty() && !ready_clips(room.home) { return .ClipsKept { run, why: "Vein could not write in its own folder" } }
+    for a in news.came {
+        if stopped() { break }
+        if ask.have.contains(clip_mark(a.as_clip(a.shared.id, now_ms))) { continue }
+        let id = free_clip_id(room.home, std.num.min<u64>(a.shared.id, now_ms), used)
+        used.push(id)
+        let c = a.as_clip(id, now_ms)
+        if c.kind != "image" { came.push(CameClip { clip: c, full: if c.long { a.shared.text.clone() } else { "" } }); continue }
+        let file = clip_picture_name(a.device, a.shared.id)
+        // Not there yet costs nothing. One that is there and does not open is fetched only a few times.
+        if !names.contains(file) { next.not_yet(a); continue }
+        let png: Option<std.bytes.Bytes> = match read_place(room, setup, file) { .Ok(b) => vault_open(key.view_of(), clips_seal(file), b.view_of()), .Err(_) => .None }
+        let .Some(plain) = move png else { if next.try_again(file) { next.not_yet(a) }; continue }
+        match place_picture(room.home, id, plain.view_of()) {
+            .Placed { w, h } => came.push(CameClip { clip: Clip { width: w, height: h, ..c } })
+            .NoRoom => next.not_yet(a)
+            .NoPicture => continue
+        }
+    }
+    held = .Some(ClipsHeld { run, setup: setup.clone(), book: next, names })
+    .ClipsMet { run, came, gone: news.gone.clone() }
+}
+
+/// A number that no entry here has. Those of this computer are the time in milliseconds, and what comes from elsewhere was copied earlier.
+fn free_clip_id(home: str, wanted: u64, used: Vec<u64>) -> u64 needs { std.sys.Fs } {
+    let id = std.num.max<u64>(wanted, 1)
+    loop {
+        let taken = used.contains(id) || (for end in ["json", "png"] { if std.sys.Fs.exists("${clips_dir(home)}/$id.$end") ?? false { break true } } else { false })
+        if !taken { return id }
+        id += 1
+    }
+}
+
+@derive(Copy) enum PicturePut { Placed { w: u64, h: u64 }, NoRoom, NoPicture }
+
+/// Saves a picture that came, with its small one. It has to be one that Vein could have made itself.
+fn place_picture(home: str, id: u64, png: [u8]) -> PicturePut needs { std.sys.Fs, std.sys.Stdio, Native } {
+    let .Some(head) = read_head(png) else { return .NoPicture }
+    if png.len() > SHARED_PICTURE_MAX { return .NoPicture }
+    let path = "${clips_dir(home)}/$id"
+    if write_private_atomic("$path.png", png) is .Err { return .NoRoom }
+    let rgba = Vec.filled<u8>(THUMB_SIDE * THUMB_SIDE * 4, 0)
+    let (w, h) = two(picture_pixels("$path.png", THUMB_SIDE.to_u32(), mut rgba))
+    if w == 0 || h == 0 || w > THUMB_SIDE || h > THUMB_SIDE { let _ = drop_clip_files(home, id); return .NoPicture }
+    let small = Pixels { w, h, rgba: rgba[0..w * h * 4].to_vec() }
+    // Without its small picture it is still there.
+    if write_private_atomic("$path.thumb", small.boxed(THUMB_SIDE).view_of()) is .Err { std.sys.Stdio.eprintln("vein: could not save a small picture") }
+    .Placed { w: head.w, h: head.h }
+}
+
+/// The loop has what came. This computer remembers that, and tells the others what it has itself.
+fn keep_clips(room: MediaRoom, h: ClipsHeld, key: Option<Vec<u8>>, own: ClipsOwn) -> SyncMsg needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, Native } {
+    let run = h.run
+    let book = h.book.clone()
+    let before = match clips_book(room.home) { .Ok(b) => b, .Err(why) => return .ClipsKept { run, why } }
+    // Something can have been deleted since the look began.
+    book.add_gone(before.gone)
+    let why = match tell_clips(room, h, key, mut book, clips_to_share(own.mine)) { .Ok(_) => "", .Err(said) => said }
+    if book != before && !keep_clips_book(room.home, book, own.encrypt) { return .ClipsKept { run, why: "Vein could not save what it knows of the others" } }
+    .ClipsKept { run, why }
+}
+
+/// Writes this computer's file when it would say something new. Pictures go first, so that the file never names one that is not there.
+fn tell_clips(room: MediaRoom, h: ClipsHeld, held_key: Option<Vec<u8>>, mut book: ClipsBook, mine: Vec<Clip>) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, Native } {
+    let device = h.setup.device.clone()
+    let own = clips_file_name(device)
+    let said = clips_said(h.setup.name, mine, book.gone)
+    let pictures = [clip_picture_name(device, copied_at(c)) for c in mine if c.kind == "image" && picture_fits(room.home, c.id)]
+    let missing = for p in pictures { if !h.names.contains(p) || !book.sent.contains(p) { break true } } else { false }
+    if said != book.said || !h.names.contains(own) || missing {
+        let .Some(key) = held_key.clone() else { return .Err(CLIPS_NO_KEY) }
+        defer wipe_key_vec(mut key)
+        let clips: Vec<SharedClip> = []
+        let unread = false
+        for c in mine {
+            let x = SharedClip { id: copied_at(c), kind: c.kind.clone(), app: c.app.clone(), app_id: c.app_id.clone() }
+            if c.kind == "image" {
+                let file = clip_picture_name(device, x.id)
+                if !pictures.contains(file) { continue }
+                if !h.names.contains(file) || !book.sent.contains(file) {
+                    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("${clips_dir(room.home)}/${c.id}.png", SHARED_PICTURE_MAX)
+                    let .Some(png) = raw else { continue }
+                    if write_sealed(room, h.setup, file, key.view_of(), png.view_of()) is .Err(why) {
+                        // A server can keep the part that arrived, and it would pass for the picture. It is written again anyway.
+                        let _ = remove_place(room, h.setup, file)
+                        return .Err(why)
+                    }
+                    if !book.sent.contains(file) { book.sent.push(file) }
+                }
+                clips.push(SharedClip { w: c.width, h: c.height, ..x })
+            } else if whole_clip(room.home, c) is .Some(text) { clips.push(SharedClip { text, ..x }) } else { unread = true }
+        }
+        let count = next_count(book, (std.sys.Clock.wall().ns / SECOND).to_u64())
+        let text = clips_file_text(ClipsFile { device: device.clone(), name: h.setup.name.clone(), count, clips, gone: book.gone.clone() })
+        write_sealed(room, h.setup, own, key.view_of(), std.bytes.of_str(text))?
+        book.count = count
+        // Something that could not be read now is told another time.
+        book.said = if unread { "" } else { said }
+    }
+    book.sent.retain({ f => pictures.contains(f) })
+    for name in h.names { if is_clip_picture(name) && name.starts_with(device) && !pictures.contains(name) { remove_place(room, h.setup, name)? } }
+    .Ok(())
+}
+
+fn picture_fits(home: str, id: u64) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${clips_dir(home)}/$id.png")
+    match st { .Some(x) => x.kind == .File && x.len <= SHARED_PICTURE_MAX, .None => false }
+}
+
+fn write_sealed(room: MediaRoom, setup: SyncSetup, name: str, key: [u8], plain: [u8]) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, Native } {
+    let .Ok(nonce) = try std.sys.Random.bytes(12) else { return .Err("The system gave no random numbers") }
+    let .Some(sealed) = vault_seal(key, nonce.view_of(), clips_seal(name), plain) else { return .Err("The file could not be encrypted") }
+    write_place(room, setup, name, sealed.view_of())
+}
+
+/// Remembers a deletion at once, so that quitting right after it does not bring the entry back elsewhere.
+fn tell_gone(home: str, gone: Vec<GoneClip>, encrypt: bool) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
+    let .Ok(book) = clips_book(home) else { return false }
+    book.add_gone(gone)
+    keep_clips_book(home, book, encrypt)
+}
+
+/// Takes this computer's copies out of the shared folder. What the others have already stays with them.
+fn withdraw_clips(room: MediaRoom, setup: SyncSetup) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if !valid_device(setup.device) { return .Ok(()) }
+    for name in list_shared(room, setup, true)? { if name.starts_with(setup.device) && !is_sync_file(name) { remove_place(room, setup, name)? } }
+    .Ok(())
+}

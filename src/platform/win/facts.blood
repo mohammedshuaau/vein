@@ -1,0 +1,27 @@
+/// Small facts about Windows.
+namespace vein
+
+/// The part of the profile that stays on this computer. Companies copy the other one, `Roaming`, to a server.
+fn win_data_folder(home: str) -> str { "$home/AppData/Local/Vein" }
+
+/// Where it was until 0.50.0.
+fn win_old_data_folder(home: str) -> str { "$home/AppData/Roaming/Vein" }
+
+/// Git brings the usual shell, which is where most scripts for it would run here.
+fn win_tool_path(home: str, given: str) -> str {
+    let own = "$home/AppData/Local/Programs;C:/Program Files/Git/bin;C:/Windows/System32/OpenSSH"
+    if given.is_empty() { own } else { "$given;$own" }
+}
+
+/// Scripts name programs by the places and names that other systems have.
+fn win_program_name(program: str) -> str {
+    let name = program.clone()
+    for start in ["/usr/bin/", "/bin/", "/usr/local/bin/", "/opt/homebrew/bin/"] { if name.starts_with(start) { name = name[start.len()..name.len()].clone(); break } }
+    match name { "python3" => "python", "sh" | "zsh" | "dash" => "bash", _ => name }
+}
+
+/// Folders that hold a stand-in of this name: the one in the store's folder only opens the store, and the system's own `bash` starts Linux.
+fn win_only_stands_in(dir: str, name: str) -> bool {
+    let low = lower(dir.replace("\\", "/"))
+    (name == "python" && low.contains("/windowsapps")) || (name == "bash" && (low.contains("/windows/system32") || low.contains("/windowsapps")))
+}

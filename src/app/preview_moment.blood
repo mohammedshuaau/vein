@@ -1,0 +1,36 @@
+/// Pictures of the commands for the app in front for `--shot polish-moment*`, with a made-up app.
+namespace vein
+
+fn seed_moment_shot(name: str, mut s: State) {
+    s.shown = true
+    s.aloof = !name.contains("-locked")
+    s.can_paste = false
+    let (title, id) = if name.contains("-web") { ("Browser", "firefox") } else if name.contains("-godot") { ("Godot", "org.godotengine.godot") }
+        else if name.contains("-none") { ("An App with a Name That Is Longer than Anyone Would Expect It to Be", "x") } else { ("Editor", "code") }
+    s.moment.app = FrontApp { name: title.clone(), id: id.clone(), program: "/x", at: 1 }
+    s.reindex()
+    if name.contains("-home") { s.uses = [Use { target: "day:home", count: 2, last: 2 }, Use { target: "media:home", count: 1, last: 1 }]; s.go(.Home); return }
+    s.go(.Moment)
+    let long = "npx some-tool --with a-lot --of options --that go --on for --much longer --than the --line in --which they --have to --fit"
+    if name.contains("-tabs") {
+        s.show_moment(.Tabs)
+        s.moment.tabs = [Tab { at: 0, title: "Weather in Malé" }
+            Tab { at: 1, title: "A page whose title goes on and on because somebody wanted to have every single word of it found by a search engine", on: true }]
+        s.refresh()
+    }
+    if name.contains("-history") { s.show_moment(.History); s.moment.lines = ["git push", long.clone(), "docker compose up -d"]; s.refresh() }
+    if name.contains("-about") {
+        s.prefs.ai_providers = [AiProvider { id: "p", name: "Home Model", base_url: "http://127.0.0.1:11434/v1", model: "m" }]
+        s.moment.around = Around { app: "Editor", title: "orchid.py - garden", place: "~/work/garden/orchid.py", text: "def water(plant):\n    # ${long}\n    return plant.thirst * 2" }
+        if name.contains("-lines") { s.moment.around.text = std.text.repeat("x\n", 9_000) }
+        let c = ui.Cmds.new<Msg>()
+        let around = s.moment.around.clone()
+        s.ask_around(around, mut c)
+        if name.contains("-send") { s.values[0] = "Why does this water twice as much as it should?"; s.confirm_around(mut c) }
+        return
+    }
+    if name.contains("-ask") {
+        s.moment.plan = .Some(ProjectPlan { work: .Test, folder: "/work/orchid", key: "k", task: ProjectTask { program: "npm", args: ["run", "test"], inside: long } })
+        s.confirm_moment(.Work, "Run Tests")
+    }
+}

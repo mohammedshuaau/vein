@@ -1,0 +1,125 @@
+/// Newer versions of apps: comparing version numbers, and reading what makers, stores and package programs answer.
+namespace vein
+
+/// Where a newer version comes from.
+@derive(Copy, Eq) pub enum UpdateFrom { Maker, Store, Packages }
+
+@derive(Eq) pub struct AppUpdate { name: str, path: str, have: str, new: str, from: UpdateFrom }
+
+/// The newest version in a feed. `build` is what is compared, `shown` is what people know.
+@derive(Eq) pub struct FeedVersion { build: str, shown: str }
+
+const FEED_ITEMS_MAX: u64 = 2000
+
+@derive(Eq) struct VersionPart { digits: bool, text: str }
+
+/// Runs of digits and runs of letters. Everything else only separates them.
+fn version_parts(v: str) -> Vec<VersionPart> {
+    let low = lower(v)
+    let out: Vec<VersionPart> = []
+    let i: u64 = 0
+    while i < low.len() {
+        let from = i
+        while i < low.len() && low.byte(i) >= '0' && low.byte(i) <= '9' { i += 1 }
+        if i > from { out.push(VersionPart { digits: true, text: low[from..i].clone() }); continue }
+        while i < low.len() && low.byte(i) >= 'a' && low.byte(i) <= 'z' { i += 1 }
+        if i > from { out.push(VersionPart { digits: false, text: low[from..i].clone() }) } else { i += 1 }
+    }
+    out
+}
+
+fn compare_numbers(a: str, b: str) -> std.Ordering {
+    let (x, y) = (a.clone(), b.clone())
+    while x.len() > 1 && x.starts_with("0") { x = x[1..x.len()].clone() }
+    while y.len() > 1 && y.starts_with("0") { y = y[1..y.len()].clone() }
+    // Of any length, so a date or a long build number cannot overflow.
+    if x.len() != y.len() { x.len().cmp(y.len()) } else { x.cmp(y) }
+}
+
+/// `1.10` is newer than `1.9`, `2.0` than `2.0b3`, and `1.0` is the same as `1.0.0`.
+pub fn compare_versions(a: str, b: str) -> std.Ordering {
+    let (x, y) = (version_parts(a), version_parts(b))
+    for i in 0..std.num.max<u64>(x.len(), y.len()) {
+        if i >= x.len() { return if y[i].digits { if compare_numbers(y[i].text, "0") == .Equal { continue }; .Less } else { .Greater } }
+        if i >= y.len() { return if x[i].digits { if compare_numbers(x[i].text, "0") == .Equal { continue }; .Greater } else { .Less } }
+        if x[i].digits != y[i].digits { return if x[i].digits { .Greater } else { .Less } }
+        let by = if x[i].digits { compare_numbers(x[i].text, y[i].text) } else { x[i].text.cmp(y[i].text) }
+        if by != .Equal { return by }
+    }
+    .Equal
+}
+
+/// What stands between `start` and `end`, trimmed.
+fn between(text: str, start: str, end: str) -> str {
+    let a: Option<u64> = try text.find(start)
+    let .Some(from) = a else { return "" }
+    let rest = text[from + start.len()..text.len()].clone()
+    let b: Option<u64> = try rest.find(end)
+    match b { .Some(to) => rest[0..to].trim(), .None => "" }
+}
+
+fn feed_value(item: str, name: str) -> str {
+    let inside = between(item, "<sparkle:$name>", "</sparkle:$name>")
+    let found = if inside.is_empty() { between(item, "sparkle:$name=\"", "\"") } else { inside }
+    let plain = if found.starts_with("<![CDATA[") && found.ends_with("]]>") { found[9..found.len() - 3].trim() } else { found }
+    if plain.len() > 60 || has_control_chars(plain) { "" } else { plain }
+}
+
+/// The newest ordinary version in a Sparkle feed. Versions for testers are in channels and are left out.
+pub fn read_feed(xml: str) -> Option<FeedVersion> {
+    let best: Option<FeedVersion> = .None
+    let items = xml.split("<item")
+    for i in 1..std.num.min<u64>(items.len(), FEED_ITEMS_MAX) {
+        let item = items[i].clone()
+        if item.contains("<sparkle:channel>") { continue }
+        let build = feed_value(item, "version")
+        if build.is_empty() { continue }
+        if best is .Some(b) && compare_versions(build, b.build) != .Greater { continue }
+        let shown = feed_value(item, "shortVersionString")
+        best = .Some(FeedVersion { shown: if shown.is_empty() { build.clone() } else { shown }, build })
+    }
+    best
+}
+
+@derive(std.Json) struct StoreApp { bundleId: str = "", version: str = "" }
+@derive(std.Json) struct StoreAnswer { results: Vec<StoreApp> = [] }
+
+/// Identifiers and versions from the store, or nothing when it did not answer as expected.
+pub fn read_store(json: str) -> Option<Vec<(str, str)>> {
+    let got: Option<StoreAnswer> = try std.json.decode<StoreAnswer>(json)
+    let .Some(a) = got else { return .None }
+    .Some([(r.bundleId.clone(), r.version.clone()) for r in a.results if !r.bundleId.is_empty() && !r.version.is_empty()])
+}
+
+@derive(std.Json) struct OldCask { name: str = "", installed_versions: Vec<str> = [], current_version: str = "" }
+@derive(std.Json) struct OldCasks { casks: Vec<OldCask> = [] }
+
+/// Whether a name can stand in a command that someone pastes into a terminal.
+fn is_package_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 100 || name.starts_with("-") { return false }
+    for i in 0..name.len() { let b = name.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_' || b == '@' || b == '+'
+        || b == '/') { return false } }
+    true
+}
+
+/// Whether a maker's address is asked. Only encrypted ones, except for a server of a test on this computer.
+pub fn is_feed_address(url: str, in_test: bool) -> bool { !has_control_chars(url) && (lower(url).starts_with("https://") || (in_test && url.starts_with("http://127.0.0.1:"))) }
+
+/// What a package program says is old, in the way it was asked: a list as JSON, or lines with tabs.
+pub fn read_packages(text: str) -> Option<Vec<AppUpdate>> {
+    if text.trim().starts_with("{") {
+        let got: Option<OldCasks> = try std.json.decode<OldCasks>(text)
+        let .Some(a) = got else { return .None }
+        return .Some([AppUpdate { name: c.name.clone(), path: "", have: if c.installed_versions.is_empty() { "" } else { c.installed_versions[0].clone() }, new: c.current_version.clone(),
+            from: .Packages } for c in a.casks if is_package_name(c.name)])
+    }
+    let out: Vec<AppUpdate> = []
+    for line in text.lines() { let p = line.split("\t"); if p.len() == 3 && !p[0].is_empty() { out.push(AppUpdate { name: p[0].clone(), path: "", have: "", new: p[2].clone(), from: .Packages }) } }
+    .Some(out)
+}
+
+pub fn newer_line(u: AppUpdate) -> str {
+    let new = shorten(visible(u.new), 24)
+    let versions = if u.have.is_empty() { new } else { "${shorten(visible(u.have), 24)}  →  $new" }
+    "$versions · ${match u.from { .Maker => "from its maker", .Store => app_store_name(), .Packages => package_program_name() }}"
+}

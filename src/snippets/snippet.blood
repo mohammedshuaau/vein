@@ -1,0 +1,60 @@
+/// Snippets: reusable text templates with Raycast-compatible JSON import/export and placeholders.
+namespace vein
+
+/// One snippet. Matches Raycast's JSON fields (`name`, `text`, `keyword`) for drop-in import/export.
+@derive(Eq, std.Json) pub struct Snippet {
+    name: str = ""
+    text: str = ""
+    keyword: str = ""
+    icon: str = ""
+}
+
+pub fn starter_snippets() -> Vec<Snippet> {
+    [
+        Snippet { name: "Today's Date", keyword: ";date", text: "{date}", icon: "📅" }
+        Snippet { name: "Timestamp", keyword: ";now", text: "{datetime}", icon: "🕒" }
+        Snippet { name: "New UUID", keyword: ";uuid", text: "{uuid}", icon: "🔑" }
+        Snippet { name: "Clean Clipboard", keyword: ";trim", text: "{clipboard | trim}", icon: "📋" }
+        Snippet { name: "Meeting Notes", keyword: ";meet", text: "# Meeting — {date}\n\nAttendees: {argument name=\"Who\"}\n\n- {cursor}", icon: "📝" }
+    ]
+}
+
+pub fn snippet_target(name: str) -> str { "snip:$name" }
+
+pub fn snippet_item(sn: Snippet) -> Item {
+    let preview = first_line(sn.text)
+    Item {
+        kind: .Snippet
+        title: sn.name.clone()
+        detail: shorten(preview, 54)
+        target: snippet_target(sn.name)
+        symbol: if sn.icon.is_empty() { "text.badge.plus" } else { "" }
+        emoji: sn.icon.clone()
+        words: "snippet template ${sn.keyword} ${sn.text}"
+    }
+}
+
+/// Decodes a Raycast-compatible JSON array of snippets, keeping entries with both name and text.
+pub fn parse_snippets_json(src: str) -> Option<Vec<Snippet>> {
+    let raw: Option<Vec<Snippet>> = try std.json.decode<Vec<Snippet>>(src)
+    let .Some(list) = raw else { return .None }
+    let out: Vec<Snippet> = []
+    for sn in list {
+        let name = sn.name.trim()
+        if !name.is_empty() && !sn.text.is_empty() {
+            out.push(Snippet { name, text: sn.text.clone(), keyword: lower(sn.keyword.trim()), icon: sn.icon.trim() })
+        }
+    }
+    .Some(out)
+}
+
+/// Merges imported snippets while preserving existing names intact.
+pub fn merge_snippets(existing: Vec<Snippet>, incoming: Vec<Snippet>) -> (Vec<Snippet>, u64) {
+    let out = existing.clone()
+    let count: u64 = 0
+    for sn in incoming {
+        let taken = for cur in out { if cur.name == sn.name { break true } } else { false }
+        if !taken { out.push(sn.clone()); count += 1 }
+    }
+    (out, count)
+}

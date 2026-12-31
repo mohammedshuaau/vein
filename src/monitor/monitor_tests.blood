@@ -1,0 +1,164 @@
+/// Reading what systems say, speeds and shares from two moments, limits, and the words for all of it.
+namespace vein
+
+fn moment(at: u64, busy: u64, total: u64, received: u64) -> Sample {
+    read_sample("time\t$at\ncore\t$busy\t$total\ncore\t0\t$total\nnetwork\ten0\t$received\t0\t4294967296\n")
+}
+
+fn running(at: u64, used: u64, start: u64) -> (u64, Vec<ProcessCount>) {
+    read_processes("time\t$at\n10\t$start\t$used\t1000\t/A/Mail.app/Contents/MacOS/Mail\tMail\n11\t5\t0\t500\t/A/Mail.app/Contents/Helpers/Sync.app/Contents/MacOS/Sync\tSync\n12\t0\t-1\t-1\t/sbin/guard\tguard\n")
+}
+
+fn mail_of(path: str) -> str { if path.starts_with("/A/Mail.app/") { "/A/Mail.app" } else { path.clone() } }
+
+const SEC: u64 = 1_000_000_000
+
+test "a full reading is understood, and what a system leaves out stays unknown" {
+    let text = "time\t5\ncore\t1\t4\nload\t2.5\nup\t90\nmemory\t100\t60\t20\t30\t10\t15\t5\t2\ngraphics\tCard\t27\t9\nbattery\t80\t0\t224\t91\t-1\t6500\ndisk\tMain\t/\t1000\t400\nwarm\tBattery\t3094\nheat\t2\n"
+    let s = read_sample(text)
+    assert s.at == 5 && s.cores.len() == 1 && s.up == 90 && s.load is .Some(l) && l == 2.5
+    assert s.memory is .Some(m) && m.used == 60 && m.swap == 5 && m.pressure == .Tight
+    assert s.graphics[0].busy == 27 && s.disks[0].free == 400 && s.warm[0].value == 3094 && s.heat == .Warm
+    assert s.battery is .Some(b) && b.level == 80 && b.charge == .Used && b.cycles == .Some(224) && b.minutes is .None && b.milliwatts == .Some(6500)
+}
+
+test "broken lines are left out and never stop the rest" {
+    let bad = "core\t9\ncore\tx\t4\nmemory\t0\t0\t0\t0\t0\t0\t0\t1\nmemory\t5\t9\t0\t0\t0\t0\t0\t1\nmemory\t5\tq\t0\t0\t0\t0\t0\t1\ngraphics\tC\t101\t0\nbattery\t101\t0\t1\t1\t1\t1\n"
+    let s = read_sample("$bad\ndisk\tM\t/\t0\t0\ndisk\tM\t/\t5\t9\nwarm\tX\t99999\nnetwork\te\t99999999999999999999999\t1\t0\n\t\t\nheat\t9\ncore\t1\t2")
+    assert s.cores.len() == 1 && s.memory is .None && s.graphics.is_empty() && s.battery is .None && s.disks.is_empty() && s.warm.is_empty() && s.links.is_empty() && s.heat == .Unknown
+    assert read_sample("").cores.is_empty()
+    let (at, all) = read_processes("time\t7\n1\t2\t3\n x\t1\t1\t1\t/a\ta\n5\t1\t1\t1\t/é\té\n")
+    assert at == 7 && all.len() == 1 && all[0].name == "é"
+}
+
+test "speeds need two moments, and are the difference between them" {
+    let m = Meter {}
+    let first = m.take(moment(SEC, 100, 1000, 5000), APART_LEAST, APART_MOST)
+    assert first.processor is .None && first.links is .None && first.cores.is_empty() && first.core_count == 2 && first.connected
+    let next = m.take(moment(SEC * 3, 200, 1200, 9000), APART_LEAST, APART_MOST)
+    // One of two cores was busy for half of the time.
+    assert next.processor == .Some(250) && next.cores[0] == 500 && next.cores[1] == 0
+    assert next.links is .Some(l) && l[0].received == 2000
+}
+
+test "a moment that is too near, too old or from before is not compared" {
+    let m = Meter {}
+    let _ = m.take(moment(SEC, 0, 100, 0), APART_LEAST, APART_MOST)
+    assert m.take(moment(SEC + 5, 1, 101, 0), APART_LEAST, APART_MOST).processor is .None
+    // The one that came too soon did not replace the first.
+    assert m.take(moment(SEC * 2, 50, 200, 0), APART_LEAST, APART_MOST).processor == .Some(250)
+    assert m.take(moment(SEC * 60, 60, 300, 0), APART_LEAST, APART_MOST).processor is .None
+    assert m.take(moment(SEC * 61, 160, 400, 0), APART_LEAST, APART_MOST).processor == .Some(500)
+    assert m.take(moment(SEC, 0, 1, 0), APART_LEAST, APART_MOST).processor is .None
+    assert m.take(moment(SEC * 2, 1, 2, 0), APART_LEAST, APART_MOST).processor == .Some(500)
+}
+
+test "a counter that starts again at zero is no jump, and a connection that was replaced is no speed" {
+    assert grown(5, 9, 0) == 4 && grown(9, 5, 0) == 0
+    assert grown(4_294_967_290, 10, 4_294_967_296) == 16
+    // Back to a small number from a small one: another adapter took the name.
+    assert grown(1000, 10, 4_294_967_296) == 0
+    let m = Meter {}
+    let _ = m.take(read_sample("time\t$SEC\nnetwork\ten0\t10\t10\t0\n"), APART_LEAST, APART_MOST)
+    let next = m.take(read_sample("time\t${SEC * 2}\nnetwork\ten7\t999999\t10\t0\n"), APART_LEAST, APART_MOST)
+    assert next.links is .Some(l) && l.is_empty()
+}
+
+test "an app is counted with its helpers, as a share of the whole computer" {
+    let m = Meter {}
+    let (at, all) = running(SEC, SEC, 5)
+    let first = Readings {}
+    m.take_processes(at, all, 4, { p => mail_of(p) }, mut first)
+    assert first.processes.len() == 3 && first.processes[0].share is .None && first.apps.len() == 1 && first.apps[0].share is .None
+    let (later, more) = running(SEC * 2, SEC * 3, 5)
+    let next = Readings {}
+    m.take_processes(later, more, 4, { p => mail_of(p) }, mut next)
+    // Two cores of four, for the whole second.
+    assert next.apps[0].name == "Mail" && next.apps[0].share == .Some(500) && next.apps[0].memory == 1500 && next.apps[0].count == 2
+    assert next.processes[2].name == "guard" && next.processes[2].memory is .None
+    // The number 10 now belongs to a program that started later and worked for one second.
+    let (last, other) = running(SEC * 3, SEC, 99)
+    let reused = Readings {}
+    m.take_processes(last, other, 4, { p => mail_of(p) }, mut reused)
+    assert reused.processes[0].share == .Some(250)
+}
+
+fn full_reading() -> Readings {
+    Readings {
+        processor: .Some(910), core_count: 2, cores: [900, 34], up: 100_000, load: .Some(2.31), connected: true, links: .Some([LinkUse { name: "en0", received: 2_097_152, sent: 512 }])
+        memory: .Some(MemoryNow { total: 17_179_869_184, used: 13_743_895_347, apps: 4_000_000_000, pressure: .Tight }), graphics: [GraphicsNow { name: "Card", busy: 8, memory: 0 }]
+        battery: .Some(BatteryNow { level: 20, charge: .Used, cycles: .Some(224), health: .Some(91), minutes: .Some(95), milliwatts: .Some(6540) })
+        disks: [DiskNow { name: "Main", path: "/", total: 500 * disk_giga(), free: 17 * disk_giga() + disk_giga() * 7 / 10 }
+            DiskNow { name: "Backup", path: "/Volumes/B", total: 2000 * disk_giga(), free: 1000 * disk_giga() }]
+        warm: [WarmNow { name: "Battery", value: 3094 }, WarmNow { name: "Chip", value: 7120 }], heat: .Fine
+    }
+}
+
+test "a limit is told once, until the number has clearly moved away" {
+    let l = Limits { processor: 90, memory: 85, storage: 20, battery: 20, heat: 70 }
+    let r = full_reading()
+    assert limits_reached(l, r, []) == [LimitKind.Processor, LimitKind.Storage, LimitKind.Battery, LimitKind.Heat]
+    assert limits_reached(Limits {}, r, [.Processor]).is_empty()
+    r.processor = .Some(870)
+    assert !limits_reached(l, r, []).contains(.Processor) && limits_reached(l, r, [.Processor]).contains(.Processor)
+    r.processor = .Some(840)
+    assert !limits_reached(l, r, [.Processor]).contains(.Processor)
+    // A look that could not measure it changes nothing.
+    r.processor = .None
+    assert limits_reached(l, r, [.Processor]).contains(.Processor) && !limits_reached(l, r, []).contains(.Processor)
+    r.battery = .Some(BatteryNow { level: 5, charge: .Charging })
+    assert !limits_reached(l, r, [.Battery]).contains(.Battery)
+    r.disks[0].free = 21 * disk_giga()
+    assert !limits_reached(l, r, []).contains(.Storage) && limits_reached(l, r, [.Storage]).contains(.Storage)
+}
+
+test "limits are typed with or without their unit, and refused outside their range" {
+    assert read_limit(.Processor, " 90% ") is .Ok(a) && a == 90
+    assert read_limit(.Storage, "20 GB") is .Ok(b) && b == 20
+    assert read_limit(.Heat, "80 °C") is .Ok(c) && c == 80
+    assert read_limit(.Battery, "") is .Ok(d) && d == 0
+    for bad in ["5", "101", "-1", "9x", "é", "99999999999999999999", "50.5"] { assert read_limit(.Processor, bad) is .Err(_) }
+    assert tidy_limits(Limits { processor: 4_000_000_000, memory: 80, battery: 100 }) == Limits { memory: 80 }
+    assert !Limits {}.any() && Limits { memory: 80, heat: 60 }.parts() == PART_MEMORY | PART_HEAT
+    let huge = Limits { storage: 4_294_967_295 }
+    assert limits_reached(huge, full_reading(), [.Storage]) == [LimitKind.Storage]
+}
+
+test "every dial has a line and a page, and nothing where the computer does not tell" {
+    let r = full_reading()
+    let want = ["91% · 2 cores", "80% · 12.8 GB of 16.0 GB · getting full", "8% · Card", "20% · on battery · 1 h 35 min left · 91% health"
+        "17.7 GB free of 500 GB · 1 more disk", "Chip 71 °C · Cool enough", "↓ 2.0 MB/s · ↑ 512 B/s"]
+    for i in 0..DIALS.len() {
+        assert dial_line(DIALS[i], r) == .Some(want[i].clone())
+        assert dial_line(DIALS[i], Readings {}) is .None && dial_page(DIALS[i], Readings {}).len() > 0
+        assert dial_of_key(DIALS[i].sign().key) == .Some(DIALS[i])
+    }
+    assert dial_page(.Processor, r).contains("Core 1          ██████████████████░░ 90%") && dial_page(.Processor, r).contains("1 day, 3 hours")
+    assert dial_page(.Storage, r).contains("1.0 TB of 2.0 TB") && dial_page(.Battery, r).contains("6.5 W")
+    assert percent(4) == "0.4%" && percent(34) == "3.4%" && percent(996) == "100%" && percent(1000) == "100%"
+}
+
+test "the page of an app lists its processes, the largest first" {
+    let a = AppUse { path: "/A/Mail.app", name: "Mail", share: .Some(120), memory: 3072, count: 2 }
+    let page = app_page(a, [ProcessUse { pid: 7, path: "", name: "small", share: .None, memory: .Some(1024) }, ProcessUse { pid: 8, path: "", name: "large", share: .Some(120), memory: .Some(2048) }])
+    let (large, small): (Option<u64>, Option<u64>) = (try page.find("large"), try page.find("small"))
+    assert large is .Some(x) && small is .Some(y) && x < y
+    assert program_name("/A/Mail.app") == "Mail" && program_name("/usr/bin/node") == "node" && program_name(".app") == ".app"
+}
+
+test "an alert about a minute never compares two moments that are close together" {
+    let m = Meter {}
+    let minute = SEC * 60
+    let _ = m.take(moment(SEC, 0, 1000, 0), SEC * 50, minute * 3)
+    assert m.take(moment(SEC * 4, 1000, 2000, 0), SEC * 50, minute * 3).processor is .None
+    // The short burst counts as part of the whole minute.
+    assert m.take(moment(SEC * 61, 1000, 11_000, 0), SEC * 50, minute * 3).processor == .Some(50)
+}
+
+test "memory and heat that waver around their limit are told once" {
+    let near = Readings { memory: .Some(MemoryNow { used: 78, total: 100 }), warm: [WarmNow { name: "Chip", value: 7_800 }] }
+    let l = Limits { memory: 80, heat: 80 }
+    assert limits_reached(l, near, []).is_empty() && limits_reached(l, near, [.Memory, .Heat]) == [LimitKind.Memory, LimitKind.Heat]
+    let gone = Readings { memory: .Some(MemoryNow { used: 74, total: 100 }), warm: [WarmNow { name: "Chip", value: 7_600 }] }
+    assert limits_reached(l, gone, [.Memory, .Heat]).is_empty()
+}

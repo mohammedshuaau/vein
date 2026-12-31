@@ -1,0 +1,151 @@
+/// Reading the words in pictures: a thread that asks the helper about one picture at a time, and what was read, which the search thread keeps.
+namespace vein
+
+/// One picture to read: a file of the index, or something that was copied.
+enum ReadJob { File { job: PictureJob }, Copy { id: u64 } }
+
+/// How many pictures are read before the file is written again. A crash costs at most these.
+const PICTURES_A_SAVE: u64 = 50
+
+/// What the search thread knows about pictures. `shut` means that the keychain did not open the file: it is then neither used nor written over.
+/// `away` are folders of the index that were not there when it was made, such as a disk. Their pictures are not forgotten.
+struct PictureShelf { book: WordBook = WordBook {}, todo: Vec<PictureJob> = [], loaded: bool = false, shut: bool = false, planned: bool = false, unsaved: u64 = 0, rebuilt: bool = false, away: Vec<str> = [] }
+
+/// The thread that reads. It sleeps until there is a picture. Captures have a thread of their own, so they never wait for this.
+fn run_reader(room: MediaRoom, reads: std.sync.Channel<ReadJob>, answers: std.sync.Channel<Answer>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let helper: Option<Reader> = .None
+    loop {
+        let next: Result<ReadJob, std.sync.RecvTimeoutError> = if helper is .Some(_) { std.sync.Channel.recv_timeout(reads, READER_IDLE_NS) }
+            else { let one: Option<ReadJob> = try reads.recv(); match move one { .Some(j) => .Ok(j), .None => .Err(.Closed) } }
+        let work = match move next {
+            .Ok(j) => j
+            .Err(.Timeout) => { stop_reader(move helper); helper = .None; continue }
+            .Err(.Closed) => { stop_reader(move helper); return }
+        }
+        let path = match work { .File { job } => job.path.clone(), .Copy { id } => "${clips_dir(room.home)}/$id.png" }
+        let fits = match work { .File { job } => is_unchanged(job), .Copy { .. } => true }
+        let (kept, words) = read_with(room, move helper, if fits { path } else { "" })
+        helper = move kept
+        let answer: Answer = match move work { .File { job } => .Pictures { msg: .Read { job: job.clone(), words } }, .Copy { id } => .ClipWords { id, words } }
+        if answers.send(move answer) is .Err { stop_reader(move helper); return }
+        Native.post(EV_WORK)
+    }
+}
+
+/// Reads one picture with the helper, which is started when there is none, and handed back when it can go on.
+fn read_with(room: MediaRoom, move helper: Option<Reader>, path: str) -> (Option<Reader>, Option<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if path.is_empty() || whole_path(room, path) is .None || Native.file_here(std.bytes.of_str(path)) != 1 { return (move helper, .None) }
+    let ready: Option<Reader> = match move helper { .Some(h) => .Some(move h), .None => start_reader(room) }
+    let .Some(h) = move ready else { return (.None, .None) }
+    let (said, stays) = ask_reader(mut h, path)
+    let words: Option<str> = if said.tried { .Some(said.text.clone()) } else { .None }
+    if stays { return (.Some(move h), words) }
+    stop_reader(.Some(move h))
+    sweep_work(data_folder(room.home), 0)
+    (.None, words)
+}
+
+fn is_unchanged(job: PictureJob) -> bool needs { std.sys.Fs } { let (size, mtime) = entry_stat(job.path); size == job.size && mtime == job.mtime }
+
+fn picture_words_path(home: str) -> str { "${data_folder(home)}/find-words.zst" }
+
+/// What the search thread does for the words in pictures.
+fn picture_work(home: str, idx: FindIndex, mut p: PictureShelf, move work: PictureWork) -> Answer needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
+    let saved = true
+    match move work {
+        .Plan { encrypt } => {
+            open_shelf(home, mut p)
+            if !p.shut && !p.planned { saved = plan_shelf(home, idx, encrypt, mut p) }
+        }
+        .Next { encrypt } => return next_picture(home, encrypt, mut p)
+        .Keep { job, words, encrypt } => {
+            // The index can have been switched off and on meanwhile, and then the rest is still only on disk.
+            open_shelf(home, mut p)
+            if words is .Some(text) && !p.shut { if p.book.keep(job, text) { p.unsaved += 1 } else { p.todo = [] } }
+            return next_picture(home, encrypt, mut p)
+        }
+        .Save { encrypt } => { open_shelf(home, mut p); if !p.shut && !p.book.list.is_empty() { saved = save_shelf(home, encrypt, mut p) } }
+        .Forget => {
+            p = PictureShelf { away: p.away.clone(), rebuilt: p.rebuilt }
+            let path = picture_words_path(home)
+            if (std.sys.Fs.exists(path) ?? true) && (try std.sys.Fs.remove(path)) is .Err { std.sys.Stdio.eprintln("vein: could not delete $path"); return .Pictures { msg: .NotForgotten } }
+        }
+        .Read { .. } => {}
+    }
+    if !saved { return .Pictures { msg: .NotSaved } }
+    .Pictures { msg: .Planned { known: p.book.list.len(), left: p.todo.len(), shut: p.shut } }
+}
+
+fn next_picture(home: str, encrypt: bool, mut p: PictureShelf) -> Answer needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
+    let job: Option<PictureJob> = .None
+    loop {
+        job = try p.todo.pop()
+        // One that was on its way while the list was made anew is in it again.
+        if job is .Some(j) && p.book.knows(j) { continue }
+        break
+    }
+    if p.unsaved >= PICTURES_A_SAVE || (p.unsaved > 0 && job is .None) { let _ = save_shelf(home, encrypt, mut p) }
+    .Pictures { msg: .Next { job, known: p.book.list.len(), left: p.todo.len() } }
+}
+
+/// A damaged file is made again from the pictures, so nothing is kept beside it.
+fn open_shelf(home: str, mut p: PictureShelf) needs { std.sys.Fs, Native } {
+    if p.loaded { return }
+    p.loaded = true
+    let path = picture_words_path(home)
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, WORD_FILE_MAX)
+    let .Some(b) = raw else { return }
+    if is_vault_blob(b.view_of()) && vault_key_read() is .None && !may_make_key() { p.shut = true; return }
+    let plain = read_vault_file(path, "find-words.zst", WORD_FILE_MAX)
+    if plain is .Some(packed) { p.book = decode_word_book(packed.view_of()) ?? WordBook {} }
+}
+
+/// The index was made anew from these folders.
+fn note_rebuilt(home: str, roots: Vec<str>, mut p: PictureShelf) needs { std.sys.Fs } {
+    p.planned = false
+    p.rebuilt = true
+    p.away = [r.clone() for r in every_find_root(home, roots) if !(std.sys.Fs.exists(r) ?? false)]
+}
+
+/// Finds the pictures that were not read yet, the newest last because they are taken from the end, and forgets those that are gone.
+/// False when that could not be written down.
+fn plan_shelf(home: str, idx: FindIndex, encrypt: bool, mut p: PictureShelf) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
+    p.planned = true
+    p.todo = []
+    let own = data_folder(home)
+    let files = picture_files(idx, { path => starts_in(own, path) || is_app_picture(home, path) || is_private_place(home, path) })
+    // An index from disk can be older than the words, so only a new one says what is gone.
+    if p.rebuilt {
+        let wanted: Map<str, bool> = Map.with_capacity(files.len())
+        for f in files { wanted.insert(f.path.clone(), true) }
+        for w in p.book.list { if (for r in p.away { if starts_in(r, w.job.path) { break true } } else { false }) { wanted.insert(w.job.path.clone(), true) } }
+        if p.book.keep_only(wanted) && !save_shelf(home, encrypt, mut p) { return false }
+    }
+    let oldest = p.book.oldest_when_full()
+    for i in 0..files.len() {
+        let f = files[files.len() - 1 - i].clone()
+        if p.book.knows(f) || (oldest is .Some(limit) && f.mtime <= limit) { continue }
+        p.todo.push(f)
+    }
+    true
+}
+
+/// False when nothing was written. It is then tried again later.
+fn save_shelf(home: str, encrypt: bool, mut p: PictureShelf) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
+    let packed = encode_word_book(p.book)
+    let ok = packed.len() <= WORD_FILE_MAX - 64 && ensure_private_dir(data_folder(home)) && write_vault_file(picture_words_path(home), "find-words.zst", packed.view_of(), encrypt) == .Saved
+    p.unsaved = if ok { 0 } else { 1 }
+    if !ok { std.sys.Stdio.eprintln("vein: could not save the words of pictures") }
+    ok
+}
+
+/// `image: words`, answered from what was read. What is not there now, such as a disk, is left out.
+fn search_picture_words(home: str, p: PictureShelf, typed: str) -> Vec<Item> needs { std.sys.Fs } {
+    let out: Vec<Item> = []
+    for h in p.book.search(typed, 60) {
+        if out.len() >= 24 { break }
+        if (try std.sys.Fs.lstat(h.job.path)) is .Err { continue }
+        out.push(Item { kind: .File, title: path_name(h.job.path), detail: "“${h.line}” · ${shorten_home(home, folder_of(h.job.path))}", target: h.job.path.clone() })
+    }
+    out
+}

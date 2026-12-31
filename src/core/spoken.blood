@@ -1,0 +1,320 @@
+/// What somebody hears who uses a screen reader. The keyboard stays in the search field, so the system alone would never tell what is chosen
+/// below it, what a page asks, or that an answer has come.
+namespace vein
+
+/// Moving on rests this long before anything is said, so a held arrow key says only where it stopped. Typing rests longer. In milliseconds.
+const SAY_AFTER: i64 = 120
+const SAY_AFTER_TYPING: i64 = 450
+/// The most letters said of one long text. The rest is on the page. A question gets more, because somebody agrees to all of it.
+const SAY_MOST: u64 = 1200
+const ASK_MOST: u64 = 3400
+
+/// Words and what they stand for. They are said again only when `about` changes, so that numbers which move by themselves stay quiet.
+@derive(Eq) struct Said { about: str = "", words: str = "" }
+
+/// Everything worth saying about what shows now. `brief` is the message that also comes while Vein is hidden, and `state` how a window beside
+/// the panel stands: a warning, or a question with buttons.
+@derive(Eq) struct Spoken { page: Said = Said {}, choice: Said = Said {}, note: Said = Said {}, brief: Said = Said {}, state: str = "", chat: Said = Said {} }
+
+/// A window beside the panel that can have the keyboard.
+@derive(Copy, Eq) pub enum Side { None, Settings, Chat, Notes, Draw }
+
+/// What was worth saying at the last message, and what the screen reader was given.
+struct Speech {
+    /// Whether a screen reader runs. Without one nothing here does any work.
+    on: bool = false
+    now: Spoken = Spoken {}
+    said: Spoken = Spoken {}
+    turn: u64 = 0
+    typed: bool = false
+    /// Counts messages, so that the same words are said again when they come again.
+    notes: u64 = 0
+}
+
+fn just(words: str) -> Said { Said { about: words.clone(), words: words.clone() } }
+
+/// For words with progress in them: another number is not news, other words are. The first percent comes with signs around it.
+fn steady(words: str) -> Said {
+    // Taking away these leaves every other letter whole.
+    let kept: Vec<u8> = []
+    let plain = words.replace("·", "")
+    for i in 0..plain.len() { let b = plain.byte(i); if !((b >= '0' && b <= '9') || b == '%' || b == '.' || b == ' ') { kept.push(b) } }
+    Said { about: std.text.from_utf8_lossy(kept.view_of()), words: words.clone() }
+}
+
+/// The beginning of a long text, which then says that there is more.
+fn most(text: str, limit: u64) -> str { if text.len() <= limit { text.clone() } else { "${cap_str(text, limit)}… There is more on the page." } }
+
+/// Parts of a sentence, without the empty ones.
+fn phrase(parts: Vec<str>) -> str { std.text.join([p.trim() for p in parts if !p.trim().is_empty()], ", ") }
+
+/// Called with whether a screen reader runs. What was said is forgotten when it stops, so that it does not go on in the middle later.
+fn State.listens(mut s: State, on: bool) { if s.speech.on && !on { s.speech = Speech {} }; s.speech.on = on }
+
+/// `update`, and then what has to be said about it. The windows call this one.
+pub fn act(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .Speak { turn } { if turn == s.speech.turn { s.speak() }; return }
+    if !s.speech.on { update(mut s, move msg, mut cmds); return }
+    let typed = msg is .Typed { .. } | .MenuTyped { .. } | .Value { .. } | .Ext { msg: .Typed { .. } }
+    let moved = msg is .Run | .RunAlt | .Do { .. } | .Quick { .. } | .Move { .. } | .Step { .. } | .Jump { .. } | .Escape | .Go { .. } | .Menu | .Ext { msg: .Pick { .. } }
+    let tries = msg is .Recorded { .. } | .Ai { msg: .ChatSend }
+    // An answer that comes in while somebody still types waits as long as the typing does.
+    let waits = s.speech.now != s.speech.said && s.speech.typed && !moved
+    s.age_notes()
+    update(mut s, move msg, mut cmds)
+    s.speech.notes += s.new_notes()
+    // Whoever tries again hears again why it does not work. These reasons are no notes.
+    if tries { s.speech.now.state = ""; s.speech.said.state = ""; if !s.key_problem.is_empty() { s.speech.said.page = Said {}; s.speech.now.page = Said {} } }
+    let now = s.spoken()
+    if now == s.speech.now { return }
+    s.speech.now = now
+    s.speech.turn += 1
+    s.speech.typed = typed || waits
+    cmds.after(std.time.millis(if s.speech.typed { SAY_AFTER_TYPING } else { SAY_AFTER }), .Speak { turn: s.speech.turn })
+}
+
+fn State.age_notes(mut s: State) {
+    if std.mem.take(mut s.note) is .Some(n) { s.note = .Some(Note { old: true, ..n }) }
+    if std.mem.take(mut s.hud) is .Some(n) { s.hud = .Some(Note { old: true, ..n }) }
+    let .Some(d) = std.mem.take(mut s.shots.drawing) else { return }
+    if std.mem.take(mut d.note) is .Some(n) { d.note = .Some(Note { old: true, ..n }) }
+    s.shots.drawing = .Some(d)
+}
+
+/// How many messages came with the last message to the state.
+fn State.new_notes(s: State) -> u64 {
+    let out: u64 = 0
+    if s.note is .Some(n) && !n.old { out += 1 }
+    if s.hud is .Some(n) && !n.old { out += 1 }
+    if s.shots.drawing is .Some(d) && d.note is .Some(n) && !n.old { out += 1 }
+    out
+}
+
+/// A message with its number. One that only stays keeps the number it had.
+fn State.numbered(s: State, n: Note, was: Said) -> Said {
+    if n.old && was.words == n.text { was.clone() } else { Said { about: "${s.speech.notes} ${n.text}", words: n.text.clone() } }
+}
+
+fn State.speak(mut s: State) {
+    let words = news(s.speech.said, s.speech.now)
+    // Moving on may cut off what is still being said. A new page, an answer or typing waits for its turn.
+    let soon = !s.speech.typed && s.speech.said.page.about == s.speech.now.page.about && s.speech.said.chat == s.speech.now.chat
+    s.speech.said = s.speech.now.clone()
+    if !words.is_empty() { s.effects.push(.Say { words: sayable(words), soon }) }
+}
+
+/// What is new since the last time something was said.
+fn news(was: Spoken, now: Spoken) -> str {
+    let out: Vec<str> = []
+    if now.brief.about != was.brief.about { out.push(now.brief.words.clone()) }
+    if now.note.about != was.note.about { out.push(now.note.words.clone()) }
+    if now.state != was.state { out.push(now.state.clone()) }
+    let turned = now.page.about != was.page.about
+    if turned { out.push(now.page.words.clone()) }
+    if turned || now.choice.about != was.choice.about { out.push(now.choice.words.clone()) }
+    // An open chat is not read out from the start, only what comes.
+    if now.chat.about != was.chat.about && !was.chat.about.is_empty() { out.push(now.chat.words.clone()) }
+    std.text.join([p.trim() for p in out if !p.trim().is_empty()], ". ")
+}
+
+pub fn State.spoken(s: State) -> Spoken {
+    let out = Spoken { chat: s.spoken_chat(), state: s.spoken_state() }
+    if s.hud is .Some(n) { out.brief = s.numbered(n, s.speech.now.brief) }
+    if s.shown {
+        if s.note is .Some(n) { out.note = s.numbered(n, s.speech.now.note) }
+        out.page = s.spoken_page()
+        out.choice = s.spoken_choice()
+        return out
+    }
+    match s.side_in_use() {
+        .Draw => if s.shots.drawing is .Some(d) {
+            if d.note is .Some(n) { out.note = s.numbered(n, s.speech.now.note) }
+            out.page = just("Draw on Picture")
+            let (tool, _) = d.tool.sign()
+            out.choice = just(phrase([tool, ink_name(d.ink), width_name(d.size), how_many(d.marks.len(), "mark", "marks"), d.last_place()]))
+        }
+        .Settings => s.speak_settings(mut out)
+        _ => {}
+    }
+    out
+}
+
+fn State.spoken_state(s: State) -> str {
+    let out: Vec<str> = []
+    if s.ai.chat_open && !s.ai.chat_busy { out.push(s.ai.chat_status.clone()) }
+    if s.tools.notes_open && s.tools.confirm_delete_note { out.push("Delete this note for good? Choose Confirm delete or Cancel") }
+    if s.tools.notes_open && s.tools.note_copied { out.push("Copied") }
+    if s.tools.notes_open && s.tools.note_full { out.push("This note is full. Put the line into another one") }
+    if s.settings && s.find_confirm_delete { out.push("Delete the file index? Choose Confirm delete index or Cancel") }
+    phrase(out)
+}
+
+fn State.spoken_page(s: State) -> Said {
+    match s.page {
+        .List => just(if s.place == .Home { "Vein" } else { s.place.sign().title })
+        .Actions => just("Actions, ${s.heading}")
+        .Ask => just("${s.spoken_question().trim()} Press Return to go on, or Escape to go back")
+        .Arguments => just(s.heading)
+        .Keys => just(if s.key_problem.is_empty() { "Press the keys that should run it from anywhere. Escape changes nothing" } else { s.key_problem })
+        .Busy => steady(s.busy_words())
+        .Output => {
+            // Nobody wants to hear a month as a grid of numbers. Its name and what is planned say the same.
+            if s.day.month is .Some(_) && s.heading != "Expenses" { return just("${s.heading}, ${beginning(without_grid(s.lines))}") }
+            // Its words change while somebody speaks, and saying them would talk into the microphone.
+            if s.takes_dictation() { return Said { about: "Dictation", words: "Dictation. Speak now. Return finishes, Escape throws the words away" } }
+            let words = "${s.heading}. ${beginning(s.lines)}"
+            if s.watches_monitor() { Said { about: s.heading.clone(), words } } else { just(words) }
+        }
+        // What belongs to a picture is its path, or a code made of blocks.
+        .Picture => just("${s.heading}, picture")
+        .Ai => just(if s.ai.panel_waiting { "Waiting for the answer" } else { "${s.heading}. ${most(s.output, SAY_MOST)}" })
+        .Ext => s.spoken_ext()
+    }
+}
+
+fn State.spoken_question(s: State) -> str {
+    if s.review() is .Some(r) { return "${r.question} ${r.advice}\n${most(r.details, ASK_MOST)}\n" }
+    let q = s.question()
+    "${q.asks} ${q.why}${if q.detail.is_empty() { "" } else { " ${q.detail}." }}"
+}
+
+/// The first lines of a page, as many as are worth hearing at once.
+fn beginning(lines: Vec<str>) -> str {
+    let out = ""
+    for l in lines {
+        if out.len() > SAY_MOST { break }
+        if !l.trim().is_empty() { out.push("${l.trim()}\n") }
+    }
+    most(out.trim(), SAY_MOST)
+}
+
+/// The title of a month and the lines after its last empty one.
+fn without_grid(lines: Vec<str>) -> Vec<str> {
+    if lines.is_empty() { return [] }
+    let from: u64 = 1
+    for i in 1..lines.len() { if lines[i].trim().is_empty() { from = i + 1 } }
+    let out: Vec<str> = [lines[0].clone()]
+    for i in from..lines.len() { out.push(lines[i].clone()) }
+    out
+}
+
+fn State.spoken_choice(s: State) -> Said {
+    match s.page {
+        .List => s.spoken_result()
+        .Actions => {
+            if s.menu_at >= s.menu.len() { return just("No action has that name") }
+            let a = s.menu[s.menu_at].clone()
+            just(phrase([a.title, key_words(a.keys), "${s.menu_at + 1} of ${s.menu.len()}"]))
+        }
+        .Arguments => {
+            if s.value_at >= s.fields.len() || s.value_at >= s.values.len() { return Said {} }
+            let a = s.fields[s.value_at].clone()
+            let at = if s.fields.len() > 1 { "${s.value_at + 1} of ${s.fields.len()}" } else { "" }
+            if a.kind == "dropdown" { just(phrase([a.placeholder, choice_title(a, s.values[s.value_at]), "Left and Right Arrow change it", at])) }
+            else { just(phrase([a.placeholder, if a.optional { "optional" } else { "" }, at])) }
+        }
+        .Ext => s.spoken_ext_choice()
+        _ => Said {}
+    }
+}
+
+fn State.spoken_result(s: State) -> Said {
+    if s.at_home() && s.tile is .Some(at) {
+        let tiles = s.tiles()
+        if at < tiles.len() { return just(phrase([tile_words(tiles[at].sign(), tile_locked(s, tiles[at])), "${at + 1} of ${tiles.len()}"])) }
+    }
+    if s.at_home() && s.widget is .Some(at) {
+        let tools = s.prefs.visible_tools()
+        if at < tools.len() { let (title, what) = s.quick_words(tools[at]); return Said { about: "tool $at", words: phrase([title, what, "${at + 1} of ${tools.len()}"]) } }
+    }
+    if s.sel >= s.results.len() {
+        if s.at_home() { return Said {} }
+        let (head, below) = s.empty_words()
+        return steady(phrase([head, below]))
+    }
+    let item = s.results[s.sel].clone()
+    let kind = if item.kind == .Command || item.kind == .Clip { "" } else { kind_name(item.kind) }
+    let word = s.alias_of(item.target)
+    let words = phrase([
+        item.title.clone(), if item.kind == .Link { brief(item.detail) } else { item.detail.clone() }, if lower(item.detail).contains(lower(kind)) { "" } else { kind }
+        if item_locked(s, item) { "needs permission" } else { "" }, if word.is_empty() { "" } else { "short word $word" }, key_words(s.keys_of(item.target))
+    ])
+    // Clocks, readings and progress change by themselves. There only another line is news.
+    let live = s.watches_monitor() || s.watches_day()
+    let about = if live { "" } else { steady(words).about }
+    Said { about: "${s.sel} ${item.target} $about", words: "$words, ${s.sel + 1} of ${s.results.len()}" }
+}
+
+/// What stands on one of the Quick Tools at Home.
+fn State.quick_words(s: State, id: u64) -> (str, str) {
+    match id {
+        0 => {
+            let next = upcoming_events(s.tools.events, local_iso_date(s.now, s.tz_offset), 1, local_hm(s.now, s.tz_offset))
+            if next.is_empty() { ("Events", "No events, add one") } else { ("Next event", "${next[0].title}, ${format_short_date(next[0].date)}, ${format_hm_12h(next[0].start_hm)}") }
+        }
+        1 => ("Focus", if s.tools.focus.active { focus_live_label(s.tools.focus, s.now) } else { "Off" })
+        _ => ("Floating Notes", match widget_pinned_note(s.tools.notes) { .Some(n) => n.title, .None => "" })
+    }
+}
+
+fn State.spoken_ext(s: State) -> Said {
+    let .Some(x) = s.ext else { return Said {} }
+    if !x.error.is_empty() { return just("${x.ext.title}. ${x.error}") }
+    if x.busy is .Running { label } { return just(label) }
+    if x.stack.is_empty() { return just("Starting ${x.ext.title}") }
+    frame_page(x.stack[x.stack.len() - 1], x.ext.title)
+}
+
+fn frame_page(frame: ExtFrame, own: str) -> Said {
+    match frame.view {
+        .List { title, .. } | .Grid { title, .. } | .Form { title, .. } => just(if title.is_empty() { own } else { title })
+        .Detail { title, .. } => {
+            let lines: Vec<str> = []
+            let long: u64 = 0
+            for l in frame.md { if long > SAY_MOST { break }; long += l.text.len(); lines.push(l.text.clone()) }
+            just("$title. ${beginning(lines)}")
+        }
+    }
+}
+
+fn State.spoken_ext_choice(s: State) -> Said {
+    let .Some(x) = s.ext else { return Said {} }
+    if x.stack.is_empty() || x.busy is .Running { .. } || !x.error.is_empty() { return Said {} }
+    let last = x.stack.len() - 1
+    match x.stack[last].view {
+        .List { live, items, empty, .. } | .Grid { live, items, empty, .. } => {
+            let bare = if x.busy == .Searching { "" } else if empty.is_empty() { "Nothing found" } else { empty.clone() }
+            // Only a list that Vein filters itself has to be made anew.
+            if live || x.stack[last].query.trim().is_empty() { item_words(items, x.stack[last].sel, bare) } else { item_words(s.ext_items(), x.stack[last].sel, bare) }
+        }
+        .Form { fields, .. } => field_words(fields, x.stack[last].form_at, x.stack[last].form_vals)
+        .Detail { .. } => Said {}
+    }
+}
+
+fn item_words(items: Vec<ExtItem>, at: u64, bare: str) -> Said {
+    if at >= items.len() { return just(bare) }
+    just(phrase([items[at].title.clone(), items[at].subtitle.clone(), items[at].accessory.clone(), "${at + 1} of ${items.len()}"]))
+}
+
+fn field_words(fields: Vec<ExtField>, at: u64, values: Vec<str>) -> Said {
+    if at >= fields.len() { return Said {} }
+    let f = fields[at].clone()
+    let value = if at < values.len() { values[at].clone() } else { f.value.clone() }
+    let shown = if f.kind == "dropdown" { for o in f.options { if o.value == value { break o.title.clone() } } else { value } } else { "" }
+    just(phrase([f.title, if f.required { "required" } else { "" }, shown, "${at + 1} of ${fields.len()}"]))
+}
+
+/// The Chat window: a question to answer, waiting, or the newest answer.
+fn State.spoken_chat(s: State) -> Said {
+    if !s.ai.chat_open { return Said {} }
+    if s.ai.window_tool is .Some(p) { return just("Allow “${visible(p.call.name)}”? ${most(p.summary, ASK_MOST)}") }
+    if s.ai.chat_busy { return just("Waiting for the answer") }
+    for c in s.ai.chats {
+        if c.id != s.ai.active_chat_id || c.turns.is_empty() { continue }
+        let last = c.turns.len() - 1
+        if c.turns[last].role != "user" { return Said { about: "${c.id} $last", words: most(c.turns[last].text, SAY_MOST) } }
+    }
+    // Something that is not empty, because the first words after an empty one are never said.
+    Said { about: "chat ${s.ai.active_chat_id}" }
+}

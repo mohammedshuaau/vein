@@ -1,0 +1,102 @@
+/// Looking for newer versions of apps, only after a yes. Vein asks each maker about its own app, the system's store about those from
+/// there, and a package program. It sends no more than the question itself, and installs nothing.
+namespace vein
+
+const FEED_MAX: u64 = 8_388_608
+const FEED_SECONDS: u64 = 10
+const PACKAGES_SECONDS: u64 = 60
+/// So many identifiers fit in one address.
+const STORE_AT_ONCE: u64 = 40
+
+/// Runs a program without a shell and gives back what it wrote, or nothing when it failed or took too long.
+fn read_program(room: MediaRoom, program: str, args: Vec<str>, extra: Vec<str>, seconds: u64) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let cmd = std.sys.command(resolve_program(program, room.paths))
+    cmd.args = args.clone()
+    cmd.env = .Some(safe_child_env(room.paths, room.env_vars, extra))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false, detached: false }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else { return .None }
+    let buf = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000
+    let whole = false
+    loop {
+        if stopped() || buf.len() > FEED_MAX || std.sys.Clock.now() >= until { break }
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, 250_000_000)
+        match got { .Ok(0) => { whole = true; break }, .Ok(_) => {}, .Err(e) => if e.kind != .TimedOut { break } }
+    }
+    let ended: Result<Option<std.sys.Exit>, std.sys.IoError> = if whole { try child.wait_within(2_000_000_000) } else { .Ok(.None) }
+    child.abort()
+    if ended is .Ok(.Some(.Code { code: 0 })) { .Some(std.text.from_utf8_lossy(buf.view_of())) } else { .None }
+}
+
+fn fetch_text(room: MediaRoom, url: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if !is_feed_address(url, !room.only_in.is_empty()) { return .None }
+    let kinds = if room.only_in.is_empty() { "=https" } else { "=http,https" }
+    let args: Vec<str> = ["-q", "--globoff", "--silent", "--fail", "--location", "--max-redirs", "5", "--proto", kinds.clone(), "--proto-redir", kinds, "--max-time", "$FEED_SECONDS", "--max-filesize",
+        "$FEED_MAX", "--", url.clone()]
+    read_program(room, "curl", args, [], FEED_SECONDS + 2)
+}
+
+/// Makers can be slow, so this thread does nothing else. Anything new in its channel, also "stop", ends the round that goes on.
+fn run_look_ups(room: MediaRoom, asks: std.sync.Channel<ManagerEffect>, answers: std.sync.Channel<Answer>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    loop {
+        let next: Option<ManagerEffect> = try asks.recv()
+        let .Some(work) = move next else { return }
+        if work is .LookUp { run, apps } {
+            let (list, silent) = look_up_versions(room, run, apps, asks, answers)
+            if asks.len() > 0 { continue }
+            if answers.send(.Manage { msg: .Newer { run, list, silent } }) is .Err { return }
+            Native.post(EV_WORK)
+        }
+    }
+}
+
+/// What is newer, and the names of those who gave no useful answer.
+fn look_up_versions(room: MediaRoom, run: u64, all: Vec<ManagedApp>, asks: std.sync.Channel<ManagerEffect>, answers: std.sync.Channel<Answer>) -> (Vec<AppUpdate>, Vec<str>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let list: Vec<AppUpdate> = []
+    let silent: Vec<str> = []
+    // A test asks only about apps it made itself.
+    let apps = [a.clone() for a in all if may_change(room, a.path)]
+    let store = [a.clone() for a in apps if a.facts.store && !a.facts.id.is_empty()]
+    let made = [a.clone() for a in apps if !a.facts.store && !a.facts.feed.is_empty()]
+    if room.only_in.is_empty() { ask_store(room, store, mut list, mut silent) }
+    for i in 0..made.len() {
+        if stopped() || asks.len() > 0 { return (list, silent) }
+        if answers.send(.Manage { msg: .Progress { run, done: i, count: made.len() } }) is .Ok(_) { Native.post(EV_WORK) }
+        let a = made[i].clone()
+        let newest: Option<FeedVersion> = match fetch_text(room, a.facts.feed) { .Some(text) => read_feed(text), .None => .None }
+        let .Some(n) = newest else { silent.push(a.name.clone()); continue }
+        let have = if a.facts.build.is_empty() { a.facts.version.clone() } else { a.facts.build.clone() }
+        if compare_versions(n.build, have) == .Greater { list.push(AppUpdate { name: a.name.clone(), path: a.path.clone(), have: a.facts.version.clone(), new: n.shown, from: .Maker }) }
+    }
+    if room.only_in.is_empty() && asks.len() == 0 { ask_packages(room, mut list, mut silent) }
+    list.sort_by { a, b => lower(a.name).cmp(lower(b.name)) }
+    (list, silent)
+}
+
+fn ask_store(room: MediaRoom, apps: Vec<ManagedApp>, mut list: Vec<AppUpdate>, mut silent: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let from: u64 = 0
+    while from < apps.len() {
+        let some = [apps[i].clone() for i in from..std.num.min<u64>(apps.len(), from + STORE_AT_ONCE)]
+        from += STORE_AT_ONCE
+        let told: Option<Vec<(str, str)>> = match fetch_text(room, store_lookup([a.facts.id.clone() for a in some])) { .Some(text) => read_store(text), .None => .None }
+        let .Some(versions) = told else { if !silent.contains(app_store_name()) { silent.push(app_store_name()) }; continue }
+        for a in some { for v in versions {
+            if v.0 == a.facts.id && compare_versions(v.1, a.facts.version) == .Greater { list.push(AppUpdate { name: a.name.clone(), path: a.path.clone(), have: a.facts.version.clone(), new: v.1.clone(),
+                from: .Store }) }
+        } }
+    }
+}
+
+fn ask_packages(room: MediaRoom, mut list: Vec<AppUpdate>, mut silent: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let .Some((program, args, extra)) = packages_command() else { return }
+    if !has_program(room, program) { return }
+    let told: Option<Vec<AppUpdate>> = match read_program(room, program, args, extra, PACKAGES_SECONDS) { .Some(text) => read_packages(text), .None => .None }
+    let .Some(old) = told else { silent.push(package_program_name()); return }
+    for u in old {
+        // The maker already said so.
+        let twice = for l in list { if lower(l.name).replace(" ", "-") == lower(u.name) { break true } } else { false }
+        if !twice { list.push(u.clone()) }
+    }
+}

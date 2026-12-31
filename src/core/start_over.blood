@@ -1,0 +1,31 @@
+/// Everything of Vein's was deleted. What is held in memory goes too, and what still runs for it is stopped.
+namespace vein
+
+fn State.start_over(mut s: State, reason: str) {
+    s.automations.delay = .None
+    s.cancel_watch()
+    s.cancel_launch()
+    // What still ran for things that are gone now.
+    if s.tools.focus.active { s.effects.push(.Tools { work: .SetFocusApps { apps: [] } }) }
+    s.effects.push(.WatchClips { on: false })
+    s.end_deleting(true)
+    // An index that was being built meanwhile is written at its end, so it goes on the thread that builds it.
+    s.effects.push(.Find { work: .Delete })
+    for watch in s.automations.devices.clone() { s.cancel_device(watch.source) }
+    s.manager = Manager { gone: s.manager.gone.clone(), gone_count: s.manager.gone_count }
+    s.prefs = Prefs {}; s.uses = []; s.links = starter_links(); s.snippets = starter_snippets()
+    if s.media.working is .Some(_) { s.effects.push(.Media { work: .Stop }) }
+    // Numbers go on, so that a late answer never fits a new question.
+    s.stop_window_reply(); s.effects.push(.CancelAi { run: s.ai.build_run }); s.effects.push(.Ai { work: .ForgetSemantic })
+    s.ai = AiState { window_run: s.ai.window_run, build_run: s.ai.build_run }
+    s.forget_now(); s.forget_pictures(); s.clips = []; s.effects.push(.DropThumbs); s.calc_history = []; s.tools = ToolsState {}; s.spaces = Spaces {}
+    s.monitor = Monitor {}; s.forget_day(); s.forget_machines()
+    s.forget_sync()
+    s.shelf = Shelf { runs: s.shelf.runs + 1, menu_gen: s.shelf.menu_gen, menu_lines: s.shelf.menu_lines.clone() }; s.renew_menu_lines()
+    s.media = Media { can: s.media.can, runs: s.media.runs, choices: s.media.choices }; s.shots.list = []; s.shots.keys = []
+    // Nothing that was locked is there any more, and a new file may take its name.
+    s.locked = []; s.clip_queue = []; s.clip_whole = .None; s.clip_paused_until = 0; s.clip_pause_pending_s = 0; s.effects.push(.ShowIcon)
+    s.end_dictating(false); s.watch_keywords(false); s.drop_app_pictures()
+    s.wear(); s.reindex(); s.refresh(); s.effects.push(.BindKey); s.give_icon_keys()
+    s.say_late(if reason.is_empty() { "Everything was deleted" } else { reason }, reason.is_empty())
+}

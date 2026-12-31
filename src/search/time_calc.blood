@@ -1,0 +1,213 @@
+/// Pure Gregorian calendar, time-zone and date arithmetic shared by Calculator and Snippets.
+namespace vein
+
+@derive(Copy) pub struct CivilDate { year: i64, month: i64, day: i64 }
+
+/// Dates outside these limits are of no use to anyone, and sums with them could stop the app.
+pub const MAX_YEAR: i64 = 9999
+const MAX_DAYS: i64 = 3_700_000
+const MAX_SECONDS: i64 = MAX_DAYS * 86400
+
+fn clamp_i64(v: i64, limit: i64) -> i64 { if v > limit { limit } else if v < -limit { -limit } else { v } }
+pub fn clamp_seconds(secs: i64) -> i64 { clamp_i64(secs, MAX_SECONDS) }
+
+/// A typed number of days, weeks or years as days, or nothing when it is too far away to be meant.
+pub fn day_offset(count: i64, unit_days: i64) -> Option<i64> {
+    if clamp_i64(count, MAX_DAYS) != count || clamp_i64(count * unit_days, MAX_DAYS) != count * unit_days { return .None }
+    .Some(count * unit_days)
+}
+
+/// Converts a civil Gregorian date to days since 1970-01-01 (Howard Hinnant algorithm).
+pub fn days_from_civil(y_any: i64, m: i64, d: i64) -> i64 {
+    let y_in = clamp_i64(y_any, MAX_YEAR)
+    let y = if m <= 2 { y_in - 1 } else { y_in }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Converts days since 1970-01-01 to a Gregorian civil date.
+pub fn civil_from_days(z_in: i64) -> CivilDate {
+    let z = z_in + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    CivilDate { year: if m <= 2 { y + 1 } else { y }, month: m, day: d }
+}
+
+/// The day of a date that exists, such as not February 31.
+pub fn real_date(y: i64, m: i64, d: i64) -> Option<CivilDate> {
+    if y < 1 || y > MAX_YEAR || m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    let back = civil_from_days(days_from_civil(y, m, d))
+    if back.month == m && back.day == d { .Some(CivilDate { year: y, month: m, day: d }) } else { .None }
+}
+
+/// Weekday name for days since 1970-01-01 (1970-01-01 was Thursday).
+pub fn weekday_name(days: i64) -> str {
+    let idx = ((days + 4) % 7 + 7) % 7
+    let names: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    names[idx.to_u64()].clone()
+}
+
+pub fn month_short(m: i64) -> str {
+    let names: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    if m < 1 || m > 12 { return "Jan" }
+    names[(m - 1).to_u64()].clone()
+}
+
+pub fn pad2(n: i64) -> str { if n < 10 && n >= 0 { "0$n" } else { "$n" } }
+
+pub fn format_iso_date(d: CivilDate) -> str { "${d.year}-${pad2(d.month)}-${pad2(d.day)}" }
+
+pub fn format_pretty_date(d: CivilDate) -> str { "${month_short(d.month)} ${d.day}, ${d.year}" }
+
+pub fn format_time_12h(hour: i64, minute: i64) -> str {
+    let h12 = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let ampm = if hour < 12 { "AM" } else { "PM" }
+    "$h12:${pad2(minute)} $ampm"
+}
+
+/// Evaluates `time in <city>` and `<HH:MM> <tz> to <tz>` queries. Summer time counts as it is today.
+pub fn convert_time(query: str, now_s: u64) -> Option<ConvResult> {
+    let low = lower(query.trim())
+    if low.starts_with("time in ") {
+        let .Some(z) = zone_of(low[8..low.len()].trim()) else { return .None }
+        if now_s == 0 { return .None }
+        let local_s = now_s.to_i64() + z.ahead(now_s.to_i64()) * 60
+        let days = if local_s >= 0 { local_s / 86400 } else { (local_s - 86399) / 86400 }
+        let sec = ((local_s % 86400) + 86400) % 86400
+        let hm = format_time_12h(sec / 3600, (sec % 3600) / 60)
+        let d = civil_from_days(days)
+        return .Some(ConvResult { title: hm.clone(), detail: "${z.label} · ${weekday_name(days)}, ${format_pretty_date(d)}", copy: hm })
+    }
+    let sep = if low.contains(" to ") { " to " } else if low.contains(" in ") { " in " } else { return .None }
+    let .Ok(cut) = try low.find(sep) else { return .None }
+    let left = low[0..cut].trim()
+    let right = low[cut + sep.len()..low.len()].trim()
+    let .Some(dst) = zone_of(right) else { return .None }
+    let .Ok(sp) = try left.find(" ") else { return .None }
+    let tpart = left[0..sp].trim()
+    let src_part = left[sp + 1..left.len()].trim()
+    let .Some(src) = zone_of(src_part) else { return .None }
+    let .Some((h, m)) = parse_hhmm(tpart) else { return .None }
+    let total = h * 60 + m - src.ahead(now_s.to_i64()) + dst.ahead(now_s.to_i64())
+    let wrapped = ((total % 1440) + 1440) % 1440
+    let shift = if total < 0 { " (previous day)" } else if total >= 1440 { " (next day)" } else { "" }
+    let ans = format_time_12h(wrapped / 60, wrapped % 60)
+    .Some(ConvResult { title: "$ans$shift", detail: "$tpart ${src.label} → ${dst.label}", copy: ans })
+}
+
+fn parse_hhmm(s: str) -> Option<(i64, i64)> {
+    let .Ok(col) = try s.find(":") else { return .None }
+    let ho: Option<i64> = try std.num.parse_i64(s[0..col].clone())
+    let mo: Option<i64> = try std.num.parse_i64(s[col + 1..s.len()].clone())
+    let (.Some(h), .Some(m)) = (ho, mo) else { return .None }
+    if h < 0 || h > 23 || m < 0 || m > 59 { return .None }
+    .Some((h, m))
+}
+
+/// Evaluates `days until <date>`, `days since <date>`, `today + N days/weeks`, `today - N days/weeks`.
+pub fn convert_date(query: str, now_s: u64) -> Option<ConvResult> {
+    if now_s == 0 { return .None }
+    let today_days = now_s.to_i64() / 86400
+    let today = civil_from_days(today_days)
+    let low = lower(query.trim())
+    if low.starts_with("days until ") || low.starts_with("days since ") {
+        let since = low.starts_with("days since ")
+        let rest = low[11..low.len()].trim()
+        let .Some(target) = parse_date_expr(rest, today, since) else { return .None }
+        let tdays = days_from_civil(target.year, target.month, target.day)
+        let diff = if since { today_days - tdays } else { tdays - today_days }
+        let abs_d = if diff < 0 { -diff } else { diff }
+        let word = if abs_d == 1 { "day" } else { "days" }
+        let title = if diff == 0 { "Today" } else { "$diff $word" }
+        return .Some(ConvResult { title: title.clone(), detail: "${weekday_name(tdays)}, ${format_pretty_date(target)}", copy: "$diff" })
+    }
+    if low.starts_with("today +") || low.starts_with("today -") {
+        let sign: i64 = if low.starts_with("today -") { -1 } else { 1 }
+        let rest = low[7..low.len()].trim()
+        let parts = [p.clone() for p in rest.split(" ") if !p.is_empty()]
+        // What comes after that would be left out without a word.
+        if parts.is_empty() || parts.len() > 2 { return .None }
+        let no: Option<i64> = try std.num.parse_i64(parts[0])
+        let .Some(n) = no else { return .None }
+        let unit = if parts.len() > 1 { parts[1].clone() } else { "days" }
+        let mult: i64 = match unit { "d" | "day" | "days" => 1, "w" | "wk" | "week" | "weeks" => 7, _ => return .None }
+        let .Some(offset) = day_offset(n, sign * mult) else { return .None }
+        let target_days = today_days + offset
+        let d = civil_from_days(target_days)
+        let iso = format_iso_date(d)
+        return .Some(ConvResult { title: "${weekday_name(target_days)}, ${format_pretty_date(d)}", detail: iso.clone(), copy: iso })
+    }
+    .None
+}
+
+/// Without a year it is the next such day, or with `past` the last one.
+fn parse_date_expr(s: str, today: CivilDate, past: bool) -> Option<CivilDate> {
+    if s.len() == 10 && s.byte(4) == '-' && s.byte(7) == '-' {
+        let yo: Option<i64> = try std.num.parse_i64(s[0..4].clone())
+        let mo: Option<i64> = try std.num.parse_i64(s[5..7].clone())
+        let da: Option<i64> = try std.num.parse_i64(s[8..10].clone())
+        let (.Some(y), .Some(m), .Some(d)) = (yo, mo, da) else { return .None }
+        return real_date(y, m, d)
+    }
+    let parts = [p.clone() for p in s.split(" ") if !p.is_empty()]
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let (m, d): (i64, i64) = match month_number(parts[0]) {
+        .Some(mo) => {
+            let da: Option<i64> = try std.num.parse_i64(parts[1])
+            let .Some(v) = da else { return .None }
+            (mo, v)
+        }
+        .None => match month_number(parts[1]) {
+            .Some(mo) => {
+                let da: Option<i64> = try std.num.parse_i64(parts[0])
+                let .Some(v) = da else { return .None }
+                (mo, v)
+            }
+            .None => return .None
+        }
+    }
+    if d < 1 || d > 31 { return .None }
+    let year = if parts.len() == 3 {
+        let yo: Option<i64> = try std.num.parse_i64(parts[2])
+        let .Some(y) = yo else { return .None }
+        if y < 1 || y > MAX_YEAR { return .None }
+        y
+    } else {
+        let cur = days_from_civil(today.year, today.month, today.day)
+        // February 29 can be eight years away.
+        for k in 0..9i64 {
+            let y = if past { today.year - k } else { today.year + k }
+            let cand = days_from_civil(y, m, d)
+            if real_date(y, m, d) is .Some(_) && (if past { cand <= cur } else { cand >= cur }) { break y }
+        } else { return .None }
+    }
+    real_date(year, m, d)
+}
+
+fn month_number(name: str) -> Option<i64> {
+    match lower(name) {
+        "jan" | "january" => .Some(1)
+        "feb" | "february" => .Some(2)
+        "mar" | "march" => .Some(3)
+        "apr" | "april" => .Some(4)
+        "may" => .Some(5)
+        "jun" | "june" => .Some(6)
+        "jul" | "july" => .Some(7)
+        "aug" | "august" => .Some(8)
+        "sep" | "sept" | "september" => .Some(9)
+        "oct" | "october" => .Some(10)
+        "nov" | "november" => .Some(11)
+        "dec" | "december" => .Some(12)
+        _ => .None
+    }
+}

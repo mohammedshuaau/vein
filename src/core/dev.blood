@@ -1,0 +1,128 @@
+/// Pure state handling for Developer Toolkit (`DEV-01`..`DEV-24`): forms, immediate runs, and async answers.
+namespace vein
+
+/// Messages delivered back from the worker thread for async/CSPRNG/QR developer tools.
+pub enum DevMsg {
+    Done { run: u64, title: str, out: DevOut }
+    QrReady { run: u64, title: str, image: ui.ImageId, w: f32, h: f32, copy: str }
+}
+
+/// Starts a developer tool from the list or a global shortcut.
+fn State.open_dev(mut s: State, tool: DevTool, mut cmds: ui.Cmds<Msg>) {
+    s.remember(dev_target(tool))
+    let title = dev_tool_title(tool)
+    let (fields, defaults) = dev_form_spec(tool)
+    if fields.is_empty() {
+        s.heading = title.clone()
+        s.run_dev_async(tool, [])
+        return
+    }
+    s.show_form(.DevTool { tool }, title, move fields, move defaults, mut cmds)
+}
+
+/// Runs the active developer tool once its form is submitted.
+fn State.submit_dev(mut s: State, tool: DevTool) {
+    let values = s.values.clone()
+    let title = dev_tool_title(tool)
+    s.heading = title.clone()
+    if run_pure_dev_tool(tool, values, s.now, s.zone()) is .Some(out) {
+        s.show_dev_output(title, out)
+        return
+    }
+    s.run_dev_async(tool, values)
+}
+
+fn State.run_dev_async(mut s: State, tool: DevTool, values: Vec<str>) {
+    s.run += 1
+    s.note = .None
+    s.page = .Busy
+    s.effects.push(.RunDev { run: s.run, tool, values: values.clone() })
+}
+
+fn State.show_dev_output(mut s: State, title: str, out: DevOut) {
+    s.heading = title.clone()
+    s.page = .Output
+    s.output = if out.copy.is_empty() { out.text.clone() } else { out.copy.clone() }
+    s.output_secret = out.secret
+    s.worked = out.ok
+    s.lines = wrap(out.text, ((s.skin.width - 48.0) / 7.6).to_u64())
+    s.offset = 0.0
+    s.note = .None
+}
+
+/// Handles answers arriving from the worker thread, dropping late results (`State.run`, Rule A4).
+fn State.update_dev(mut s: State, move msg: DevMsg) {
+    match move msg {
+        .Done { run, title, out } => {
+            if !s.awaits(run) { return }
+            s.show_dev_output(title, out)
+        }
+        .QrReady { run, title, image, w, h, copy } => {
+            if !s.awaits(run) { return }
+            s.heading = title.clone()
+            s.picture = .Some(image)
+            s.picture_w = w
+            s.picture_h = h
+            s.output = copy
+            s.page = .Picture
+            s.note = .Some(Note { text: "Press ${together(.Main, "C")} to copy QR as Unicode text" })
+        }
+    }
+}
+
+/// Form specification for tools that ask for input; empty list means run immediately with zero friction.
+fn dev_form_spec(tool: DevTool) -> (Vec<Argument>, Vec<str>) {
+    match tool {
+        .UuidGen | .UlidGen | .OpenPorts | .OwnIps | .SshConfig | .DockerList | .Processes => ([], [])
+        .JsonFormat | .JsonMinify | .JsonCheck => ([Argument { placeholder: "JSON text" }], [""])
+        .JsonCompare => ([Argument { placeholder: "Left JSON" }, Argument { placeholder: "Right JSON" }], ["", ""])
+        .XmlFormat | .XmlCheck => ([Argument { placeholder: "XML text" }], [""])
+        .JwtRead => ([Argument { placeholder: "JWT token (decoded offline, never sent anywhere)" }], [""])
+        .Base64Encode => ([Argument { placeholder: "Text to encode as Base64" }], [""])
+        .Base64Decode => ([Argument { placeholder: "Base64 or Base64URL text" }], [""])
+        .UrlEncode => ([Argument { placeholder: "Text to percent-encode" }], [""])
+        .UrlDecode => ([Argument { placeholder: "Percent-encoded URL text" }], [""])
+        .UrlInspect => ([Argument { placeholder: "URL (e.g. https://example.com/path?a=1)" }], ["https://"])
+        .Hashes => ([Argument { placeholder: "Text to hash (MD5, SHA-256, SHA-512)" }], [""])
+        .UuidInspect => ([Argument { placeholder: "UUID to inspect (v1–v7)" }], [""])
+        .UlidInspect => ([Argument { placeholder: "26-character ULID to inspect" }], [""])
+        .RegexTest => ([
+            Argument { placeholder: "Regular expression pattern" }
+            Argument { placeholder: "Text to test against" }
+            Argument { placeholder: "Flags (i = ignore case, m = multiline)", optional: true }
+        ], ["", "", ""])
+        .CronExplain => ([Argument { placeholder: "Cron expression or preset (e.g. */15 * * * * or weekdays at 9am)" }], ["*/15 * * * *"])
+        .Timestamp => ([Argument { placeholder: "now, Unix s/ms, or YYYY-MM-DD HH:MM", optional: true }], ["now"])
+        .ColourConvert => ([Argument { placeholder: "#hex, rgb(...), hsl(...), or oklch(...)" }], ["#38bdf8"])
+        .PasswordGen => ([
+            Argument { placeholder: "Length (8–128 characters, or $PHRASE_LEAST–$PHRASE_MOST words)" }
+            Argument {
+                placeholder: "Style", kind: "dropdown"
+                data: [
+                    Choice { title: "Strong (letters, digits, symbols)", value: "strong" }
+                    Choice { title: "Alphanumeric (letters & digits)", value: "alnum" }
+                    Choice { title: "Passphrase (hyphenated words)", value: "passphrase" }
+                ]
+            }
+        ], ["20", "strong"])
+        .DiffTexts => ([Argument { placeholder: "Original text" }, Argument { placeholder: "Changed text" }], ["", ""])
+        .SqlFormat => ([Argument { placeholder: "SQL query" }], [""])
+        .QrCode => ([Argument { placeholder: "Text or URL to encode as QR code (up to 213 bytes)" }], ["https://"])
+        .HttpRequest => ([
+            Argument {
+                placeholder: "Method", kind: "dropdown"
+                data: [
+                    Choice { title: "GET", value: "GET" }, Choice { title: "HEAD", value: "HEAD" }
+                    Choice { title: "POST", value: "POST" }, Choice { title: "PUT", value: "PUT" }
+                    Choice { title: "PATCH", value: "PATCH" }, Choice { title: "DELETE", value: "DELETE" }
+                ]
+            }
+            Argument { placeholder: "URL (https:// or http://)" }
+            Argument { placeholder: "Headers (Name: Value; ...)", optional: true }
+        ], ["GET", "https://", ""])
+        .DnsLookup => ([Argument { placeholder: "Hostname (e.g. example.com)" }], ["example.com"])
+        .GitRepos => ([Argument { placeholder: "Folder to scan for Git repos (defaults to home)", optional: true }], ["~"])
+    }
+}
+
+fn State.copy_output(mut s: State) { s.effects.push(.CopyText { text: s.output.clone(), how: if s.output_secret { .Secret } else { .Judged } }) }

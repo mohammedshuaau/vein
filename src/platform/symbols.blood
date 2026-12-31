@@ -1,0 +1,97 @@
+/// Symbols on systems that do not know the names of the Mac's. There a font with icons draws them: the system's own on Windows, and on
+/// Linux the small one that Vein brings. The first name here that a symbol begins with counts, so more exact names come first.
+namespace vein
+
+/// Fonts with symbols for a window, the best first. `own` is the open file with Vein's own font, or below zero where there is none.
+pub fn symbol_fonts(own: i32) -> Vec<str> {
+    if std.os.target() is .Windows { return ["Segoe Fluent Icons", "Segoe MDL2 Assets"] }
+    if own < 0 { [] } else { ["/proc/self/fd/$own"] }
+}
+
+/// A name, its letter in the font of Windows, and its letter in Vein's own. `scripts/make-symbols.py` puts the last ones into that font.
+const SYMBOLS: [(str, u32, u32); 196] = [
+    ("magnifyingglass", 0xE721, 0xEF7A), ("sparkle.magnifyingglass", 0xE721, 0xEF7A), ("text.magnifyingglass", 0xE721, 0xF02F), ("doc.text.magnifyingglass", 0xE721, 0xF801),
+    ("plus.magnifyingglass", 0xE8A3, 0xE8FF), ("minus.magnifyingglass", 0xE71F, 0xE900), ("arrow.triangle.2.circlepath", 0xE895, 0xE627), ("arrow.clockwise", 0xE72C, 0xE5D5),
+    ("arrow.uturn.backward", 0xE7A7, 0xE166), ("arrow.counterclockwise", 0xE7A7, 0xE166), ("arrow.triangle.branch", 0xE8AB, 0xE0B6), ("arrow.left.arrow.right", 0xE8AB, 0xE8D4),
+    ("arrow.up.arrow.down", 0xE8CB, 0xE8D5), ("arrow.up.left.and.arrow.down.right", 0xE740, 0xF1CE), ("arrow.down.right.and.arrow.up.left", 0xE73F, 0xF1CF),
+    ("arrow.up.forward.app", 0xE8A7, 0xE89E), ("arrow.up.right", 0xE8A7, 0xF8CE), ("arrow.down.app", 0xE896, 0xF090), ("arrow.down.doc", 0xE896, 0xF17F),
+    ("arrow.down.circle", 0xE896, 0xF181), ("arrow.up.doc", 0xE898, 0xE9FC), ("arrow.up", 0xE74A, 0xE5D8), ("arrow.down", 0xE74B, 0xE5DB), ("arrow.left", 0xE72B, 0xE5C4),
+    ("arrow.right", 0xE72A, 0xE5C8), ("clock.arrow.circlepath", 0xE81C, 0xE8B3), ("clock", 0xE823, 0xEFD6), ("timer", 0xE916, 0xE425), ("timeline", 0xE81C, 0xE922),
+    ("chevron.left.forwardslash", 0xE943, 0xE86F), ("chevron.up", 0xE70E, 0xE316), ("chevron.down", 0xE70D, 0xE313), ("chevron.left", 0xE76B, 0xE5CB), ("chevron.right", 0xE76C, 0xE5CC),
+    ("calendar.badge.plus", 0xE787, 0xEF85), ("calendar", 0xE787, 0xEBCC), ("keyboard", 0xE765, 0xE312), ("character.cursor.ibeam", 0xE8AC, 0xE9F1), ("command", 0xE765, 0xEAE7),
+    ("clipboard", 0xF0E3, 0xE85D), ("doc.on.clipboard", 0xE77F, 0xE14F), ("doc.on.doc", 0xE8C8, 0xE14D), ("plus.rectangle.on.rectangle", 0xE8C8, 0xE39D),
+    ("plus.square.on.square", 0xE8C8, 0xE39D), ("doc.badge.gearshape", 0xE8A5, 0xE8B9), ("doc.badge.plus", 0xE8A5, 0xE89C), ("doc.richtext", 0xE8A5, 0xEF42), ("doc", 0xE8A5, 0xE873),
+    ("note.text", 0xE70B, 0xF1FC), ("square.and.pencil", 0xE70F, 0xF88D), ("pencil.tip", 0xEDC6, 0xE746), ("pencil", 0xE70F, 0xF097), ("folder.badge.plus", 0xE8F4, 0xE2CC),
+    ("folder", 0xE8B7, 0xE2C7), ("externaldrive.fill.badge.plus", 0xE88E, 0xF80E), ("externaldrive", 0xE88E, 0xF80E), ("internaldrive", 0xEDA2, 0xF80E), ("cylinder", 0xEDA2, 0xF20E),
+    ("server.rack", 0xE968, 0xE875), ("network", 0xE968, 0xEB2F), ("antenna", 0xEC05, 0xEBBA), ("dot.radiowaves", 0xEC05, 0xE51E), ("wifi", 0xE701, 0xE63E),
+    ("square.grid.3x3", 0xE80A, 0xE5C3), ("square.grid.2x2", 0xE8A9, 0xE9B0), ("square.stack.3d", 0xE81E, 0xE53B), ("rectangle.3.group", 0xE81E, 0xE871), ("square.dashed", 0xE7A8, 0xF74D),
+    ("rectangle.dashed.badge.record", 0xE7C8, 0xF679), ("rectangle.dashed", 0xE7A8, 0xF74D), ("macwindow.on.rectangle", 0xE8A7, 0xE6FA), ("macwindow", 0xE737, 0xE069),
+    ("menubar", 0xE90E, 0xE9F7), ("rectangle.portrait.and.arrow.right", 0xF3B1, 0xE9BA), ("rectangle", 0xE737, 0xEB54), ("display", 0xE7F4, 0xE30C), ("camera.viewfinder", 0xE722, 0xF7D2),
+    ("camera", 0xE722, 0xE412), ("photo.on", 0xE8B9, 0xE413), ("photo", 0xE8B9, 0xE3F4), ("film", 0xE8B2, 0xE404), ("video", 0xE714, 0xE04B), ("record.circle", 0xE7C8, 0xE837),
+    ("crop", 0xE7A8, 0xE3BE), ("scissors", 0xE8C6, 0xE14E), ("eyedropper", 0xEF3C, 0xE3B8), ("paintpalette", 0xE790, 0xE40A), ("paintbrush", 0xE790, 0xE3AE),
+    ("wand.and.stars", 0xE790, 0xF31E), ("speaker.slash", 0xE74F, 0xE04F), ("speaker.wave", 0xE767, 0xE050), ("waveform", 0xE8D6, 0xE1B8), ("mic.slash", 0xF781, 0xE02B),
+    ("mic", 0xE720, 0xE31D), ("play.circle", 0xE768, 0xE1C4), ("playpause", 0xE768, 0xF137), ("play", 0xE768, 0xE037), ("pause", 0xE769, 0xE034), ("stop", 0xE71A, 0xE047),
+    ("forward", 0xE893, 0xE01F), ("backward", 0xE892, 0xE020), ("eject", 0xF847, 0xE8FB), ("battery", 0xE83F, 0xE1A5), ("cpu", 0xE950, 0xE322), ("memorychip", 0xE964, 0xF7A3),
+    ("thermometer", 0xE9CA, 0xF076), ("gauge", 0xE9D9, 0xE9E4), ("chart", 0xE9D2, 0xE26B), ("bolt", 0xE945, 0xEA0B), ("lightbulb", 0xEA80, 0xE90F), ("power", 0xE7E8, 0xF8C7),
+    ("moon.zzz", 0xE708, 0xF159), ("moon", 0xE708, 0xE51C), ("sun.max", 0xE706, 0xE518), ("circle.lefthalf", 0xE793, 0xEB37), ("drop", 0xEB42, 0xE798), ("puzzlepiece", 0xEA86, 0xE87B),
+    ("shippingbox", 0xE7B8, 0xF569), ("archivebox", 0xE7B8, 0xE1A1), ("hammer", 0xE90F, 0xEA3C), ("wrench.and.screwdriver", 0xEC7A, 0xF8CD), ("ant", 0xEBE8, 0xE868),
+    ("terminal", 0xE756, 0xEB8E), ("curlybraces", 0xE943, 0xEAD3), ("function", 0xE8EF, 0xF866), ("plus.forwardslash.minus", 0xE8EF, 0xEA5F), ("equal", 0xE94E, 0xF77B),
+    ("number", 0xE8EF, 0xE9EF), ("list.number", 0xE8FD, 0xE242), ("textformat", 0xE8D2, 0xE262), ("text.badge.plus", 0xE8E9, 0xE03B), ("text.badge.checkmark", 0xE9D5, 0xE065),
+    ("text.viewfinder", 0xE8E9, 0xE5FA), ("text.alignleft", 0xE8E4, 0xE236), ("gearshape.2", 0xE90F, 0xE726), ("gear", 0xE713, 0xE8B8), ("slider", 0xE9E9, 0xE429),
+    ("person.badge.plus", 0xE8FA, 0xEA4D), ("person.2", 0xE716, 0xEA21), ("person", 0xE77B, 0xF0D3), ("hand.raised", 0xE8D7, 0xE764), ("touchid", 0xE928, 0xE90D),
+    ("checkmark.shield", 0xEA18, 0xF013), ("lock.shield", 0xEA18, 0xF686), ("checkmark.seal", 0xE73E, 0xEF76), ("checkmark", 0xE73E, 0xE668), ("lock.open", 0xE785, 0xE898),
+    ("lock", 0xE72E, 0xE899), ("key", 0xE8D7, 0xE73C), ("eye.slash", 0xED1A, 0xE8F5), ("eye", 0xE7B3, 0xE8F4), ("link", 0xE71B, 0xE250), ("globe", 0xE774, 0xEA07),
+    ("paperclip", 0xE723, 0xE226), ("envelope", 0xE715, 0xE159), ("paperplane", 0xE724, 0xE163), ("bubble", 0xE8BD, 0xE8AF), ("message", 0xE8BD, 0xE0C9), ("plus.bubble", 0xE8BD, 0xE266),
+    ("brain", 0xE99A, 0xE10E), ("sparkles", 0xE794, 0xE65F), ("star.fill", 0xE735, 0xF09A), ("star", 0xE734, 0xF09A), ("face.smiling", 0xE76E, 0xEA22), ("airplane", 0xE709, 0xE539),
+    ("book", 0xE82D, 0xEA19), ("house", 0xE80F, 0xE9B2), ("tag", 0xE8EC, 0xF05B), ("pin.fill", 0xE840, 0xF027), ("pin", 0xE718, 0xF027), ("bell", 0xEA8F, 0xE7F5), ("info", 0xE946, 0xE88E),
+    ("questionmark", 0xE897, 0xE8FD), ("exclamationmark", 0xE7BA, 0xF083), ("nosign", 0xF140, 0xF08C), ("xmark", 0xE711, 0xE5CD), ("trash", 0xE74D, 0xE92E), ("plus", 0xE710, 0xE145),
+    ("minus", 0xE738, 0xE15B), ("ellipsis", 0xE712, 0xE5D3), ("line.3", 0xE700, 0xE5D2), ("line.diagonal", 0xE738, 0xF754), ("accessibility", 0xE776, 0xE92C), ("qrcode", 0xED14, 0xE00A),
+    ("square.and.arrow.down", 0xE896, 0xF090), ("square.and.arrow.up", 0xE72D, 0xE6B8), ("zzz", 0xE708, 0xE046), ("rotate", 0xE7AD, 0xE41A), ("tray", 0xE8F1, 0xE156),
+    ("flame", 0xE9A9, 0xEF55), ("sidebar", 0xE8A9, 0xE9E2), ("computermouse", 0xE962, 0xE323), ("printer", 0xE749, 0xE8AD), ("list.bullet", 0xEA37, 0xE241), ("wave.3", 0xEC05, 0xE51E),
+    ("app.fill", 0xECAA, 0xE069)
+]
+
+/// In Vein's own font, the filled form of a symbol is this much further on.
+const FILLED: u32 = 0x100000
+
+/// A letter of an icon font for a symbol, or nothing where the system draws the symbol by its name.
+pub fn symbol_glyph(name: str) -> Option<str> {
+    let target = std.os.target()
+    if target is .MacOs { return .None }
+    // A plain square says at least that something is there.
+    let (windows, own): (u32, u32) = for s in SYMBOLS { if name.starts_with(s.0) { break (s.1, s.2) } } else { (0xE71A, 0xE047) }
+    let code = if target is .Windows { windows } else if name.contains(".fill") { own + FILLED } else { own }
+    .Some(std.text.from_scalar(code))
+}
+
+/// Whether Blood shows an app's own picture here. Elsewhere it draws a blank page for each.
+pub fn draws_app_icons() -> bool { std.os.target() is .MacOs }
+
+/// Whether Vein fetches the picture of an app, or of a file, by itself. On Linux files have none of their own.
+pub fn pictures_by_vein(app: bool) -> bool { match std.os.target() { .MacOs => false, .Windows => true, _ => app } }
+
+/// Whether Vein fetches coloured emoji as pictures. Windows has them only in one colour for Blood, and Linux not at all.
+pub fn emoji_by_vein() -> bool { !(std.os.target() is .MacOs) }
+
+/// Whether emoji are drawn here. On Linux most become an empty box, so an icon says better what something is.
+pub fn draws_emoji() -> bool { !(std.os.target() is .Linux) }
+
+/// Signs that ordinary fonts leave out, and what stands for them. Blood looks for a missing letter in one other font only, DejaVu, and Fedora does not bring
+/// that one. Key signs become the words that keyboards have here.
+const RARE_SIGNS: [(str, str); 14] = [
+    ("↩", "Enter"), ("⇥", "Tab"), ("⌫", "Backspace"), ("→", "›"), ("←", "‹"), ("↓", "in"), ("↑", "out"), ("❯", "›"), ("▶", "»"), ("●", "•"), ("○", "·"), ("⏎", "·"), ("☐ ", ""), ("❝ ", "")
+]
+
+/// A text with only signs that can be drawn here. For what Vein writes itself, a name or a page of somebody else can still have others.
+pub fn drawable(text: str) -> str {
+    if !(std.os.target() is .Linux) || std.text.is_ascii(text) { return text.clone() }
+    let out = text.clone()
+    for (sign, other) in RARE_SIGNS { if out.contains(sign) { out = out.replace(sign, other) } }
+    out
+}
+
+/// The symbol that draws an arrow key where the text font may not have it.
+pub fn arrow_symbol(key: str) -> Option<str> {
+    if !(std.os.target() is .Linux) { return .None }
+    match key { "↑" => .Some("arrow.up"), "↓" => .Some("arrow.down"), "←" => .Some("arrow.left"), "→" => .Some("arrow.right"), _ => .None }
+}

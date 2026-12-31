@@ -1,0 +1,163 @@
+/// Hardware-accelerated AES-256-GCM authenticated storage (`SAFE-05`, `CLIP-25`) and full settings/data export (`LOOK-14`, `SAFE-15`).
+namespace vein
+
+pub const VAULT_MAGIC: str = "VEINENC1"
+pub const VAULT_KEY_ACCOUNT: str = "vein.storage.key"
+
+/// True when `blob` starts with Vein's authenticated encryption envelope header (`VEINENC1`).
+pub fn is_vault_blob(blob: [u8]) -> bool {
+    if blob.len() < 8 + 12 + 16 { return false }
+    let m = std.bytes.of_str(VAULT_MAGIC)
+    for i in 0..8u64 { if blob[i] != m[i] { return false } }
+    true
+}
+
+/// Seals `plain` with AES-256-GCM (`std.crypto.AesGcmKey`), returning `VEINENC1 || nonce(12) || ciphertext || tag(16)`.
+/// Immediately wipes the expanded key schedule from memory via `k.wipe()`.
+pub fn vault_seal(key32: [u8], nonce12: [u8], aad: str, plain: [u8]) -> Option<std.bytes.Bytes> {
+    if key32.len() != 32 || nonce12.len() != 12 { return .None }
+    let k_res: Result<std.crypto.AesGcmKey, std.crypto.AeadError> = try std.crypto.AesGcmKey.new(key32)
+    let .Ok(k) = move k_res else { return .None }
+    defer k.wipe()
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(VAULT_MAGIC) { out.push_byte(b) }
+    for b in nonce12 { out.push_byte(b) }
+    if (try k.seal(nonce12, std.bytes.of_str(aad), plain, mut out)) is .Err { return .None }
+    .Some(out)
+}
+
+/// Authenticates and decrypts a `VEINENC1` AES-256-GCM blob, wiping the key schedule immediately after.
+/// Returns `.None` if tampered, truncated, wrong AAD, or wrong key.
+pub fn vault_open(key32: [u8], aad: str, blob: [u8]) -> Option<std.bytes.Bytes> {
+    if key32.len() != 32 || !is_vault_blob(blob) { return .None }
+    let k_res: Result<std.crypto.AesGcmKey, std.crypto.AeadError> = try std.crypto.AesGcmKey.new(key32)
+    let .Ok(k) = move k_res else { return .None }
+    defer k.wipe()
+    let nonce = blob[8..20]
+    let sealed = blob[20..blob.len()]
+    let out = std.bytes.Bytes.new()
+    if (try k.open(nonce, std.bytes.of_str(aad), sealed, mut out)) is .Err { return .None }
+    .Some(out)
+}
+
+/// What "Export Everything" writes (`SAFE-15`): what the user made in Vein itself. Never contains API keys or OS keychain secrets (`V3`).
+@derive(Eq, std.Json) pub struct VeinExportBundle {
+    format: str = "vein-export-v1"
+    prefs: Prefs = Prefs {}
+    links: Vec<Link> = []
+    snippets: Vec<Snippet> = []
+    notes: Vec<NoteDoc> = []
+    events: Vec<CalEvent> = []
+    contacts: Vec<Contact> = []
+    calc_history: Vec<CalcEntry> = []
+    workspaces: Vec<Workspace> = []
+    machines: RemoteBook = RemoteBook {}
+    day: DayBook = DayBook {}
+    app_use: Vec<AppDay> = []
+    ai_chats: Vec<AiChat> = []
+    ai_profile: AiProfile = AiProfile {}
+    ai_memories: Vec<AiMemory> = []
+    ai_commands: Vec<AiCommand> = []
+}
+
+/// The files whose contents are in it, among those that can be locked.
+pub const EXPORTED_FILES: [str; 12] = ["notes.json", "calendar.json", "contacts.json", "calc-history.json", "workspaces.json", "remote.json",
+    "day.json", "app-use.json", "ai-chats.json", "ai-profile.json", "ai-memory.json", "ai-commands.json"]
+
+/// Validates and sanitizes an imported `Prefs` JSON payload (`LOOK-14`), rejecting unsafe values.
+pub fn parse_settings_json(raw: str) -> Option<Prefs> {
+    // Fields that are missing take their defaults, so any other file would pass for settings and put everything back.
+    if !names_a_setting(raw) { return .None }
+    let dec: Option<Prefs> = try std.json.decode<Prefs>(raw)
+    let .Some(p) = dec else { return .None }
+    // Never trust imported scripts/extensions/themes/MCP automatically — require re-consent on this machine!
+    p.daily = []
+    p.trusted = []
+    p.trusted_extensions = []
+    p.trusted_themes = []
+    p.trusted_projects = []
+    p.ai_trusted_mcp = []
+    if p.search_sensitivity > 2 { p.search_sensitivity = 1 }
+    if p.ui_scale != "compact" && p.ui_scale != "default" && p.ui_scale != "large" { p.ui_scale = "default" }
+    if p.rank_mode != "frecency" && p.rank_mode != "exact" && p.rank_mode != "alpha" { p.rank_mode = "frecency" }
+    if p.key_mode != "default" && p.key_mode != "emacs" && p.key_mode != "vim" { p.key_mode = "default" }
+    if p.screen_mode != "pointer" && p.screen_mode != "primary" { p.screen_mode = "pointer" }
+    if p.panel_pos_rule != "remember" && p.panel_pos_rule != "centre" && p.panel_pos_rule != "top" && p.panel_pos_rule != "bottom" {
+        p.panel_pos_rule = "remember"
+    }
+    .Some(p.tidy())
+}
+
+fn names_a_setting(raw: str) -> bool {
+    let (Option.Some(given), Option.Some(known)) = (as_json(raw), as_json(std.json.encode(Prefs {}))) else { return false }
+    let .Object { keys, .. } = given else { return false }
+    let some = false
+    for i in 0..keys.len() {
+        if keys[i] == "format" { return false }
+        if json_field(known, keys[i]) is .Some(_) { some = true }
+    }
+    some
+}
+
+/// The settings in a file that Vein wrote: only settings, or a whole backup, of which nothing else is used.
+pub fn read_settings_file(raw: str) -> Option<Prefs> {
+    let .Some(root) = as_json(raw) else { return .None }
+    if json_field(root, "format") is .None { return parse_settings_json(raw) }
+    let bundle: Option<VeinExportBundle> = try std.json.decode<VeinExportBundle>(raw)
+    let .Some(b) = bundle else { return .None }
+    let .Some(p) = json_field(root, "prefs") else { return .None }
+    let own = VeinExportBundle {}
+    if b.format == own.format { parse_settings_json(std.json.encode(p)) } else { .None }
+}
+
+/// What an imported file may not change: where keys go, what is kept from the clipboard, and the protections of this computer.
+pub fn keep_own_safeguards(imported: Prefs, own: Prefs) -> Prefs {
+    let p = imported.clone()
+    p.clipboard = own.clipboard
+    p.clip_days = own.clip_days
+    p.clip_sensitive_mins = own.clip_sensitive_mins
+    p.trusted_projects = []
+    p.clip_words = own.clip_words
+    p.unfold_snippets = own.unfold_snippets
+    p.desk_declined = own.desk_declined.clone()
+    p.find_pictures = own.find_pictures
+    // Which folders are read is for this computer to say, and so is whether they are.
+    p.find_index = own.find_index
+    p.find_roots = own.find_roots.clone()
+    p.find_excludes = own.find_excludes.clone()
+    p.ext_dev_mode = own.ext_dev_mode
+    p.encrypt_storage = own.encrypt_storage
+    p.require_auth = own.require_auth
+    // The icon must not vanish with somebody else's settings.
+    p.show_icon = own.show_icon
+    // It names a program that workspaces start.
+    p.space_terminal = own.space_terminal.clone()
+    // Only its own switch starts counting which apps are used.
+    p.day.app_use = own.day.app_use
+    p.background_commands = own.background_commands.clone()
+    p.auto_quit_apps = own.auto_quit_apps.clone()
+    for id in own.clip_ignored { if !p.clip_ignored.contains(id) { p.clip_ignored.push(id.clone()) } }
+    for id in private_apps() { if !p.clip_ignored.contains(id) { p.clip_ignored.push(id.clone()) } }
+    for id in own.snip_ignored { if !p.snip_ignored.contains(id) { p.snip_ignored.push(id.clone()) } }
+    let list = own.ai_providers.clone()
+    for next in imported.ai_providers {
+        if validate_ai_url(next.base_url) is .None || !provider_problem(next).is_empty() { continue }
+        let known = for mine in own.ai_providers { if mine.id == next.id && same_destination(mine, next) { break true } } else { false }
+        if known { continue }
+        // An id this computer does not know could still have a key from before, so it never keeps its plain name.
+        let clash = AiProvider { id: next.id.clone(), base_url: "" }
+        let added = next.clone()
+        added.id = own_provider_id(next, [clash])
+        let have = for mine in list { if mine.id == added.id { break true } } else { false }
+        if !have { list.push(added) }
+    }
+    p.ai_providers = list
+    p.ai_active = own.ai_active.clone()
+    p
+}
+
+fn Prefs.for_export(p: Prefs) -> Prefs {
+    let copy = p.clone()
+    copy.daily = []
+    copy
+}

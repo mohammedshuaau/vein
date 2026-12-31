@@ -1,0 +1,218 @@
+/// Places: the parts of Vein. Each shows the same list, limited to one thing. A new feature becomes a
+/// place and a tile on the home screen, and nothing else about the launcher has to change.
+namespace vein
+
+@derive(Copy, Eq) pub enum Place { Home, Apps, Files, Clipboard, Links, Scripts, Extensions, Skins, Calculator, Panes, Snippets, Windows, Dev, Ai, Tools, Emoji, Automations, Workspaces, Monitor, Media,
+    Shots, Manager, Remote, Day, Moment, Sync, More }
+
+/// Every real place that can be shown on Home or accessed through More.
+pub const TILES: [Place; 25] = [.Apps, .Files, .Clipboard, .Links, .Scripts, .Extensions, .Skins, .Calculator, .Panes, .Snippets, .Windows, .Dev, .Ai, .Tools, .Emoji, .Automations, .Workspaces, .Monitor,
+    .Media, .Shots, .Manager, .Remote, .Day, .Moment, .Sync]
+
+/// Default places shown on Home: one clean row of everyday essentials, with everything else under More.
+pub fn default_home_tiles() -> Vec<str> { ["apps", "files", "clipboard", "snippets", "windows"] }
+
+/// Number of tiles on the first row (1 row for ≤ 6 tiles, balanced 2 rows for 7–12 tiles).
+pub fn tile_split(count: u64) -> u64 { if count <= 6 { count } else { (count + 1) / 2 } }
+
+/// Stable key stored in `settings.json` for a place.
+pub fn Place.key(p: Place) -> str {
+    match p {
+        .Automations => "automations", .Workspaces => "workspaces", .Monitor => "monitor", .Media => "media", .Shots => "shots", .Manager => "manager", .Remote => "remote", .Day => "day", .Moment => "moment"
+        .Sync => "sync"
+        .Apps => "apps", .Files => "files", .Clipboard => "clipboard", .Links => "links"
+        .Scripts => "scripts", .Extensions => "extensions", .Skins => "skins", .Calculator => "calculator"
+        .Panes => "system", .Snippets => "snippets", .Windows => "windows", .Dev => "dev", .Ai => "ai", .Tools => "tools", .Emoji => "emoji", .More => "more", .Home => "home"
+    }
+}
+
+pub fn place_of_key(k: str) -> Option<Place> {
+    match lower(k.trim()) {
+        "automations" => .Some(.Automations), "workspaces" => .Some(.Workspaces), "monitor" => .Some(.Monitor), "media" => .Some(.Media), "shots" => .Some(.Shots), "manager" => .Some(.Manager), "remote" => .Some(.Remote)
+        "day" => .Some(.Day), "moment" => .Some(.Moment), "sync" => .Some(.Sync)
+        "apps" => .Some(.Apps), "files" => .Some(.Files), "clipboard" => .Some(.Clipboard), "links" => .Some(.Links)
+        "scripts" => .Some(.Scripts), "extensions" => .Some(.Extensions), "skins" => .Some(.Skins), "calculator" => .Some(.Calculator)
+        "system" | "panes" => .Some(.Panes), "snippets" => .Some(.Snippets), "windows" => .Some(.Windows), "dev" => .Some(.Dev)
+        "ai" => .Some(.Ai), "tools" => .Some(.Tools), "emoji" => .Some(.Emoji)
+        _ => .None
+    }
+}
+
+/// How a place introduces itself.
+pub struct Sign { title: str, symbol: str, hint: str, empty: str, top: u32, bottom: u32 }
+
+pub fn Place.sign(p: Place) -> Sign {
+    match p {
+        .Automations => Sign {
+            title: "Automations", symbol: "bolt.fill", hint: "Find an automation", empty: "Try another name.", top: 0xffab40, bottom: 0xe45d29
+        }
+        .Workspaces => Sign {
+            title: "Workspaces", symbol: "square.stack.3d.up.fill", hint: "Find a workspace", empty: "No workspace has that name.", top: 0x60a5fa, bottom: 0x4f46e5
+        }
+        .Monitor => Sign {
+            title: "System Monitor", symbol: "gauge.with.dots.needle.50percent", hint: "Find an app or a process", empty: "Nothing that runs has that name or number.", top: 0x4ade80, bottom: 0x0d9488
+        }
+        .Media => Sign {
+            title: "Files & Media", symbol: "wand.and.stars", hint: "Resize, merge, convert, rename and more", empty: "No tool here has that name.", top: 0xf9a8d4, bottom: 0x9333ea
+        }
+        .Shots => Sign {
+            title: "Screenshots", symbol: "camera.viewfinder", hint: "Capture, record, or find what you captured", empty: "No capture has that in its name or words.", top: 0x67e8f9, bottom: 0x0e7490
+        }
+        .Manager => Sign {
+            title: "App Manager", symbol: "square.stack.3d.down.right.fill", hint: "Find an app to look after", empty: "Nothing here has that name.", top: 0xfda4af, bottom: 0xbe123c
+        }
+        .Remote => Sign {
+            title: "Other Machines", symbol: "server.rack", hint: "Find a machine, a command or a tunnel", empty: "Nothing here has that name.", top: 0x93c5fd, bottom: 0x1d4ed8
+        }
+        .Day => Sign {
+            title: "My Day", symbol: "sun.max.fill", hint: "Type a task, “tea in 20 minutes” or “12.50 lunch”", empty: "Nothing here yet.", top: 0xfcd34d, bottom: 0xea580c
+        }
+        .Moment => Sign {
+            title: "This App", symbol: "lightbulb.fill", hint: "Find what fits the app in front", empty: "Nothing here has that name.", top: 0xbef264, bottom: 0x4d7c0f
+        }
+        .Sync => Sign {
+            title: "Sync & Teams", symbol: "arrow.triangle.2.circlepath", hint: "Share with your computers or your team", empty: "Nothing here has that name.", top: 0x7dd3fc, bottom: 0x0369a1
+        }
+        .Home => Sign { title: "Vein", symbol: "drop.fill", hint: "Search, convert or calculate", empty: "Try fewer letters, or turn on more places in Settings.", top: 0xff6b78, bottom: 0xd92c43 }
+        .Apps => Sign { title: "Apps", symbol: "square.grid.2x2.fill", hint: "Find an app", empty: "No app has that name.", top: 0x5ea0ff, bottom: 0x2f6fe8 }
+        .Files => Sign { title: "Files", symbol: "folder.fill", hint: "Find a file or folder by name", empty: "Type at least two letters of its name.", top: 0x54c8f5, bottom: 0x1b95d1 }
+        .Clipboard => Sign { title: "Clipboard", symbol: "clipboard.fill", hint: "Search what you copied", empty: "Nothing you copied has that in it.", top: 0xff8fb1, bottom: 0xe0457b }
+        .Links => Sign { title: "Links", symbol: "link", hint: "Find a quicklink", empty: "No quicklink has that name.", top: 0x9a8cff, bottom: 0x6350e8 }
+        .Scripts => Sign { title: "Scripts", symbol: "terminal.fill", hint: "Find a script", empty: "No script has that name.", top: 0x5fd38a, bottom: 0x27a35a }
+        .Extensions => Sign { title: "Extensions", symbol: "puzzlepiece.extension.fill", hint: "Find an extension", empty: "No extension has that name.", top: 0x3ecfb2, bottom: 0x199482 }
+        .Skins => Sign { title: "Skins", symbol: "paintpalette.fill", hint: "Move or hover to preview live, Return to apply", empty: "No skin has that name.", top: 0xff9f5a, bottom: 0xe84878 }
+        .Calculator => Sign {
+            title: "Calculator", symbol: "plus.forwardslash.minus"
+            hint: "1299 × 12 + 7.5%, 100 cm to in, time in tokyo"
+            empty: "Type a sum or conversion. Return copies the answer.", top: 0xffb340, bottom: 0xf08a00
+        }
+        .Panes => Sign { title: "System", symbol: "gearshape.fill", hint: "Find a settings page or system control", empty: "No system control has that name.", top: 0x9a9aa5, bottom: 0x666671 }
+        .Snippets => Sign { title: "Snippets", symbol: "text.badge.plus", hint: "Find or paste a snippet", empty: "No snippet has that name.", top: 0x38bdf8, bottom: 0x0284c7 }
+        .Windows => Sign { title: "Windows", symbol: "macwindow", hint: "Arrange the frontmost window", empty: "No window or action has that name.", top: 0xa78bfa, bottom: 0x7c3aed }
+        .Dev => Sign {
+            title: "Dev Tools", symbol: "wrench.and.screwdriver.fill"
+            hint: "Find a developer tool (JSON, hash, regex, QR, HTTP)"
+            empty: "No developer tool has that name.", top: 0x34d399, bottom: 0x059669
+        }
+        .Ai => Sign {
+            title: "AI", symbol: "sparkles"
+            hint: "Ask AI, run an AI command, or configure a provider"
+            empty: "Type a question to ask AI, or add a provider.", top: 0xc084fc, bottom: 0x7c3aed
+        }
+        .Tools => Sign {
+            title: "Tools", symbol: "square.grid.3x3.square"
+            hint: "Notes, Focus, Calendar, Contacts, Translate"
+            empty: "No tool, event, or contact has that name.", top: 0xf472b6, bottom: 0xdb2777
+        }
+        .Emoji => Sign {
+            title: "Emoji & Symbols", symbol: "face.smiling.fill"
+            hint: "Search emoji & symbols (or type :laugh anywhere)"
+            empty: "No emoji or symbol matches that.", top: 0xffd166, bottom: 0xf59e0b
+        }
+        .More => Sign {
+            title: "More", symbol: "ellipsis"
+            hint: "All places — open ${together(.Main, "K")} to show, hide or reorder on Home"
+            empty: "No place has that name.", top: 0x7c86ff, bottom: 0x515be0
+        }
+    }
+}
+
+/// Whether this place is turned on in the settings.
+pub fn Prefs.allows(p: Prefs, place: Place) -> bool {
+    match place {
+        .Home | .Automations | .Workspaces | .Monitor | .Media | .Shots | .Manager | .Remote | .Day | .Moment | .Sync
+        | .More | .Scripts | .Links | .Clipboard | .Extensions | .Skins | .Snippets | .Windows | .Dev | .Ai | .Tools | .Emoji => true
+        .Apps => p.apps, .Files => p.files, .Calculator => p.calculator, .Panes => p.panes
+    }
+}
+
+/// Whether this place is on, and can work here. Some desktops show their clipboard to no program (`clip_access`), do not say which app is in front, or let
+/// no program arrange windows.
+pub fn State.offers(s: State, place: Place) -> bool {
+    if !s.prefs.allows(place) { return false }
+    match place {
+        .Clipboard => s.clip_access != CLIPS_NOT_HERE
+        .Moment => tells_front_app() || s.moment.app.at != 0
+        .Windows => s.windows_here
+        _ => true
+    }
+}
+
+/// Places shown on the Home screen in the user's chosen order, automatically adding `More` when any place is hidden.
+pub fn State.tiles(s: State) -> Vec<Place> {
+    if !s.prefs.show_home_tiles || s.skin.tile_style == "hidden" { return [] }
+    let shown: Vec<Place> = []
+    for k in s.prefs.home_tiles {
+        if place_of_key(k) is .Some(p) && s.offers(p) && !shown.contains(p) { shown.push(p) }
+    }
+    let has_hidden = for t in TILES { if s.offers(t) && !shown.contains(t) { break true } } else { false }
+    if has_hidden { shown.push(.More) }
+    shown
+}
+
+/// The home screen shows its tiles only until something is typed.
+pub fn State.at_home(s: State) -> bool { s.page == .List && s.place == .Home && s.query.is_empty() }
+
+/// Primary short prefix typed at Home to jump straight into a place (`LAUNCH-33`).
+pub fn Place.prefix(p: Place) -> str {
+    match p {
+        .Home => ""
+        .Apps => "app:", .Files => "file:", .Clipboard => "clip:", .Links => "link:"
+        .Scripts => "script:", .Extensions => "ext:", .Skins => "skin:", .Calculator => "calc:"
+        .Panes => "sys:", .Snippets => "snip:", .Windows => "win:", .Dev => "dev:"
+        .Ai => "ai:", .Tools => "tool:", .Emoji => "emoji:", .Automations => "auto:", .Workspaces => "space:", .Monitor => "mon:", .Media => "media:",
+        .Shots => "shot:", .Manager => "manage:", .Remote => "ssh:", .Day => "day:", .Moment => "now:", .Sync => "sync:", .More => "more:"
+    }
+}
+
+fn strip_leading_space(text: str) -> str {
+    let i: u64 = 0
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == 9) { i += 1 }
+    if i == 0 { text.clone() } else { text[i..text.len()].clone() }
+}
+
+/// Parses a Home place-scope prefix like `ext:`, `script:` or `ext: api` (`LAUNCH-33`).
+/// Only ext: accepts attached text, so a pasted extension name behaves like typing.
+/// Keep URL schemes and clock times out of Place navigation.
+pub fn parse_place_prefix(raw: str) -> Option<(Place, str)> {
+    let s = strip_leading_space(raw)
+    if s.is_empty() { return .None }
+    let colon: Option<u64> = try s.find(":")
+    let .Some(at) = colon else { return .None }
+    if at == 0 || at > 20 { return .None }
+    let after = s[at + 1..s.len()].clone()
+    let head = lower(s[0..at].clone())
+    if !after.is_empty() && after.byte(0) != ' ' && after.byte(0) != 9 {
+        if head != "ext" || after.starts_with("/") { return .None }
+    }
+    let place: Place = match head {
+        "app" | "apps" => .Apps
+        "file" | "files" => .Files
+        "clip" | "clipboard" => .Clipboard
+        "link" | "links" | "quicklink" | "quicklinks" => .Links
+        "script" | "scripts" => .Scripts
+        "ext" | "extension" | "extensions" => .Extensions
+        "skin" | "skins" | "theme" | "themes" => .Skins
+        "calc" | "calculator" => .Calculator
+        "sys" | "system" | "settings" => .Panes
+        "snip" | "snippet" | "snippets" => .Snippets
+        "win" | "window" | "windows" => .Windows
+        "dev" | "devtools" => .Dev
+        "ai" => .Ai
+        "tool" | "tools" => .Tools
+        "emoji" | "emojis" => .Emoji
+        "auto" | "automation" | "automations" => .Automations
+        "space" | "spaces" | "workspace" | "workspaces" => .Workspaces
+        "mon" | "monitor" | "activity" => .Monitor
+        "media" => .Media
+        "shot" | "shots" | "screenshot" | "screenshots" => .Shots
+        "manage" | "manager" | "uninstall" => .Manager
+        "ssh" | "remote" | "machine" | "machines" => .Remote
+        "day" | "today" | "todo" | "dashboard" => .Day
+        "sync" | "team" | "teams" => .Sync
+        "now" | "here" | "context" => .Moment
+        "more" => .More
+        _ => return .None
+    }
+    .Some((place, strip_leading_space(after)))
+}

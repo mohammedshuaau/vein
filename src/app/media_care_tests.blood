@@ -1,0 +1,126 @@
+/// What must not go wrong with the files of others: links, names, recordings and passwords.
+namespace vein
+
+test "a link out of an archive goes away, also when it leads to nothing yet" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-links")?
+        defer { let _ = try dir.close() }
+        let (d, room) = (dir.path(), room_in(dir.path()))
+        if !MediaTool.Unpack.works(room.can) || !has_modes() { return }
+        std.sys.Fs.make_dir_all("$d/in/x/sub")?
+        std.sys.write_text("$d/in/x/own.txt", "own")?
+        std.sys.Fs.symlink("own.txt", "$d/in/x/good")?
+        std.sys.Fs.symlink("../notes.txt", "$d/in/x/up")?
+        std.sys.Fs.symlink("$d/not-yet", "$d/in/x/later")?
+        // Right inside the archive, and wrong once the folder gets another name.
+        std.sys.Fs.symlink("../x/own.txt", "$d/in/x/around")?
+        assert plainly(room, archive_program(), ["-cf", "$d/in/a.tar", "x"], "$d/in").0
+        std.sys.Fs.make_dir_all("$d/out/x")?
+        std.sys.write_text("$d/out/notes.txt", "mine")?
+        std.sys.write_text("$d/out/x/own.txt", "mine")?
+        std.sys.Fs.rename("$d/in/a.tar", "$d/out/a.tar")?
+        let end = did(room, .Unpack, ["out/a.tar"], .Unpack)
+        assert names_in("$d/out/x-2") == ["good", "own.txt", "sub"] && end.problems.len() == 1 && end.problems[0].contains("3 links")
+        assert text_in("$d/out/notes.txt") == "mine"
+    }
+}
+
+test "a closed folder in an archive hides no link that leads out" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-links")?
+        defer { let _ = try dir.close() }
+        let (d, room) = (dir.path(), room_in(dir.path()))
+        if !MediaTool.Unpack.works(room.can) || !has_modes() { return }
+        std.sys.write_text("$d/mine.txt", "mine")?
+        std.sys.Fs.make_dir_all("$d/x/shut")?
+        std.sys.write_text("$d/x/shut/own.txt", "own")?
+        std.sys.Fs.symlink("$d/mine.txt", "$d/x/shut/notes.txt")?
+        assert plainly(room, "/bin/chmod", ["555", "$d/x/shut"], d).0 && plainly(room, archive_program(), ["-cf", "$d/a.tar", "x"], d).0
+        std.sys.Fs.make_dir_all("$d/out")?
+        std.sys.Fs.rename("$d/a.tar", "$d/out/a.tar")?
+        let end = did(room, .Unpack, ["out/a.tar"], .Unpack)
+        assert names_in("$d/out/x/shut") == ["own.txt"] && end.problems.len() == 1 && end.problems[0].contains("1 link") && text_in("$d/mine.txt") == "mine"
+        let _ = Native.loosen(std.bytes.of_str("$d/x"))
+    }
+}
+
+test "an archive of a chosen link holds the file behind it" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-links")?
+        defer { let _ = try dir.close() }
+        let (d, room) = (dir.path(), room_in(dir.path()))
+        if !MediaTool.Pack.works(room.can) || !has_modes() { return }
+        std.sys.write_text("$d/real.txt", "the text")?
+        std.sys.Fs.symlink("$d/real.txt", "$d/link.txt")?
+        let made = did(room, .Pack, ["link.txt"], .Pack { name: "a", end: "tar.gz" })
+        std.sys.Fs.make_dir_all("$d/o")?
+        assert made.problems.is_empty() && plainly(room, archive_program(), ["-xf", "$d/a.tar.gz", "-C", "$d/o"], d).0
+        assert std.sys.Fs.lstat("$d/o/link.txt")?.kind == .File && text_in("$d/o/link.txt") == "the text"
+    }
+}
+
+test "copies keep every letter of their name" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-names")?
+        defer { let _ = try dir.close() }
+        let (d, room) = (dir.path(), room_in(dir.path()))
+        let long = "${"n".repeat(246)}.TXT"
+        for n in ["IMG_1.JPG", "main.C", long.clone()] { std.sys.write_text("$d/$n", n)?; assert did(room, .CopyTo, [n.clone()], .Copy { to: "$d/out" }).problems.is_empty() }
+        assert names_in("$d/out") == ["IMG_1.JPG", "main.C", long]
+    }
+}
+
+test "a recording that ended badly is kept, and one that is not there is not" {
+    provide { std.sys.Host, Native } {
+        if !has_modes() { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-film")?
+        defer { let _ = try dir.close() }
+        let d = dir.path()
+        let cut = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move cut)
+        let answers = std.sync.Channel.new<Answer>(0)
+        defer std.sync.Channel.release(move answers)
+        let studio = ShotRoom { media: room_in(d), area: "" }
+        let trouble = ""
+        assert film_by(studio, ShotJob { run: 1, kind: .Film, prefs: ShotPrefs {}, limit: 1 }, "$d/f.mp4", "/bin/sh", ["-c", "echo film > '$d/f.mp4'; exit 1"], cut, answers, mut trouble) is .None && trouble == CUT_SHORT
+        assert film_by(studio, ShotJob { run: 1, kind: .Film, prefs: ShotPrefs {}, limit: 1 }, "$d/g.mp4", "/bin/sh", ["-c", "exit 0"], cut, answers, mut trouble) is .Some(_)
+    }
+}
+
+test "Stop ends the work of the file tools" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-halt")?
+        defer { let _ = try dir.close() }
+        let d = dir.path()
+        std.sys.write_text("$d/a.txt", "a")?
+        let jobs = std.sync.Channel.new<MediaEffect>(0); defer std.sync.Channel.release(move jobs)
+        let answers = std.sync.Channel.new<Answer>(0); defer std.sync.Channel.release(move answers)
+        let work: MediaWork = .Checksum { kind: "sha256", expect: "" }
+        let _ = jobs.send(.Start { job: MediaJob { run: 1, tool: .Checksum, work, files: ["$d/a.txt"] } })
+        std.sync.Channel.close(jobs)
+        let _ = Native.media_stop(1)
+        defer { let _ = Native.media_stop(0) }
+        run_media(d, "", [], d, jobs, answers)
+        let page = ""
+        while answers.try_recv() is .Ok(a) { if a is .Media { msg: .Done { end, .. } } { page = end.page } }
+        assert page.is_empty()
+    }
+}
+
+test "a folder and a file in it are not renamed in one go" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-names")?
+        defer { let _ = try dir.close() }
+        let d = dir.path()
+        std.sys.Fs.make_dir_all("$d/dir/sub")?
+        std.sys.write_text("$d/dir/sub/x.txt", "x")?
+        let folder = FileMove { from: "$d/dir", to: "$d/dir-1" }
+        let file = FileMove { from: "$d/dir/sub/x.txt", to: "$d/dir/sub/x-2.txt" }
+        for first in [true, false] {
+            let both: Vec<FileMove> = if first { [folder.clone(), file.clone()] } else { [file.clone(), folder.clone()] }
+            let end = checked_moves(1, both, "")
+            assert end is .Done { end: why, .. } && why.problems[0].contains("“x.txt” is in “dir”")
+        }
+        assert checked_moves(1, [folder, FileMove { from: "$d/dir/sub/x.txt", to: "$d/dir/sub/x.txt" }], "") is .Planned { .. }
+    }
+}

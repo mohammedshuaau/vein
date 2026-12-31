@@ -1,0 +1,54 @@
+/// Portable automation format, limits and evaluation.
+namespace vein
+
+test "recipes are versioned, bounded and readable" {
+    let r = read_recipe(r#"{"name":"Demo","steps":[{"script":"Echo","inputs":["hello"]}]}"#) ?? Recipe { name: "", steps: [] }
+    assert r.steps.len() == 1 && r.steps[0].repeat == 1
+    assert read_recipe(std.json.encode(r)) == .Some(r.clone())
+    assert read_recipe("{}") is .None && read_recipe("") is .None
+    r.steps[0].repeat = 0
+    assert !valid_recipe(r)
+    r.steps[0].repeat = 16
+    assert valid_recipe(r)
+    r.steps.push(RecipeStep { script: "Extra" })
+    assert !valid_recipe(r)
+    r.steps[0].repeat = 1
+    r.steps[0].after = .Some("unreachable")
+    assert !valid_recipe(r)
+    r.steps[0].after = .None
+    r.version = 2
+    assert !valid_recipe(r)
+}
+
+test "step inputs stay separate, reject secret fields and avoid recursive expansion" {
+    let script = Script { path: "echo", hash: "fixture", title: "Echo", arguments: [Argument {}, Argument {}] }
+    let step = RecipeStep { script: "Echo", inputs: ["{previous}", "{iteration}"] }
+    let v = step_values(step, script, "{iteration}", 2) ?? []
+    assert v.len() == 2 && v[0] == "{iteration}" && v[1] == "2"
+    assert step_values(step, script, "one\ntwo", 1) is .None
+    assert step_values(step, script, "", 1) is .None
+    assert recipe_script([script.clone(), script.clone()], "Echo") is .None
+    script.arguments[0].kind = "password"
+    assert recipe_script([script], "Echo") is .None
+}
+
+test "conditions skip nonmatching steps and iteration counters reset" {
+    let progress = RecipeProgress { recipe: Recipe { name: "Demo", steps: [
+        RecipeStep { script: "A", repeat: 2 }
+        RecipeStep { script: "B", after: .Some("no") }
+        RecipeStep { script: "C", after: .Some("yes") }
+    ] } }
+    progress.advance("yes")
+    assert progress.index == 0 && progress.iteration == 2
+    progress.advance("yes\n")
+    assert progress.index == 2 && progress.iteration == 1
+    progress.advance("done")
+    assert progress.index == 3
+}
+
+test "a choice in a step has to be one of the choices of the script" {
+    let script = Script { path: "echo", hash: "fixture", title: "Echo", arguments: [Argument { kind: "dropdown", data: [Choice { title: "One", value: "1" }, Choice { title: "Two", value: "2" }] }] }
+    assert step_values(RecipeStep { script: "Echo", inputs: ["2"] }, script, "", 1) == .Some(["2"])
+    assert step_values(RecipeStep { script: "Echo", inputs: ["3"] }, script, "", 1) is .None
+    assert step_values(RecipeStep { script: "Echo", inputs: ["{previous}"] }, script, "9", 1) is .None
+}

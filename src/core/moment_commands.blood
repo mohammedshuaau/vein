@@ -1,0 +1,59 @@
+/// The commands that fit the app in front. A new one is a line here, and what follows from its answer in src/core/moment_update.blood.
+namespace vein
+
+/// A command. `reads` are the numbers of `src/moment/front.blood`, and `document` says that the file or page of the window is needed.
+/// A command without a family is for every app.
+pub struct MomentCommand { family: Family, does: MomentDo, key: str, title: str, detail: str, symbol: str, verb: str, words: str = "", reads: u32 = 0, document: bool = false }
+
+fn MomentCommand.fits(c: MomentCommand, app: FrontApp) -> bool { app.at != 0 && (c.family == .Other || c.family == family_of(app)) }
+
+fn moment_commands() -> Vec<MomentCommand> {
+    [
+        MomentCommand { family: .Files, does: .Compress, key: "compress", title: "Compress", detail: "An archive of what is selected"
+            symbol: "archivebox.fill", verb: "Compress", words: "zip archive pack", reads: READ_FILES }
+        MomentCommand { family: .Files, does: .Rename, key: "rename", title: "Rename Files", detail: "All that are selected, with a look at the names first"
+            symbol: "character.cursor.ibeam", verb: "Rename", words: "batch names", reads: READ_FILES }
+        MomentCommand { family: .Files, does: .CopyPath, key: "path", title: "Copy Path", detail: "Of what is selected, or of the folder"
+            symbol: "doc.on.doc.fill", verb: "Copy", words: "copy location folder", reads: READ_FILES }
+        MomentCommand { family: .Files, does: .Terminal, key: "terminal", title: "Open Terminal Here", detail: "In the folder that shows"
+            symbol: "terminal.fill", verb: "Open", words: "shell console command line", reads: READ_FILES }
+        MomentCommand { family: .Browser, does: .Tabs, key: "tabs", title: "Search Tabs", detail: "Find an open tab and switch to it"
+            symbol: "rectangle.on.rectangle", verb: "Open", words: "switch tab window page", reads: READ_TABS }
+        MomentCommand { family: .Browser, does: .PageSummary, key: "summarize", title: "Summarize This Page", detail: "Asks before anything is sent"
+            symbol: "doc.text.magnifyingglass", verb: "Continue", words: "ai summary article", reads: READ_WINDOW, document: true }
+        MomentCommand { family: .Browser, does: .Address, key: "address", title: "Copy Address", detail: "Of the page that shows"
+            symbol: "link", verb: "Copy", words: "url link", reads: READ_WINDOW, document: true }
+        MomentCommand { family: .Editor, does: .Work { work: .Changes }, key: "status", title: "Git Status", detail: "What has changed in this project"
+            symbol: "arrow.triangle.branch", verb: "Show", words: "git branch uncommitted", reads: READ_WINDOW }
+        MomentCommand { family: .Editor, does: .Work { work: .Diff }, key: "diff", title: "Git Changes", detail: "Line by line"
+            symbol: "plus.forwardslash.minus", verb: "Show", words: "git diff", reads: READ_WINDOW }
+        MomentCommand { family: .Editor, does: .Work { work: .Log }, key: "log", title: "Git History", detail: "The latest commits"
+            symbol: "clock.arrow.circlepath", verb: "Show", words: "git log commits", reads: READ_WINDOW }
+        MomentCommand { family: .Editor, does: .Work { work: .Test }, key: "test", title: "Run Tests", detail: "With the project's own command"
+            symbol: "checkmark.seal.fill", verb: "Run", words: "unit check", reads: READ_WINDOW }
+        MomentCommand { family: .Editor, does: .Work { work: .Format }, key: "format", title: "Format Code", detail: "With the project's own command"
+            symbol: "text.alignleft", verb: "Run", words: "prettier lint tidy", reads: READ_WINDOW }
+        MomentCommand { family: .Terminal, does: .Machines, key: "ssh", title: "Connect to a Machine", detail: "Over SSH, in a terminal"
+            symbol: "server.rack", verb: "Open", words: "ssh profile server remote" }
+        MomentCommand { family: .Terminal, does: .History, key: "history", title: "Search Command History", detail: "What you typed before. What looks like a secret is left out"
+            symbol: "clock.arrow.circlepath", verb: "Open", words: "shell zsh bash past" }
+        MomentCommand { family: .Mail, does: .Rewrite, key: "rewrite", title: "Rewrite Selected Text", detail: "Asks before anything is sent"
+            symbol: "pencil", verb: "Continue", words: "ai tone mail", reads: READ_TEXT }
+        MomentCommand { family: .Mail, does: .TextSummary, key: "summarize-text", title: "Summarize Selected Text", detail: "Asks before anything is sent"
+            symbol: "doc.plaintext", verb: "Continue", words: "ai summary mail", reads: READ_TEXT }
+        MomentCommand { family: .Pictures, does: .Convert, key: "convert", title: "Convert This Picture", detail: "A copy in another format"
+            symbol: "arrow.triangle.2.circlepath", verb: "Convert", words: "png jpeg format image", reads: READ_WINDOW, document: true }
+        MomentCommand { family: .Pictures, does: .Resize, key: "resize", title: "Resize This Picture", detail: "A copy in another size"
+            symbol: "arrow.up.left.and.arrow.down.right", verb: "Resize", words: "scale smaller image", reads: READ_WINDOW, document: true }
+        MomentCommand { family: .Godot, does: .Projects, key: "projects", title: "Open Another Project", detail: "From Godot's own list"
+            symbol: "folder.fill", verb: "Open", words: "godot game" }
+        MomentCommand { family: .Godot, does: .Work { work: .Play }, key: "play", title: "Run Project", detail: "The game, in a window of its own"
+            symbol: "play.fill", verb: "Run", words: "godot game start play" }
+        MomentCommand { family: .Godot, does: .Work { work: .Debug }, key: "debug", title: "Debug Project", detail: "With collision shapes, and all it says shown here at the end"
+            symbol: "ant.fill", verb: "Run", words: "godot game errors log" }
+        MomentCommand { family: .Godot, does: .Work { work: .Build }, key: "build", title: "Build Project", detail: "With one of its export presets"
+            symbol: "hammer.fill", verb: "Continue", words: "godot game export" }
+        MomentCommand { family: .Other, does: .Ask, key: "ask", title: "Ask AI About This App", detail: "About what it shows. Asks before anything is sent"
+            symbol: "sparkles", verb: "Continue", words: "question explain help context window selected text file what is", reads: READ_WINDOW }
+    ]
+}

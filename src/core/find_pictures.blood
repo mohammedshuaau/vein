@@ -1,0 +1,116 @@
+/// Finding files by the words in pictures (`FIND-09`): the switch, one picture after the other, and what a search shows.
+/// The search thread keeps the words. Here is only how many there are.
+namespace vein
+
+@derive(Eq) pub enum PictureWork {
+    /// Looks which pictures are new.
+    Plan { encrypt: bool }
+    /// Asks for the next one.
+    Next { encrypt: bool }
+    Read { job: PictureJob }
+    /// Keeps the words, and asks for the next one.
+    Keep { job: PictureJob, words: Option<str>, encrypt: bool }
+    Save { encrypt: bool }
+    Forget
+}
+
+pub enum PictureMsg {
+    Flip
+    Planned { known: u64, left: u64, shut: bool }
+    Next { job: Option<PictureJob>, known: u64, left: u64 }
+    /// None when it could not be read now.
+    Read { job: PictureJob, words: Option<str> }
+    NotForgotten, NotSaved
+}
+
+/// `answered` is the turn of the last search that was answered. `busy` while a picture is on its way, so that there is never more than one.
+@derive(Copy, Eq) pub struct PictureReading { busy: bool = false, known: u64 = 0, left: u64 = 0, shut: bool = false, answered: u64 = 0 }
+
+/// Whether this computer can read pictures at all.
+pub fn State.can_read_pictures(s: State) -> bool { (s.shots.can ?? 0) & SHOT_WORDS != 0 }
+
+pub fn State.reads_pictures(s: State) -> bool { s.prefs.find_index && s.prefs.find_pictures && s.can_read_pictures() }
+
+fn State.ask_pictures(mut s: State, move work: PictureWork) { s.effects.push(.Find { work: .Pictures { work } }) }
+
+/// After the index changed, or once it is known that pictures can be read.
+fn State.plan_pictures(mut s: State) { if s.reads_pictures() { s.ask_pictures(.Plan { encrypt: s.prefs.encrypt_storage }) } }
+
+fn State.set_find_pictures(mut s: State, on: bool) {
+    s.prefs.find_pictures = on
+    s.effects.push(.SavePrefs)
+    // One that is being read is still on its way, and is dropped when it comes back.
+    s.pictures = PictureReading { busy: s.pictures.busy, answered: s.pictures.answered }
+    if on { s.plan_pictures() } else { s.ask_pictures(.Forget) }
+    s.reindex()
+    s.refresh()
+}
+
+fn State.update_pictures(mut s: State, move msg: PictureMsg) {
+    match move msg {
+        .Flip => s.set_find_pictures(!s.prefs.find_pictures)
+        .Planned { known, left, shut } => {
+            if !s.reads_pictures() { return }
+            s.pictures = PictureReading { busy: s.pictures.busy, known, left, shut, answered: s.pictures.answered }
+            if left > 0 && !s.pictures.busy { s.pictures.busy = true; s.ask_pictures(.Next { encrypt: s.prefs.encrypt_storage }) }
+        }
+        .Next { job, known, left } => {
+            if !s.reads_pictures() { s.pictures.busy = false; return }
+            s.pictures = PictureReading { busy: job is .Some(_), known, left, shut: s.pictures.shut, answered: s.pictures.answered }
+            if job is .Some(j) { s.ask_pictures(.Read { job: j.clone() }) }
+            // What was just read can answer what is being searched for.
+            if (job is .None || known % 10 == 0) && s.shown && s.browses() && picture_query(s.query) is .Some(typed) && !typed.is_empty() {
+                s.effects.push(.Find { work: .Search { query: s.query.trim(), turn: s.turn, now_s: s.now } })
+            }
+        }
+        .Read { job, words } => if s.reads_pictures() && !s.deleting { s.ask_pictures(.Keep { job, words, encrypt: s.prefs.encrypt_storage }) } else { s.pictures.busy = false }
+        .NotForgotten => s.say("The file with the words could not be deleted: find-words.zst in Vein's folder", false)
+        .NotSaved => s.say("The words of pictures could not be saved. Check the disk and the keychain", false)
+    }
+}
+
+fn picture_switch(on: bool) -> Item {
+    let (title, detail) = if on { ("Turn Off Text Search in Pictures", "Forgets the words that were read") }
+        else { ("Turn On Text Search in Pictures", "Finds them by their words. Stays on this computer") }
+    Item { kind: .Command, title, detail, target: "find-pictures", symbol: "text.viewfinder", words: "ocr image photo words read start stop" }
+}
+
+/// The switch as a command, where it can do something.
+fn State.picture_commands(s: State) -> Vec<Item> {
+    if s.prefs.find_index && s.can_read_pictures() { [picture_switch(s.prefs.find_pictures)] } else { [] }
+}
+
+/// What `image: words` shows. False when it is not such a search, or pictures cannot be read here.
+fn State.show_picture_results(mut s: State, query: str) -> bool {
+    if !s.browses() || !s.prefs.files || !s.can_read_pictures() { return false }
+    let .Some(typed) = picture_query(query) else { return false }
+    if !s.prefs.find_index {
+        s.section("Pictures", [Item { kind: .Command, title: "Open Search Settings", target: "find-settings", symbol: "gearshape.fill", detail: "Searching in pictures needs Fast File Index · Off" }])
+        return true
+    }
+    if !s.prefs.find_pictures { s.section("Pictures", [picture_switch(false)]); return true }
+    let found = if typed.is_empty() { [] } else { s.files.clone() }
+    s.section("Pictures", found)
+    if s.results.is_empty() { s.section(if typed.is_empty() { "Type a word that is in the picture" } else if s.pictures.answered != s.turn { "Searching" } else { "No picture has those words" }, [
+        Item { kind: .Command, title: "Search Settings", target: "find-settings", symbol: "gearshape.fill", detail: s.picture_status() }]) }
+    true
+}
+
+/// For Settings, and below a search that found nothing.
+pub fn State.picture_status(s: State) -> str {
+    let p = s.pictures
+    if !s.prefs.find_pictures { return "Find photos and screenshots by the words in them" }
+    if p.shut { return "What was read is locked. Allow the keychain and reopen Vein" }
+    if p.busy || p.left > 0 { return "Reading. ${p.known} done, ${p.left} to go" }
+    if p.known == 0 { return "No pictures to read yet" }
+    "${p.known} ${if p.known == 1 { "picture" } else { "pictures" }} read. Type image: and a word"
+}
+
+/// Everything is being deleted: what was read goes too, with anything that was saved while the folder was on its way.
+fn State.forget_pictures(mut s: State) {
+    s.ask_pictures(.Forget)
+    s.pictures = PictureReading { busy: s.pictures.busy }
+    s.clip_reading = 0
+    s.deleting = false
+    for h in s.clips { s.effects.push(.DropClip { id: h.clip.id }) }
+}

@@ -1,0 +1,77 @@
+/// Bringing along what an earlier version kept in another folder. Nothing is ever deleted, and a start without the user's data never happens.
+namespace vein
+
+@derive(Eq) enum OldData {
+    /// There is none, or it was brought along before.
+    Nothing
+    Moved
+    /// The old folder is on another disk or a server, so it is still there too.
+    Copied
+    Stuck { why: str }
+}
+
+const OLD_DEPTH_MAX: u64 = 32
+
+/// Moves the folder `old` to `new`. What the files say about places in it is turned before the last step, so that an end in the middle leaves either the old
+/// folder or a whole new one. A folder that is only a link to its place stays one.
+fn bring_old_data(old: str, new: str) -> OldData needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if old.is_empty() || (std.sys.Fs.exists(new) ?? true) { return .Nothing }
+    if !is_folder(old) {
+        let there: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(old)
+        return if there is .Ok(st) && st.kind != .File { .Stuck { why: "The place that $old leads to cannot be reached now" } } else { .Nothing }
+    }
+    let stale = "Settings in it could not be renewed"
+    if !turn_places(old, old, new) { let _ = turn_places(old, new, old); return .Stuck { why: stale } }
+    // A program that looks for viruses can hold a file for a moment.
+    for _ in 0..5u64 { if (try std.sys.Fs.rename(old, new)) is .Ok { return .Moved }; std.sys.Clock.sleep(std.time.millis(200)) }
+    let _ = turn_places(old, new, old)
+    // One that was cut off in the middle is no folder of Vein, and is made anew.
+    let half = "$new.coming"
+    remove_dir_safe(half)
+    let why = match copy_old(old, half, 0) {
+        .Err(what) => "$what could not be copied"
+        .Ok(_) => if !turn_places(half, old, new) { stale } else if (try std.sys.Fs.rename(half, new)) is .Err { "The folder $new could not be made" } else { "" }
+    }
+    if why.is_empty() { return .Copied }
+    remove_dir_safe(half)
+    .Stuck { why }
+}
+
+/// Everything. A link stops it, because what it leads to would be missing in the copy.
+fn copy_old(from: str, to: str, depth: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Stdio } {
+    if depth > OLD_DEPTH_MAX || !ensure_private_dir(to) { return .Err(from.clone()) }
+    let .Ok(entries) = try std.sys.Fs.list(from) else { return .Err(from.clone()) }
+    for e in entries {
+        let (a, b) = ("$from/${e.name}", "$to/${e.name}")
+        let .Ok(st) = try std.sys.Fs.lstat(a) else { return .Err(a.clone()) }
+        if st.kind == .Dir { copy_old(a, b, depth + 1)? }
+        else if st.kind != .File || (try std.sys.Fs.copy_file(a, b)) is .Err { return .Err(a.clone()) }
+    }
+    .Ok(())
+}
+
+/// Scripts and extensions are known by their place, so favourites, shortcuts and what may run would be lost otherwise. Encrypted files are turned when they
+/// are opened (`load_spaces`). False when a file could not be written.
+fn turn_places(folder: str, old: str, new: str) -> bool needs { std.sys.Fs } {
+    let (from, to) = (in_json("$old/"), in_json("$new/"))
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.kind != .File || !e.name.ends_with(".json") { continue }
+        let path = "$folder/${e.name}"
+        let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, DATA_FILE_MAX)
+        let text: Option<str> = match raw { .Some(b) => try b.to_str(), .None => .None }
+        if text is .Some(said) && said.contains(from) && write_private_atomic(path, std.bytes.of_str(said.replace(from, to))) is .Err { return false }
+    }
+    true
+}
+
+/// As it stands within the marks of a JSON text, where some signs are written twice.
+fn in_json(text: str) -> str { let whole = std.json.encode(text); whole[1..whole.len() - 1].clone() }
+
+/// Says why Vein does not start, in a text that opens by itself, because there is no window yet.
+fn tell_stuck(old: str, new: str, why: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Native } {
+    let begin = "Vein keeps its data in a new folder now, and could not bring it along:\n\n$why\n\nNothing was changed. Your data is still here:\n$old\n\n"
+    let words = "${begin}Free some space or close what uses that folder, and start Vein again.\nYou can also move the folder by hand to:\n$new\n"
+    let path = "${std.sys.temp_dir()}/Vein could not start.txt"
+    std.sys.Stdio.eprintln(words)
+    if write_private_atomic(path, std.bytes.of_str(words)) is .Ok { let _ = Native.edit(std.bytes.of_str(path)) }
+}

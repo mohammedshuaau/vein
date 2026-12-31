@@ -1,0 +1,35 @@
+{
+  "name": "Rose Pine",
+  "author": "Vein",
+  "description": "Muted pine and rose solid surface with delicate hairlines",
+  "glass": "none",
+  "lines": true,
+  "radius": 20,
+  "pick_radius": 11,
+  "dark": {
+    "solid": "#191724",
+    "solid_low": "#1F1D2E",
+    "rim": "#EBBCBA28",
+    "line": "#6E6A8622",
+    "text": "#E0DEF4",
+    "soft": "#908CAA",
+    "faint": "#6E6A86",
+    "pick": "#EBBCBA1C",
+    "hover": "#26233A",
+    "chip": "#26233A",
+    "accent": "#EBBCBA"
+  },
+  "light": {
+    "solid": "#FAF4ED",
+    "solid_low": "#F2E9E1",
+    "rim": "#B4637A28",
+    "line": "#7975931E",
+    "text": "#575279",
+    "soft": "#797593",
+    "faint": "#9893A5",
+    "pick": "#D7827E24",
+    "hover": "#DFDAD950",
+    "chip": "#DFDAD9",
+    "accent": "#B4637A"
+  }
+}

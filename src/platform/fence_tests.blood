@@ -1,0 +1,17 @@
+/// The limits that go before a command.
+namespace vein
+
+test "the limits name every folder, and nothing in a name can end them" {
+    let f = Fence { home: "/home-of/me", read: ["/home-of/me/ext"], write: ["/home-of/me/a \"b\") (allow default"] }
+    let text = mac_fence_profile(f)
+    assert text.contains("(subpath \"/home-of/me/ext\")") && text.contains("(subpath \"/home-of/me/a \\\"b\\\") (allow default\")")
+    assert text.contains("(deny network*)") && text.contains("com.apple.pasteboard.1") && text.contains("(deny file-write*)")
+    let open = mac_fence_profile(Fence { all_files: true, network: true, clipboard: true, ..f.clone() })
+    assert !open.contains("(deny file-") && !open.contains("(deny network*)") && open.contains("remote unix-socket") && !open.contains("pasteboard")
+    assert can_fence() == !fence_words(f).is_empty()
+}
+
+test "an extension that runs other programs has no limits, and the others have them where the system can" {
+    assert !is_fenced(ExtManifest { name: "a", permissions: ["run"] })
+    assert is_fenced(ExtManifest { name: "a", permissions: ["network:example.org"] }) == can_fence()
+}

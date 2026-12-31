@@ -1,0 +1,321 @@
+/// Chat conversations, history pruning, personal profile, editable memory, and web/HTML parsing (`AI-01`..`AI-10`, `AI-18`).
+namespace vein
+
+pub const AI_CHATS_MAX: u64 = 100
+pub const AI_TURNS_MAX: u64 = 80
+pub const AI_MEMORIES_MAX: u64 = 200
+pub const AI_ATTACH_TEXT_MAX: u64 = 65_536
+
+/// A local file attached to a prompt or conversation (`AI-07`, `AI-08`).
+@derive(Eq, std.Json) pub struct AiAttachment {
+    name: str = ""
+    path: str = ""
+    mime: str = "text/plain"
+    is_image: bool = false
+    /// Bounded text excerpt (for text/code/PDF) or empty for image attachments loaded on the worker.
+    excerpt: str = ""
+}
+
+/// One message turn inside a persisted conversation (`AI-02`, `AI-03`).
+@derive(Eq, std.Json) pub struct AiTurn {
+    role: str = "user"
+    text: str = ""
+    model: str = ""
+    at: u64 = 0
+    attachment_name: str = ""
+}
+
+/// One saved AI conversation (`AI-02`, `AI-03`).
+@derive(Eq, std.Json) pub struct AiChat {
+    id: str = ""
+    title: str = "New Chat"
+    provider_id: str = ""
+    model: str = ""
+    updated_at: u64 = 0
+    turns: Vec<AiTurn> = []
+    /// It began with words that somebody else can have written, so its AI never gets tools (`AI-37`).
+    plain: bool = false
+}
+
+/// User's personal profile injected into AI system prompts (`AI-05`).
+@derive(Eq, std.Json) pub struct AiProfile {
+    name: str = ""
+    role: str = ""
+    style: str = ""
+    notes: str = ""
+}
+
+/// One transparent, editable memory item (`AI-06`).
+@derive(Eq, std.Json) pub struct AiMemory {
+    id: str = ""
+    text: str = ""
+    enabled: bool = true
+    created_at: u64 = 0
+}
+
+/// One web search result extracted from HTML (`AI-10`).
+@derive(Eq) pub struct WebHit { title: str = "", url: str = "", snippet: str = "" }
+
+/// Assembles the full system prompt from the user's profile (`AI-05`), enabled memories (`AI-06`), and optional extra instructions.
+pub fn build_system_prompt(profile: AiProfile, memories: Vec<AiMemory>, extra: str) -> str {
+    let sections: Vec<str> = ["You are a helpful, concise assistant inside the Vein launcher."]
+    let prof_lines: Vec<str> = []
+    if !profile.name.trim().is_empty() { prof_lines.push("Name: ${profile.name.trim()}") }
+    if !profile.role.trim().is_empty() { prof_lines.push("Role: ${profile.role.trim()}") }
+    if !profile.style.trim().is_empty() { prof_lines.push("Preferred style: ${profile.style.trim()}") }
+    if !profile.notes.trim().is_empty() { prof_lines.push("Notes: ${profile.notes.trim()}") }
+    if !prof_lines.is_empty() {
+        sections.push("User profile:\n${std.text.join(prof_lines, "\n")}")
+    }
+    let mem_lines: Vec<str> = []
+    for m in memories {
+        if m.enabled && !m.text.trim().is_empty() { mem_lines.push("- ${m.text.trim()}") }
+    }
+    if !mem_lines.is_empty() {
+        sections.push("Saved user memories:\n${std.text.join(mem_lines, "\n")}")
+    }
+    if !extra.trim().is_empty() { sections.push(extra.trim()) }
+    std.text.join(sections, "\n\n")
+}
+
+/// Derives a calm short conversation title from the first prompt.
+pub fn chat_title_from_prompt(prompt: str) -> str {
+    let clean = prompt.trim().replace("\n", " ").replace("\r", " ")
+    if clean.is_empty() { return "New Chat" }
+    shorten(clean, 44)
+}
+
+/// All chats together, so that their file can always be saved and is written quickly after each answer.
+const AI_CHATS_BYTES: u64 = 8_388_608
+
+fn AiChat.size(c: AiChat) -> u64 { let n: u64 = 256; for t in c.turns { n += t.text.len() + 128 }; n }
+
+/// Inserts or updates `chat` at the top of `chats` and enforces hard ceilings (`F5`): the oldest chats go first, then the beginning of a very long one.
+pub fn upsert_chat(mut chats: Vec<AiChat>, chat: AiChat) {
+    let kept = chat.clone()
+    if kept.turns.len() > AI_TURNS_MAX {
+        let drop = kept.turns.len() - AI_TURNS_MAX
+        kept.turns = [kept.turns[i].clone() for i in drop..kept.turns.len()]
+    }
+    let first: u64 = 0
+    let left = kept.size()
+    while first + 2 < kept.turns.len() && left > AI_CHATS_BYTES { left -= kept.turns[first].text.len() + 128; first += 1 }
+    if first > 0 { kept.turns = [kept.turns[i].clone() for i in first..kept.turns.len()] }
+    chats.retain({ c => c.id != kept.id })
+    let size = kept.size()
+    let next: Vec<AiChat> = [kept]
+    for c in chats {
+        size += c.size()
+        if next.len() >= AI_CHATS_MAX || size > AI_CHATS_BYTES { break }
+        next.push(c.clone())
+    }
+    chats = next
+}
+
+/// Converts a chat's turns into wire messages, optionally attaching a web-search grounding block to the latest user turn.
+pub fn chat_to_wire_messages(turns: Vec<AiTurn>, latest_attachment: Option<AiAttachment>, web_context: str) -> Vec<AiMessage> {
+    let out: Vec<AiMessage> = []
+    let n = turns.len()
+    for i in 0..n {
+        let t = turns[i].clone()
+        let content = t.text.clone()
+        let img_b64 = ""
+        let img_mime = ""
+        if i + 1 == n && t.role == "user" {
+            if !web_context.is_empty() { content = "$content\n\nWeb search results:\n$web_context" }
+            if latest_attachment is .Some(att) {
+                if att.is_image {
+                    img_b64 = att.excerpt.clone()
+                    img_mime = att.mime.clone()
+                } else if !att.excerpt.is_empty() {
+                    content = "$content\n\nAttached file (${att.name}):\n```\n${att.excerpt}\n```"
+                }
+            }
+        }
+        out.push(AiMessage { role: t.role, content, image_b64: img_b64, image_mime: img_mime })
+    }
+    in_turns(out)
+}
+
+/// The user first, then one after the other, which some models insist on. After a stop or a mistake two questions can stand behind each other, and a long
+/// chat loses its beginning.
+fn in_turns(all: Vec<AiMessage>) -> Vec<AiMessage> {
+    let out: Vec<AiMessage> = []
+    for m in all {
+        if out.is_empty() && m.role == "assistant" { continue }
+        let last = out.len()
+        if last > 0 && out[last - 1].role == m.role && out[last - 1].image_b64.is_empty() {
+            out[last - 1] = AiMessage { content: "${out[last - 1].content}\n\n${m.content}", ..m.clone() }
+        } else { out.push(m.clone()) }
+    }
+    out
+}
+
+/// Formats web search hits into compact cited context (`AI-10`).
+pub fn format_web_hits(hits: Vec<WebHit>) -> str {
+    if hits.is_empty() { return "" }
+    let lines: Vec<str> = []
+    for i in 0..hits.len() {
+        let h = hits[i].clone()
+        lines.push("[${i + 1}] ${h.title} (${h.url})")
+        if !h.snippet.is_empty() { lines.push("    ${h.snippet}") }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Strips `<script>`, `<style>`, and HTML tags safely in pure Blood, returning clean readable text (`AI-18`, `AI-33`).
+pub fn html_to_plain_text(html: str, max_bytes: u64) -> str {
+    let out = ""
+    let low = lower(html)
+    let i: u64 = 0
+    let n = html.len()
+    let in_tag = false
+    let skip_tag = ""
+    let last_space = true
+    while i < n && out.len() < max_bytes {
+        let b = html.byte(i)
+        if !skip_tag.is_empty() {
+            let needle = "</$skip_tag"
+            if has_word_at(low, i, needle) {
+                skip_tag = ""
+                in_tag = true
+                i += needle.len()
+                continue
+            }
+            i += 1
+            continue
+        }
+        if b == '<' {
+            if has_word_at(low, i, "<script") { skip_tag = "script"; i += 7; continue }
+            if has_word_at(low, i, "<style") { skip_tag = "style"; i += 6; continue }
+            if !last_space { out.push(" "); last_space = true }
+            in_tag = true
+            i += 1
+            continue
+        }
+        if b == '>' { in_tag = false; i += 1; continue }
+        if in_tag { i += 1; continue }
+        if b == '&' {
+            let (dec, adv) = decode_html_entity(html, i)
+            out.push(dec)
+            last_space = dec == " "
+            i += adv
+            continue
+        }
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if !last_space { out.push(" "); last_space = true }
+            i += 1
+            continue
+        }
+        // Copy a full UTF-8 run until next ASCII whitespace / `<` / `&` so multi-byte UTF-8 is never split.
+        let start = i
+        while i < n {
+            let c = html.byte(i)
+            if c == '<' || c == '&' || c == ' ' || c == '\t' || c == '\n' || c == '\r' { break }
+            i += 1
+        }
+        out.push(html[start..i])
+        last_space = false
+    }
+    out.trim()
+}
+
+/// Whether `word` stands at byte `at`. It compares bytes, because a cut there could fall inside a letter and stop the app.
+fn has_word_at(text: str, at: u64, word: str) -> bool {
+    if at + word.len() > text.len() { return false }
+    for i in 0..word.len() { if text.byte(at + i) != word.byte(i) { return false } }
+    true
+}
+
+fn decode_html_entity(src: str, at: u64) -> (str, u64) {
+    let known: [(str, str); 7] = [("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"), ("&nbsp;", " ")]
+    for (name, letter) in known { if has_word_at(src, at, name) { return (letter.clone(), name.len()) } }
+    ("&", 1)
+}
+
+/// Parses DuckDuckGo HTML search results (`https://html.duckduckgo.com/html/?q=...`) in pure Blood (`AI-10`).
+pub fn parse_ddg_html(html: str, max_hits: u64) -> Vec<WebHit> {
+    let out: Vec<WebHit> = []
+    let pos: u64 = 0
+    let marker = "class=\"result__a\""
+    while out.len() < max_hits && pos < html.len() {
+        let rest = html[pos..html.len()]
+        let found: Option<u64> = try rest.find(marker)
+        let .Some(rel) = found else { break }
+        let at = pos + rel + marker.len()
+        let href = extract_attr(html, pos + rel, "href=\"")
+        let gt: Option<u64> = try html[at..html.len()].find(">")
+        let .Some(g) = gt else { break }
+        let t_start = at + g + 1
+        let close: Option<u64> = try html[t_start..html.len()].find("</a>")
+        let .Some(c) = close else { break }
+        let title = html_to_plain_text(html[t_start..t_start + c], 200)
+        let url = unwrap_ddg_url(href)
+        let snip = ""
+        let next_pos = t_start + c + 4
+        let snip_window_end = html.floor_char_boundary(next_pos + 1600)
+        let snip_slice = html[next_pos..snip_window_end]
+        let s_found: Option<u64> = try snip_slice.find("result__snippet")
+        if s_found is .Some(sr) {
+            let s_after = next_pos + sr
+            let g_found: Option<u64> = try html[s_after..snip_window_end].find(">")
+            if g_found is .Some(sg) {
+                let ss = s_after + sg + 1
+                let e_found: Option<u64> = try html[ss..snip_window_end].find("</")
+                if e_found is .Some(se) {
+                    snip = html_to_plain_text(html[ss..ss + se], 260)
+                }
+            }
+        }
+        if !title.is_empty() && validate_web_fetch_url(url) is .Some(safe_url) {
+            out.push(WebHit { title, url: safe_url, snippet: snip })
+        }
+        pos = next_pos
+    }
+    out
+}
+
+fn extract_attr(html: str, near: u64, attr: str) -> str {
+    let start = near
+    while start > 0 && html.byte(start) != '<' { start -= 1 }
+    let end = near
+    while end < html.len() && html.byte(end) != '>' { end += 1 }
+    let win = html[start..end]
+    let found: Option<u64> = try win.find(attr)
+    let .Some(rel) = found else { return "" }
+    let v_start = start + rel + attr.len()
+    let q: Option<u64> = try html[v_start..end].find("\"")
+    let .Some(qe) = q else { return "" }
+    html[v_start..v_start + qe].clone().replace("&amp;", "&")
+}
+
+fn unwrap_ddg_url(href: str) -> str {
+    let h = href.trim()
+    if h.starts_with("//") { h = "https:$h" }
+    let uddg: Option<u64> = try h.find("uddg=")
+    if uddg is .Some(at) {
+        let tail = h[at + 5..h.len()]
+        let end = match try tail.find("&") { .Ok(k) => k, .Err(_) => tail.len() }
+        return percent_decode_simple(tail[0..end].clone())
+    }
+    h
+}
+
+fn percent_decode_simple(s: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < s.len() {
+            if hex_digit(s.byte(i + 1)) is .Some(hi) && hex_digit(s.byte(i + 2)) is .Some(lo) {
+                bytes.push_byte((hi * 16 + lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        bytes.push_byte(b)
+        i += 1
+    }
+    match try bytes.to_str() { .Ok(t) => t, .Err(_) => s.clone() }
+}
+

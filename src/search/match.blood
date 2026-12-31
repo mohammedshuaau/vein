@@ -1,0 +1,149 @@
+/// Whether a query fits a name. Runs for every item on every key press, so hot paths stay fast and bounded.
+namespace vein
+
+/// Matches according to `sensitivity` (`LAUNCH-05`): `0` Strict (substring/prefix), `1` Balanced (default + 1-edit typo), `2` Loose (+ subsequence).
+fn fits_level(q: str, packed: str, t: str, sensitivity: u64) -> bool {
+    if t.is_empty() { return false }
+    if t.contains(q) || starts_words(packed, t) { return true }
+    if sensitivity == 0 { return false }
+    if q.contains(" ") && all_words_match(q, t) { return true }
+    if !q.contains(" ") && packed.len() >= 4 && packed.len() <= 32 && close_word_match(packed, t) { return true }
+    sensitivity >= 2 && packed.len() >= 2 && subseq_match(packed, t)
+}
+
+/// Whether a query fits the words an item can also be found by. Nobody sees those words, so a match has to be plain:
+/// a word that starts with it. Initials taken from a whole sentence would fit almost anything.
+fn fits_words(q: str, t: str) -> bool {
+    if q.is_empty() || t.is_empty() { return q.is_empty() }
+    if starts_a_word(q, t) { return true }
+    if !q.contains(" ") { return false }
+    let count: u64 = 0
+    for part in q.split(" ") {
+        if part.is_empty() { continue }
+        count += 1
+        if !starts_a_word(part, t) { return false }
+    }
+    count > 1
+}
+
+fn starts_a_word(q: str, t: str) -> bool {
+    if q.len() > t.len() { return false }
+    for i in 0..=t.len() - q.len() {
+        if t.byte(i) != q.byte(0) || (i > 0 && !gap(t.byte(i - 1))) { continue }
+        let same = for k in 1..q.len() { if t.byte(i + k) != q.byte(k) { break false } } else { true }
+        if same { return true }
+    }
+    false
+}
+
+/// Ordered character subsequence match in `O(|t|)` time for Loose sensitivity (`LAUNCH-05`).
+fn subseq_match(q: str, t: str) -> bool {
+    let qi: u64 = 0
+    for ti in 0..t.len() {
+        if qi < q.len() && t.byte(ti) == q.byte(qi) { qi += 1 }
+    }
+    qi == q.len()
+}
+
+/// Balanced default match (substring, word-start prefixes, multi-word any-order, or 1-edit typo on ≥ 4 chars).
+fn fits(q: str, packed: str, t: str) -> bool { fits_level(q, packed, t, 1) }
+
+/// `fits` for text as people write it.
+fn matches(query: str, text: str) -> bool {
+    let q = folded(query)
+    fits(q, q.replace(" ", ""), folded(text))
+}
+
+fn gap(b: u8) -> bool { b == ' ' || b == '-' || b == '_' }
+
+/// True when every non-empty whitespace-separated word in `q` appears in `t` (any order).
+fn all_words_match(q: str, t: str) -> bool {
+    let count: u64 = 0
+    for part in q.split(" ") {
+        if part.is_empty() { continue }
+        count += 1
+        if !t.contains(part) { return false }
+    }
+    count > 1
+}
+
+/// True when `q` is within Damerau-Levenshtein distance 1 of any word (or whole name) in `t`.
+fn close_word_match(q: str, t: str) -> bool {
+    if edit_dist_le1(q, t) { return true }
+    let i: u64 = 0
+    let tn = t.len()
+    while i < tn {
+        while i < tn && gap(t.byte(i)) { i += 1 }
+        let start = i
+        while i < tn && !gap(t.byte(i)) { i += 1 }
+        if i - start >= 4 && edit_dist_le1(q, t[start..i].clone()) { return true }
+    }
+    false
+}
+
+/// True iff `a` and `b` are within 1 edit (insert, delete, substitute, or adjacent transposition).
+fn edit_dist_le1(a: str, b: str) -> bool {
+    let an = a.len()
+    let bn = b.len()
+    if an > bn + 1 || bn > an + 1 { return false }
+    let i: u64 = 0
+    while i < an && i < bn && a.byte(i) == b.byte(i) { i += 1 }
+    if i == an && i == bn { return true }
+    if an == bn {
+        // Adjacent transposition: swap at i and i+1, rest equal.
+        if i + 1 < an && a.byte(i) == b.byte(i + 1) && a.byte(i + 1) == b.byte(i) {
+            let k = i + 2
+            while k < an && a.byte(k) == b.byte(k) { k += 1 }
+            if k == an { return true }
+        }
+        // Single substitution at i.
+        let k = i + 1
+        while k < an && a.byte(k) == b.byte(k) { k += 1 }
+        return k == an
+    }
+    // Single insertion or deletion.
+    if an < bn { edit_tail(a, b, i) } else { edit_tail(b, a, i) }
+}
+
+fn edit_tail(sh: str, lo: str, from: u64) -> bool {
+    let sn = sh.len()
+    let k = from
+    while k < sn && sh.byte(k) == lo.byte(k + 1) { k += 1 }
+    k == sn
+}
+
+/// Matches `q` across word starts of `t` in guaranteed `O(|q| * |t|)` time (no exponential backtracking).
+fn starts_words(q: str, t: str) -> bool {
+    let qn = q.len()
+    let tn = t.len()
+    if qn == 0 { return true }
+    if qn > tn || qn > 128 { return false }
+    let inf = tn + 1
+    let reach = Vec.filled<u64>(qn + 1, inf)
+    reach[0] = 0
+    for i in 0..tn {
+        if i > 0 && !gap(t.byte(i - 1)) { continue }
+        let at = qn
+        while at > 0 {
+            at -= 1
+            if reach[at] > i || t.byte(i) != q.byte(at) { continue }
+            let n: u64 = 0
+            while at + n < qn && i + n < tn && t.byte(i + n) == q.byte(at + n) {
+                n += 1
+                if i + n < reach[at + n] { reach[at + n] = i + n }
+            }
+        }
+        if reach[qn] <= tn { return true }
+    }
+    reach[qn] <= tn
+}
+
+/// ASCII lower case; other letters stay as they are, and so does the length. `folded` is for names that people look for.
+fn lower(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? text.clone()
+}

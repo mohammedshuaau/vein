@@ -1,0 +1,71 @@
+/// How each system captures its screen: the programs to ask, in the order in which they are tried.
+namespace vein
+
+/// One way to capture. `first` asks the user for a region, and its answer goes where `{area}` is. `extra` is for the environment.
+@derive(Eq) pub struct ShotCall { program: str, args: Vec<str>, first: Option<(str, Vec<str>)> = .None, extra: Vec<str> = [] }
+
+/// How many displays get a picture of their own.
+pub const DISPLAYS_MAX: u64 = 4
+
+/// The files a capture can leave in its folder.
+pub fn shot_files(folder: str) -> Vec<str> { ["$folder/shot-${n + 1}.png" for n in 0..DISPLAYS_MAX] }
+
+/// Every way to do it here, the best first. `area` is `x,y,w,h`, for checks that may only see a part. `desktop` is what the desktop calls itself.
+pub fn shot_calls(k: ShotKind, folder: str, area: str, desktop: str) -> Vec<ShotCall> {
+    let files = shot_files(folder)
+    let one = files[0].clone()
+    match std.os.target() {
+        .MacOs => {
+            let how: Vec<str> = if !area.is_empty() { ["-x", "-t", "png", "-R$area", one.clone()] }
+                else if k == .Screen { all_of([["-x", "-t", "png"], files.clone()]) }
+                // The space key changes between a region and a window. Without the shadow around it, a window is only itself.
+                else if k == .Window { ["-i", "-W", "-o", "-x", "-t", "png", one.clone()] }
+                else { ["-i", "-x", "-t", "png", one.clone()] }
+            [ShotCall { program: "/usr/sbin/screencapture", args: how }]
+        }
+        .Windows => {
+            if k != .Screen { return [] }
+            let ps = "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+            ps.push("$$b=[System.Windows.Forms.SystemInformation]::VirtualScreen; ")
+            ps.push("$$bmp=New-Object System.Drawing.Bitmap $$b.Width,$$b.Height; ")
+            ps.push("$$g=[System.Drawing.Graphics]::FromImage($$bmp); ")
+            ps.push("$$g.CopyFromScreen($$b.Left,$$b.Top,0,0,$$bmp.Size); ")
+            ps.push("$$bmp.Save($$env:VEIN_SHOT_OUT,[System.Drawing.Imaging.ImageFormat]::Png)")
+            [ShotCall { program: "powershell", args: ["-NoProfile", "-NonInteractive", "-Command", ps], extra: ["VEIN_SHOT_OUT=$one"] }]
+        }
+        _ => own_first(desktop, match k {
+            .Screen => [
+                ShotCall { program: "grim", args: [one.clone()] }, ShotCall { program: "spectacle", args: ["-f", "-b", "-n", "-o", one.clone()] }
+                ShotCall { program: "gnome-screenshot", args: ["-f", one.clone()] }
+            ]
+            .Window => [ShotCall { program: "spectacle", args: ["-u", "-b", "-n", "-o", one.clone()] }, ShotCall { program: "gnome-screenshot", args: ["-w", "-f", one.clone()] }]
+            _ => [
+                ShotCall { program: "grim", args: ["-g", "{area}", one.clone()], first: .Some(("slurp", [])) }
+                ShotCall { program: "spectacle", args: ["-r", "-b", "-n", "-o", one.clone()] }, ShotCall { program: "gnome-screenshot", args: ["-a", "-f", one.clone()] }
+            ]
+        })
+    }
+}
+
+/// The program that belongs to the desktop goes first, because the others may ask for a region and only then find out that they cannot capture it.
+fn own_first(desktop: str, ways: Vec<ShotCall>) -> Vec<ShotCall> {
+    let own = if lower(desktop).contains("kde") { "spectacle" } else if lower(desktop).contains("gnome") { "gnome-screenshot" } else { "" }
+    let out = [w.clone() for w in ways if w.program == own]
+    for w in ways { if w.program != own { out.push(w.clone()) } }
+    out
+}
+
+/// ffmpeg, where the system does not record by itself. It ends when it is told `q`, and by itself after `limit` seconds. Wayland lets no
+/// ordinary program read the screen, so nothing is offered there. The file is not written a second time at the end, which takes long for a long recording.
+pub fn film_program(to: str, limit: u64, wayland: bool, display: str) -> Option<(str, Vec<str>)> {
+    let input: Vec<str> = match std.os.target() {
+        .MacOs => return .None
+        .Windows => ["-f", "gdigrab", "-framerate", "30", "-i", "desktop"]
+        _ => if wayland { return .None } else { ["-f", "x11grab", "-framerate", "30", "-i", if display.is_empty() { ":0" } else { display.clone() }] }
+    }
+    let how = flags("-t $limit -vf scale=trunc(iw/2)*2:trunc(ih/2)*2 -c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p")
+    .Some(("ffmpeg", all_of([flags("-hide_banner -nostats -loglevel error -n"), input, how, ["file:$to"]])))
+}
+
+/// The program that reads QR codes, where the system does not.
+pub fn codes_program(from: str) -> Option<(str, Vec<str>)> { if std.os.target() is .MacOs { .None } else { .Some(("zbarimg", ["-q", "--raw", "--", from.clone()])) } }

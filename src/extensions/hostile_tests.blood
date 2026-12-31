@@ -1,0 +1,12 @@
+/// Code from strangers that used to stop the whole app.
+namespace vein
+
+test "code in any language can be highlighted" {
+    for line in ["<a é>", "<é", "<a 日='本'>", "<日>", "é\"日", "// é", "'é", "{\"é\": 日}", "<a \"é"] {
+        for lang in ["", "xml", "html", "json", "blood", "python", "sql", "yaml", "diff", "sh"] {
+            let joined = ""
+            for part in highlight_line(line, lang) { joined.push(part.text) }
+            assert joined == line
+        }
+    }
+}

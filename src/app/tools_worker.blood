@@ -1,0 +1,140 @@
+/// Background worker for Everyday Tools (`TOOLS-01`..`TOOLS-09`, `TOOLS-11`) and AI Calendar hooks (`AI-32`).
+namespace vein
+
+/// Contacts bring their pictures along, which are then left out.
+const TOOLS_IMPORT_MAX: u64 = 67_108_864
+
+/// The bytes as they are, because only the format says how its lines belong together.
+fn read_import(home: str, typed: str) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    let path = expand(home, typed.trim())
+    if !is_safe_export_path(path) { return .Err("That path cannot be used") }
+    if !(std.sys.Fs.exists(path) ?? true) { return .Err("There is no file at ${shorten(typed.trim(), 60)}") }
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, TOOLS_IMPORT_MAX) else { return .Err("The file could not be read. It may be larger than ${TOOLS_IMPORT_MAX / 1_048_576} MB") }
+    .Ok(move raw)
+}
+
+/// Executes a `ToolsEffect` on the background worker thread (never blocks the UI loop).
+fn handle_tools_work(
+    home: str,
+    path_list: str,
+    env_vars: Vec<(str, str)>,
+    move work: ToolsEffect,
+) -> Answer needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    match move work {
+        .LoadAll => {
+            let unopened = Unopened {}
+            let notes = load_vault<Vec<NoteDoc>>(home, "notes.json", mut unopened) ?? []
+            let focus = load_plain<FocusConfig>(home, "focus.json", mut unopened) ?? FocusConfig {}
+            let events = load_vault<Vec<CalEvent>>(home, "calendar.json", mut unopened) ?? []
+            let contacts = load_vault<Vec<Contact>>(home, "contacts.json", mut unopened) ?? []
+            .ToolsLoaded { notes, focus, events, contacts, unopened }
+        }
+        .ImportIcs { path } => match read_import(home, path) {
+            .Err(why) => .ToolsIcsImported { why, events: [] }
+            .Ok(text) => {
+                let found = read_ics(text.view_of(), read_zone())
+                let left: Vec<str> = []
+                if found.repeats > 0 { left.push(". Only the first day of ${how_many(found.repeats, "repeating event", "repeating events")} is here") }
+                if found.long > 0 { left.push(". ${how_many(found.long, "event", "events")} of several days stand${if found.long == 1 { "s" } else { "" }} on the first one") }
+                if found.undated > 0 { left.push(". ${how_many(found.undated, "event", "events")} had no date that can be read, so ${if found.undated == 1 { "it is" } else { "they are" }} not here") }
+                if found.strange_zones > 0 { left.push(". ${how_many(found.strange_zones, "time is", "times are")} in a zone that Vein does not know, so check them") }
+                .ToolsIcsImported { why: if found.events.is_empty() { "No events found in that file" } else { "" }, events: found.events, left: std.text.join(left, "") }
+            }
+        }
+        .ImportVcf { path } => match read_import(home, path) {
+            .Err(why) => .ToolsVcfImported { why, contacts: [] }
+            .Ok(text) => { let contacts = parse_vcard_contacts(text.view_of()); .ToolsVcfImported { why: if contacts.is_empty() { "No contacts found in that file" } else { "" }, contacts } }
+        }
+        .ScanScreenshots { run } => .ToolsScreenshots { run, items: scan_recent_screenshots(home) }
+        .PreviewScreenshot { run, path } => preview_screenshot_job(run, path)
+        .Translate { run, text, target_lang } => run_translate_job(home, path_list, env_vars, run, text, target_lang)
+        .TrackFlight { run, full, iata, num } => run_flight_job(home, path_list, env_vars, run, full, iata, num)
+        _ => .ToolsIcsExported { ok: false, path: "" }
+    }
+}
+
+/// Scans OS screenshot directories (`src/platform/own_folders.blood`) safely using `lstat` (no symlink loops), newest first (`TOOLS-08`).
+fn scan_recent_screenshots(home: str) -> Vec<Item> needs { std.sys.Fs } {
+    let found: Vec<(i64, u64, str, str)> = []
+    for dir in screenshot_dirs(home) {
+        let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+        for e in entries ?? [] {
+            if !is_screenshot_filename(e.name) { continue }
+            let full = "$dir/${e.name}"
+            let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(full)
+            let .Ok(st) = st_res else { continue }
+            if st.kind != .File { continue }
+            found.push((st.modified.ns, st.len, e.name.clone(), full))
+            if found.len() >= 20_000 { break }
+        }
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<Item> = []
+    for i in 0..std.num.min<u64>(found.len(), 30) {
+        let (_, sz, name, full) = found[i].clone()
+        out.push(Item { kind: .File, title: name, detail: format_bytes(sz), target: full })
+    }
+    out
+}
+
+/// That service takes this many bytes, which is half as many letters in most scripts that are not Latin.
+const TRANSLATE_MAX: u64 = 480
+
+/// Translates with a public service (`TOOLS-09`): only for people without an AI provider, and only when they asked for a translation.
+fn run_translate_job(home: str, path_list: str, env_vars: Vec<(str, str)>, run: u64, text: str, target_lang: str) -> Answer needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let title = "Translate → ${language_name(target_lang)}"
+    let sent = cap_str(text, TRANSLATE_MAX)
+    let url = "https://api.mymemory.translated.net/get?q=${escape(sent)}&langpair=${escape("autodetect|$target_lang")}"
+    let req = AiHttpReq { method: "GET", url, max_bytes: 65_536, https_only: true }
+    if ai_http_data(home, path_list, env_vars, req) is .Some(buf) {
+        let s_opt: Option<str> = try buf.to_str()
+        if s_opt is .Some(raw) && parse_mymemory_json(raw) is .Some(tr) {
+            let cut = if sent == text { "" } else { " Only the beginning, because that service takes short texts." }
+            return .ToolsOutput { run, title, out: DevOut { ok: true, text: "$tr\n\n(Translated online by MyMemory.$cut)", copy: tr } }
+        }
+    }
+    .ToolsOutput { run, title, out: DevOut { ok: false, text: "Could not translate right now. Check your connection, or set up an AI provider, which can also be on this computer.", copy: "" } }
+}
+
+/// Every plane in the air, about 1.5 MB. The service cannot be asked for one.
+const FLIGHTS_MAX: u64 = 16_777_216
+
+/// Looks up live airborne transponder data on OpenSky over strict HTTPS plus tracking links (`TOOLS-11`).
+fn run_flight_job(
+    home: str, path_list: str, env_vars: Vec<(str, str)>, run: u64, full: str, iata: str, num: str,
+) -> Answer needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let (_, icao) = lookup_airline(iata)
+    let callsign = "$icao$num"
+    let live = "OpenSky could not be reached, so nobody knows whether it flies now"
+    let url = "https://opensky-network.org/api/states/all"
+    let req = AiHttpReq { method: "GET", url, max_bytes: FLIGHTS_MAX, https_only: true }
+    if icao.is_empty() { live = "Not looked for, because Vein does not know what this airline is called in the air. Use the links below" }
+    else if ai_http_data(home, path_list, env_vars, req) is .Some(buf) {
+        let s_opt: Option<str> = try buf.to_str()
+        if s_opt is .Some(raw) { live = parse_opensky_state(raw, callsign) ?? live }
+    }
+    let report = format_flight_report(FlightId { full: full.clone(), iata: iata.clone(), num: num.clone() }, live)
+    let copy = "https://www.flightaware.com/live/flight/${if icao.is_empty() { full.clone() } else { callsign }}"
+    .ToolsOutput { run, title: "Flight $full", out: DevOut { ok: true, text: report, copy } }
+}
+
+fn preview_screenshot_job(run: u64, path: str) -> Answer needs { std.sys.Fs, Native } {
+    if !is_safe_export_path(path) {
+        return .ToolsOutput { run, title: "Screenshot", out: DevOut { ok: false, text: "Invalid screenshot path.", copy: "" } }
+    }
+    let side: u32 = 340
+    let rgba: Vec<u8> = [0u8 for _ in 0..(side.to_u64() * side.to_u64() * 4)]
+    let packed = picture_pixels(path, side, mut rgba.view_of_mut())
+    let w = packed >> 32
+    let h = packed & 0xFFFFFFFF
+    if w == 0 || h == 0 {
+        return .ToolsOutput { run, title: path_name(path), out: DevOut { ok: true, text: "Screenshot path:\n$path", copy: path.clone() } }
+    }
+    .ToolsScreenshotImg { run, title: path_name(path), w, h, rgba, path: path.clone() }
+}
+
+fn is_safe_export_path(path: str) -> bool {
+    if path.is_empty() || is_unc_path(path) || has_control_chars(path) { return false }
+    for seg in path.replace("\\", "/").split("/") { if seg == ".." { return false } }
+    true
+}

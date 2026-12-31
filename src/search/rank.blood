@@ -1,0 +1,242 @@
+/// Turns a query into sections of results, best first.
+namespace vein
+
+/// An item with its searchable text already in lower case.
+pub struct Entry { item: Item, title: str, words: str, alias: str = "" }
+
+fn entry(item: Item) -> Entry { Entry { title: folded(item.title), words: folded(item.words), item: item.clone() } }
+
+/// How much more an exact short word counts than anything else, and one still being typed.
+const ALIAS_FULL: i64 = 1000000
+const ALIAS_PART: i64 = 1000
+
+/// Rebuilds the index, after the apps or the places to search change.
+fn State.reindex(mut s: State) {
+    s.index = []
+    if s.prefs.apps { for a in s.apps { s.index.push(entry(a)) } }
+    if s.prefs.panes {
+        for sc in system_commands() { if !s.can_do(sc.target) { continue }; s.index.push(entry(sc)) }
+        for p in settings_pages(s.apps) { s.index.push(entry(p)) }
+    }
+    for k in s.scripts { s.index.push(entry(script_item(k, s.inline.get_cloned(k.path) ?? ""))) }
+    for ext in s.extensions { for cmd in ext.commands { s.index.push(entry(ext_item(ext, cmd))) } }
+    for sk in s.skin_entries {
+        let status: SkinStatus = if sk.skin.name == s.wanted_skin() { .Active } else if s.is_theme_trusted(sk) { .Ready } else { .AskFirst }
+        s.index.push(entry(skin_item(sk, status)))
+    }
+    for l in s.links { s.index.push(entry(link_item(l))) }
+    for sn in s.snippets { s.index.push(entry(snippet_item(sn))) }
+    if places_windows() { for w in window_items() { s.index.push(entry(w)) } }
+    for w in extra_window_items(s.prefs.win_positions, s.prefs.win_layouts, s.open_windows, s.app_menus, s.prefs.window_gap) { if s.can_do(w.target) { s.index.push(entry(w)) } }
+    s.index.push(entry(recipe_item("Automations", "Build and run script workflows", LineLook { key: "home", symbol: "bolt.fill" })))
+    for item in s.recipe_items() { s.index.push(entry(item)) }
+    for item in s.monitor_items() { s.index.push(entry(item)) }
+    for item in s.media_items() { s.index.push(entry(item)) }; for item in manager_items() { s.index.push(entry(item)) }
+    for item in s.shelf_items() { s.index.push(entry(item)) }; for item in s.sync_items() { s.index.push(entry(item)) }; for item in s.remote_items() { s.index.push(entry(item)) }
+    for item in s.shot_items() { s.index.push(entry(item)) }
+    for item in s.day_items() { s.index.push(entry(item)) }; for item in s.space_items() { s.index.push(entry(item)) }; for item in s.moment_items() { s.index.push(entry(item)) }
+    for d in dev_items() { s.index.push(entry(d)) }; for ai_it in s.ai_items() { s.index.push(entry(ai_it)) }
+    for t_it in s.tools_items() { s.index.push(entry(t_it)) }
+    for em_it in emoji_items() { s.index.push(entry(em_it)) }; for p in s.ordered_places() { s.index.push(entry(place_item(p))) }
+    for c in commands() { if s.offers(.Clipboard) || c.target != "pol:private-clip" { s.index.push(entry(c)) } }
+    if s.offers(.Clipboard) { for c in s.clip_commands() { s.index.push(entry(c)) }; for c in s.clip_words_commands() { s.index.push(entry(c)) } }
+    for c in icon_commands() { s.index.push(entry(c)) }; for c in s.reach_items() { s.index.push(entry(c)) }
+    for c in find_commands(s.find_cmd_mode()) { s.index.push(entry(c)) }; for c in s.picture_commands() { s.index.push(entry(c)) }
+    // Files are searched on disk, except those that were given a word.
+    for a in s.prefs.aliases.clone() { if s.item_at(a.target) is .Some(item) && item.kind == .File { s.index.push(entry(item)) } }
+    for i in 0..s.index.len() { s.index[i].alias = folded(s.alias_of(s.index[i].item.target)) }
+}
+
+/// Rebuilds `results` and `rows` for the current query.
+pub fn State.refresh(mut s: State) {
+    let query = s.query.trim().clone()
+    s.results = []
+    s.rows = []
+    if s.place == .Clipboard { s.browse_clips(query) } else if query.is_empty() { s.suggest() } else { s.search(query) }
+    if s.sel >= s.results.len() { s.sel = 0 }
+    // Only the home screen has tiles. With nothing recent to choose there, they come first.
+    if !s.at_home() { s.tile = .None; s.widget = .None; return }
+    let count = s.tiles().len()
+    if s.tile is .Some(i) && i >= count { s.tile = .None }
+    if s.widget is .Some(w) && (s.widgets_h() <= 0.0 || w >= s.prefs.visible_tools().len()) { s.widget = .None }
+    if s.results.is_empty() && s.tile is .None && s.widget is .None {
+        if count > 0 { s.tile = .Some(0) }
+        else if s.widgets_h() > 0.0 { s.widget = .Some(0) }
+    }
+}
+
+/// Whether `item` belongs in this place.
+fn Place.holds(p: Place, item: Item) -> bool {
+    match p {
+        .Automations => item.target.starts_with("auto:") && item.target != "auto:home"
+        .Monitor => item.target.starts_with("mon:")
+        .Media => item.target.starts_with("media:")
+        .Shots => item.target.starts_with("shot:")
+        .Manager => item.target.starts_with("apps:")
+        .Remote => item.target.starts_with("ssh:"), .Sync => item.target.starts_with("sync:")
+        .Day => item.target.starts_with("day:"), .Moment => item.target.starts_with("now:")
+        .Workspaces => item.target.starts_with("space:") && item.target != "space:home"
+        .Home => (!item.target.starts_with("space:") || item.target == "space:home" || item.target == "space:save" || space_name_of(item.target) is .Some(_))
+            && (!item.target.starts_with("auto:") || item.target == "auto:home") && item.kind != .Place && !item.target.starts_with("tool:emoji:")
+        .Apps => item.kind == .App
+        .Scripts => item.kind == .Script || item.target.ends_with("-script") || item.target.ends_with("-scripts") || item.target == "pol:script-folders" || item.target == "pol:ext-reload"
+        .Extensions => item.kind == .Extension || item.target == "open-extensions" || item.target.starts_with("pol:ext-") || item.target.starts_with("shelf:")
+        .Skins => item.kind == .Skin || item.target == "open-skins" || item.target == "shelf:add" || item.target == "shelf:refresh"
+        .Panes => item.kind == .Pane || parse_sys_target(item.target) is .Some(_) || item.target == "pol:dark-schedule" || item.target == "pol:auto-quit"
+        .Links => item.kind == .Link || item.target == "new-link" || item.target == "open-links" || item.target == "import-links" || item.target == "export-links"
+        .Snippets => item.kind == .Snippet || item.target == "new-snippet" || item.target == "import-snippets" || item.target == "export-snippets" || item.target == "pol:snip-ignored"
+        .Windows => item.kind == .Window || item.target.starts_with("pol:win-")
+        .Dev => item.kind == .Dev
+        .Ai => item.kind == .Ai || item.target == "now:do:ask"
+        .Tools => item.kind == .Tool && !item.target.starts_with("tool:emoji:")
+        .Emoji => item.target.starts_with("tool:emoji:")
+        .More => item.kind == .Place
+        .Files => is_find_command(item.target)
+        .Calculator | .Clipboard => false
+    }
+}
+
+/// Long, because the order in which the kinds of results come is the point of it, and reads best in one place.
+fn State.search(mut s: State, query: str) {
+    if s.browse_own(query) { return }
+    if is_path(query) && s.browses() { let found = s.files.clone(); s.section("Folder", found); return }
+    if s.show_suffix_results(query) || s.show_picture_results(query) { return }
+    if s.place == .Home && parse_emoji_query(query) is .Some(eq) {
+        let q = lower(eq)
+        let packed = q.replace(" ", "")
+        let found: Vec<Item> = []
+        for guess in [false, true] {
+            if !found.is_empty() { break }
+            for e in s.index {
+                if found.len() >= 30 { break }
+                if !e.item.target.starts_with("tool:emoji:") { continue }
+                if fits_level(q, packed, e.title, if guess { 1 } else { 0 }) || fits_words(q, e.words) { found.push(e.item.clone()) }
+            }
+        }
+        s.section("Emoji & Symbols", found)
+        return
+    }
+    if s.place == .Home || s.place == .Links { s.keyword(query) }
+    let quick: Vec<Item> = []
+    let low_q = lower(query)
+    if (s.place == .Home || s.place == .Ai) && s.active_ai_provider() is .Some(prov) {
+        let ask_q = if s.place == .Ai && query.len() >= 3 { query.clone() }
+            else if low_q.starts_with("ai ") { query[3..query.len()].trim() }
+            else if low_q.starts_with("ask ") { query[4..query.len()].trim() }
+            else { "" }
+        if !ask_q.is_empty() {
+            quick.push(Item {
+                kind: .Ai, title: "Ask ${prov.model}: $ask_q", detail: "Quick answer in the panel (${prov.name})"
+                target: "ai:quick:$ask_q", symbol: "sparkles"
+            })
+        }
+    }
+    // "ask ai about" is the start of a command's name, and a question nobody meant to send.
+    let named = !quick.is_empty() && s.index.any({ e => is_ai_command(e.item) && e.title.starts_with(low_q) })
+    if !named { s.section("Quick AI Answer", [i.clone() for i in quick]) }
+    if s.place == .Home && as_address(query) is .Some(address) {
+        s.section("Address", [Item { kind: .Web, title: "Open $query", detail: "", target: address, symbol: "globe", words: TYPED_ADDRESS }])
+    }
+    // `e` and `pi` are numbers, but a short word of the user's comes before everything.
+    let word = folded(query)
+    let known = s.index.any({ e => !e.alias.is_empty() && e.alias == word })
+    if !known { s.calculated(query) }
+    let hits = s.hits(query, s.prefs.search_sensitivity >= 2)
+    let listed = s.found_in_indexes(query)
+    // A slip of the finger is corrected only when nothing fits what was typed.
+    if hits.is_empty() && s.prefs.search_sensitivity == 1 && listed.is_empty() { hits = s.hits(query, true) }
+    if s.prefs.rank_mode == "alpha" {
+        hits.sort_by { a, b => lower(a.item.title).cmp(lower(b.item.title)) }
+    } else {
+        hits.sort_by { a, b =>
+            let by = b.score.cmp(a.score)
+            if by == .Equal { a.item.title.len().cmp(b.item.title.len()) } else { by }
+        }
+    }
+    let best: Vec<Item> = []
+    for h in hits { if best.len() < 9 || s.place != .Home { best.push(h.item.clone()) } }
+    s.section("Results", best)
+    if known { s.calculated(query) }
+    if named { s.section("Quick AI Answer", quick) }
+    if s.place == .Extensions { s.browse_indexes(listed) }
+    if s.place == .Skins { s.browse_offers(listed) }
+    let files = s.files.clone()
+    s.section("Files", files)
+    if s.place == .Home && !s.ext_source_items.is_empty() {
+        let src_items = s.ext_source_items.clone()
+        s.section("Extension Sources", src_items)
+    }
+    if s.place == .Home {
+        let fb_scripts: Vec<Item> = [Item {
+            kind: .Script, title: "Run ${k.title} with “$query”", detail: k.detail.clone(), target: "scriptfb:${k.path}\t$query", symbol: "terminal.fill"
+        } for k in s.scripts.clone() if k.arguments.len() == 1 && !k.asks_password() && (k.fallback || s.prefs.script_fallbacks.contains(k.path))]
+        s.section("Fallback Commands", fb_scripts)
+    }
+    if s.prefs.web && s.place == .Home {
+        s.section("Search the web", [Item {
+            kind: .Web, title: "Search ${l.name} for “$query”", detail: "", target: fill_link(l.link, s.link_ctx(l.link, [query.clone()])), symbol: l.symbol("globe"), emoji: l.emoji(), link: l.name.clone()
+        } for l in s.links.clone() if l.fallback && labels(l.link).len() == 1])
+    }
+}
+
+fn State.calculated(mut s: State, query: str) {
+    if s.prefs.calculator && (s.place == .Home || s.place == .Calculator) {
+        if convert_timestamp(query, s.now, s.zone()) is .Some(conv) {
+            s.section("Calculator", [Item { kind: .Calc, title: conv.title, detail: conv.detail, target: conv.copy, symbol: "clock.arrow.circlepath" }])
+        } else if convert(query, s.now, s.tz_offset, s.rates) is .Some(conv) {
+            s.section("Calculator", [Item {
+                kind: .Calc, title: conv.title, detail: conv.detail, target: conv.copy
+                symbol: if conv.swatch.is_empty() { "arrow.left.arrow.right" } else { "" }, swatch: conv.swatch
+            }])
+        } else if calculate(query) is .Some(x) {
+            let shown = show_number(x)
+            s.section("Calculator", [Item { kind: .Calc, title: shown.clone(), detail: query.clone(), target: shown.replace(",", ""), symbol: "equal" }])
+        }
+    }
+}
+
+/// A saved chat has an old question for a name, so it must not count as a command.
+fn is_ai_command(i: Item) -> bool {
+    i.target == "now:do:ask" || (i.kind == .Ai && !i.target.starts_with("ai:open-chat:") && !i.target.starts_with("ai:mem:") && !i.target.starts_with("ai:mcp:"))
+}
+
+/// `gh laravel`: a quicklink's short word, then what goes into its gap.
+fn State.keyword(mut s: State, query: str) {
+    let at: Option<u64> = try query.find(" ")
+    let .Some(cut) = at else { return }
+    let word = lower(query[0..cut].clone())
+    let rest = query[cut..query.len()].trim()
+    if rest.is_empty() { return }
+    for l in s.links.clone() {
+        if l.keyword.is_empty() || lower(l.keyword) != word || labels(l.link).len() != 1 { continue }
+        s.section(l.name, [Item { kind: .Web, title: rest.clone(), detail: l.name.clone(), target: fill_link(l.link, s.link_ctx(l.link, [rest.clone()]))
+            symbol: l.symbol("link"), emoji: l.emoji(), link: l.name.clone() }])
+    }
+}
+
+fn State.section(mut s: State, heading: str, items: Vec<Item>) {
+    if items.is_empty() || s.results.len() >= LIST_MAX { return }
+    let y = s.content_h()
+    if y > 0.0 { y += s.skin.row_gap }
+    s.rows.push(Row { item: .None, heading: heading.clone(), y })
+    y += HEAD_H
+    let grid = s.skin.layout == "grid"
+    let step = s.skin.stride()
+    let col: u64 = 0
+    for item in items {
+        if s.results.len() >= LIST_MAX { return }
+        s.rows.push(Row { item: .Some(s.results.len()), y })
+        s.results.push(item.clone())
+        if grid {
+            col += 1
+            if col == 2 { y += step; col = 0 }
+        } else {
+            y += step
+        }
+    }
+}
+
+fn State.use_of(s: State, target: str) -> (u64, u64) {
+    for u in s.uses { if u.target == target { return (u.count, u.last) } }
+    (0, 0)
+}

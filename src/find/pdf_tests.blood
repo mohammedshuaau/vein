@@ -1,0 +1,123 @@
+/// Reading PDFs made by hand, piece by piece, as other programs make them.
+namespace vein
+
+fn packed_part(head: str, body: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let packed = std.compress.deflate.deflate_zlib(std.bytes.of_str(body))
+    out.push_str("<< $head /Filter /FlateDecode /Length ${packed.len()} >>\nstream\n")
+    out.push_bytes(packed.view_of())
+    out.push_str("\nendstream")
+    out
+}
+
+fn add_object(mut pdf: std.bytes.Bytes, n: u64, body: [u8]) { pdf.push_str("$n 0 obj\n"); pdf.push_bytes(body); pdf.push_str("\nendobj\n") }
+
+/// One page whose font numbers its letters in its own way. The page and its fonts lie packed together, as most programs do it today.
+fn modern_pdf(table: str, marks: str, dots: u64 = 60_000) -> std.bytes.Bytes {
+    let pdf = std.bytes.Bytes.new()
+    pdf.push_str("%PDF-1.7\n")
+    let one = "<< /Type /Page /Parent 5 0 R /Contents [6 0 R] >>"
+    let group = "<< /Type /Pages /Kids [1 0 R] /Resources << /Font << /F1 2 0 R /F2 3 0 R >> >> >>"
+    let wide = if table.is_empty() { "<< /Type /Font /Subtype /Type0 /Encoding /Identity-H >>" } else { "<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 4 0 R >>" }
+    let plain = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    let bodies: Vec<str> = [one, group, wide, plain]
+    let numbers: Vec<u64> = [1, 5, 2, 3]
+    let (heads, all) = ("", "")
+    for i in 0..4u64 { heads.push("${numbers[i]} ${all.len()} "); all.push("${bodies[i]} ") }
+    add_object(mut pdf, 9, packed_part("/Type /ObjStm /N 4 /First ${heads.len()}", "$heads$all").view_of())
+    if !table.is_empty() { add_object(mut pdf, 4, packed_part("", table).view_of()) }
+    // A picture is much larger than all words, and must not take their room.
+    add_object(mut pdf, 7, packed_part("/Type /XObject /Subtype /Image /Width 900 /Height 900", "(not words) Tj ".repeat(dots)).view_of())
+    add_object(mut pdf, 6, packed_part("", marks).view_of())
+    pdf.push_str("%%EOF")
+    pdf
+}
+
+const TABLE: str = """
+/CIDInit /ProcSet findresource begin
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+2 beginbfchar
+<0003> <0020>
+<0050> <FB01>
+endbfchar
+2 beginbfrange
+<0010> <0029> <0061>
+<0030> <0031> [<00E9> <D83CDF4A>]
+endbfrange
+end
+"""
+
+const PAGE: str = "BT /F1 12 Tf [<001E0015> 20 <0050>] TJ <00120014> Tj <0003> Tj <00300031> Tj /F2 9 Tf (plain w\\366rds) Tj ET (nowhere) Tj"
+
+test "letters that a font numbers in its own way are read with its table" {
+    // "office", with fi as one letter, then an accent and an orange. The other font needs no table.
+    let pdf = modern_pdf(TABLE, PAGE)
+    let got = read_pdf(pdf.view_of())
+    assert !got.unread && got.text.contains("of" ) && got.text.contains("é🍊") && got.text.contains("plain wörds")
+    assert !got.text.contains("not words") && !got.text.contains("nowhere")
+    assert line_in_pdf(got.text, "offi ce").contains("plain") && line_in_pdf(got.text, "missing").is_empty()
+}
+
+test "a table that names every letter in one line is read, and costs nothing" {
+    let row = "1 beginbfrange\n<0000> <FFFF> <0000>\nendbfrange\n"
+    let got = read_pdf(modern_pdf(row.repeat(500), "BT /F1 9 Tf <00480069> Tj ET", 4).view_of())
+    assert got.text.contains("Hi")
+}
+
+test "letters that nothing explains are told and not guessed" {
+    let got = read_pdf(modern_pdf("", "BT /F1 12 Tf <001E0015> Tj ET").view_of())
+    assert got.unread && got.text.trim().is_empty()
+}
+
+test "a document that is broken, turns in circles or names what is not there ends all the same" {
+    for body in ["<< /Type /Page /Parent 1 0 R /Contents 1 0 R >>", "<< /Type /Page /Contents [9 0 R 9 0 R] /Resources 1 0 R >>", "<< /Type /ObjStm /N 99999999999 /First 99999999999 >> stream x endstream"
+        "<< /Type /Page /Resources << /Font << /F1", "<< /Type (((("] {
+        let pdf = std.bytes.Bytes.new()
+        pdf.push_str("%PDF-1.4\n")
+        add_object(mut pdf, 1, std.bytes.of_str(body))
+        assert read_pdf(pdf.view_of()).text.trim().len() < 200
+    }
+}
+
+test "a file that was made to keep somebody busy ends soon" {
+    // Each ID looks for the end of a picture that never comes in the form it wants.
+    let marks = "BT (first) Tj ${"ID\nEI\n".repeat(300_000)} ET BT (last) Tj ET"
+    let one = "%PDF-1.4\n1 0 obj\n<< /Type /Page /Contents 2 0 R >>\nendobj\n2 0 obj\n<< /Length ${marks.len()} >>\nstream\n$marks\nendstream\nendobj\n"
+    assert read_pdf(std.bytes.of_str(one)).text.contains("last")
+    // Many pages that all name the same large content, again and again.
+    let refs = "2 0 R ".repeat(900)
+    let pages = ""
+    for i in 10..3_000u64 { pages.push("$i 0 obj\n<< /Type /Page /Contents 3 0 R >>\nendobj\n") }
+    let many = "%PDF-1.4\n2 0 obj\n<< /Length 2000000 >>\nstream\n${"% ".repeat(1_000_000)}\nendstream\nendobj\n3 0 obj\n[$refs]\nendobj\n$pages"
+    let _ = read_pdf(std.bytes.of_str(many))
+}
+
+test "the words behind a small picture are read, and those of an older version are not" {
+    let marks = "BT (before) Tj ET BI /W 1 ID xEIx\nEI BT (VEIN EINS after) Tj ET"
+    let old = "%PDF-1.4\n1 0 obj\n<< /Type /Page /Contents 2 0 R >>\nendobj\n2 0 obj\n<< /Length 9 >>\nstream\nBT (gone) Tj ET\nendstream\nendobj\n"
+    let both = "${old}2 0 obj\n<< /Length 9 >>\nstream\n$marks\nendstream\nendobj\n"
+    let text = read_pdf(std.bytes.of_str(both)).text
+    assert text.contains("before") && text.contains("VEIN EINS after") && !text.contains("gone")
+}
+
+test "an object that was written later counts more than one packed together before it" {
+    let f = PdfFile {}
+    f.place(5, PdfPlace { part: 0, from: 0, to: 1, since: 900 })
+    f.place(5, PdfPlace { part: 1, from: 0, to: 1, since: 100 })
+    assert(match f.objects.get_cloned(5) { .Some(at) => at.part == 0, .None => false })
+}
+
+test "letters of the old Mac are read in PDFs that a Mac writes, also behind a list of changes" {
+    let pdf = std.bytes.Bytes.new()
+    pdf.push_str("%PDF-1.4\n")
+    add_object(mut pdf, 1, std.bytes.of_str("<< /Type /Page /Contents 6 0 R /Resources << /Font << /F1 2 0 R /F2 3 0 R >> >> >>"))
+    add_object(mut pdf, 2, std.bytes.of_str("<< /Type /Font /Subtype /TrueType /Encoding /MacRomanEncoding >>"))
+    add_object(mut pdf, 3, std.bytes.of_str("<< /Type /Font /Subtype /TrueType /Encoding 4 0 R >>"))
+    add_object(mut pdf, 4, std.bytes.of_str("<< /Type /Encoding /BaseEncoding /MacRomanEncoding /Differences [ 32 /space ] >>"))
+    add_object(mut pdf, 6, packed_part("", "BT /F1 12 Tf (Pr\\237fbericht) Tj /F2 12 Tf (gr\\232\\247er don\\325t modi\\336cation) Tj ET").view_of())
+    pdf.push_str("%%EOF")
+    let got = read_pdf(pdf.view_of())
+    assert got.text.contains("modification") && got.text.contains("Prüfbericht") && got.text.contains("größer don’t")
+}

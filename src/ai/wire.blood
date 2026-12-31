@@ -1,0 +1,298 @@
+/// Questions and answers in the words of OpenAI-compatible servers, Anthropic and Ollama. Gemini, streams, pictures and embeddings have files of their own.
+namespace vein
+
+/// One normalized message sent to a model.
+@derive(Eq, std.Json) pub struct AiMessage {
+    role: str = "user"
+    content: str = ""
+    /// Optional base64-encoded PNG/JPEG image attached to a user turn (`AI-07`, `AI-08`).
+    image_b64: str = ""
+    image_mime: str = ""
+}
+
+/// One tool call requested by a model.
+@derive(Eq, std.Json) pub struct AiToolCall { id: str = "", name: str = "", args_json: str = "{}" }
+
+/// Normalized tool definition sent to a model.
+@derive(Eq, std.Json) pub struct AiToolDef {
+    name: str = ""
+    description: str = ""
+    /// JSON Schema object string for the tool's parameters.
+    schema_json: str = "{\"type\":\"object\",\"properties\":{}}"
+}
+
+/// Parsed response from any supported AI provider.
+@derive(Eq) pub struct AiReply {
+    text: str = ""
+    tool_calls: Vec<AiToolCall> = []
+    usage: AiTokenUsage = AiTokenUsage {}
+    error: str = ""
+    /// Why the answer ends early, when what there is can still be read.
+    cut: str = ""
+}
+
+const AT_LIMIT: str = "it reached the length that the provider allows"
+
+/// Returns the HTTP endpoint URL for a chat completion on `p`.
+pub fn chat_endpoint(p: AiProvider) -> str {
+    match p.protocol {
+        .OpenAi => "${p.base_url}/chat/completions"
+        .Anthropic => "${p.base_url}/messages"
+        .Gemini => "${p.base_url}/models/${p.model}:generateContent"
+    }
+}
+
+/// Returns the HTTP endpoint URL for discovering models (`AI-04`, `AI-23`, `AI-24`).
+pub fn models_endpoint(p: AiProvider) -> str {
+    match p.protocol {
+        .OpenAi => if p.base_url.contains(":11434") {
+            let root = if p.base_url.ends_with("/v1") { p.base_url[0..p.base_url.len() - 3].clone() } else { p.base_url.clone() }
+            "$root/api/tags"
+        } else { "${p.base_url}/models" }
+        // In one piece, because a model that is missing from the list counts as gone.
+        .Anthropic => "${p.base_url}/models?limit=1000"
+        .Gemini => "${p.base_url}/models?pageSize=1000"
+    }
+}
+
+/// Returns the curl `-K` config lines holding auth headers (written to an ephemeral `0600` file, never `argv`).
+pub fn auth_curl_config(proto: AiProtocol, api_key: str) -> str {
+    if api_key.is_empty() || !is_valid_api_key(api_key) { return "" }
+    match proto {
+        .OpenAi => "header = \"Authorization: Bearer $api_key\"\n"
+        .Anthropic => "header = \"x-api-key: $api_key\"\nheader = \"anthropic-version: 2023-06-01\"\n"
+        .Gemini => "header = \"x-goog-api-key: $api_key\"\n"
+    }
+}
+
+/// Builds a chat request JSON payload for OpenAI-compatible, Anthropic, or Gemini protocols.
+pub fn build_chat_body(p: AiProvider, system_prompt: str, messages: Vec<AiMessage>, tools: Vec<AiToolDef>) -> str {
+    match p.protocol {
+        .OpenAi => build_openai_chat(p.model, system_prompt, messages, tools, false)
+        .Anthropic => build_anthropic_chat(p.model, system_prompt, messages, tools, false)
+        .Gemini => build_gemini_chat(system_prompt, messages, tools)
+    }
+}
+
+fn build_openai_chat(model: str, system_prompt: str, messages: Vec<AiMessage>, tools: Vec<AiToolDef>, stream: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if stream {
+        w.field_bool("stream", true)
+        // Without this the count of tokens is not told, and the cost would read as nothing.
+        w.key("stream_options"); w.begin_object(); w.field_bool("include_usage", true); w.end_object()
+    }
+    w.field_str("model", model)
+    w.key("messages")
+    w.begin_array()
+    if !system_prompt.is_empty() {
+        w.begin_object(); w.field_str("role", "system"); w.field_str("content", system_prompt); w.end_object()
+    }
+    for m in messages {
+        w.begin_object()
+        w.field_str("role", m.role)
+        if !m.image_b64.is_empty() && !m.image_mime.is_empty() {
+            w.key("content")
+            w.begin_array()
+            w.begin_object(); w.field_str("type", "text"); w.field_str("text", m.content); w.end_object()
+            w.begin_object()
+            w.field_str("type", "image_url")
+            w.key("image_url"); w.begin_object()
+            w.field_str("url", "data:${m.image_mime};base64,${m.image_b64}")
+            w.end_object()
+            w.end_object()
+            w.end_array()
+        } else {
+            w.field_str("content", m.content)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if !tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        for t in tools {
+            w.begin_object()
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            if (try w.field_raw("parameters", t.schema_json)) is .Err { w.key("parameters"); w.begin_object(); w.end_object() }
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+fn build_anthropic_chat(model: str, system_prompt: str, messages: Vec<AiMessage>, tools: Vec<AiToolDef>, stream: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if stream { w.field_bool("stream", true) }
+    w.field_str("model", model)
+    // What a model thinks before it answers counts too.
+    w.field_u64("max_tokens", 16384)
+    if !system_prompt.is_empty() { w.field_str("system", system_prompt) }
+    w.key("messages")
+    w.begin_array()
+    for m in messages {
+        let role = if m.role == "assistant" { "assistant" } else { "user" }
+        w.begin_object()
+        w.field_str("role", role)
+        if !m.image_b64.is_empty() && !m.image_mime.is_empty() {
+            w.key("content")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("type", "image")
+            w.key("source"); w.begin_object()
+            w.field_str("type", "base64"); w.field_str("media_type", m.image_mime); w.field_str("data", m.image_b64)
+            w.end_object()
+            w.end_object()
+            w.begin_object(); w.field_str("type", "text"); w.field_str("text", m.content); w.end_object()
+            w.end_array()
+        } else {
+            w.field_str("content", m.content)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if !tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        for t in tools {
+            w.begin_object()
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            if (try w.field_raw("input_schema", t.schema_json)) is .Err { w.key("input_schema"); w.begin_object(); w.end_object() }
+            w.end_object()
+        }
+        w.end_array()
+        // Vein carries out one at a time, and asks about each.
+        w.key("tool_choice"); w.begin_object(); w.field_str("type", "auto"); w.field_bool("disable_parallel_tool_use", true); w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Parses a chat completion JSON response from OpenAI-compatible, Anthropic, or Gemini.
+pub fn parse_chat_reply(proto: AiProtocol, raw: str) -> AiReply {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    let .Ok(root) = parsed else { return AiReply { error: "What came back is no answer of an AI. Check the address of the provider." } }
+    if root.get_view("error") is .Some(err_v) && !(err_v is .Null) {
+        let msg = if err_v.get_view("message") is .Some(m) { m.as_str() ?? "Provider returned an error." }
+            else { err_v.as_str() ?? "Provider returned an error." }
+        return AiReply { error: msg }
+    }
+    match proto {
+        .OpenAi => parse_openai_reply(root)
+        .Anthropic => parse_anthropic_reply(root)
+        .Gemini => parse_gemini_reply(root)
+    }
+}
+
+fn parse_openai_reply(root: std.json.Value) -> AiReply {
+    let out = AiReply {}
+    if root.get_view("usage") is .Some(u) {
+        if u.get_view("prompt_tokens") is .Some(v) { out.usage.input_tokens = v.as_u64() ?? 0 }
+        if u.get_view("completion_tokens") is .Some(v) { out.usage.output_tokens = v.as_u64() ?? 0 }
+    }
+    if root.get_view("choices") is .Some(ch) && ch.at_view(0) is .Some(first) {
+        let (cut, trouble) = openai_end(if first.get_view("finish_reason") is .Some(r) { r.as_str() ?? "" } else { "" })
+        if !trouble.is_empty() { out.error = trouble; return out }
+        out.cut = cut
+        if first.get_view("message") is .Some(msg) {
+            if msg.get_view("content") is .Some(c) { out.text = c.as_str() ?? "" }
+            if msg.get_view("tool_calls") is .Some(tcs) {
+                for i in 0..std.num.min<u64>(tcs.len(), 8) {
+                    if tcs.at_view(i) is .Some(tc) {
+                        let id = if tc.get_view("id") is .Some(iv) { iv.as_str() ?? "call_$i" } else { "call_$i" }
+                        if tc.get_view("function") is .Some(fn_v) {
+                            let name = if fn_v.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+                            let args = if fn_v.get_view("arguments") is .Some(av) { av.as_str() ?? "{}" } else { "{}" }
+                            if !name.is_empty() { out.tool_calls.push(AiToolCall { id, name, args_json: args }) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if out.text.is_empty() && out.tool_calls.is_empty() { out.error = "Empty response from provider." }
+    out
+}
+
+/// The same as `anthropic_end` for everybody who speaks like OpenAI. They have many words for an ordinary end, such as `eos`, so only what is known to be trouble is.
+fn openai_end(why: str) -> (str, str) {
+    match why {
+        "length" | "model_length" => (AT_LIMIT, "")
+        "content_filter" => ("", "The provider held this answer back. Ask in other words.")
+        "error" | "abort" | "aborted" | "insufficient_system_resource" => ("", NOT_FINISHED)
+        _ => ("", "")
+    }
+}
+
+/// Said when a provider gives no better reason.
+const NOT_FINISHED: str = "The provider stopped before completing the answer."
+
+/// What the reason for the end of an answer means: whether it is only cut, and what went wrong.
+fn anthropic_end(why: str) -> (str, str) {
+    match why {
+        "" | "end_turn" | "stop_sequence" | "tool_use" => ("", "")
+        "max_tokens" | "model_context_window_exceeded" => (AT_LIMIT, "")
+        "refusal" => ("", "The model does not answer this question. Ask it in other words.")
+        _ => ("", NOT_FINISHED)
+    }
+}
+
+fn parse_anthropic_reply(root: std.json.Value) -> AiReply {
+    let out = AiReply {}
+    if root.get_view("usage") is .Some(u) {
+        if u.get_view("input_tokens") is .Some(v) { out.usage.input_tokens = v.as_u64() ?? 0 }
+        if u.get_view("output_tokens") is .Some(v) { out.usage.output_tokens = v.as_u64() ?? 0 }
+    }
+    let (cut, trouble) = anthropic_end(if root.get_view("stop_reason") is .Some(r) { r.as_str() ?? "" } else { "" })
+    if !trouble.is_empty() { out.error = trouble; return out }
+    out.cut = cut
+    let parts: Vec<str> = []
+    if root.get_view("content") is .Some(blocks) {
+        for i in 0..std.num.min<u64>(blocks.len(), 16) {
+            if blocks.at_view(i) is .Some(b) {
+                let kind = if b.get_view("type") is .Some(kv) { kv.as_str() ?? "" } else { "" }
+                if kind == "text" {
+                    if b.get_view("text") is .Some(tv) { parts.push(tv.as_str() ?? "") }
+                } else if kind == "tool_use" {
+                    let id = if b.get_view("id") is .Some(iv) { iv.as_str() ?? "tool_$i" } else { "tool_$i" }
+                    let name = if b.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+                    let args = if b.get_view("input") is .Some(av) { av.encode() } else { "{}" }
+                    if !name.is_empty() { out.tool_calls.push(AiToolCall { id, name, args_json: args }) }
+                }
+            }
+        }
+    }
+    out.text = std.text.join(parts, "\n")
+    if out.text.is_empty() && out.tool_calls.is_empty() { out.error = "Empty response from Anthropic." }
+    out
+}
+
+/// Parses model lists from OpenAI `/v1/models`, Ollama `/api/tags`, Anthropic `/v1/models`, or Gemini `/v1beta/models`.
+pub fn parse_model_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    let .Ok(root) = parsed else { return out }
+    let key = if root.get_view("data") is .Some(_) { "data" } else if root.get_view("models") is .Some(_) { "models" } else { "" }
+    if key.is_empty() { return out }
+    if root.get_view(key) is .Some(arr) {
+        for i in 0..std.num.min<u64>(arr.len(), 5_000) {
+            if arr.at_view(i) is .Some(entry) {
+                let name = if entry.get_view("id") is .Some(v) { v.as_str() ?? "" }
+                    else if entry.get_view("name") is .Some(v) { v.as_str() ?? "" }
+                    else { "" }
+                let clean = if name.starts_with("models/") { name[7..name.len()].clone() } else { name }
+                if !clean.is_empty() && !out.contains(clean) { out.push(clean) }
+            }
+        }
+    }
+    out
+}

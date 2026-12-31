@@ -1,0 +1,142 @@
+/// Turns two moments into speeds and shares. The worker keeps the earlier moment, so the launcher only holds what it shows.
+namespace vein
+
+/// Two moments that are closer say more about chance than about use, and two that are further apart nothing about now.
+const APART_LEAST: u64 = 100_000_000
+const APART_MOST: u64 = 10_000_000_000
+
+/// One program with all its processes. Shares are parts of the whole computer in thousandths, so that all of them together fit the
+/// number for the processor.
+@derive(Eq) pub struct AppUse { path: str, name: str, share: Option<u64>, memory: u64, count: u64 }
+
+@derive(Eq) pub struct ProcessUse { pid: u64, path: str, name: str, share: Option<u64>, memory: Option<u64> }
+
+/// Bytes in a second.
+@derive(Eq) pub struct LinkUse { name: str, received: u64, sent: u64 }
+
+/// What can be shown. Shares and speeds need two moments, so the first reading leaves them out.
+pub struct Readings {
+    /// In thousandths.
+    processor: Option<u64> = .None
+    cores: Vec<u64> = []
+    core_count: u64 = 0
+    load: Option<f64> = .None
+    up: u64 = 0
+    memory: Option<MemoryNow> = .None
+    graphics: Vec<GraphicsNow> = []
+    battery: Option<BatteryNow> = .None
+    disks: Vec<DiskNow> = []
+    warm: Vec<WarmNow> = []
+    heat: Heat = .Unknown
+    connected: bool = false
+    links: Option<Vec<LinkUse>> = .None
+    apps: Vec<AppUse> = []
+    processes: Vec<ProcessUse> = []
+    /// Only for the app manager.
+    running: Vec<RunningApp> = []
+}
+
+/// The earlier moment.
+pub struct Meter {
+    at: u64 = 0
+    cores: Vec<CoreCount> = []
+    links: Vec<LinkCount> = []
+    processes_at: u64 = 0
+    /// Processor time by process number, with the start, because numbers are used again.
+    used: Map<u64, ProcessTime> = Map.new()
+}
+
+@derive(Copy, Eq) struct ProcessTime { start: u64, used: u64 }
+
+/// The time between two moments, or nothing when they cannot be compared.
+fn apart(before: u64, now: u64, least: u64, most: u64) -> Option<u64> {
+    if before == 0 || now <= before { return .None }
+    let gap = now - before
+    if gap < least || gap > most { .None } else { .Some(gap) }
+}
+
+/// How much was added to a counter, also when it started again at zero in between. A counter that went back for another reason is new.
+fn grown(before: u64, now: u64, wrap: u64) -> u64 {
+    if now >= before { return now - before }
+    if wrap > before && before > wrap / 2 && now < wrap / 2 { wrap - before + now } else { 0 }
+}
+
+fn thousandths(part: u64, whole: u64) -> u64 {
+    if whole == 0 { return 0 }
+    let x = (part.to_f64() * 1000.0 / whole.to_f64()).round()
+    if x >= 1000.0 { 1000 } else { x.to_u64() }
+}
+
+fn per_second(bytes: u64, gap: u64) -> u64 { (bytes.to_f64() * NANO / gap.to_f64()).to_u64() }
+
+/// Reads one moment and keeps it for the next. `least` and `most` are how old the earlier one has to be, and may be.
+pub fn Meter.take(mut m: Meter, now: Sample, least: u64, most: u64) -> Readings {
+    let out = Readings {
+        core_count: now.cores.len(), load: now.load, up: now.up, memory: now.memory, graphics: now.graphics.clone(), battery: now.battery.clone()
+        disks: now.disks.clone(), warm: now.warm.clone(), heat: now.heat, connected: !now.links.is_empty()
+    }
+    let gap = apart(m.at, now.at, least, most)
+    if gap is .Some(_) && m.cores.len() == now.cores.len() {
+        let (busy, total): (u64, u64) = (0, 0)
+        for i in 0..now.cores.len() {
+            let (b, t) = (grown(m.cores[i].busy, now.cores[i].busy, 0), grown(m.cores[i].total, now.cores[i].total, 0))
+            out.cores.push(thousandths(b, t))
+            busy += b
+            total += t
+        }
+        if total > 0 { out.processor = .Some(thousandths(busy, total)) }
+    }
+    if gap is .Some(ns) {
+        let speeds: Vec<LinkUse> = []
+        for l in now.links {
+            for old in m.links {
+                if old.name == l.name { speeds.push(LinkUse { name: l.name.clone(), received: per_second(grown(old.received, l.received, l.wrap), ns), sent: per_second(grown(old.sent, l.sent, l.wrap), ns) }) }
+            }
+        }
+        out.links = .Some(speeds)
+    }
+    // Asked again too soon, the earlier moment stays, so that the next answer has something to compare with.
+    if gap is .Some(_) || m.at == 0 || now.at < m.at || now.at - m.at > most { m.at = now.at; m.cores = now.cores.clone(); m.links = now.links.clone() }
+    out
+}
+
+/// Adds the processes to a reading, and what they are together for each app. `cores` turns processor time into a share of the computer.
+pub fn Meter.take_processes(mut m: Meter, at: u64, all: Vec<ProcessCount>, cores: u64, owner: |str| -> str, mut out: Readings) {
+    let gap = apart(m.processes_at, at, APART_LEAST, APART_MOST)
+    let next: Map<u64, ProcessTime> = Map.new()
+    let seen: Map<str, u64> = Map.new()
+    for p in all {
+        let share: Option<u64> = .None
+        if p.used is .Some(used) {
+            next.insert(p.pid, ProcessTime { start: p.start, used })
+            if gap is .Some(ns) && cores > 0 {
+                // One that started since then has done all of its work in between.
+                let before = match m.used.get_cloned(p.pid) { .Some(old) => if old.start == p.start { old.used } else { 0 }, .None => 0 }
+                share = .Some(thousandths(grown(before, used, 0), ns * cores))
+            }
+        }
+        out.processes.push(ProcessUse { pid: p.pid, path: p.path.clone(), name: process_name(p), share, memory: p.memory })
+        // Without a number there is nothing to add to an app.
+        if p.used is .None { continue }
+        let home = if p.path.is_empty() { p.name.clone() } else { owner(p.path) }
+        match seen.get_cloned(home) {
+            .Some(i) => { if share is .Some(more) { out.apps[i].share = .Some((out.apps[i].share ?? 0) + more) }; out.apps[i].memory += p.memory ?? 0; out.apps[i].count += 1 }
+            .None => {
+                seen.insert(home.clone(), out.apps.len())
+                out.apps.push(AppUse { path: home.clone(), name: if p.path.is_empty() { p.name.clone() } else { program_name(home) }, share, memory: p.memory ?? 0, count: 1 })
+            }
+        }
+    }
+    let kept = gap is .None && m.processes_at != 0 && at >= m.processes_at && at - m.processes_at < APART_LEAST
+    if !kept { m.processes_at = at; m.used = next }
+}
+
+/// The system can still name an app that has just ended. Its process is the proof.
+pub fn still_running(apps: Vec<RunningApp>, all: Vec<ProcessUse>) -> Vec<RunningApp> {
+    let there: Map<u64, bool> = Map.new()
+    for p in all { there.insert(p.pid, true) }
+    [a.clone() for a in apps if there.get_cloned(a.pid) is .Some(_)]
+}
+
+/// Systems cut the short name off, so the end of the path is better.
+fn process_name(p: ProcessCount) -> str { if p.path.is_empty() { p.name.clone() } else { path_name(p.path) } }

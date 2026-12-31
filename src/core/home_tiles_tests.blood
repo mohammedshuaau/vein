@@ -1,0 +1,190 @@
+/// Tests for 2-row Home tile keyboard navigation, customizable "What to show" tiles, reordering, and `More`.
+namespace vein
+
+test "2-row Home tiles move cleanly across both rows with Up, Down, Left and Right" {
+    let s = sample()
+    s.prefs.panel_widgets = false
+    // 10 shown tiles + More = 11 tiles -> split = 6 (row 0: 0..6, row 1: 6..11), 2 recent items below.
+    s.prefs.home_tiles = [TILES[i].key() for i in 0..10u64]
+    s.uses = [Use { target: own_app("Safari"), count: 3, last: 3 }, Use { target: "/System/Applications/Notes.app", count: 2, last: 2 }]
+    s.reindex()
+    s.tile = .None
+    s.refresh()
+    send(mut s, .Shown)
+    assert s.tiles().len() == 11 && tile_split(11) == 6 && s.tiles_h() == TILES_H_TWO
+    assert s.tile is .None && s.sel == 0
+    // Up from first Recent item lands on row 1 of tiles (index 6).
+    send(mut s, .Move { by: -1 })
+    assert s.tile == .Some(6)
+    // Up from row 1 col 0 moves to row 0 col 0.
+    send(mut s, .Move { by: -1 })
+    assert s.tile == .Some(0)
+    // Right twice moves to row 0 col 2.
+    send(mut s, .Step { by: 1 })
+    send(mut s, .Step { by: 1 })
+    assert s.tile == .Some(2)
+    // Down from row 0 col 2 lands on row 1 col 2 (index 8) — never skips row 1!
+    send(mut s, .Move { by: 1 })
+    assert s.tile == .Some(8)
+    // Down from row 1 enters Recent (index 0).
+    send(mut s, .Move { by: 1 })
+    assert s.tile is .None && s.sel == 0
+    // Down from row 0 col 5 (6-column top row, 5-column bottom row) clamps cleanly to index 10.
+    s.tile = .Some(5)
+    send(mut s, .Move { by: 1 })
+    assert s.tile == .Some(10)
+    // Up from row 1 col 4 (index 10) returns to row 0 col 4 (index 4).
+    send(mut s, .Move { by: -1 })
+    assert s.tile == .Some(4)
+    // With no recent items, Down/Up still toggle smoothly between row 0 and row 1.
+    s.uses = []
+    s.refresh()
+    s.tile = .Some(1)
+    send(mut s, .Move { by: 1 })
+    assert s.tile == .Some(7)
+    send(mut s, .Move { by: -1 })
+    assert s.tile == .Some(1)
+}
+
+test "What to show adds, hides, reorders Home tiles and auto-manages the More tile" {
+    let s = sample()
+    send(mut s, .Shown)
+    // Default is 5 core tiles + More = 6 tiles in 1 clean row.
+    let def_tiles = s.tiles()
+    assert def_tiles.len() == 6 && def_tiles[5] == .More && s.tiles_h() == TILES_H_ONE
+    // Adding Skins grows to 7 tiles (2 rows), keeping More while others remain hidden.
+    send(mut s, .Tiles { msg: .Toggle { key: "skins" } })
+    assert s.home_shows(.Skins) && s.tiles().len() == 7 && s.tiles_h() == TILES_H_TWO && s.effects.contains(.SavePrefs)
+    // Reordering moves Skins earlier on Home.
+    let before = s.home_index(.Skins) ?? 0
+    send(mut s, .Tiles { msg: .Move { key: "skins", by: -1 } })
+    assert (s.home_index(.Skins) ?? 0) == before - 1
+    // Showing every place removes More automatically.
+    s.prefs.home_tiles = [t.key() for t in TILES]
+    assert !s.tiles().contains(.More) && s.tiles().len() == [t for t in TILES if s.offers(t)].len()
+    // Hiding every place keeps More so everything stays reachable.
+    s.prefs.home_tiles = []
+    assert s.tiles() == [.More]
+    // Reset restores the clean 1-row default.
+    send(mut s, .Tiles { msg: .Reset })
+    assert s.tiles().len() == 6 && s.tiles()[5] == .More
+}
+
+test "More place opens hidden places and Cmd-K shows, hides and reorders them" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .More })
+    assert s.place == .More && !s.results.is_empty()
+    // Filter to Skins (hidden by default) and add it to Home via Cmd-K.
+    send(mut s, .Typed { text: "skins" })
+    assert s.results[0].kind == .Place && s.results[0].title == "Skins"
+    send(mut s, .Quick { deed: .ToggleHomeTile })
+    assert s.home_shows(.Skins)
+    // Pressing Return on a Place item opens that place.
+    send(mut s, .Run)
+    assert s.place == .Skins
+}
+
+test "drag-to-reorder reorders live, crosses between Home and More, saves on drop, and reverts on cancel" {
+    let s = sample()
+    send(mut s, .Shown)
+    // Default shown: [apps(0), files(1), clipboard(2), snippets(3), windows(4)], hidden: [links(5), ...]
+    // Micro-movement (< 3 pt) does not lift or reorder.
+    send(mut s, .Tiles { msg: .DragStart { key: "clipboard", index: 2 } })
+    send(mut s, .Tiles { msg: .DragMove { dy: 1.5 } })
+    assert (s.tile_drag ?? TileDrag {}).lifted == false && s.home_index(.Clipboard) == .Some(2)
+    // Drag Clipboard up 2 rows -> lands at index 0, does not spam SavePrefs until DragEnd.
+    s.effects.clear()
+    send(mut s, .Tiles { msg: .DragMove { dy: -WHAT_ROW_H * 2.0 } })
+    assert (s.tile_drag ?? TileDrag {}).lifted && s.home_index(.Clipboard) == .Some(0) && !s.effects.contains(.SavePrefs)
+    send(mut s, .Tiles { msg: .DragEnd })
+    assert s.tile_drag is .None && s.home_index(.Clipboard) == .Some(0) && s.effects.contains(.SavePrefs)
+    // Drag a shown item past the shown zone moves it into "In More".
+    send(mut s, .Tiles { msg: .DragStart { key: "windows", index: 4 } })
+    send(mut s, .Tiles { msg: .DragMove { dy: WHAT_ROW_H * 2.0 } })
+    assert !s.home_shows(.Windows)
+    // Cancelling the drag restores the exact order before the drag started.
+    send(mut s, .Tiles { msg: .DragCancel })
+    assert s.tile_drag is .None && s.home_shows(.Windows) && s.home_index(.Windows) == .Some(4)
+    // Dragging an "In More" item (Links at index 5) up into slot 1 promotes it onto Home at slot 1!
+    s.effects.clear()
+    send(mut s, .Tiles { msg: .DragStart { key: "links", index: 5 } })
+    send(mut s, .Tiles { msg: .DragMove { dy: -WHAT_ROW_H * 4.0 } })
+    send(mut s, .Tiles { msg: .DragEnd })
+    assert s.home_shows(.Links) && s.home_index(.Links) == .Some(1) && s.effects.contains(.SavePrefs)
+}
+
+test "typing a place scope prefix at Home opens that Place and keeps trailing query text" {
+    // Every Place's primary prefix round-trips cleanly.
+    for p in TILES {
+        let pre = p.prefix()
+        assert !pre.is_empty() && parse_place_prefix(pre) == .Some((p, ""))
+    }
+    assert parse_place_prefix("more:") == .Some((.More, ""))
+    assert parse_place_prefix("EXT:") == .Some((.Extensions, ""))
+    assert parse_place_prefix("  extension:   api playground") == .Some((.Extensions, "api playground"))
+    assert parse_place_prefix("scripts: timer ") == .Some((.Scripts, "timer "))
+    assert parse_place_prefix("tool: focus") == .Some((.Tools, "focus"))
+    assert parse_place_prefix("theme: classic") == .Some((.Skins, "classic"))
+    assert parse_place_prefix("settings: wifi") == .Some((.Panes, "wifi"))
+
+    let s = sample()
+    s.extensions = [ExtManifest {
+        name: "api-playground", title: "API Playground", protocol: 1, run: ["python3", "main.py"]
+        commands: [ExtCommand { name: "endpoints", title: "API Playground" }]
+    }]
+    s.reindex()
+    send(mut s, .Shown)
+
+    // Typing `ext:` at Home snaps straight into Place.Extensions with an empty search query.
+    let before_turn = s.turn
+    send(mut s, .Typed { text: "ext:" })
+    assert s.place == .Extensions && s.query == "" && s.turn > before_turn
+    assert !s.results.is_empty() && s.results[0].kind == .Extension
+
+    // Continuing to type filters only inside Extensions.
+    send(mut s, .Typed { text: "api" })
+    assert s.place == .Extensions && s.results.len() == 1 && s.results[0].title == "API Playground"
+
+    // Late file search from the previous Home turn is ignored.
+    send(mut s, .Files { turn: before_turn, found: [Item { kind: .File, title: "stale.txt", detail: "/tmp", target: "/tmp/stale.txt" }] })
+    assert s.files.is_empty()
+
+    // Clearing and pressing Backspace returns to Home cleanly.
+    send(mut s, .Typed { text: "" })
+    send(mut s, .Back)
+    assert s.place == .Home && s.query == ""
+
+    // Pasting `ext: api` at Home jumps straight into Extensions with `api` already filtering.
+    send(mut s, .Typed { text: "ext: api" })
+    assert s.place == .Extensions && s.query == "api" && s.results.len() == 1
+
+    // Typing `skin:` preserves active skin selection rather than resetting to skin 0.
+    send(mut s, .Go { place: .Home })
+    s.prefs.skin = "Classic"
+    s.skin = classic()
+    send(mut s, .Typed { text: "skin:" })
+    assert s.place == .Skins && s.query == "" && s.results[s.sel].title == "Classic"
+}
+
+test "place scope prefixes refuse URLs, times, unknown prefixes, disabled places, huge inputs and nested places" {
+    assert parse_place_prefix("ext:api") == .Some((.Extensions, "api"))
+    for refused in ["", ":", "   ", "ext", "ext://api", "tool:api", "file:///etc/passwd", "https://example.com", "http://127.0.0.1:8080", "mailto:a@b.com", "12:30", "meaning: notes", "how to ext: api", "unknown: foo"] {
+        assert parse_place_prefix(refused) is .None
+    }
+    // Very long prefix before colon is refused cleanly.
+    assert parse_place_prefix("aaaaaaaaaaaaaaaaaaaaaaaaa: hello") is .None
+
+    // Disabled place (apps turned off) is refused and stays at Home.
+    let s = sample()
+    s.prefs.apps = false
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "app:" })
+    assert s.place == .Home && s.query == "app:"
+
+    // Already inside another Place: typing `ext:` searches inside that Place instead of jumping away.
+    s.prefs.apps = true
+    send(mut s, .Go { place: .Clipboard })
+    send(mut s, .Typed { text: "ext:" })
+    assert s.place == .Clipboard && s.query == "ext:"
+}

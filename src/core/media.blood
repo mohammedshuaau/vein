@@ -1,0 +1,239 @@
+/// Files and media in the launcher: which files are chosen, what is offered for them, and what was made.
+namespace vein
+
+/// Work for the thread of the file tools. `Stop` ends what it is doing.
+@derive(Eq) pub enum MediaEffect {
+    /// `choice` counts choices, so that a late answer cannot replace a newer one.
+    Look, Choose { choice: u64, paths: Vec<str>, copied: bool }, UseCopied
+    Start { job: MediaJob }, Apply { run: u64, moves: Vec<FileMove>, folders: Vec<str>, back: bool }
+    Stop
+}
+
+@derive(Eq) pub struct MediaJob { run: u64, tool: MediaTool, files: Vec<str>, work: MediaWork
+    /// The copied password, which only the app side fills in.
+    secret: str = "" }
+
+/// What a job leaves behind. `page` is text to show, `folders` those it had to make.
+@derive(Eq) pub struct MediaEnd {
+    made: Vec<MediaFile> = [], said: str = "", problems: Vec<str> = [], page: str = "", moves: Vec<FileMove> = [], folders: Vec<str> = []
+}
+
+pub enum MediaMsg {
+    Ready { can: u32 }
+    Copied { paths: Vec<str> }
+    Chosen { choice: u64, files: Vec<MediaFile>, missing: Vec<str>, copied: bool }
+    Progress { run: u64, part: u64 }
+    /// The new names, before anything is moved. `skipped` stay where they are.
+    Planned { run: u64, moves: Vec<FileMove>, base: str, skipped: u64 }
+    Done { run: u64, end: MediaEnd }
+}
+
+/// What a form or question of the file tools is for.
+@derive(Copy, Eq) pub enum MediaForm { Choose, Tool { tool: MediaTool, typed: bool }, Moves }
+
+@derive(Copy, Eq) pub enum MediaDeed { UseFile, AddFile }
+
+/// What is going on. `part` is a percentage, once it is known.
+@derive(Copy, Eq) pub struct MediaRun { run: u64, tool: MediaTool, count: u64, part: Option<u64> = .None }
+
+pub struct Media {
+    /// None until the computer was asked.
+    can: Option<u32> = .None
+    files: Vec<MediaFile> = []
+    choices: u64 = 0
+    /// The files that the form on screen is about. Others can be chosen meanwhile.
+    asked: Vec<str> = []
+    made: Vec<MediaFile> = []
+    working: Option<MediaRun> = .None
+    runs: u64 = 0
+    /// New names that wait for a yes, and what the last move did.
+    plan: Vec<FileMove> = []
+    plan_text: str = ""
+    plan_tool: MediaTool = .Rename
+    moved: Vec<FileMove> = []
+    folders: Vec<str> = []
+}
+
+const MADE_SHOWN: u64 = 8
+
+fn media_item(title: str, detail: str, k: LineLook) -> Item { place_line("media", title, detail, k) }
+
+fn tool_item(t: MediaTool) -> Item {
+    let g = t.sign()
+    media_item(g.title, g.detail, LineLook { key: "do:${g.key}", symbol: g.symbol, words: g.words })
+}
+
+/// Every tool that works on this computer can be found from Home.
+fn State.media_items(s: State) -> Vec<Item> {
+    let out: Vec<Item> = [media_item("Files & Media", "Pictures, PDFs, video, archives and many files at once", LineLook { key: "home", symbol: "wand.and.stars", words: "media files tools" })]
+    let can = s.media.can ?? 0
+    for t in MEDIA_TOOLS { if t.works(can) { out.push(tool_item(t)) } }
+    out
+}
+
+/// Names for a line: "a.png", or "a.png and 2 more".
+fn files_title(files: Vec<MediaFile>) -> str {
+    if files.is_empty() { return "" }
+    let first = shorten(visible(file_name(files[0].path)), 44)
+    if files.len() == 1 { first } else { "$first and ${files.len() - 1} more" }
+}
+
+fn files_detail(files: Vec<MediaFile>) -> str {
+    let size = total_size(files)
+    if size == 0 { count_files(files) } else { "${count_files(files)} · ${format_bytes(size)}" }
+}
+
+fn made_item(f: MediaFile) -> Item {
+    let detail = if f.folder { "Folder" } else { "${format_bytes(f.size)} · ${home_relative(folder_of(f.path))}" }
+    Item { kind: .File, title: visible(file_name(f.path)), detail, target: f.path.clone() }
+}
+
+fn State.choose_items(s: State) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if !s.media.files.is_empty() { out.push(media_item(files_title(s.media.files), files_detail(s.media.files), LineLook { key: "chosen", symbol: "checkmark.circle.fill" })) }
+    out.push(media_item(if s.media.files.is_empty() { "Choose Files" } else { "Choose Other Files" }, "Write their paths", LineLook { key: "choose", symbol: "doc.badge.plus" }))
+    if (s.media.can ?? 0) & CAN_COPIED != 0 { out.push(media_item("Use Copied Files", "What you copied in the file manager", LineLook { key: "copied", symbol: "doc.on.clipboard.fill" })) }
+    if !s.media.files.is_empty() { out.push(media_item("Let Go of Chosen Files", "Shows all tools again. The files stay as they are", LineLook { key: "clear", symbol: "xmark.circle.fill" })) }
+    out
+}
+
+fn State.other_media_items(s: State) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if !s.media.moved.is_empty() { out.push(media_item("Undo Last Move", "Puts ${how_many(s.media.moved.len(), "file", "files")} back", LineLook { key: "undo", symbol: "arrow.uturn.backward" })) }
+    if s.missing_programs().len() > 0 { out.push(media_item("More with Free Programs", "What Vein can use when you install it", LineLook { key: "more", symbol: "plus.app.fill" })) }
+    out
+}
+
+fn State.missing_programs(s: State) -> Vec<(str, str, u32)> {
+    let .Some(can) = s.media.can else { return [] }
+    [p.clone() for p in helpful_programs() if can & p.2 != p.2]
+}
+
+fn MediaRun.line(r: MediaRun) -> str { match r.part { .Some(n) => "$n% · Return stops it", .None => "Return stops it" } }
+
+fn fits_media(q: str, packed: str, i: Item) -> bool { q.is_empty() || fits_level(q, packed, lower(i.title), 0) || fits_words(q, i.words) }
+
+/// The place: what is going on, what was made, the chosen files, then what can be done with them.
+fn State.browse_media(mut s: State, query: str) {
+    let q = lower(query)
+    let packed = q.replace(" ", "")
+    if s.media.working is .Some(r) {
+        let now = media_item("${r.tool.sign().title}…", r.line(), LineLook { key: "stop", symbol: "stop.circle.fill", words: "stop cancel now" })
+        if fits_media(q, packed, now) { s.section("Now", [now]) }
+    }
+    let made = [made_item(s.media.made[i]) for i in 0..std.num.min<u64>(s.media.made.len(), MADE_SHOWN)]
+    s.section("Just made", [i.clone() for i in made if fits_media(q, packed, i)])
+    s.section(if s.media.files.is_empty() { "Files" } else { "Chosen" }, [i.clone() for i in s.choose_items() if fits_media(q, packed, i)])
+    let can = s.media.can ?? 0
+    for group in ["Pictures", "Documents", "Video and sound", "Files"] {
+        let list: Vec<Item> = []
+        for t in MEDIA_TOOLS {
+            if t.group() != group || !t.works(can) || (!s.media.files.is_empty() && t.refuses(s.media.files) is .Some(_)) { continue }
+            let item = tool_item(t)
+            if fits_media(q, packed, item) { list.push(item) }
+        }
+        s.section(if group == "Files" { "Any file" } else { group }, list)
+    }
+    // Someone who types the name of a tool wants it, also when it is not for the files that are chosen. It then asks for its own.
+    if !q.is_empty() && !s.media.files.is_empty() {
+        let others = [tool_item(t) for t in MEDIA_TOOLS if t.works(can) && t.refuses(s.media.files) is .Some(_)]
+        s.section("For other files", [i.clone() for i in others if fits_media(q, packed, i)])
+    }
+    s.section("Manage", [i.clone() for i in s.other_media_items() if fits_media(q, packed, i)])
+}
+
+/// The files behind something in a list, when the tools can use them.
+fn State.files_of(s: State, item: Item) -> Vec<str> {
+    if item.kind == .File && is_abs_path(item.target) { return [item.target.clone()] }
+    if item.kind == .Clip { if s.clip_at(item.target) is .Some(c) && c.kind == "files" { return [l.clone() for l in c.text.lines() if is_abs_path(l)] } }
+    []
+}
+
+fn State.media_actions(s: State, item: Item) -> Vec<Action> {
+    if s.files_of(item).is_empty() { return [] }
+    let out: Vec<Action> = [action(.Media { deed: .UseFile }, "Use in Files & Media", "wand.and.stars", [])]
+    if !s.media.files.is_empty() { out.push(action(.Media { deed: .AddFile }, "Add to Chosen Files", "plus.circle.fill", [])) }
+    out
+}
+
+fn State.perform_media(mut s: State, deed: MediaDeed, item: Item, mut cmds: ui.Cmds<Msg>) {
+    let paths: Vec<str> = if deed == .AddFile { [f.path.clone() for f in s.media.files] } else { [] }
+    for p in s.files_of(item) { paths.push(p.clone()) }
+    s.choose_files(paths, false)
+    s.open_media(mut cmds)
+    if paths.len() > MEDIA_FILES_MAX { s.note = .Some(Note { text: TOO_MANY, ok: false }) }
+}
+
+const TOO_MANY: str = "At most 1000 files at once, so none were chosen"
+
+/// Has them looked up on disk.
+fn State.choose_files(mut s: State, paths: Vec<str>, copied: bool) {
+    if paths.len() > MEDIA_FILES_MAX { s.note = .Some(Note { text: TOO_MANY, ok: false }); return }
+    s.media.choices += 1
+    s.effects.push(.Media { work: .Choose { choice: s.media.choices, paths: paths.clone(), copied } })
+}
+
+fn State.open_media(mut s: State, mut cmds: ui.Cmds<Msg>) { if s.place != .Media { s.go(.Media) } else { s.clear() }; s.focus_list(mut cmds) }
+
+fn State.begin_media(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) {
+    if media_tool_of(target) is .Some(t) { s.ask_media(t, mut cmds); return }
+    match target {
+        "media:home" => s.open_media(mut cmds)
+        "media:choose" => s.show_form(.Media { op: .Choose }, "Choose Files", [Argument { placeholder: "Paths, with ; between them" }], [""], mut cmds)
+        "media:copied" => s.effects.push(.Media { work: .UseCopied })
+        "media:chosen" => {
+            let text = std.text.join([visible(f.path) for f in s.media.files], "\n")
+            s.show_dev_output("Chosen Files", DevOut { ok: true, text: text.clone(), copy: text })
+        }
+        "media:clear" => { s.media.files = []; s.clear(); s.note = .Some(Note { text: "No files are chosen" }) }
+        "media:stop" => if s.media.working is .Some(_) { s.effects.push(.Media { work: .Stop }); s.clear(); s.select_first_tool(); s.note = .Some(Note { text: "Stopping…" }) }
+        "media:undo" => if !s.media.moved.is_empty() && !s.media_busy() {
+            s.start_media(.MoveTo, s.media.moved.len(), "Moving back")
+            s.effects.push(.Media { work: .Apply { run: s.media.runs, moves: undo_moves(s.media.moved), folders: s.media.folders.clone(), back: true } })
+        }
+        "media:more" => {
+            let lines: Vec<str> = ["Vein uses these when they are on your computer. It installs nothing.", ""]
+            for p in s.missing_programs() { lines.push("${p.0}"); lines.push("  ${p.1}"); lines.push("") }
+            s.show_dev_output("More with Free Programs", DevOut { ok: true, text: std.text.join(lines, "\n"), copy: "" })
+        }
+        _ => {}
+    }
+}
+
+/// What Return does in a form or a question of the file tools.
+pub fn State.media_verb(s: State, op: MediaForm) -> str {
+    match op {
+        .Choose => "Choose"
+        .Moves => match s.media.plan_tool { .Rename => "Rename", .Organize => "Sort", _ => "Move" }
+        .Tool { tool, .. } => match tool {
+            .Resize => "Resize", .Crop => "Crop", .Compress | .CompressPdf | .CompressFilm => "Compress", .Turn => "Rotate", .Convert | .DocConvert | .ConvertFilm => "Convert"
+            .MergePdf => "Merge", .SplitPdf => "Split", .Trim => "Trim", .Pack => "Create", .Unpack => "Open", .CopyTo => "Copy", .Encrypt => "Encrypt", .Decrypt => "Decrypt"
+            _ => "Continue"
+        }
+    }
+}
+
+fn State.media_busy(mut s: State) -> bool {
+    let .Some(r) = s.media.working else { return false }
+    s.note = .Some(Note { text: "“${r.tool.sign().title}” is still working. Stop it first, or wait", ok: false })
+    true
+}
+
+/// Asks what the tool needs, or starts at once.
+fn State.ask_media(mut s: State, t: MediaTool, mut cmds: ui.Cmds<Msg>) {
+    if s.media_busy() { return }
+    let typed = s.media.files.is_empty() || t.refuses(s.media.files) is .Some(_)
+    let chosen: Vec<MediaFile> = if typed { [] } else { s.media.files.clone() }
+    s.media.asked = [f.path.clone() for f in chosen]
+    let (fields, values) = media_fields(t, chosen, s.media.can ?? 0)
+    if typed {
+        let (_, most) = t.counts()
+        let label = if t == .Organize { "Folder, such as ~/Downloads" } else if most == 1 { "File" } else { "Files, with ; between them" }
+        s.show_form(.Media { op: .Tool { tool: t, typed } }, t.sign().title, all_fields(must_ask(label), fields), all_values("", values), mut cmds)
+    } else if fields.is_empty() { s.run_media(t, [f.path.clone() for f in chosen], []) }
+    else { s.show_form(.Media { op: .Tool { tool: t, typed } }, t.sign().title, move fields, move values, mut cmds) }
+}
+
+fn all_fields(first: Argument, rest: Vec<Argument>) -> Vec<Argument> { let out: Vec<Argument> = [first.clone()]; for r in rest { out.push(r.clone()) }; out }
+
+fn all_values(first: str, rest: Vec<str>) -> Vec<str> { let out: Vec<str> = [first.clone()]; for r in rest { out.push(r.clone()) }; out }

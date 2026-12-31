@@ -1,0 +1,119 @@
+/// What a place shows before anything is typed.
+namespace vein
+
+/// With nothing typed: recent things at home, and everything there is inside a place. What fits the app in front comes last, so that Return stays the same.
+fn State.suggest(mut s: State) {
+    if s.browse_own("") { return }
+    if s.place != .Home { s.browse(); return }
+    s.section("Due", s.due_items())
+    s.section("Favourites", [i for f in s.prefs.favourites.clone() if s.item_at(f) is .Some(i)])
+    let (moment, heading) = (s.moment_on_home(), "For ${s.moment_name()}")
+    if !s.prefs.show_recents { s.section(heading, moment); return }
+    let used = s.uses.clone()
+    used.sort_by { a, b => b.last.cmp(a.last) }
+    let recent: Vec<Item> = []
+    for u in used {
+        if recent.len() >= if moment.is_empty() { 5 } else { 3 } { break }; if s.prefs.favourites.contains(u.target) { continue }
+        if s.item_at(u.target) is .Some(item) { recent.push(item) }
+    }
+    s.section("Recent", recent); s.section(heading, moment)
+}
+
+/// Places that list and search in their own way.
+fn State.browse_own(mut s: State, query: str) -> bool {
+    match s.place {
+        .Monitor => if query.is_empty() { s.browse_monitor() } else { s.search_monitor(query) }, .Media => s.browse_media(query)
+        .Shots => s.browse_shots(query), .Manager => s.browse_manager(query), .Remote => s.browse_remote(query), .Day => s.browse_day(query), .Moment => s.browse_moment(query), .Sync => s.browse_sync(query)
+        _ => return false
+    }
+    true
+}
+
+fn State.browse(mut s: State) {
+    let all = [e.item.clone() for e in s.index if s.place.holds(e.item)]
+    if s.place == .Scripts || s.place == .Links || s.place == .Extensions || s.place == .Skins || s.place == .Snippets {
+        let heading = match s.place { .Links => "Your quicklinks", .Extensions => "Your extensions", .Skins => "Skins & themes", .Snippets => "Your snippets", _ => "Your scripts" }
+        s.section(heading, [i.clone() for i in all if i.kind != .Command])
+        if s.place == .Extensions { s.browse_background(); s.browse_indexes(s.found_in_indexes("")) }
+        if s.place == .Skins { s.browse_offers(s.found_in_indexes("")) }
+        s.section("Add more", [i.clone() for i in all if i.kind == .Command])
+    } else if s.place == .Panes {
+        s.section("System Controls", [i.clone() for i in all if i.kind == .Command])
+        s.section(system_settings_name(), [i.clone() for i in all if i.kind == .Pane])
+    } else if s.place == .Dev {
+        let local: Vec<Item> = []
+        let net: Vec<Item> = []
+        for it in all {
+            if parse_dev_target(it.target) is .Some(t) && dev_is_network_tool(t) { net.push(it.clone()) } else { local.push(it.clone()) }
+        }
+        s.section("Text, Data & Crypto", local)
+        s.section("Network & Machines", net)
+    } else if s.place == .Ai {
+        let chat_acts: Vec<Item> = []
+        let cmds_list: Vec<Item> = []
+        let recent_chats: Vec<Item> = []
+        let setup: Vec<Item> = []
+        for it in all {
+            if it.target.starts_with("ai:cmd:") { cmds_list.push(it.clone()) }
+            else if it.target.starts_with("ai:open-chat:") { recent_chats.push(it.clone()) }
+            else if it.target == "ai:ask" || it.target == "ai:chat-window" || it.target == "ai:web-ask" || it.target == "ai:summarize-url"
+                || it.target == "ai:attach-ask" || it.target == "ai:screen-ask" || it.target == "ai:gen-image" || it.target == "ai:comfyui"
+                || it.target == "ai:draft-automation" || it.target == "ai:suggest-cmds" || it.target == "ai:coding-agent" || it.target == "now:do:ask" { chat_acts.push(it.clone()) }
+            else { setup.push(it.clone()) }
+        }
+        s.section("Chat & Quick Actions", chat_acts)
+        s.section("AI Commands", cmds_list)
+        s.section("Recent Chats", recent_chats)
+        s.section("Providers, Memory & Safety", setup)
+    } else if s.place == .Tools {
+        let main_tools: Vec<Item> = []
+        let contacts_list: Vec<Item> = []
+        for it in all {
+            if it.target.starts_with("tool:contact:") { contacts_list.push(it.clone()) }
+            else { main_tools.push(it.clone()) }
+        }
+        s.section("Everyday Tools", main_tools)
+        s.section("Contacts", contacts_list)
+    } else if s.place == .Windows {
+        let open_w: Vec<Item> = []
+        let menu_i: Vec<Item> = []
+        let custom_w: Vec<Item> = []
+        let std_w: Vec<Item> = []
+        let cfg_w: Vec<Item> = []
+        for it in all {
+            if it.target.starts_with("winopen:") { open_w.push(it.clone()) }
+            else if it.target.starts_with("winmenu:") { menu_i.push(it.clone()) }
+            else if it.target.starts_with("winpos:") || it.target.starts_with("winlay:") { custom_w.push(it.clone()) }
+            else if it.target.starts_with("pol:win-") { cfg_w.push(it.clone()) }
+            else { std_w.push(it.clone()) }
+        }
+        s.section("Open Windows", open_w)
+        s.section("Frontmost App Menu Bar", menu_i)
+        s.section("Custom Positions & Layouts", custom_w)
+        s.section("Window Actions", std_w)
+        s.section("Switcher, Menus & Layouts", cfg_w)
+    } else if s.place == .Files {
+        s.section("Fast File Index", all)
+    } else if s.place == .Calculator {
+        s.section("Recent Calculations", calc_history_items(s.calc_history, s.now))
+        s.section("Calculator", [Item {
+            kind: .Command, title: "Clear Calculator History", detail: "Delete saved calculation answers (${s.calc_history.len()})"
+            target: "pol:calc-clear", symbol: "trash.fill", words: "clear calculator history"
+        }])
+    } else if s.place == .Automations {
+        s.section("Your automations", [it.clone() for it in all if it.target.starts_with("auto:run:")])
+        s.section("Manage", [it.clone() for it in all if !it.target.starts_with("auto:run:")])
+    } else if s.place == .Workspaces {
+        s.section("Your workspaces", [it.clone() for it in all if space_name_of(it.target) is .Some(_)])
+        s.section("Manage", [it.clone() for it in all if space_name_of(it.target) is .None])
+    } else if s.place == .More {
+        let hidden = [place_item(p) for p in TILES if s.offers(p) && !s.home_shows(p)]
+        let shown = [place_item(p) for p in s.shown_places()]
+        s.section("More places", hidden)
+        s.section("Shown on Home", shown)
+        s.section("Customize", [Item {
+            kind: .Command, title: "Customize What to Show on Home", detail: "Open Settings to add, hide or reorder Home tiles"
+            target: "settings", symbol: "slider.horizontal.3", words: "what to show tiles home customize"
+        }])
+    } else { s.section(s.place.sign().title, all) }
+}

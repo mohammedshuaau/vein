@@ -1,0 +1,205 @@
+/// Unit, edge-case, and security regression tests for Vein's cross-platform AI module (`AI-01`..`AI-40`).
+namespace vein
+
+test "provider URL validation allows local and https providers but blocks unsafe schemes, creds and control chars" {
+    assert(validate_ai_url("https://api.openai.com/v1/") == .Some("https://api.openai.com/v1"))
+    assert(validate_ai_url("http://127.0.0.1:11434/v1") == .Some("http://127.0.0.1:11434/v1"))
+    // A model server on another computer of the user, which has no certificate as a rule.
+    for own in ["http://192.0.2.20:8000/v1", "http://nas.local:11434/v1"] { assert(validate_ai_url(own) == .Some(own.clone())) }
+    assert(validate_ai_url("file:///etc/passwd") == .None)
+    assert(validate_ai_url("javascript:alert(1)") == .None)
+    assert(validate_ai_url("https://user:pass@api.example.com/v1") == .None)
+    assert(validate_ai_url("https://api.example.com/v1\nX-Inject: 1") == .None)
+}
+
+test "web fetch URL validator blocks SSRF to localhost, private networks and cloud metadata IPs" {
+    assert(validate_web_fetch_url("https://example.com/article") == .Some("https://example.com/article"))
+    assert(validate_web_fetch_url("http://localhost:11434/api/tags") == .None)
+    assert(validate_web_fetch_url("http://127.0.0.1:8188/prompt") == .None)
+    assert(validate_web_fetch_url("http://169.254.169.254/latest/meta-data/") == .None)
+    assert(validate_web_fetch_url("http://10.0.0.1/admin") == .None)
+    assert(validate_web_fetch_url("http://172.16.0.5/internal") == .None)
+    assert(validate_web_fetch_url("http://[::1]:8080/") == .None)
+}
+
+test "API key validation blocks header injection, quotes, whitespace and empty keys" {
+    assert(is_valid_api_key("vein-valid-key-987654321"))
+    assert(!is_valid_api_key("abc"))
+    assert(!is_valid_api_key("good-key\nheader = evil"))
+    assert(!is_valid_api_key("good\"quote"))
+    assert(!is_valid_api_key("has space inside"))
+    assert(auth_curl_config(.OpenAi, "good\"quote") == "")
+    assert(auth_curl_config(.OpenAi, "vein-valid-key-987654321").contains("Authorization: Bearer"))
+    assert(auth_curl_config(.Anthropic, "vein-valid-key-987654321").contains("x-api-key:"))
+    assert(auth_curl_config(.Gemini, "vein-valid-key-987654321").contains("x-goog-api-key:"))
+}
+
+test "wire builders and parsers handle OpenAI, Anthropic, and Gemini chat plus tool calls" {
+    let oa = ai_preset_by_id("openai") ?? AiProvider {}
+    let oa_body = build_chat_body(oa, "Be brief", [AiMessage { role: "user", content: "Hi" }], [])
+    assert(oa_body.contains("\"model\":\"gpt-4o-mini\"") && oa_body.contains("Be brief"))
+    let oa_resp = r#"{"choices":[{"message":{"content":"Hello!","tool_calls":[{"id":"c1","function":{"name":"search_files","arguments":"{\"query\":\"readme\"}"}}]}}],"usage":{"prompt_tokens":12,"completion_tokens":8}}"#
+    let r1 = parse_chat_reply(.OpenAi, oa_resp)
+    assert(r1.text == "Hello!" && r1.tool_calls.len() == 1 && r1.tool_calls[0].name == "search_files")
+    assert(r1.usage.input_tokens == 12 && r1.usage.output_tokens == 8)
+
+    let an = ai_preset_by_id("anthropic") ?? AiProvider {}
+    let an_body = build_chat_body(an, "Sys", [AiMessage { role: "user", content: "Hi" }], [])
+    assert(an_body.contains("\"system\":\"Sys\""))
+    let an_resp = """
+{"content":[{"type":"text","text":"Hi from Claude"},{"type":"tool_use","id":"tu_1","name":"write_file","input":{"path":"/tmp/a"}}],"usage":{"input_tokens":20,"output_tokens":10}}
+"""
+    let r2 = parse_chat_reply(.Anthropic, an_resp)
+    assert(r2.text == "Hi from Claude" && r2.tool_calls.len() == 1 && r2.tool_calls[0].name == "write_file")
+
+    let gm = ai_preset_by_id("gemini") ?? AiProvider {}
+    assert(chat_endpoint(gm).contains(":generateContent"))
+    let gm_resp = """
+{"candidates":[{"content":{"parts":[{"text":"Hi from Gemini"},{"functionCall":{"name":"browser_search","args":{"query":"blood"}}}]}}],"usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":9}}
+"""
+    let r3 = parse_chat_reply(.Gemini, gm_resp)
+    assert(r3.text == "Hi from Gemini" && r3.tool_calls.len() == 1 && r3.tool_calls[0].name == "browser_search")
+}
+
+test "model discovery parses OpenAI, Ollama and Gemini model lists" {
+    let m1 = parse_model_list("{\"data\":[{\"id\":\"gpt-4o\"},{\"id\":\"gpt-4o-mini\"}]}")
+    assert(m1 == ["gpt-4o", "gpt-4o-mini"])
+    let m2 = parse_model_list("{\"models\":[{\"name\":\"llama3.2\"},{\"name\":\"models/gemini-2.5-flash\"}]}")
+    assert(m2 == ["llama3.2", "gemini-2.5-flash"])
+}
+
+test "ComfyUI history parser extracts safe output images and rejects path traversal" {
+    let good = "{\"abc\":{\"outputs\":{\"9\":{\"images\":[{\"filename\":\"vein_001.png\",\"subfolder\":\"\",\"type\":\"output\"}]}}}}"
+    assert(parse_comfyui_history(good, "abc") == .Some(("vein_001.png", "", "output")))
+    let evil = "{\"abc\":{\"outputs\":{\"9\":{\"images\":[{\"filename\":\"../../etc/passwd\",\"subfolder\":\"\",\"type\":\"output\"}]}}}}"
+    assert(parse_comfyui_history(evil, "abc") == .None)
+    assert(!is_safe_comfy_part("../secret", false))
+    assert(!is_safe_comfy_part("a/b.png", false))
+}
+
+test "HTML sanitizer strips script and style tags safely across UTF-8 and emoji" {
+    let html = "<html><head><style>body{color:red}</style><script>alert(1)</script></head><body><h1>Hello 🌍 &amp; Vein</h1><p>Fast &lt;search&gt;</p></body></html>"
+    let clean = html_to_plain_text(html, 500)
+    assert(!clean.contains("alert") && !clean.contains("color:red"))
+    assert(clean.contains("Hello 🌍 & Vein") && clean.contains("Fast <search>"))
+}
+
+test "DuckDuckGo HTML parser extracts cited hits and drops loopback redirects" {
+    let html = """
+<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdocs&rut=1">Example Docs</a>
+<a class="result__snippet">Fast language docs</a>
+<a class="result__a" href="http://127.0.0.1:8080/evil">Local Evil</a>
+"""
+    let hits = parse_ddg_html(html, 5)
+    assert(hits.len() == 1 && hits[0].url == "https://example.com/docs" && hits[0].snippet.contains("Fast language"))
+}
+
+test "per-tool approval rules protect destructive tools and lock capture_screen to Ask" {
+    let rules: Vec<ToolApprovalRule> = []
+    assert(resolve_tool_policy(rules, "write_file") == .Ask)
+    assert(resolve_tool_policy(rules, "coding_agent") == .Ask)
+    assert(resolve_tool_policy(rules, "capture_screen") == .Ask)
+    set_tool_policy(mut rules, "capture_screen", .Allow)
+    assert(resolve_tool_policy(rules, "capture_screen") == .Ask)
+    set_tool_policy(mut rules, "write_file", .Deny)
+    assert(resolve_tool_policy(rules, "write_file") == .Deny)
+}
+
+test "agent file path validator blocks UNC paths, traversal, ssh secrets, and Vein private data" {
+    assert(validate_agent_file_path("/tmp/home", "~/Projects/main.blood") == .Some("/tmp/home/Projects/main.blood"))
+    assert(validate_agent_file_path("/tmp/home", "\\\\server\\share\\file.txt") == .None)
+    assert(validate_agent_file_path("/tmp/home", "/tmp/home/../etc/passwd") == .None)
+    assert(validate_agent_file_path("/tmp/home", "~/.ssh/id_ed25519") == .None)
+    assert(validate_agent_file_path("/tmp/home", "${data_folder("/tmp/home")}/settings.json") == .None)
+}
+
+test "custom AI commands expand Vein placeholders and pipe filters" {
+    let cmd = AiCommand { id: "t", title: "Test", template: "Rewrite {clipboard | upper} for {argument name=\"Audience\"}" }
+    let out = render_ai_command(cmd, ExpandCtx { clipboard: "hello world", values: ["engineers"] })
+    assert(out == "Rewrite HELLO WORLD for engineers")
+}
+
+test "MCP client and server JSON-RPC validate IDs and handle pure Vein tools" {
+    let list_line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"Ping\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+    let tools = parse_mcp_tools_reply("Demo Server", 2, list_line)
+    assert(tools.len() == 1 && tools[0].name == "mcp_${mcp_slug("Demo Server")}__ping")
+    assert(parse_mcp_tools_reply("Demo Server", 99, list_line).is_empty())
+
+    let req = parse_mcp_server_req("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_calculate\",\"arguments\":{\"expression\":\"12 * 8\"}}}")
+    assert(!req.bad && req.has_id && req.id_raw == "7" && req.tool_name == "vein_calculate")
+    let res = handle_pure_mcp_tool(req.tool_name, req.args_json, starter_links(), starter_snippets(), 1766750400, fixed_zone(0))
+    assert(res == .Some((true, "96")))
+}
+
+test "usage ledger accumulates tokens and formats estimated cost accurately" {
+    let ledger: Vec<AiProviderUsage> = []
+    let p = ai_preset_by_id("openai") ?? AiProvider {}
+    record_ai_usage(mut ledger, p, AiTokenUsage { input_tokens: 1000, output_tokens: 500 })
+    assert(ledger.len() == 1 && ledger[0].requests == 1 && ledger[0].cost_micro_usd == 450)
+    assert(format_micro_usd(450) == "$$0.0004")
+    assert(format_micro_usd(1_250_000) == "$$1.25")
+}
+
+test "SSRF host guard blocks obfuscated numeric/hex/octal IPs, CGNAT, IPv6 ULA and IPv4-mapped IPv6" {
+    assert(is_private_or_special_host("2130706433"))
+    assert(is_private_or_special_host("0x7f000001"))
+    assert(is_private_or_special_host("0177.0.0.1"))
+    assert(is_private_or_special_host("127.1"))
+    assert(is_private_or_special_host("100.64.0.1"))
+    assert(is_private_or_special_host("fc00::1"))
+    assert(is_private_or_special_host("fd12::1"))
+    assert(is_private_or_special_host("fe80::1"))
+    assert(is_private_or_special_host("::ffff:127.0.0.1"))
+    assert(is_private_or_special_host("service.internal"))
+    assert(!is_private_or_special_host("example.com"))
+    assert(!is_private_or_special_host("93.184.216.34"))
+    assert(validate_web_fetch_url("http://2130706433/admin") == .None)
+    assert(validate_web_fetch_url("http://100.64.0.10/status") == .None)
+    assert(validate_web_fetch_url("http://[::ffff:10.0.0.1]/") == .None)
+}
+
+test "agent file path validator blocks kubeconfig, docker config, env files and OS keychains" {
+    assert(validate_agent_file_path("/tmp/home", "~/.kube/config") == .None)
+    assert(validate_agent_file_path("/tmp/home", "~/.docker/config.json") == .None)
+    assert(validate_agent_file_path("/tmp/home", "~/Projects/app/.env") == .None)
+    assert(validate_agent_file_path("/tmp/home", "~/Library/Keychains/login.keychain-db") == .None)
+    assert(validate_agent_file_path("/tmp/home", "~/keys/id_rsa") == .None)
+}
+
+test "two servers or scripts never share a name, and names fit every provider" {
+    assert mcp_slug("demo") == "demo" && mcp_slug("my srv") != mcp_slug("my-srv") && !mcp_slug("a__b").contains("__") && mcp_slug("日本") != mcp_slug("中国")
+    for bad in ["a.b", "x".repeat(70), ""] { assert parse_mcp_tools_reply("demo", 2, "{\"id\":2,\"result\":{\"tools\":[{\"name\":\"$bad\"}]}}").is_empty() }
+    let (a, b) = (Script { path: "/s/a.sh", title: "Backup!" }, Script { path: "/s/b.sh", title: "Backup" })
+    assert script_tool_name(a) != script_tool_name(b) && script_tool_name(Script { path: "/s/1", title: "日本" }) != script_tool_name(Script { path: "/s/2", title: "中国" })
+    assert script_to_tool_def(a).name == script_tool_name(a) && script_tool_name(a).len() <= 64
+}
+
+test "a task for a coding agent is never one of its options, and a refusal says why" {
+    assert coding_agent_argv("codex", "--yolo") is .Err(_) && coding_agent_argv("codex", " \n ") is .Err(_) && coding_agent_argv("rm", "x") is .Err(_)
+    assert coding_agent_argv("claude", "Fix it\nand test it") == .Ok(("claude", ["-p", "Fix it and test it"]))
+}
+
+test "programs that fetch their code are pointed out" {
+    assert fetches_code(["npx", "@a/b"]) && fetches_code(["/opt/homebrew/bin/uvx", "x"]) && fetches_code(["pnpm", "dlx", "x"]) && !fetches_code(["node", "server.js"]) && !fetches_code([])
+}
+
+test "vectors stay with their texts when the provider changes the order or leaves one out" {
+    let got = parse_embeddings_reply("{\"data\":[{\"index\":2,\"embedding\":[3]},{\"index\":0,\"embedding\":[1]},{\"index\":9,\"embedding\":[4]}]}")
+    assert got.len() == 3 && got[0] == [1.0f32] && got[1].is_empty() && got[2] == [3.0f32]
+}
+
+test "a picture is asked for in the way that the model takes" {
+    assert !build_image_gen_body("", "cat", "").contains("response_format") && build_image_gen_body("dall-e-3", "cat", "").contains("b64_json")
+}
+
+test "an answer at the limit of its length is kept and says so" {
+    let r = parse_chat_reply(.OpenAi, "{\"error\":null,\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\"half\"}}]}")
+    assert r.text == "half" && r.error.is_empty() && !r.cut.is_empty()
+    assert !parse_chat_reply(.Anthropic, "{\"stop_reason\":\"max_tokens\",\"content\":[{\"type\":\"text\",\"text\":\"half\"}]}").cut.is_empty()
+}
+
+test "a long text fits into an address that is asked for, and not into that of a provider" {
+    let long = "https://api.example.com/get?q=${"%D0%9F".repeat(400)}"
+    assert validate_request_url(long) is .Some(_) && validate_ai_url(long) is .None
+    assert validate_request_url("https://x.example/${"a".repeat(9000)}") is .None
+}

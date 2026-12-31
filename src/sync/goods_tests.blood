@@ -1,0 +1,26 @@
+/// Which values from elsewhere are taken in, and which are refused.
+namespace vein
+
+test "a shortcut on a function key does not keep settings from coming in, and a plain letter does" {
+    // F5, and a letter, on this system.
+    let (f5, letter) = (for c in 0..200u32 { if key_name(c) == "F5" { break c } } else { 0 }, for c in 0..200u32 { if key_name(c) == "K" { break c } } else { 0 })
+    let own = Prefs { shortcuts: [Shortcut { target: "app:x", key: f5 }] }
+    assert with_settings(own, [Arrival { key: "set:window_gap", value: .Some("8") }]).window_gap == 8
+    let at = "set:shortcuts@${os_name()}"
+    let next: Vec<Shortcut> = [Shortcut { target: "app:y", key: f5 }]
+    assert with_settings(own, [Arrival { key: at.clone(), value: .Some(std.json.encode(next)) }]).shortcuts == next
+    let bad: Vec<Shortcut> = [Shortcut { target: "app:y", key: letter }]
+    assert with_settings(own, [Arrival { key: at, value: .Some(std.json.encode(bad)) }]).shortcuts == own.shortcuts
+}
+
+test "a setting with a field of a newer version is taken without it" {
+    let got = with_settings(Prefs {}, [Arrival { key: "set:aliases", value: .Some("[{\"target\":\"app:x\",\"word\":\"x\",\"later\":true}]") }])
+    assert got.aliases == [Alias { target: "app:x", word: "x" }]
+}
+
+test "something under another name than its own is refused, and not added with every round" {
+    let g = Goods { kinds: ["link"], links: [Link { name: "Docs", link: "https://a.example" }] }
+    let odd = std.json.encode(Link { name: "Docs ", link: "https://b.example" })
+    let after = g.with([Arrival { key: "link:Docs ", value: .Some(odd.clone()) }, Arrival { key: "link:Other", value: .Some(odd) }])
+    assert after.links == g.links
+}

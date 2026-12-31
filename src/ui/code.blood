@@ -1,0 +1,46 @@
+/// Draws one syntax-highlighted monospace code line in Dark, Light and Classic themes (`LOOK-19`).
+namespace vein
+
+/// Semantic ink color for each syntax token kind, calibrated for both dark and light appearances.
+pub fn code_token_color(kind: TokKind, p: Pal) -> ui.Color {
+    if p.dark {
+        match kind {
+            .Plain => p.text
+            .Key => ink(0x7dd3fc, 1.0)
+            .Keyword => ink(0xc084fc, 1.0)
+            .Type => ink(0xfbbf24, 1.0)
+            .String => ink(0x4ade80, 1.0)
+            .Number => ink(0xfb923c, 1.0)
+            .Comment => p.faint
+            .Punct => p.soft
+            .Added => ink(0x4ade80, 1.0)
+            .Removed => ink(0xf87171, 1.0)
+        }
+    } else {
+        match kind {
+            .Plain => p.text
+            .Key => ink(0x0369a1, 1.0)
+            .Keyword => ink(0x7e22ce, 1.0)
+            .Type => ink(0xb45309, 1.0)
+            .String => ink(0x15803d, 1.0)
+            .Number => ink(0xc2410c, 1.0)
+            .Comment => p.faint
+            .Punct => p.soft
+            .Added => ink(0x15803d, 1.0)
+            .Removed => ink(0xdc2626, 1.0)
+        }
+    }
+}
+
+/// Renders one syntax-highlighted code line as contiguous monospace runs with zero gap.
+pub fn draw_code_line(text: str, lang: str, size: f32, p: Pal, mut v: ui.View<Msg>) {
+    let spans = highlight_line(text, lang)
+    if spans.is_empty() {
+        v.text("e", " ", v.style(type_of(size, ui.FACE_MONO, p.text)))
+        return
+    }
+    for k in 0..spans.len() {
+        let sp = spans[k].clone()
+        v.text("c$k", sp.text, v.style(type_of(size, ui.FACE_MONO, code_token_color(sp.kind, p))))
+    }
+}

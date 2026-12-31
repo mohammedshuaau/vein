@@ -1,0 +1,56 @@
+/// Opening things in other programs. On a thread of its own, because the system can ask the user something first and answers only then.
+namespace vein
+
+/// More copied files than this are not opened at once.
+const OPEN_AT_ONCE: u64 = 20
+
+/// Whether opening this file would start a program, judged by the file that is really there and not by the name it was given.
+fn starts_a_program(path: str) -> bool needs { std.sys.Fs } {
+    let there: Option<str> = try std.sys.Fs.resolve(path)
+    let real = there ?? path
+    if runs_when_opened(path) || runs_when_opened(real) { return true }
+    // A file without an ending that may be run opens in a terminal.
+    match try std.sys.Fs.lstat(real) { .Ok(st) => has_modes() && st.kind == .File && st.mode & 73 != 0, .Err(_) => false }
+}
+
+fn short_name(target: str) -> str { shorten(path_name(target), 40) }
+
+/// Opens, shows or edits what `work` names. Answers why it did not work, or nothing.
+fn open_outside(home: str, work: Effect) -> Option<str> needs { std.sys.Fs, Native } {
+    match work {
+        .Open { target } => if Native.open(std.bytes.of_str(expand(home, target))) == 0 { .Some("${short_name(target)} could not be opened") } else { .None }
+        .OpenFor { target, title } => open_for(home, target, title)
+        .Reveal { target } => if Native.reveal(std.bytes.of_str(expand(home, target))) == 0 { .Some("${short_name(target)} is not there any more") } else { .None }
+        .Edit { target } => if Native.edit(std.bytes.of_str(target)) == 0 { .Some("No program could edit ${short_name(target)}") } else { .None }
+        .OpenClip { clip } => open_clip(home, clip)
+        .NewScript => match new_script(home) {
+            .Some(path) => if Native.reveal(std.bytes.of_str(path)) == 0 { .Some("The new script is in Vein's scripts folder: ${short_name(path)}") } else { .None }
+            .None => .Some("A new script could not be made. Check the free space")
+        }
+        .OpenScripts => open_own(ensure_private_dir(scripts_dir(home)), scripts_dir(home), "scripts")
+        .OpenSkins => open_own(make_skins_folder(home), skins_dir(home), "skins")
+        .Ext { work: .OpenFolder } => open_own(ensure_private_dir(extensions_dir(home)), extensions_dir(home), "extensions")
+        _ => .None
+    }
+}
+
+/// One of the folders of Vein, once it is there.
+fn open_own(made: bool, folder: str, name: str) -> Option<str> needs { Native } { if made && Native.open(std.bytes.of_str(folder)) != 0 { .None } else { .Some("The $name folder could not be opened") } }
+
+/// `title` is the extension that has no right to start programs, or nothing when it has.
+fn open_for(home: str, target: str, title: str) -> Option<str> needs { std.sys.Fs, Native } {
+    let full = expand(home, target)
+    if !title.is_empty() && is_path(target) && starts_a_program(full) { return .Some("${shorten(title, 30)} did not declare run permission to open programs") }
+    if Native.open(std.bytes.of_str(full)) == 0 { .Some("${short_name(target)} could not be opened") } else { .None }
+}
+
+fn open_clip(home: str, c: Clip) -> Option<str> needs { Native } {
+    let targets: Vec<str> = match c.kind {
+        "image" => ["${clips_dir(home)}/${c.id}.png"]
+        "files" => [path.clone() for path in c.text.lines() if !is_unc_path(path) && !has_control_chars(path)]
+        _ => if is_safe_link_target(c.text.trim()) { [c.text.trim()] } else { [] }
+    }
+    let failed: u64 = 0
+    for i in 0..std.num.min<u64>(targets.len(), OPEN_AT_ONCE) { if stopped() { return .None }; if Native.open(std.bytes.of_str(targets[i])) == 0 { failed += 1 } }
+    if failed == 0 { .None } else { .Some("${how_many(failed, "copied thing", "copied things")} could not be opened") }
+}

@@ -1,0 +1,165 @@
+/// Skins from an index on a real disk.
+namespace vein
+
+const TIDE: str = r#"{"name":"Tide","version":"VER","protocol":1,"run":["python3","theme.py"],"preview":{"font":"mono"}}"#
+
+fn write_theme(dir: str, version: str, code: str) -> bool needs { std.sys.Fs } { ensure_private_dir(dir) && put(dir, "theme.json", TIDE.replace("VER", version)) && put(dir, "theme.py", code) }
+
+fn offer_for(home: str, folder: str, path: str, version: str) -> SkinOffer needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let .Ok(new) = stage_skin(room_of(home), FilePlace { source: .Folder { path: folder.clone() }, one_file: path.ends_with(".json"), inner: path.clone() }) else { return SkinOffer {} }
+    remove_dir_safe(new.folder)
+    SkinOffer { name: new.skin.name.clone(), version: version.clone(), path: path.clone(), digest: new.digest.clone(), programs: new.programs.clone(), preview: .Some(new.skin.clone()) }
+}
+
+fn offer_these(home: str, index: str, list: Vec<SkinOffer>) -> bool needs { std.sys.Fs, std.sys.Stdio } { keep_indexes(home, [ExtIndex { slug: "acme", source: index.clone(), skins: [tidy_offer(o) for o in list] }]) }
+
+/// As after a question about what the index says now.
+fn get_skin(home: str, source: str, replace: bool) -> SkinEnd needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let digest = match offer_in(known_indexes(home), source) { .Some(o) => o.digest, .None => "" }
+    install_skin(room_of(home), source, digest, replace)
+}
+
+fn skins_here(home: str) -> Vec<SkinEntry> needs { std.sys.Fs, std.sys.Stdio } { let known = KnownCode {}; read_skin_entries(home, mut known) }
+
+test "a skin from an index is installed as the index describes it, updates, and keeps changes made here" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-skin")?
+        defer { let _ = try dir.close() }
+        let (home, index) = (dir.path(), "${dir.path()}/index")
+        assert ensure_private_dir(index) && put(index, "mint.json", r#"{"name":"Mint","width":700}"#)
+        assert offer_these(home, index, [offer_for(home, index, "mint.json", "1")])
+        assert put(index, "mint.json", r#"{"name":"Mint","width":701}"#)
+        assert get_skin(home, "index-skin:acme/Mint", false) is .Failed { .. } && skins_here(home).is_empty()
+        assert put(index, "mint.json", r#"{"name":"Mint","width":700}"#) && get_skin(home, "index-skin:acme/Mint", false) == .Installed
+        let e = skins_here(home)[0].clone()
+        assert e.skin.width == 700.0 && e.origin.source == "index-skin:acme/Mint" && path_name(e.path) == "Mint.json"
+        assert get_skin(home, "index-skin:acme/Mint", false) == .Current
+        // The next version, first over a file that was changed here.
+        assert put(index, "mint.json", r#"{"name":"Mint","width":720}"#) && offer_these(home, index, [offer_for(home, index, "mint.json", "2")])
+        assert put(skins_dir(home), "Mint.json", r#"{"name":"Mint","width":650}"#)
+        assert get_skin(home, "index-skin:acme/Mint", false) == .Edited && skins_here(home)[0].skin.width == 650.0
+        assert get_skin(home, "index-skin:acme/Mint", true) == .Updated && skins_here(home)[0].skin.width == 720.0
+        assert left_behind(home) == 0
+    }
+}
+
+test "a theme from an index comes as a folder, and its new files need a new yes" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-theme")?
+        defer { let _ = try dir.close() }
+        let (home, index) = (dir.path(), "${dir.path()}/index")
+        assert write_theme("$index/tide", "1.0", "one")
+        let good = offer_for(home, index, "tide", "1.0")
+        assert good.programs == ["python3"]
+        for bad in [SkinOffer { programs: [], ..good.clone() }, SkinOffer { version: "2", ..good.clone() }, SkinOffer { preview: .Some(Skin {}), ..good.clone() }, SkinOffer { path: "none", ..good.clone() }] {
+            assert offer_these(home, index, [bad.clone()]) && get_skin(home, "index-skin:acme/Tide", false) is .Failed { .. }
+        }
+        assert offer_these(home, index, [good]) && get_skin(home, "index-skin:acme/Tide", false) == .Installed
+        let before = skins_here(home)[0].clone()
+        assert before.source == .Script && before.folder == "${skins_dir(home)}/Tide" && text_at("${before.folder}/theme.py") == "one"
+        assert write_theme("$index/tide", "1.1", "two") && offer_these(home, index, [offer_for(home, index, "tide", "1.1")])
+        assert get_skin(home, "index-skin:acme/Tide", false) == .Updated
+        let now = skins_here(home)[0].clone()
+        assert text_at("${now.folder}/theme.py") == "two" && skin_trust_key(now) != skin_trust_key(before) && left_behind(home) == 0
+        // It becomes a plain file, and the folder goes.
+        assert put(index, "tide.json", r#"{"name":"Tide"}"#) && offer_these(home, index, [offer_for(home, index, "tide.json", "2")])
+        assert get_skin(home, "index-skin:acme/Tide", false) == .Updated
+        assert skins_here(home).len() == 1 && skins_here(home)[0].source == .Json && !(std.sys.Fs.exists(now.folder)?)
+    }
+}
+
+test "a skin of the user's own is never replaced by one of an index" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-own")?
+        defer { let _ = try dir.close() }
+        let (home, index) = (dir.path(), "${dir.path()}/index")
+        assert ensure_private_dir(index) && put(index, "mint.json", r#"{"name":"Mint"}"#) && offer_these(home, index, [offer_for(home, index, "mint.json", "1")])
+        assert ensure_private_dir(skins_dir(home)) && put(skins_dir(home), "own.json", r#"{"name":"mint","width":650}"#)
+        assert get_skin(home, "index-skin:acme/Mint", true) is .Failed { .. }
+        assert text_at("${skins_dir(home)}/own.json").contains("650")
+        // The name inside is another one, but the file would be the same.
+        std.sys.Fs.remove("${skins_dir(home)}/own.json")?
+        assert put(skins_dir(home), "Mint.json", r#"{"name":"Else"}"#) && get_skin(home, "index-skin:acme/Mint", true) is .Failed { .. }
+        assert text_at("${skins_dir(home)}/Mint.json").contains("Else")
+    }
+}
+
+test "an index can be the first thing that a new user keeps" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-first")?
+        defer { let _ = try dir.close() }
+        let (home, index) = (dir.path(), "${dir.path()}/index")
+        assert ensure_private_dir(index) && put(index, "index.json", r#"{"format":"vein-index-v1","name":"Acme"}"#)
+        assert read_and_keep(room_of(home), index, true) is .Ok(_) && known_indexes(home).len() == 1
+    }
+}
+
+test "removing a skin takes only that one, and forgets where it came from" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-gone")?
+        defer { let _ = try dir.close() }
+        let (home, index) = (dir.path(), "${dir.path()}/index")
+        assert write_theme("$index/tide", "1.0", "one") && offer_these(home, index, [offer_for(home, index, "tide", "1.0")])
+        assert get_skin(home, "index-skin:acme/Tide", false) == .Installed && put(skins_dir(home), "own.json", r#"{"name":"Own"}"#)
+        // With `only_in` the trash is a folder of the test.
+        let room = MediaRoom { only_in: home.clone(), ..room_of(home) }
+        assert put(skins_dir(home), "tide-copy.json", r#"{"name":"Tide"}"#)
+        assert remove_skin(room, "Tide", "${skins_dir(home)}/Tide").is_empty() && remove_skin(room, "Own", home).is_empty()
+        assert std.sys.Fs.exists("${skins_dir(home)}/tide-copy.json")?
+        assert remove_skin(room, "Tide", "${skins_dir(home)}/tide-copy.json").is_empty()
+        assert skins_here(home).len() == 1 && skins_here(home)[0].skin.name == "Own" && known_skin_sources(home).is_empty()
+        assert get_skin(home, "index-skin:acme/Tide", false) == .Installed
+    }
+}
+
+test "a theme that an update set aside comes back when the update never finished" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-aside")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        assert write_theme("${skins_dir(home)}/${PREVIOUS}Tide", "1.0", "one")
+        assert skins_here(home).len() == 1 && skins_here(home)[0].folder == "${skins_dir(home)}/Tide"
+    }
+}
+
+test "a folder that is called like a file is refused, and so is a theme that starts something outside" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-trick")?
+        defer { let _ = try dir.close() }
+        let (home, index) = (dir.path(), "${dir.path()}/index")
+        assert ensure_private_dir(index) && put(index, "x.json", r#"{"name":"Mint"}"#)
+        assert offer_these(home, index, [offer_for(home, index, "x.json", "1")])
+        std.sys.Fs.remove("$index/x.json")?
+        assert ensure_private_dir("$index/x.json") && put("$index/x.json", "x.json", r#"{"name":"Mint"}"#) && put("$index/x.json", "a.json", r#"{"name":"Liquid"}"#)
+        assert get_skin(home, "index-skin:acme/Mint", false) is .Failed { .. } && skins_here(home).is_empty()
+        assert write_theme("$index/tide", "1.0", "one") && put("$index/tide", "theme.json", TIDE.replace("\"python3\"", "\"../../../../../../../../../../bin/sh\""))
+        assert offer_for(home, index, "tide", "1.0").name.is_empty()
+    }
+}
+
+test "an index cannot name another author, and long or hidden text of a skin is cut" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-said")?
+        defer { let _ = try dir.close() }
+        let (home, index) = (dir.path(), "${dir.path()}/index")
+        let long = "a\\nb".repeat(5000)
+        assert ensure_private_dir(index) && put(index, "x.json", r#"{"name":"Mint","author":"Ada","description":"LONG","dark":{"text":"LONG"}}"#.replace("LONG", long))
+        let good = offer_for(home, index, "x.json", "1")
+        assert offer_these(home, index, [SkinOffer { author: "Grace", ..good.clone() }]) && get_skin(home, "index-skin:acme/Mint", false) is .Failed { .. }
+        assert offer_these(home, index, [SkinOffer { author: "Ada", ..good.clone() }]) && get_skin(home, "index-skin:acme/Mint", false) == .Installed
+        let e = skins_here(home)[0].clone()
+        assert e.description.len() <= 240 && !e.description.contains("\n") && e.skin.dark.text == "#FF00FF"
+    }
+}
+
+test "when Vein ended while a file became a theme, the next update finishes it" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-both")?
+        defer { let _ = try dir.close() }
+        let (home, index) = (dir.path(), "${dir.path()}/index")
+        assert ensure_private_dir(index) && put(index, "tide.json", r#"{"name":"Tide"}"#) && offer_these(home, index, [offer_for(home, index, "tide.json", "1")])
+        assert get_skin(home, "index-skin:acme/Tide", false) == .Installed && write_theme("$index/tide", "2.0", "x") && write_theme("${skins_dir(home)}/Tide", "2.0", "x")
+        assert offer_these(home, index, [offer_for(home, index, "tide", "2.0")]) && get_skin(home, "index-skin:acme/Tide", false) == .Updated
+        assert skins_here(home).len() == 1 && skins_here(home)[0].source == .Script
+    }
+}

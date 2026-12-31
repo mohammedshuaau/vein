@@ -1,0 +1,41 @@
+/// Waiting across the night in which the clock is put forward or back.
+namespace vein
+
+/// Midnight UTC of March 29, 2026 is 1:00 AM in Berlin, and an hour later it is 3:00.
+fn berlin_night(now: u64) -> State {
+    let s = State.new(Prefs {}, [])
+    s.zone_turns = berlin()
+    s.now = now
+    s.tz_offset = s.zone().ahead(now.to_i64())
+    s
+}
+
+test "a reminder in the morning comes on time on the day the clock changes" {
+    let turn: u64 = 1_774_746_000
+    // From 1:00 AM to 9:00 AM are seven hours that night.
+    let s = berlin_night(turn - 3_600)
+    assert s.real_wait(8 * 3_600) == 7 * 3_600
+    // On another day they are eight.
+    let plain = berlin_night(turn + 86_400)
+    assert plain.real_wait(8 * 3_600) == 8 * 3_600
+    // In autumn one more.
+    let back = berlin_night(1_792_890_000 - 3_600)
+    assert back.real_wait(8 * 3_600) == 9 * 3_600
+    // 2:30 AM does not exist that night, and waiting for it neither ends too soon nor asks without a pause.
+    assert s.real_wait(5_400) >= 60
+}
+
+test "in 3 hours means three real hours" {
+    let turn: u64 = 1_774_746_000
+    let .Some(t) = read_timed("call mum in 3 hours", turn - 3_600, berlin()) else { assert false; return }
+    // 1:00 AM and three hours are 5:00 AM on the new clock.
+    assert t.minute == .Some(300)
+}
+
+test "a folder that is not there is not added to the index" {
+    let s = State.new(Prefs {}, [])
+    send(mut s, .Find { msg: .RootLooked { path: "/none", there: false } })
+    assert s.prefs.find_roots.is_empty() && s.hud is .Some(n) && !n.ok
+    send(mut s, .Find { msg: .RootLooked { path: "/there", there: true } })
+    assert s.prefs.find_roots == ["/there"]
+}

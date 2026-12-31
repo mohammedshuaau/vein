@@ -1,0 +1,168 @@
+/// Tests for the file tools: kinds, sizes, areas, times, pages, names and what the forms accept.
+namespace vein
+
+fn file(path: str) -> MediaFile { MediaFile { path: path.clone(), size: 10 } }
+
+fn moved(from: str, to: str) -> FileMove { FileMove { from: from.clone(), to: to.clone() } }
+
+test "a file is known by its ending, and odd names do not confuse it" {
+    assert file_end("/a/Photo.JPG") == "jpg" && file_stem("/a/Photo.JPG") == "Photo"
+    assert file_end("/a/backup.tar.gz") == "tar.gz" && file_stem("/a/backup.tar.gz") == "backup"
+    assert file_end("/a/.env") == "" && file_stem("/a/.env") == ".env"
+    assert file_end("/a/no ending") == "" && file_end("/a/Mr. Smith") == "" && file_end("/a/dot.") == ""
+    assert file_end("/a/ފޮޓޯ.png") == "png" && file_stem("/a/ފޮޓޯ.png") == "ފޮޓޯ"
+    assert file("/a/x.age").kind() == .Locked && file("/a/x").kind() == .Other
+    assert MediaFile { path: "/a/x.png", folder: true }.kind() == .Folder
+    assert folder_of("/a/b.png") == "/a" && folder_of("/b.png") == "/" && folder_of("C:/b.png") == "C:/" && inside("/", "x") == "/x"
+    assert count_files([file("/a.png"), file("/b.jpg")]) == "2 pictures" && count_files([file("/a.png"), file("/b.zip")]) == "2 files"
+}
+
+test "every tool can be found by its target, and has a name of its own" {
+    let seen: Vec<str> = []
+    for t in MEDIA_TOOLS {
+        assert media_tool_of(media_target(t)) == .Some(t)
+        assert !seen.contains(t.sign().title)
+        let title = t.sign().title; seen.push(title)
+    }
+    assert media_tool_of("media:do:nothing") is .None
+}
+
+test "a tool refuses files it cannot use, too few and too many" {
+    assert MediaTool.Resize.refuses([file("/a.png")]) is .None
+    assert MediaTool.Resize.refuses([file("/a.png"), file("/b.zip")]) is .Some(why) && why.contains("b.zip")
+    assert MediaTool.MergePdf.refuses([file("/a.pdf")]) is .Some(_)
+    assert MediaTool.MergePdf.refuses([file("/a.pdf"), file("/b.png")]) is .None
+    assert MediaTool.Trim.refuses([file("/a.mp4"), file("/b.mp4")]) is .Some(_)
+    assert MediaTool.Encrypt.refuses([MediaFile { path: "/a", folder: true }]) is .Some(why) && why.contains("archive")
+    assert MediaTool.Rename.refuses([]) is .Some(_)
+}
+
+test "a new size keeps the shape of the picture" {
+    assert read_size("1200") == .Ok(.Fit { w: 1200, h: 0 }) && read_size("x800") == .Ok(.Fit { w: 0, h: 800 }) && read_size("1200 × 800 px") == .Ok(.Fit { w: 1200, h: 800 })
+    assert read_size(" 50 % ") == .Ok(.Percent { by: 50 })
+    for bad in ["", "x", "0", "0x0", "abc", "-5", "12x", "1x2x3", "%", "0%", "401%", "99999999999999999999", "30001", "1.5"] {
+        if bad == "12x" { assert read_size(bad) == .Ok(.Fit { w: 12, h: 0 }) } else { assert read_size(bad) is .Err(_) }
+    }
+    assert NewSize.Fit { w: 1200, h: 0 }.of(4000, 3000) == (1200, 900)
+    assert NewSize.Fit { w: 0, h: 300 }.of(4000, 3000) == (400, 300)
+    assert NewSize.Fit { w: 1000, h: 1000 }.of(4000, 3000) == (1000, 750)
+    assert NewSize.Fit { w: 1000, h: 1000 }.of(3000, 4000) == (750, 1000)
+    assert NewSize.Percent { by: 1 }.of(10, 5000) == (1, 50)
+    assert NewSize.Fit { w: 30000, h: 0 }.of(10, 20000) == (15, 30000)
+}
+
+test "areas stay inside the picture" {
+    assert read_area("800x600") == .Ok((Area { w: 800, h: 600 }, false)) && read_area("80 x 60 + 1 + 2") == .Ok((Area { x: 1, y: 2, w: 80, h: 60 }, true))
+    for bad in ["", "800", "800x", "0x5", "8x6+1", "8x6+a+1", "8x6-1-1"] { assert read_area(bad) is .Err(_) }
+    assert shape_area("1:1", "middle", 400, 300) == .Some(Area { x: 50, y: 0, w: 300, h: 300 })
+    assert shape_area("16:9", "bottom", 1600, 1000) == .Some(Area { x: 0, y: 100, w: 1600, h: 900 })
+    assert shape_area("9:16", "right", 1600, 900) == .Some(Area { x: 1094, y: 0, w: 506, h: 900 })
+    assert shape_area("0:1", "middle", 4, 4) is .None && shape_area("16:9", "middle", 1, 1) == .Some(Area { w: 1, h: 1 })
+    assert fit_area(Area { w: 100, h: 100 }, false, "right", 300, 200) == .Ok(Area { x: 200, y: 50, w: 100, h: 100 })
+    assert fit_area(Area { x: 201, w: 100, h: 100 }, true, "", 300, 200) is .Err(_) && fit_area(Area { w: 301, h: 1 }, false, "", 300, 200) is .Err(_)
+}
+
+test "a picture plan turns after cutting, and refuses what would lose something" {
+    let f = PictureFacts { w: 400, h: 300 }
+    let turned = PictureEdit { shape: "1:1", turn: .Right, size: .Some(.Percent { by: 50 }) }.plan(f)
+    assert turned is .Ok(p) && p.text() == "50 0 300 300 1 150 150 92 0"
+    assert PictureEdit { turn: .Left }.plan(f) is .Ok(p) && (p.w, p.h) == (300, 400)
+    assert PictureEdit {}.plan(PictureFacts { w: 10, h: 10, count: 12 }) is .Err(why) && why.contains("12")
+    assert PictureEdit {}.plan(PictureFacts {}) is .Err(_)
+    assert PictureEdit {}.plan(PictureFacts { w: 1u64 << 60, h: 1u64 << 60 }) is .Err(_)
+    assert picture_end("", "webp", true, ["jpg", "png"]) == "png" && picture_end("", "webp", false, ["jpg", "png"]) == "jpg"
+    assert picture_end("", "jpeg", false, ["jpg"]) == "jpeg" && picture_end("heic", "png", true, ["jpg", "heic"]) == "heic"
+}
+
+test "times are read the way people write them" {
+    assert read_time("90") == .Some(90_000) && read_time("1:30") == .Some(90_000) && read_time("1:02:03.5") == .Some(3_723_500) && read_time("0.05") == .Some(50)
+    for bad in ["", ":", "1:60", "1:2:3:4", "a", "-1", "1.2.3", "1.5:00", "9999999999"] { assert read_time(bad) is .None }
+    assert seconds_text(3_723_005) == "3723.005" && time_words(3_723_500) == "1:02:03" && time_words(61_000) == "1:01"
+}
+
+test "pages are counted from one, stay in order and are checked" {
+    assert read_pages("1-3, 7, 10-", 12) == .Ok([0, 1, 2, 6, 9, 10, 11]) && read_pages("-2", 5) == .Ok([0, 1]) && read_pages("3,1,3", 5) == .Ok([2, 0])
+    for bad in ["", ",", "0", "6", "4-2", "a", "1-2-3", "-", "1-99"] { assert read_pages(bad, 5) is .Err(_) }
+    assert other_pages([0, 2], 4) == [1, 3] && page_ranges([0, 1, 2, 6, 4]) == "1-3,7,5"
+}
+
+test "renaming keeps the ending and reads each part once" {
+    let r = RenameRule { pattern: "{name}-{n}" }
+    assert r.apply("/a/IMG.JPG", false, "", 0, 12) == .Ok("IMG-01.JPG") && r.apply("/a/v1.2", true, "", 11, 12) == .Ok("v1.2-12")
+    assert r.apply("/a/x{n}.txt", false, "", 0, 1) == .Ok("x{n}-1.txt")
+    assert RenameRule { pattern: "{date} {name}", find: "IMG_", put: "" }.apply("/a/IMG_7.png", false, "2026-12-29", 0, 1) == .Ok("2026-12-29 7.png")
+    assert RenameRule { case: "title" }.apply("/a/ÉTÉ au lac.png", false, "", 0, 1) == .Ok("Été Au Lac.png")
+    assert RenameRule { pattern: "{odd}{" }.apply("/a/b.c", false, "", 0, 1) == .Ok("{odd}{.c")
+    for bad in ["a/b", "..", "", "a:b", "con"] { assert RenameRule { pattern: bad.clone() }.apply("/a/b.c", false, "", 0, 1) is .Err(_) }
+    assert RenameRule { pattern: ".x" }.apply("/a/b", false, "", 0, 1) is .Err(_)
+}
+
+test "names that swap or follow each other are moved without losing one" {
+    let chain = order_moves([moved("/1", "/2"), moved("/2", "/3"), moved("/9", "/9")], "spare")
+    assert chain == [moved("/2", "/3"), moved("/1", "/2")]
+    let swap = order_moves([moved("/d/a", "/d/b"), moved("/d/b", "/d/a")], "spare")
+    assert swap == [moved("/d/b", "/d/b.spare-0"), moved("/d/a", "/d/b"), moved("/d/b.spare-0", "/d/a")]
+    // Played on a list of names, every order must end right, and nothing may be written over.
+    for size in [3u64, 4, 5] {
+        let moves = [moved("/${i}", "/${(i + 1) % size}") for i in 0..size]
+        moves.push(moved("/x", "/y")); moves.push(moved("/z", "/x"))
+        let held: Map<str, str> = Map.new()
+        for m in moves { held.insert(m.from.clone(), m.from.clone()) }
+        let steps = order_moves(moves, "s")
+        for m in steps {
+            assert held.get_view(m.to) is .None
+            let .Some(what) = held.get_cloned(m.from) else { assert false; return }
+            let _ = held.remove(m.from)
+            held.insert(m.to.clone(), what)
+        }
+        for m in moves { assert held.get_cloned(m.to) == .Some(m.from.clone()) }
+        for m in undo_moves(steps) { let .Some(what) = held.get_cloned(m.from) else { assert false; return }; let _ = held.remove(m.from); held.insert(m.to.clone(), what) }
+        for m in moves { assert held.get_cloned(m.from) == .Some(m.from.clone()) }
+    }
+    assert order_moves([moved("/a.txt", "/A.txt")], "s") == [moved("/a.txt", "/A.txt")]
+}
+
+test "two files never get one name" {
+    assert moves_clash([moved("/a", "/x.txt"), moved("/b", "/X.txt")]) is .Some(_) && moves_clash([moved("/a", "/x"), moved("/b", "/y")]) is .None
+    assert free_name("photo", "small", "jpg", 1) == "photo-small.jpg" && free_name("photo", "", "tar.gz", 3) == "photo-3.tar.gz"
+    let long = free_name(std.text.join(["ފ" for _ in 0..300u64], ""), "small", "jpg", 2)
+    assert long.len() <= NAME_MAX && long.ends_with("-small-2.jpg")
+}
+
+test "a folder is sorted by kind, month or ending" {
+    assert sorted_folder("kind", file("/a.png"), "") == "Pictures" && sorted_folder("kind", file("/a.xlsx"), "") == "Documents" && sorted_folder("kind", file("/a"), "") == "Other"
+    assert sorted_folder("month", file("/a.png"), "2026-12") == "2026-12" && sorted_folder("ending", file("/a.png"), "") == "PNG" && sorted_folder("ending", file("/a"), "") == "Other"
+}
+
+test "each form is accepted as it opens, or says what is missing" {
+    for t in MEDIA_TOOLS {
+        let (fields, values) = media_fields(t, [file("/a/b.docx")], CAN_ANY_FILM)
+        assert fields.len() == values.len()
+        let read = read_media(t, values)
+        if read is .Err(p) { assert p.at < fields.len() && !p.why.is_empty() }
+        let must = t == .Resize || t == .TakePages || t == .Rename || t == .MoveTo || t == .CopyTo
+        assert (read is .Err(_)) == must
+    }
+}
+
+test "forms say which answer is wrong" {
+    assert read_media(.Trim, ["0:10", "0:05", "exact"]) is .Err(p) && p.at == 1
+    assert read_media(.Trim, ["0:10", "0:15", "fast"]) == .Ok(.Film { work: .Trim { from: 10_000, end: .Some(15_000), exact: false } })
+    assert read_media(.Checksum, ["sha256", "D41D8CD98F00B204E9800998ECF8427E"]) == .Ok(.Checksum { kind: "md5", expect: "d41d8cd98f00b204e9800998ecf8427e" })
+    assert read_media(.Checksum, ["sha256", "xyz"]) is .Err(p) && p.at == 1
+    assert read_media(.MoveTo, ["Documents"]) is .Err(_) && read_media(.MoveTo, ["~/a/../../b"]) is .Err(_) && read_media(.CopyTo, ["~/b"]) == .Ok(.Copy { to: "~/b" })
+    assert read_media(.Pack, ["a/b", "zip"]) is .Err(_) && read_media(.SplitPdf, ["0"]) is .Err(_)
+    assert read_media(.Rename, ["{name}", "", "", "keep", "1"]) is .Err(_)
+}
+
+test "a name can be written in any script" {
+    assert RenameRule { pattern: "é{n}" }.apply("/a/b.png", false, "", 0, 1) == .Ok("é1.png") && RenameRule { pattern: "{name}–{n} ފޮޓޯ{" }.apply("/a/b.png", false, "", 0, 1) == .Ok("b–1 ފޮޓޯ{.png")
+    // A dot where the check of the first letters ends is still inside the name.
+    assert valid_file_name("${"a".repeat(79)}.b.png")
+}
+
+test "an open end is checked at once, however many pages there could be" {
+    assert read_media(.TakePages, ["10-", "keep"]) is .Ok(_) && read_media(.TakePages, ["900000-, 1-", "keep"]) is .Ok(_)
+    let .Ok(all) = read_pages("1-, 5-", 200_000) else { assert false; return }
+    assert all.len() == 200_000 && other_pages(all, 200_000).is_empty()
+}

@@ -1,0 +1,19 @@
+{
+  "name": "text-tools",
+  "title": "Text Tools",
+  "version": "1.0.0",
+  "protocol": 1,
+  "icon": "🔤",
+  "description": "Live text transforms and stats built with the Vein TypeScript kit",
+  "run": ["node", "main.ts"],
+  "commands": [
+    {
+      "name": "transform",
+      "title": "Text Tools",
+      "description": "Change case, slugify, encode Base64/URL, and inspect stats",
+      "icon": "🔤",
+      "keywords": ["case", "slug", "base64", "url", "typescript", "text"]
+    }
+  ],
+  "permissions": ["clipboard:write"]
+}

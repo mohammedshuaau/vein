@@ -1,0 +1,310 @@
+/// Active extension views: local filtering, actions, scrolling and panel height.
+namespace vein
+
+/// One row of cards.
+pub const GRID_ROW_H: f32 = 116.0
+
+/// The top view of the active extension, if any.
+pub fn State.ext_top_view(s: State) -> Option<ExtView> {
+    match s.ext { .Some(x) => if x.stack.is_empty() { .None } else { .Some(x.stack[x.stack.len() - 1].view.clone()) }, .None => .None }
+}
+
+/// Only the page on top, because the others can hold a lot and this is asked with every drawing.
+fn State.ext_top(s: State) -> Option<ExtFrame> { match s.ext { .Some(x) => if x.stack.is_empty() { .None } else { .Some(x.stack[x.stack.len() - 1].clone()) }, .None => .None } }
+
+/// Items visible in the active extension List or Grid view (locally filtered when `live` is false).
+pub fn State.ext_items(s: State) -> Vec<ExtItem> {
+    let .Some(frame) = s.ext_top() else { return [] }
+    let (live, items): (bool, Vec<ExtItem>) = match frame.view {
+        .List { live, items, .. } => (live, items)
+        .Grid { live, items, .. } => (live, items)
+        _ => return []
+    }
+    let q = frame.query.trim()
+    if live || q.is_empty() { return items }
+    [it.clone() for it in items if matches(q, it.title) || matches(q, it.subtitle) || matches(q, it.accessory)]
+}
+
+/// Actions for the active extension's selected item or detail/form view.
+pub fn State.ext_current_actions(s: State) -> (str, Vec<ExtAction>, str) {
+    let .Some(sess) = s.ext.clone() else { return ("", [], "") }
+    if sess.stack.is_empty() { return ("", [], "") }
+    let frame = sess.stack[sess.stack.len() - 1].clone()
+    match frame.view {
+        .List { .. } | .Grid { .. } => {
+            let items = s.ext_items()
+            if frame.sel >= items.len() { return ("", [], "") }
+            let it = items[frame.sel].clone()
+            let actions = it.actions.clone()
+            if !it.markdown.is_empty() && !has_push_action(actions) {
+                actions.push(ExtAction { title: "View Details", kind: "push", target: "", icon: "doc.text.fill" })
+            }
+            (it.title, actions, it.id)
+        }
+        .Detail { title, actions, .. } => (if title.is_empty() { sess.ext.title } else { title }, actions, "")
+        .Form { title, submit_title, .. } => (if title.is_empty() { sess.ext.title } else { title }, [ExtAction { title: submit_title, kind: "run", target: "submit" }], "")
+    }
+}
+
+fn has_push_action(actions: Vec<ExtAction>) -> bool {
+    for a in actions { if a.kind == "push" { return true } }
+    false
+}
+
+/// Runs the primary (first) action in the active extension view, or submits an active Form view (`EXT-16`).
+fn State.ext_run_primary(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.ext.clone() is .Some(sess) && sess.busy is .Running { .. } { return }
+    if s.ext_top_view() is .Some(.Form { .. }) { s.ext_form_submit(); return }
+    let (_, actions, item_id) = s.ext_current_actions()
+    if actions.is_empty() { return }
+    s.ext_do_action(actions[0].clone(), item_id, mut cmds)
+}
+
+/// Opens something that an extension names. Without the right to start programs it is told which extension wanted it.
+fn opening_for(ext: ExtManifest, target: str) -> Effect { .OpenFor { target: target.clone(), title: if ext.permissions.contains("run") { "" } else { ext.title.clone() } } }
+
+/// Opens what a result on the home screen stands for. The extension may have been taken away, or not be allowed any more.
+fn State.open_ext_result(mut s: State, name: str, target: str) {
+    let .Some(ext) = s.ext_manifest(name) else { return }
+    if !s.prefs.trusted_extensions.contains(trust_key(ext)) { s.note = .Some(Note { text: "${ext.title} is not allowed to run any more", ok: false }); return }
+    s.effects.push(opening_for(ext, target))
+    s.hide()
+}
+
+/// Performs one extension action: enforces declared permissions & safe schemes on built-in verbs.
+fn State.ext_do_action(mut s: State, a: ExtAction, item_id: str, mut cmds: ui.Cmds<Msg>) {
+    if s.ext.clone() is .Some(sess) {
+        if ext_allows_action(sess.ext, a) is .Err(reason) {
+            s.note = .Some(Note { text: reason, ok: false })
+            return
+        }
+    }
+    match a.kind {
+        "open" => {
+            if s.ext.clone() is .Some(x) { s.effects.push(opening_for(x.ext, a.target)) }
+            s.ext_exit(); s.hide()
+        }
+        "reveal" => { s.effects.push(.Reveal { target: a.target.clone() }); s.ext_exit(); s.hide() }
+        "copy" => { s.effects.push(.CopyText { text: a.target.clone() }); s.note = .Some(.{ text: "Copied" }) }
+        "paste" => {
+            s.effects.push(.CopyText { text: a.target.clone() })
+            if a.target.contains("\n") || a.target.contains("\r") || a.target.contains("\u{1b}") {
+                s.note = .Some(.{ text: "Copied. Not pasted automatically because it contains line breaks or control codes." })
+            } else if s.can_paste {
+                s.effects.push(.PasteText { text: a.target.clone() }); s.ext_exit(); s.hide()
+            } else {
+                s.note = .Some(.{ text: "Copied. ${permission_request("paste straight away")}" })
+            }
+        }
+        "push" => {
+            if a.target.is_empty() && s.ext_push_inline_markdown(item_id) { return }
+            s.ext_call_action(a, item_id, true, mut cmds)
+        }
+        "run" => s.ext_call_action(a, item_id, false, mut cmds)
+        _ => {}
+    }
+}
+
+fn State.ext_push_inline_markdown(mut s: State, item_id: str) -> bool {
+    let items = s.ext_items()
+    let .Some(sess) = s.ext.clone() else { return false }
+    if sess.stack.is_empty() { return false }
+    let sel = sess.stack[sess.stack.len() - 1].sel
+    // The menu can stand over a list that changed since.
+    if sel < items.len() && items[sel].id != item_id { sel = for i in 0..items.len() { if items[i].id == item_id { break i } } else { items.len() } }
+    if sel >= items.len() || items[sel].markdown.is_empty() { return false }
+    let it = items[sel].clone()
+    let cols = ((s.skin.width - 52.0) / 7.8).to_u64()
+    let view = ExtView.Detail { title: it.title.clone(), markdown: it.markdown.clone(), actions: it.actions.clone() }
+    let frame = ExtFrame { view, md: parse_markdown(it.markdown, cols) }
+    // An answer that is still on its way belongs to the list below, not to this page.
+    if sess.loading { s.effects.push(.Ext { work: .GiveUp { req: s.ext_req } }); sess.loading = false; sess.busy = .Idle }
+    s.ext_req += 1
+    if sess.stack.len() >= EXT_STACK_MAX { sess.stack[sess.stack.len() - 1] = frame } else { sess.stack.push(frame) }
+    s.ext = .Some(sess)
+    true
+}
+
+fn State.ext_call_action(mut s: State, a: ExtAction, item_id: str, push: bool, mut cmds: ui.Cmds<Msg>) {
+    let .Some(sess) = s.ext.clone() else { return }
+    if sess.busy is .Running { .. } { return }
+    s.ext_req += 1
+    let req = s.ext_req
+    let payload = encode_action(req, ActionCall { command: sess.command.clone(), item_id: item_id.clone(), action: a.title.clone(), target: a.target.clone() })
+    let ext = sess.ext.clone()
+    sess.loading = true
+    sess.busy = .Running { label: if a.title.trim().is_empty() { "Working…" } else { "${a.title.trim()}…" } }
+    s.ext = .Some(sess)
+    s.note = .None
+    s.effects.push(.Ext { work: .Call { req, ext, payload, push } })
+    let _ = cmds
+}
+
+/// Steps left/right inside an extension Grid (`EXT-14`) or cycles dropdowns inside an extension Form (`EXT-16`).
+fn State.ext_step(mut s: State, by: i64) {
+    let items = s.ext_items()
+    let view_h = s.list_h()
+    let .Some(sess) = s.ext.clone() else { return }
+    if sess.stack.is_empty() { return }
+    let top = sess.stack.len() - 1
+    match sess.stack[top].view {
+        .Grid { columns, .. } => {
+            let n = items.len()
+            if n == 0 { return }
+            let sel = if by > 0 { (sess.stack[top].sel + 1) % n } else { (sess.stack[top].sel + n - 1) % n }
+            sess.stack[top].sel = sel
+            let cols = std.num.clamp<u64>(columns, 2, 4)
+            let row = sel / cols
+            let y = row.to_f32() * GRID_ROW_H + LIST_PAD
+            let off = sess.stack[top].offset
+            if off > y - LIST_PAD { off = y - LIST_PAD }
+            if off < y + GRID_ROW_H + LIST_PAD - view_h { off = y + GRID_ROW_H + LIST_PAD - view_h }
+            let total = ((n + cols - 1) / cols).to_f32() * GRID_ROW_H + LIST_PAD * 2.0
+            sess.stack[top].offset = ext_bound(off, total, view_h)
+            s.ext = .Some(sess); s.wheel = false
+        }
+        .Form { .. } => s.ext_form_step(by)
+        _ => {}
+    }
+}
+
+/// Moves selection or scrolls inside an extension view (vertical stepping by `columns` in Grid).
+fn State.ext_move(mut s: State, by: i64) {
+    let items = s.ext_items()
+    let view_h = s.list_h()
+    let row_h = s.skin.row
+    let .Some(sess) = s.ext.clone() else { return }
+    if sess.stack.is_empty() { return }
+    let top = sess.stack.len() - 1
+    match sess.stack[top].view {
+        .List { .. } => {
+            let n = items.len()
+            if n == 0 { return }
+            let sel = if by > 0 { (sess.stack[top].sel + 1) % n } else { (sess.stack[top].sel + n - 1) % n }
+            sess.stack[top].sel = sel
+            let y = sel.to_f32() * row_h + LIST_PAD
+            let off = sess.stack[top].offset
+            if off > y - LIST_PAD { off = y - LIST_PAD }
+            if off < y + row_h + LIST_PAD - view_h { off = y + row_h + LIST_PAD - view_h }
+            sess.stack[top].offset = ext_bound(off, n.to_f32() * row_h + LIST_PAD * 2.0, view_h)
+        }
+        .Grid { columns, .. } => {
+            let n = items.len()
+            if n == 0 { return }
+            let cols = std.num.clamp<u64>(columns, 2, 4)
+            let cur = sess.stack[top].sel
+            let sel = if by > 0 { if cur + cols < n { cur + cols } else { cur % cols } }
+                else { if cur >= cols { cur - cols } else { n - 1 } }
+            sess.stack[top].sel = sel
+            let y = (sel / cols).to_f32() * GRID_ROW_H + LIST_PAD
+            let off = sess.stack[top].offset
+            if off > y - LIST_PAD { off = y - LIST_PAD }
+            if off < y + GRID_ROW_H + LIST_PAD - view_h { off = y + GRID_ROW_H + LIST_PAD - view_h }
+            let total = ((n + cols - 1) / cols).to_f32() * GRID_ROW_H + LIST_PAD * 2.0
+            sess.stack[top].offset = ext_bound(off, total, view_h)
+        }
+        .Detail { .. } => {
+            let total = md_total_h(sess.stack[top].md) + 28.0
+            sess.stack[top].offset = ext_bound(sess.stack[top].offset + by.to_f32() * 60.0, total, view_h)
+        }
+        .Form { fields, .. } => if !fields.is_empty() {
+            let n = fields.len()
+            let at = if by > 0 { (sess.stack[top].form_at + 1) % n } else { (sess.stack[top].form_at + n - 1) % n }
+            sess.stack[top].form_at = at
+            // The field in use, and the one after it when there is room.
+            let y = at.to_f32() * EXT_FIELD_H
+            let off = std.num.min<f32>(sess.stack[top].offset, y)
+            sess.stack[top].offset = ext_bound(std.num.max<f32>(off, y + EXT_FIELD_H * 2.0 - view_h), form_h(n), view_h)
+        }
+    }
+    s.ext = .Some(sess)
+    s.wheel = false
+}
+
+fn State.ext_scroll(mut s: State, by: f32) {
+    let items = s.ext_items()
+    let view_h = s.list_h()
+    let row_h = s.skin.row
+    let .Some(sess) = s.ext.clone() else { return }
+    if sess.stack.is_empty() { return }
+    let top = sess.stack.len() - 1
+    let total = match sess.stack[top].view {
+        .List { .. } => items.len().to_f32() * row_h + LIST_PAD * 2.0
+        .Grid { columns, .. } => ((items.len() + columns - 1) / columns).to_f32() * GRID_ROW_H + LIST_PAD * 2.0
+        .Detail { .. } => md_total_h(sess.stack[top].md) + 28.0
+        .Form { fields, .. } => form_h(fields.len())
+    }
+    sess.stack[top].offset = ext_bound(sess.stack[top].offset + by, total, view_h)
+    s.ext = .Some(sess)
+    s.wheel = true
+}
+
+/// One field of a form, with its name and the space below it.
+pub const EXT_FIELD_H: f32 = 64.0
+pub const EXT_FORM_PAD: f32 = 14.0
+
+fn form_h(fields: u64) -> f32 { fields.to_f32() * EXT_FIELD_H + EXT_FORM_PAD * 2.0 }
+
+/// How high all rows of a list or grid are.
+fn view_rows_h(view: ExtView, n: u64, row_h: f32) -> f32 {
+    LIST_PAD * 2.0 + match view { .Grid { columns, .. } => ((n + columns - 1) / columns).to_f32() * GRID_ROW_H, _ => n.to_f32() * row_h }
+}
+
+fn State.ext_jump(mut s: State, last: bool) {
+    let items = s.ext_items()
+    let view_h = s.list_h()
+    let row_h = s.skin.row
+    let .Some(sess) = s.ext.clone() else { return }
+    if sess.stack.is_empty() { return }
+    let top = sess.stack.len() - 1
+    match sess.stack[top].view {
+        .List { .. } | .Grid { .. } => if !items.is_empty() {
+            let n = items.len()
+            sess.stack[top].sel = if last { n - 1 } else { 0 }
+            let total = view_rows_h(sess.stack[top].view, n, row_h)
+            sess.stack[top].offset = if last { ext_bound(total, total, view_h) } else { 0.0 }
+        }
+        .Detail { .. } => {
+            let total = md_total_h(sess.stack[top].md) + 28.0
+            sess.stack[top].offset = if last { ext_bound(total, total, view_h) } else { 0.0 }
+        }
+        .Form { .. } => {}
+    }
+    s.ext = .Some(sess)
+    s.wheel = false
+}
+
+pub fn md_total_h(lines: Vec<MdLine>) -> f32 {
+    let h: f32 = 0.0
+    for i in 0..lines.len() { h += md_row_height(lines, i) }
+    h
+}
+
+fn ext_bound(y: f32, total: f32, view_h: f32) -> f32 {
+    let most = total - view_h
+    if y < 0.0 || most <= 0.0 { 0.0 } else if y > most { most } else { y }
+}
+
+/// Height wanted by the active extension view.
+fn State.ext_want_h(s: State) -> f32 {
+    let failed = match s.ext { .Some(x) => !x.error.is_empty(), .None => false }
+    let .Some(frame) = s.ext_top() else { return if failed { EMPTY_H } else { WAIT_H } }
+    match frame.view {
+        .List { .. } => {
+            let n = s.ext_items().len()
+            if n == 0 { EMPTY_H } else { n.to_f32() * s.skin.row + LIST_PAD * 2.0 }
+        }
+        .Grid { columns, .. } => {
+            let n = s.ext_items().len()
+            if n == 0 { EMPTY_H } else { ((n + columns - 1) / columns).to_f32() * GRID_ROW_H + LIST_PAD * 2.0 }
+        }
+        .Detail { .. } => {
+            let h = md_total_h(frame.md) + 28.0
+            if h < EMPTY_H { EMPTY_H } else { h }
+        }
+        .Form { fields, .. } => {
+            let h = form_h(fields.len())
+            if h < EMPTY_H { EMPTY_H } else { h }
+        }
+    }
+}

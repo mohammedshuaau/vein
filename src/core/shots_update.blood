@@ -1,0 +1,171 @@
+/// What follows from a capture: the history, the message, reading its words, and the settings of captures.
+namespace vein
+
+/// Saves the history, and gets it ready for typing.
+fn State.keep_shots(mut s: State) {
+    s.shots.keys = [shot_key(o) for o in s.shots.list]
+    s.effects.push(.Shots { work: .Save })
+}
+
+fn State.update_shots(mut s: State, move msg: ShotsMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Loaded { list } => {
+            // Something can have been captured before the file was read.
+            let newer = s.shots.list.clone()
+            s.shots.list = tidy_shots(list)
+            for i in 0..newer.len() { add_shot(mut s.shots.list, newer[newer.len() - 1 - i]) }
+            s.shots.loaded = true
+            s.shots.keys = [shot_key(o) for o in s.shots.list]
+            if !newer.is_empty() { s.effects.push(.Shots { work: .Save }) }
+            if s.place == .Shots && s.page == .List { s.refresh_followed() }
+            s.learn_next()
+        }
+        .Can { can, gone } => {
+            let new = s.shots.can != .Some(can)
+            if !new && gone == s.shots.gone { return }
+            s.shots.can = .Some(can)
+            s.shots.gone = gone
+            if new { s.reindex(); s.plan_pictures(); s.learn_clips() }
+            if s.page == .List && (new || s.place == .Shots) { s.refresh_followed() }
+        }
+        .Rolling { run } => if s.shots.taking is .Some(j) && j.run == run {
+            s.shots.rolling = true
+            s.effects.push(.Shots { work: .Mark { on: true } })
+            s.reindex()
+            s.say("Recording. Open Vein to stop it", true)
+        }
+        .Reading { run } => if s.shots.taking is .Some(j) && j.run == run { s.say("Reading…", true) }
+        .Taken { run, end } => s.shot_taken(run, end)
+        .Learned { path, words } => {
+            if s.shots.learning == path { s.shots.learning = "" }
+            // It was switched off meanwhile, so nothing is kept.
+            if !s.prefs.shots.words { return }
+            // Its disk can come back, so it is not taken for read.
+            let found = words ?? ""
+            if words is .None && !s.shots.gone.contains(path) { s.shots.gone.push(path.clone()) }
+            for i in 0..s.shots.list.len() {
+                if words is .None || s.shots.list[i].path != path { continue }
+                s.shots.list[i].words = cap_str(found, SHOT_WORDS_MAX)
+                s.shots.list[i].read = true
+                s.shots.unsaved = true
+                s.shots.keys[i] = shot_key(s.shots.list[i])
+            }
+            s.learn_next()
+            if s.shots.learning.is_empty() && s.shots.unsaved { s.shots.unsaved = false; s.effects.push(.Shots { work: .Save }) }
+        }
+        .Read { run, codes, text } => {
+            if run != s.run || !s.shown || s.page != .Busy { return }
+            let title = s.heading.clone()
+            s.leave_page()
+            if text.is_empty() { s.follow(); s.note = .Some(Note { text: if codes { "No code was found in it" } else { "There are no words in it" }, ok: false }); return }
+            s.show_dev_output(title, DevOut { ok: true, text: std.text.join([visible(l) for l in text.lines()], "\n"), copy: text.clone() })
+            if !codes { s.effects.push(.CopyText { text }); s.note = .Some(Note { text: "Copied" }) }
+        }
+        .Colour { rgb } => if rgb is .Some(n) {
+            let hex = hex_of(n)
+            s.effects.push(.CopyText { text: hex.clone() })
+            s.say("Copied $hex", true)
+        }
+        .Copied { ok } => { if ok { s.forget_now() }; s.say(if ok { "Copied" } else { "It could not be copied" }, ok) }
+        .Draw { msg: m } => s.update_drawing(move m)
+    }
+    let _ = cmds
+}
+
+/// `#38BDF8`
+pub fn hex_of(n: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "#"
+    for by in [20u32, 16, 12, 8, 4, 0] { let d = (n >> by & 15).to_u64(); out.push(digits[d..d + 1]) }
+    out
+}
+
+fn State.shot_taken(mut s: State, run: u64, end: ShotEnd) {
+    let .Some(job) = s.shots.taking.clone() else { return }
+    if job.run != run { return }
+    s.shots.taking = .None
+    if s.shots.rolling { s.shots.rolling = false; s.effects.push(.Shots { work: .Mark { on: false } }) }
+    if job.kind.moves() { s.reindex(); if s.shown && s.page == .List { s.refresh() } }
+    if end.refused { s.say(capture_request(), false); return }
+    if job.kind == .Words || job.kind == .Codes { s.shot_said(job.kind, end); return }
+    if !end.problem.is_empty() { s.say(end.problem, false) }
+    if end.made.is_empty() {
+        // After Escape the user knows. A recording that was stopped before it began has a message to take back.
+        if job.kind.moves() && end.problem.is_empty() { s.say("Nothing was recorded", false) }
+        return
+    }
+    for i in 0..end.made.len() { add_shot(mut s.shots.list, end.made[end.made.len() - 1 - i]) }
+    for o in end.made { s.shots.gone.retain({ g => g != o.path }) }
+    s.keep_shots()
+    let first = end.made[0].path.clone()
+    if job.prefs.copy && !job.kind.moves() { s.effects.push(.Shots { work: .CopyPicture { path: first.clone() } }) }
+    s.show_taken(job, end, first)
+    // Last, because reading the words takes a while on the thread that copies and draws.
+    s.learn_next()
+}
+
+fn State.show_taken(mut s: State, job: ShotJob, end: ShotEnd, first: str) {
+    if !end.problem.is_empty() { return }
+    let said = if end.made.len() == 1 { "Saved ${shorten(visible(file_name(first)), 60)}" } else { "Saved ${end.made.len()} pictures" }
+    if job.prefs.after == "draw" && !job.kind.moves() && (s.shots.can ?? 0) & SHOT_DRAW != 0 && s.shots.drawing is .None { s.open_drawing(first) }
+    else if job.prefs.after == "quiet" { s.say(said, true) }
+    else { s.present_shot(first, said) }
+}
+
+fn State.shot_said(mut s: State, k: ShotKind, end: ShotEnd) {
+    if !end.problem.is_empty() { s.say(end.problem, false); return }
+    let text = end.text.clone()
+    if text.is_empty() { return }
+    s.effects.push(.CopyText { text: text.clone() })
+    let line = shorten(visible(first_line(text)), 44)
+    // Signs that nobody sees can change what a line does where it is pasted.
+    if has_control_chars(text.replace("\r\n", "").replace("\n", "").replace("\t", "")) { s.say("Copied, but it holds hidden signs. Look at it before you paste", false); return }
+    // A code can lead anywhere, so it is shown and copied but never opened.
+    let more = text.lines().len()
+    // A second line that nobody sees could be a command, which runs when it is pasted into a terminal.
+    if k == .Codes && more > 1 { s.say("Copied ${more} lines from the code. Read them before you paste", false); return }
+    s.say(if k == .Codes { "Copied what the code says: $line" } else { "Copied “$line”" }, true)
+}
+
+/// Reads the words of the next picture that has not been read, one at a time. Only while the user wants to search them.
+fn State.learn_next(mut s: State) {
+    if !s.prefs.shots.words || !s.shots.loaded || !s.shots.learning.is_empty() || (s.shots.can ?? 0) & SHOT_WORDS == 0 { return }
+    for o in s.shots.list {
+        if o.read || s.shots.gone.contains(o.path) || (MediaFile { path: o.path.clone() }).kind() != .Picture { continue }
+        s.shots.learning = o.path.clone()
+        s.effects.push(.Shots { work: .Learn { path: o.path.clone() } })
+        return
+    }
+}
+
+fn State.submit_shots(mut s: State, op: ShotForm, mut cmds: ui.Cmds<Msg>) {
+    match op {
+        .Film { gif } => {
+            let front = s.values[0] == "front"
+            let limit = std.num.min<u64>(whole(s.values[1]) ?? 10, if gif { GIF_LIMIT } else { FILM_LIMIT })
+            s.leave_page()
+            s.take_shot(ShotJob { run: 0, kind: if gif { .Gif } else { .Film }, prefs: ShotPrefs {}, front, limit })
+        }
+        .Forget => { s.shots.list = []; s.keep_shots(); s.settle("Forgotten. The files stay"); s.focus_list(mut cmds) }
+        .Settings => {
+            let folder = s.values[0].trim()
+            if !is_path(folder) || has_control_chars(folder) || climbs(folder) { s.media_problem(0, "Write the full path of a folder, such as ~/Pictures/Screenshots", mut cmds); return }
+            let name = s.values[1].trim()
+            if name.len() > 200 { s.media_problem(1, "That name is too long", mut cmds); return }
+            let p = ShotPrefs { folder, name, end: s.values[2].clone(), after: s.values[3].clone(), copy: s.values[4] == "yes", wait: whole(s.values[5]) ?? 0, words: s.values.len() > 6 && s.values[6] == "yes" }
+            let was = s.prefs.shots.words
+            s.prefs.shots = p.tidy()
+            s.effects.push(.SavePrefs)
+            if was && !p.words {
+                // What was read goes too.
+                for o in mut s.shots.list { o.words = ""; o.read = false }
+                s.keep_shots()
+            }
+            s.settle("Saved")
+            s.learn_next()
+        }
+    }
+}
+
+/// The question before the list is cleared.
+fn State.forget_question(s: State) -> (str, str) { ("Forget ${how_many(s.shots.list.len(), "capture", "captures")}?", "Only this list and the words read from pictures go. The files stay where they are.") }

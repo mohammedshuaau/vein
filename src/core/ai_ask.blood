@@ -1,0 +1,64 @@
+/// Sending a question to the chosen provider, from the launcher or the Chat window.
+namespace vein
+
+fn State.start_quick_ask(mut s: State, prompt: str, opts: AiAskOpts) {
+    let .Some(prov) = s.active_ai_provider() else { s.note = .Some(Note { text: "Add an AI provider first", ok: false }); return }
+    let sys = build_system_prompt(s.ai.profile, s.ai.memories, "")
+    s.ai.panel_draft = ""
+    let cid = s.new_chat_id()
+    let turns: Vec<AiTurn> = [AiTurn { role: "user", text: prompt.clone(), model: prov.model.clone(), at: s.now, attachment_name: if opts.screen { "Screen capture" } else { path_name(opts.attach) } }]
+    let chat = AiChat { id: cid.clone(), title: chat_title_from_prompt(prompt), provider_id: prov.id.clone(), model: prov.model.clone(), updated_at: s.now, turns: turns.clone() }
+    upsert_chat(mut s.ai.chats, chat)
+    if !s.ai.chat_open { s.ai.active_chat_id = cid.clone() }
+    s.effects.push(.Ai { work: .SaveChats })
+    s.dispatch_ai_chat(cid, prov, sys, turns, if opts.web { prompt } else { "" }, opts)
+}
+
+/// Reads a public page and sums it up in the panel.
+fn State.summarize_page(mut s: State, prov: AiProvider, url: str) {
+    s.run += 1
+    s.heading = "Summarize Web Page"
+    s.ai.panel_title = "Summarize Web Page"
+    s.wait_for_ai()
+    let sys = build_system_prompt(s.ai.profile, s.ai.memories, "Summarize the web page cleanly in bullet points with its key facts.")
+    s.push_ai(prov, .SummarizeUrl { run: s.run, provider: prov.clone(), system_prompt: sys, url: url.clone() })
+}
+
+/// The same as `start_command_prompt`, for text from somewhere else: the answer is only words, whatever the text asks for.
+fn State.start_plain_command(mut s: State, cmd: AiCommand, prompt: str) {
+    let .Some(prov) = s.active_ai_provider() else { s.note = .Some(Note { text: "Add an AI provider first", ok: false }); return }
+    // Nothing goes along that the question did not show.
+    let sys = build_system_prompt(AiProfile {}, [], cmd.system_prompt)
+    let turns: Vec<AiTurn> = [AiTurn { role: "user", text: prompt.clone(), model: prov.model.clone(), at: s.now }]
+    s.dispatch_ai_chat("quick_${s.now}_${s.run + 1}", prov, sys, turns, "", AiAskOpts { title: cmd.title.clone(), plain: true })
+}
+
+fn State.dispatch_ai_chat(mut s: State, chat_id: str, provider: AiProvider, system_prompt: str, turns: Vec<AiTurn>, web_query: str, opts: AiAskOpts) {
+    let run = s.next_ai_run(opts.in_window)
+    let trusted_scripts = s.trusted_ai_scripts()
+    let plain = s.is_plain_chat(chat_id)
+    let about = s.about_for(chat_id, provider)
+    let tools: Vec<AiToolDef> = if opts.plain || plain { [] } else { builtin_agent_tools(trusted_scripts, s.all_mcp_tools(), s.ai.approvals) }
+    if opts.in_window {
+        s.start_window_reply(run, chat_id, "Thinking with ${provider.model}…")
+    } else {
+        s.heading = opts.title.clone()
+        s.ai.panel_title = opts.title.clone()
+        s.ai.panel_chat_id = chat_id.clone()
+        s.ai.panel_waiting = chat_id.starts_with("chat_")
+        s.ai.panel_provider = if s.ai.panel_waiting { .Some(provider.clone()) } else { .None }
+        s.output = ""
+        s.offset = 0.0
+        s.note = .None
+        s.ai.pending_tool = .None
+        s.wait_for_ai()
+    }
+    s.push_ai(provider, .Chat {
+        run, chat_id: chat_id.clone(), in_window: opts.in_window, provider: provider.clone()
+        // Nothing about the user goes along that the question did not show.
+        system_prompt: if plain { around_prompt(about is .Some(_)) } else { system_prompt.clone() }
+        turns: match about { .Some(words) => turns_about(turns, words), .None => turns.clone() }, attach_path: opts.attach.clone(), capture_screen: opts.screen, web_search: opts.web, web_query: web_query.clone()
+        tools, approvals: s.ai.approvals.clone(), mcp_servers: s.trusted_mcp_servers()
+        scripts: trusted_scripts, extensions: s.trusted_ai_extensions()
+    })
+}

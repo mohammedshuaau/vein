@@ -1,0 +1,296 @@
+/// Cross-platform pure validators & parsers for network and machine developer tools (`DEV-17`..`DEV-24`).
+namespace vein
+
+/// Validates an HTTP request URL and method before touching the network (`DEV-17`).
+pub fn validate_http_request(method_in: str, url_in: str, header_in: str) -> Option<(str, str, Vec<str>)> {
+    let method = upper_ascii(method_in.trim())
+    let ok_m = match method { "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" => true, _ => false }
+    if !ok_m { return .None }
+    let url = url_in.trim()
+    let low = lower(url)
+    if !low.starts_with("https://") && !low.starts_with("http://") { return .None }
+    for b in std.bytes.of_str(url) { if b < 33 || b == 127 { return .None } }
+    let parsed = match try std.url.parse(url) { .Ok(u) => u, .Err(_) => return .None }
+    if parsed.host.is_empty() { return .None }
+    let headers: Vec<str> = []
+    if !header_in.trim().is_empty() {
+        for raw in header_in.split(";") {
+            let h = raw.trim()
+            if h.is_empty() { continue }
+            // A semicolon also stands within one header, as in `application/json; charset=utf-8`.
+            if !headers.is_empty() && !begins_header(h) && !has_control_chars(h) { let last = headers.len() - 1; headers[last] = "${headers[last]}; $h"; continue }
+            if !h.contains(":") || h.starts_with("@") || has_control_chars(h) || h.contains("\n") || h.contains("\r") || headers.len() >= 12 { return .None }
+            headers.push(h)
+        }
+    }
+    .Some((method, url, headers))
+}
+
+/// Whether a piece begins with the name of a header and a colon.
+fn begins_header(piece: str) -> bool {
+    let .Ok(cut) = try piece.find(":") else { return false }
+    if cut == 0 { return false }
+    for i in 0..cut { let b = piece.byte(i); if !(in_a_word(b) || b == '-') { return false } }
+    true
+}
+
+/// Formats an HTTP response (headers + optional JSON pretty-printed body) for display.
+pub fn format_http_response(method: str, url: str, raw: str) -> DevOut {
+    if raw.trim().is_empty() { return DevOut { ok: false, text: "No response received from $url.", copy: "" } }
+    let norm = raw.replace("\r\n", "\n")
+    let split_at: Option<u64> = try norm.find("\n\n")
+    let (head, body) = match split_at {
+        .Some(cut) => (norm[0..cut].trim(), norm[cut + 2..norm.len()].trim())
+        .None => (norm.trim(), "")
+    }
+    let body_out = if !body.is_empty() && (body.starts_with("{") || body.starts_with("[")) {
+        match try std.json.format_pretty(body) { .Ok(pretty) => pretty, .Err(_) => body.clone() }
+    } else { body.clone() }
+    let text = if body_out.is_empty() { "$method $url\n\n$head" } else { "$method $url\n\n$head\n\n$body_out" }
+    DevOut { ok: true, text, copy: if body_out.is_empty() { head } else { body_out } }
+}
+
+/// Parses listening TCP ports from macOS `lsof`, Windows `netstat`, or Linux `ss` output (`DEV-18`).
+pub fn parse_open_ports(raw: str, format: str) -> DevOut {
+    let rows: Vec<str> = []
+    let seen: Vec<str> = []
+    for line in raw.replace("\r\n", "\n").lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let entry: Option<str> = match format {
+            "lsof" => parse_lsof_line(t)
+            "netstat" => parse_netstat_line(t)
+            _ => parse_ss_line(t)
+        }
+        if entry is .Some(row) && !seen.contains(row) && rows.len() < 80 {
+            seen.push(row.clone())
+            rows.push(row)
+        }
+    }
+    if rows.is_empty() { return DevOut { ok: true, text: "No listening local TCP ports found.", copy: "" } }
+    let out = "Listening TCP ports (${rows.len()}):\n\n${std.text.join(rows, "\n")}"
+    DevOut { ok: true, text: out.clone(), copy: std.text.join(rows, "\n") }
+}
+
+fn parse_lsof_line(t: str) -> Option<str> {
+    if t.starts_with("COMMAND") { return .None }
+    let cols = split_ws(t)
+    if cols.len() < 9 { return .None }
+    let name = cols[0].clone()
+    let pid = cols[1].clone()
+    let addr = cols[8].clone()
+    let port = last_colon_part(addr)
+    if port.is_empty() { return .None }
+    .Some(":$port   $addr   $name (PID $pid)")
+}
+
+fn parse_netstat_line(t: str) -> Option<str> {
+    let cols = split_ws(t)
+    // The word for a port that waits is in the language of the system, but only there nobody is at the other end.
+    if cols.len() < 5 || upper_ascii(cols[0]) != "TCP" || !(cols[2].ends_with(":0") || cols[2] == "*:*") { return .None }
+    let addr = cols[1].clone()
+    let pid = cols[4].clone()
+    let port = last_colon_part(addr)
+    if port.is_empty() { return .None }
+    .Some(":$port   $addr   PID $pid")
+}
+
+fn parse_ss_line(t: str) -> Option<str> {
+    if t.starts_with("State") || t.starts_with("Netid") { return .None }
+    let cols = split_ws(t)
+    if cols.len() < 4 { return .None }
+    let addr = if cols[0] == "LISTEN" { cols[3].clone() } else if cols.len() >= 5 { cols[4].clone() } else { return .None }
+    let port = last_colon_part(addr)
+    if port.is_empty() { return .None }
+    let proc = if cols.len() >= 6 { "  ${cols[cols.len() - 1]}" } else { "" }
+    .Some(":$port   $addr$proc")
+}
+
+/// Parses local IP addresses from macOS `ifconfig`, Windows `ipconfig`, or Linux `ip -o addr` (`DEV-20`).
+pub fn parse_local_ips(raw: str, format: str) -> DevOut {
+    let rows: Vec<str> = []
+    let iface = ""
+    for line in raw.replace("\r\n", "\n").lines() {
+        if format == "ifconfig" {
+            if !line.is_empty() && line.byte(0) != ' ' && line.byte(0) != '\t' && line.contains(":") {
+                iface = line.split(":")[0].trim()
+                continue
+            }
+            let t = line.trim()
+            if t.starts_with("inet ") || t.starts_with("inet6 ") {
+                let cols = split_ws(t)
+                if cols.len() >= 2 {
+                    let addr = cols[1].split("%")[0].clone()
+                    let kind = if cols[0] == "inet" { "IPv4" } else { "IPv6" }
+                    rows.push("$iface  ($kind):  $addr")
+                }
+            }
+        } else if format == "ipconfig" {
+            let t = line.trim()
+            if !line.is_empty() && line.byte(0) != ' ' && t.ends_with(":") {
+                iface = t[0..t.len() - 1].clone()
+            } else if (t.contains("IPv4") || t.contains("IPv6")) && t.contains(":") {
+                let .Ok(cut) = try t.find(":") else { continue }
+                let val = t[cut + 1..t.len()].clone().split("(")[0].trim()
+                let kind = if t.contains("IPv6") { "IPv6" } else { "IPv4" }
+                if !val.is_empty() { rows.push("$iface  ($kind):  $val") }
+            }
+        } else {
+            let cols = split_ws(line.trim())
+            if cols.len() >= 4 && (cols[2] == "inet" || cols[2] == "inet6") {
+                let addr = cols[3].split("/")[0].clone()
+                let kind = if cols[2] == "inet" { "IPv4" } else { "IPv6" }
+                rows.push("${cols[1]}  ($kind):  $addr")
+            }
+        }
+    }
+    if rows.is_empty() { return DevOut { ok: false, text: "No local IP addresses found.", copy: "" } }
+    let first_ip = first_non_loopback_ip(rows)
+    DevOut { ok: true, text: "Local network addresses (offline):\n\n${std.text.join(rows, "\n")}", copy: first_ip }
+}
+
+fn first_non_loopback_ip(rows: Vec<str>) -> str {
+    for r in rows {
+        let parts = r.split(":  ")
+        if parts.len() >= 2 {
+            let ip = parts[1].trim()
+            if ip != "127.0.0.1" && ip != "::1" && !ip.starts_with("fe80:") { return ip }
+        }
+    }
+    if !rows.is_empty() {
+        let parts = rows[0].split(":  ")
+        if parts.len() >= 2 { return parts[1].trim() }
+    }
+    ""
+}
+
+struct SshEntry { alias: str = "", host: str = "", user: str = "", port: str = "" }
+
+/// Parses `~/.ssh/config` into safe read-only host connection summaries (`DEV-21`).
+pub fn parse_ssh_config(raw: str) -> DevOut {
+    let hosts: Vec<str> = []
+    let cur = SshEntry {}
+    for line in raw.replace("\r\n", "\n").lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let (k, v) = split_key_val(t)
+        match lower(k) {
+            "host" => {
+                flush_ssh_host(cur, mut hosts)
+                cur = SshEntry { alias: v }
+            }
+            // What follows holds only under conditions, and belongs to no host.
+            "match" => { flush_ssh_host(cur, mut hosts); cur = SshEntry {} }
+            // The first value counts, as for ssh itself.
+            "hostname" => if cur.host.is_empty() { cur.host = v }
+            "user" => if cur.user.is_empty() { cur.user = v }
+            "port" => if cur.port.is_empty() { cur.port = v }
+            _ => {}
+        }
+    }
+    flush_ssh_host(cur, mut hosts)
+    if hosts.is_empty() { return DevOut { ok: true, text: "No concrete hosts found in ~/.ssh/config.", copy: "" } }
+    let first_alias = hosts[0].split("  ")[0].trim()
+    let out = "SSH hosts (${hosts.len()}):\n\n${std.text.join(hosts, "\n")}"
+    DevOut { ok: true, text: out, copy: "ssh $first_alias" }
+}
+
+fn flush_ssh_host(entry: SshEntry, mut out: Vec<str>) {
+    if entry.alias.is_empty() || out.len() >= 100 { return }
+    let p_str = if !entry.port.is_empty() && entry.port != "22" { ":${entry.port}" } else { "" }
+    let base_dest = if !entry.user.is_empty() && !entry.host.is_empty() { "${entry.user}@${entry.host}" } else { entry.host.clone() }
+    for part in split_ws(entry.alias) {
+        if part.contains("*") || part.contains("?") || part.starts_with("!") { continue }
+        if base_dest.is_empty() { out.push("$part   ->   $part$p_str   (ssh $part)") }
+        else { out.push("$part   ->   $base_dest$p_str   (ssh $part)") }
+    }
+}
+
+/// Formats `docker ps` and `docker images` tab-delimited output (`DEV-22`).
+pub fn format_docker_output(containers_raw: str, images_raw: str) -> DevOut {
+    let lines: Vec<str> = []
+    let c_lines = [l.trim() for l in containers_raw.replace("\r\n", "\n").lines() if !l.trim().is_empty()]
+    lines.push("Containers (${c_lines.len()}):")
+    if c_lines.is_empty() { lines.push("  (none)") } else {
+        for l in c_lines { lines.push("  ${l.replace("\t", "  ·  ")}") }
+    }
+    let i_lines = [l.trim() for l in images_raw.replace("\r\n", "\n").lines() if !l.trim().is_empty()]
+    lines.push("")
+    lines.push("Images (${i_lines.len()}):")
+    if i_lines.is_empty() { lines.push("  (none)") } else {
+        for l in i_lines { lines.push("  ${l.replace("\t", "  ·  ")}") }
+    }
+    let text = std.text.join(lines, "\n")
+    DevOut { ok: true, text: text.clone(), copy: text }
+}
+
+/// Parses POSIX `ps -axo pid,pcpu,pmem,comm` or Windows `tasklist /FO CSV /NH` (`DEV-24`). The first come from the system in order of work, and those
+/// of `tasklist` are put in order of memory here.
+pub fn parse_processes(raw: str, format: str) -> DevOut {
+    let rows: Vec<str> = []
+    let sized: Vec<(u64, str)> = []
+    for line in raw.replace("\r\n", "\n").lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if format == "tasklist" {
+            let cols = [c.trim().replace("\"", "") for c in t.split("\",\"")]
+            if cols.len() >= 5 { sized.push((digits_of(cols[4]), "PID ${cols[1]}   ${cols[4]}   ${cols[0]}")) }
+        } else {
+            if t.starts_with("PID") { continue }
+            let cols = split_ws(t)
+            // A name can have spaces in it.
+            if cols.len() >= 4 && rows.len() < 30 { rows.push("PID ${cols[0]}   CPU ${cols[1]}%   MEM ${cols[2]}%   ${path_name(std.text.join([cols[i].clone() for i in 3..cols.len()], " "))}") }
+        }
+    }
+    sized.sort_by { a, b => b.0.cmp(a.0) }
+    for i in 0..std.num.min<u64>(sized.len(), 30) { rows.push(sized[i].1.clone()) }
+    if rows.is_empty() { return DevOut { ok: false, text: "No process data available.", copy: "" } }
+    let text = "Top processes (${rows.len()}):\n\n${std.text.join(rows, "\n")}"
+    DevOut { ok: true, text: text.clone(), copy: text }
+}
+
+/// The number in a text such as `12.345 K`, whatever sign stands between its thousands.
+fn digits_of(text: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) { if b >= '0' && b <= '9' && n < 1_000_000_000_000 { n = n * 10 + (b - '0').to_u64() } }
+    n
+}
+
+/// One repository (`DEV-23`). Whether it holds changes is not told, because finding out would run programs that the repository names.
+pub fn format_git_repo_line(path: str, branch: str) -> str { "${path_name(path)}  [$branch]  ·  $path" }
+
+fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && b[i] != ' ' && b[i] != '\t' { i += 1 }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+fn split_key_val(line: str) -> (str, str) {
+    let cut = line.len()
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == ' ' || c == '\t' || c == '=' { cut = i; break }
+    }
+    let key = line[0..cut].trim()
+    let rest = if cut < line.len() { line[cut + 1..line.len()].trim() } else { "" }
+    let val = if rest.starts_with("=") { rest[1..rest.len()].trim() } else { rest }
+    (key, val)
+}
+
+fn last_colon_part(addr: str) -> str {
+    let cut: Option<u64> = .None
+    for i in 0..addr.len() { if addr.byte(i) == ':' { cut = .Some(i) } }
+    match cut {
+        .Some(pos) => if pos + 1 < addr.len() { addr[pos + 1..addr.len()].clone() } else { "" }
+        .None => ""
+    }
+}

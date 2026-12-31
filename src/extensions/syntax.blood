@@ -1,0 +1,310 @@
+/// Pure-Blood, linear-time, cross-platform syntax highlighter for all code views (`LOOK-19`).
+namespace vein
+
+pub const MAX_CODE_SPANS: u64 = 48
+
+/// Semantic token kind for syntax-highlighted code spans.
+@derive(Copy, Eq) pub enum TokKind { Plain, Key, Keyword, Type, String, Number, Comment, Punct, Added, Removed }
+
+/// One contiguous styled piece of a code line.
+@derive(Eq) pub struct CodeSpan { kind: TokKind, text: str }
+
+/// Tokenizes one code line into bounded `CodeSpan` runs in `O(n)` time, UTF-8 safe.
+/// Long, because it is a list of cases: what a letter can begin.
+pub fn highlight_line(line: str, raw_lang: str) -> Vec<CodeSpan> {
+    if line.is_empty() { return [] }
+    let lang = normalize_lang(raw_lang)
+    let trimmed = line.trim()
+    if lang == "diff" { return highlight_diff(line) }
+    if lang == "xml" || (lang.is_empty() && trimmed.starts_with("<") && trimmed.contains(">")) {
+        return highlight_xml(line)
+    }
+    let hash_comments = lang == "py" || lang == "sh" || lang == "yaml" || (lang.is_empty() && trimmed.starts_with("#"))
+    let sql_comments = lang == "sql"
+    let out: Vec<CodeSpan> = []
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        if out.len() >= MAX_CODE_SPANS - 1 {
+            push_span(mut out, .Plain, line[i..n].clone())
+            break
+        }
+        let b = line.byte(i)
+        if b == ' ' || b == 9 {
+            let start = i
+            while i < n && (line.byte(i) == ' ' || line.byte(i) == 9) { i += 1 }
+            push_span(mut out, .Plain, line[start..i].clone())
+            continue
+        }
+        if b == '/' && i + 1 < n && line.byte(i + 1) == '/' {
+            push_span(mut out, .Comment, line[i..n].clone())
+            break
+        }
+        if b == '/' && i + 1 < n && line.byte(i + 1) == '*' {
+            let start = i
+            i += 2
+            while i + 1 < n && !(line.byte(i) == '*' && line.byte(i + 1) == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+            push_span(mut out, .Comment, line[start..i].clone())
+            continue
+        }
+        if hash_comments && b == '#' {
+            push_span(mut out, .Comment, line[i..n].clone())
+            break
+        }
+        if sql_comments && b == '-' && i + 1 < n && line.byte(i + 1) == '-' {
+            push_span(mut out, .Comment, line[i..n].clone())
+            break
+        }
+        if b == '"' || b == '\'' || b == '`' {
+            let start = i
+            let end = scan_string(line, i, b)
+            let token = line[start..end].clone()
+            let kind: TokKind = if b == '"' && followed_by_colon(line, end) { .Key } else { .String }
+            push_span(mut out, kind, token)
+            i = end
+            continue
+        }
+        if is_digit(b) || (b == '-' && i + 1 < n && is_digit(line.byte(i + 1)) && prev_allows_neg(out)) {
+            let start = i
+            let end = scan_number(line, i)
+            if end < n && is_ident_start(line.byte(end)) && !is_num_suffix(line, end) {
+                i = end
+                while i < n && is_ident_cont(line.byte(i)) { i += 1 }
+                push_span(mut out, .Plain, line[start..i].clone())
+            } else {
+                i = end
+                push_span(mut out, .Number, line[start..i].clone())
+            }
+            continue
+        }
+        if is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < n && is_ident_cont(line.byte(i)) { i += 1 }
+            let word = line[start..i].clone()
+            let kind = classify_word(word, lang, followed_by_colon(line, i))
+            push_span(mut out, kind, word)
+            continue
+        }
+        if is_punct(b) {
+            let start = i
+            i += 1
+            while i < n && is_punct(line.byte(i)) {
+                let c = line.byte(i)
+                if (c == '/' && i + 1 < n && (line.byte(i + 1) == '/' || line.byte(i + 1) == '*')) || c == '"' || c == '\'' || c == '`' || (hash_comments && c == '#') { break }
+                if sql_comments && c == '-' && i + 1 < n && line.byte(i + 1) == '-' { break }
+                i += 1
+            }
+            push_span(mut out, .Punct, line[start..i].clone())
+            continue
+        }
+        // Copy any non-ASCII UTF-8 bytes intact as a Plain run until the next ASCII boundary.
+        let start = i
+        i += 1
+        while i < n && line.byte(i) >= 128 { i += 1 }
+        push_span(mut out, .Plain, line[start..i].clone())
+    }
+    out
+}
+
+fn highlight_diff(line: str) -> Vec<CodeSpan> {
+    if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+        return [CodeSpan { kind: .Keyword, text: line.clone() }]
+    }
+    if line.starts_with("+") { return [CodeSpan { kind: .Added, text: line.clone() }] }
+    if line.starts_with("-") { return [CodeSpan { kind: .Removed, text: line.clone() }] }
+    [CodeSpan { kind: .Plain, text: line.clone() }]
+}
+
+fn highlight_xml(line: str) -> Vec<CodeSpan> {
+    let out: Vec<CodeSpan> = []
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        if out.len() >= MAX_CODE_SPANS - 1 {
+            push_span(mut out, .Plain, line[i..n].clone())
+            break
+        }
+        if line[i..n].starts_with("<!--") {
+            let end_opt: Option<u64> = try line.find_from("-->", i + 4)
+            let end = match end_opt { .Some(at) => at + 3, .None => n }
+            push_span(mut out, .Comment, line[i..end].clone())
+            i = end
+            continue
+        }
+        let b = line.byte(i)
+        if b == '<' {
+            let start = i
+            i += 1
+            if i < n && (line.byte(i) == '/' || line.byte(i) == '?' || line.byte(i) == '!') { i += 1 }
+            push_span(mut out, .Punct, line[start..i].clone())
+            let tstart = i
+            while i < n && (is_ident_cont(line.byte(i)) || line.byte(i) == '-' || line.byte(i) == ':') { i += 1 }
+            if i > tstart { push_span(mut out, .Type, line[tstart..i].clone()) }
+            while i < n && line.byte(i) != '>' {
+                if out.len() >= MAX_CODE_SPANS - 1 { break }
+                let c = line.byte(i)
+                if c == ' ' || c == 9 {
+                    let ws = i
+                    while i < n && (line.byte(i) == ' ' || line.byte(i) == 9) { i += 1 }
+                    push_span(mut out, .Plain, line[ws..i].clone())
+                } else if c == '"' || c == '\'' {
+                    let se = scan_string(line, i, c)
+                    push_span(mut out, .String, line[i..se].clone())
+                    i = se
+                } else if is_ident_start(c) {
+                    let ks = i
+                    while i < n && (is_ident_cont(line.byte(i)) || line.byte(i) == '-' || line.byte(i) == ':') { i += 1 }
+                    push_span(mut out, .Key, line[ks..i].clone())
+                } else {
+                    let next = i + 1
+                    while next < n && !line.is_char_boundary(next) { next += 1 }
+                    push_span(mut out, .Punct, line[i..next].clone())
+                    i = next
+                }
+            }
+            if i < n && line.byte(i) == '>' {
+                push_span(mut out, .Punct, ">")
+                i += 1
+            }
+            continue
+        }
+        let start = i
+        i += 1
+        while i < n && line.byte(i) != '<' { i += 1 }
+        push_span(mut out, .Plain, line[start..i].clone())
+    }
+    out
+}
+
+fn push_span(mut out: Vec<CodeSpan>, kind: TokKind, text: str) {
+    if text.is_empty() { return }
+    if !out.is_empty() && out[out.len() - 1].kind == kind {
+        out[out.len() - 1].text.push(text)
+    } else {
+        out.push(CodeSpan { kind, text: text.clone() })
+    }
+}
+
+fn scan_string(line: str, start: u64, quote: u8) -> u64 {
+    let i = start + 1
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == '\\' && i + 1 < n { i += 2; continue }
+        if b == quote { return i + 1 }
+        i += 1
+    }
+    n
+}
+
+fn scan_number(line: str, start: u64) -> u64 {
+    let i = start
+    let n = line.len()
+    if i < n && line.byte(i) == '-' { i += 1 }
+    if i + 1 < n && line.byte(i) == '0' && (line.byte(i + 1) == 'x' || line.byte(i + 1) == 'X' || line.byte(i + 1) == 'b' || line.byte(i + 1) == 'B') {
+        i += 2
+        while i < n && (is_hex(line.byte(i)) || line.byte(i) == '_') { i += 1 }
+        return i
+    }
+    while i < n && (is_digit(line.byte(i)) || line.byte(i) == '_') { i += 1 }
+    if i + 1 < n && line.byte(i) == '.' && is_digit(line.byte(i + 1)) {
+        i += 1
+        while i < n && (is_digit(line.byte(i)) || line.byte(i) == '_') { i += 1 }
+    }
+    if i < n && (line.byte(i) == 'e' || line.byte(i) == 'E') {
+        let e = i + 1
+        if e < n && (line.byte(e) == '+' || line.byte(e) == '-') { e += 1 }
+        if e < n && is_digit(line.byte(e)) {
+            i = e + 1
+            while i < n && is_digit(line.byte(i)) { i += 1 }
+        }
+    }
+    i
+}
+
+fn followed_by_colon(line: str, pos: u64) -> bool {
+    let i = pos
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == 9) { i += 1 }
+    if i >= line.len() || line.byte(i) != ':' { return false }
+    // Avoid mistaking `::` scope operator for a JSON/YAML key.
+    !(i + 1 < line.len() && line.byte(i + 1) == ':')
+}
+
+fn prev_allows_neg(out: Vec<CodeSpan>) -> bool {
+    if out.is_empty() { return true }
+    let i = out.len()
+    while i > 0 {
+        i -= 1
+        if out[i].kind == .Plain && out[i].text.trim().is_empty() { continue }
+        return out[i].kind == .Punct || out[i].kind == .Keyword
+    }
+    true
+}
+
+fn classify_word(word: str, lang: str, before_colon: bool) -> TokKind {
+    if before_colon && (lang == "yaml" || lang == "json" || lang == "blood" || lang == "js") {
+        if !is_keyword(word, lang) { return .Key }
+    }
+    if is_keyword(word, lang) { return .Keyword }
+    if is_builtin_type(word) || (word.len() >= 2 && word.byte(0) >= 'A' && word.byte(0) <= 'Z' && has_lower(word)) {
+        return .Type
+    }
+    .Plain
+}
+
+fn is_keyword(word: str, lang: str) -> bool {
+    if lang == "sql" {
+        return match lower(word) {
+            "select" | "from" | "where" | "join" | "left" | "right" | "inner" | "outer" | "on" | "as"
+            | "insert" | "into" | "values" | "update" | "set" | "delete" | "create" | "table" | "index"
+            | "drop" | "alter" | "order" | "group" | "by" | "having" | "limit" | "offset" | "distinct"
+            | "and" | "or" | "not" | "in" | "is" | "null" | "like" | "case" | "when" | "then" | "else"
+            | "end" | "union" | "all" | "asc" | "desc" | "with" | "returning" | "primary" | "key" => true
+            _ => false
+        }
+    }
+    match word {
+        "fn" | "let" | "mut" | "pub" | "priv" | "const" | "struct" | "enum" | "trait" | "impl" | "type"
+        | "namespace" | "module" | "use" | "import" | "export" | "from" | "as" | "if" | "else" | "elif"
+        | "match" | "switch" | "case" | "default" | "for" | "while" | "loop" | "in" | "break" | "continue"
+        | "return" | "yield" | "try" | "catch" | "except" | "finally" | "raise" | "throw" | "async" | "await"
+        | "def" | "class" | "interface" | "extends" | "implements" | "new" | "this" | "self" | "super"
+        | "var" | "val" | "func" | "function" | "package" | "defer" | "go" | "chan" | "select"
+        | "needs" | "move" | "view" | "is" | "and" | "or" | "not" | "pass" | "with" | "lambda"
+        | "true" | "false" | "null" | "nil" | "None" | "True" | "False" | "undefined" | "Some" | "Ok" | "Err"
+        | "then" | "fi" | "do" | "done" | "esac" | "local" | "static" | "extern" | "sizeof" | "typedef" => true
+        _ => false
+    }
+}
+
+fn is_builtin_type(word: str) -> bool {
+    match word {
+        "str" | "bool" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
+        | "usize" | "isize" | "char" | "void" | "int" | "float" | "double" | "string" | "number" | "any" => true
+        _ => false
+    }
+}
+
+fn has_lower(word: str) -> bool {
+    for i in 1..word.len() { if word.byte(i) >= 'a' && word.byte(i) <= 'z' { return true } }
+    false
+}
+
+fn is_num_suffix(line: str, pos: u64) -> bool {
+    let end = pos
+    while end < line.len() && is_ident_cont(line.byte(end)) { end += 1 }
+    let suf = line[pos..end].clone()
+    match suf { "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" | "usize" | "isize" => true, _ => false }
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn is_hex(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+fn is_ident_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+fn is_ident_cont(b: u8) -> bool { is_ident_start(b) || is_digit(b) }
+fn is_punct(b: u8) -> bool {
+    b == '{' || b == '}' || b == '[' || b == ']' || b == '(' || b == ')' || b == ':' || b == ',' || b == ';'
+    || b == '.' || b == '=' || b == '+' || b == '-' || b == '*' || b == '/' || b == '<' || b == '>'
+    || b == '!' || b == '?' || b == '&' || b == '|' || b == '^' || b == '%' || b == '~' || b == '@' || b == '$'
+}

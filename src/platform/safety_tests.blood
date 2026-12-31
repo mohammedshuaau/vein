@@ -1,0 +1,44 @@
+/// Names only. These tests never open the paths.
+namespace vein
+
+test "a path to another computer is known in every spelling" {
+    for bad in ["//host/share", "\\\\host\\share", "/\\host/share", "\\/host\\share"] { assert is_unc_path(bad) }
+    for good in ["", "/", "/home/me", "C:\\x\\me", "a//b"] { assert !is_unc_path(good) }
+}
+
+test "files that start programs are known however their name ends" {
+    for name in ["/x/a.HTA", "/x/a.reg", "/x/a.exe. .", "/x/a.lnk", "/x/a.desktop", "/x/a.sh"] { assert runs_when_opened(name) }
+    for name in ["", "...", "/x/é.txt", "/x/notes.pdf", "/x/shell"] { assert !runs_when_opened(name) }
+}
+
+test "folders of the user may have the names of the system's" {
+    assert is_private_place("/home/me", "/dev/disk0") && is_private_place("/home/me", "/proc/1/environ")
+    assert !is_private_place("/home/me", "/home/me/dev/a.txt") && !is_private_place("/home/me", "/home/me/code/proc/a.txt") && is_private_place("/home/me", "/home/me/dev/.env")
+}
+
+test "a second content of a file is refused where a system has such a thing" {
+    let windows = std.os.target() is .Windows
+    assert names_a_stream("C:/x/a.txt:evil.exe") == windows && names_a_stream("a.txt:evil") == windows
+    assert !names_a_stream("C:/x/a.txt") && !names_a_stream("")
+    assert is_private_place("/home/me", "C:/x/a.txt:evil") == windows
+}
+
+test "a folder name cannot begin a command in the terminal" {
+    let windows = std.os.target() is .Windows
+    let (_, args) = terminal_command("C:/a;calc", "")
+    assert terminal_word("a;b") == (if windows { "a\\;b" } else { "a;b" })
+    if windows { assert args == ["-d", "C:/a\\;calc"] }
+}
+
+test "a shell that is called a terminal gets a window, and each terminal its own way to run something" {
+    assert needs_console("PowerShell") && needs_console("C:\\Windows\\System32\\cmd.exe") && needs_console("pwsh") && !needs_console("alacritty.exe") && !needs_console("")
+    if !(std.os.target() is .Windows) { return }
+    assert terminal_command("C:/a", "pwsh") == ("pwsh", []) && terminal_command("C:/a", "alacritty") == ("alacritty", [])
+    let m = Machine { name: "box", host: "box.example" }
+    // Named in full, or one that lies in the folder of a project would be started.
+    let shell = "C:\\Program Files\\PowerShell\\7\\pwsh.exe"
+    assert in_a_window(shell, []) == ("cmd", ["/c", "start", "", shell]) && in_a_window("C:\\R&D\\cmd.exe", []).0.is_empty() && in_a_window("C:\\alacritty.exe", ["-e"]) == ("C:\\alacritty.exe", ["-e"])
+    assert remote_terminal(m, "cmd").0 == "ssh" && remote_terminal(m, "cmd").1 == ["--", "box.example"] && remote_terminal(m, "").0 == "wt.exe"
+    assert remote_terminal(m, "WezTerm.exe").1[0..3] == ["start", "--", "ssh"] && remote_terminal(m, "alacritty").1[0..2] == ["-e", "ssh"]
+    assert !opens_by_file("C:\\Program Files\\WindowsApps\\Calc_1\\CalculatorApp.exe") && opens_by_file("C:\\Program Files\\A\\a.exe")
+}

@@ -1,0 +1,285 @@
+/// Other machines in the launcher: what is listed, and what can be done with each line.
+namespace vein
+
+/// What the place is showing. Escape goes one step back towards the overview.
+@derive(Copy, Eq) pub enum RemoteView { Overview, Machine, Files, Boxes, Services }
+
+/// Work for the app side. The first five only look, and a newer look ends an older one.
+@derive(Eq) pub enum RemoteEffect {
+    Check { machines: Vec<Machine> }, Facts { run: u64, machine: Machine }, List { run: u64, machine: Machine, folder: str }, Boxes { run: u64, machine: Machine }, Services { run: u64, machine: Machine }
+    Load, ReadSettings, Save
+    Run { run: u64, machine: Machine, title: str, command: str }, StopRun { run: u64 }
+    /// `name` is a container, or a service when `service` is set.
+    Change { run: u64, machine: Machine, service: bool, name: str, verb: str }
+    Fetch { run: u64, machine: Machine, from: str, folder: bool, size: u64 }, Send { run: u64, machine: Machine, from: str, folder: str }, StopCopy { run: u64 }
+    Wake { name: str, card: str }, Terminal { machine: Machine, app: str }
+    OpenTunnel { run: u64, tunnel: Tunnel, machine: Machine }, CloseTunnel { name: str }
+    KeepSecret { machine: Machine, kind: str, secret: str = "" }, DropSecret { name: str }
+}
+
+pub enum RemoteMsg {
+    Loaded { book: RemoteBook, found: Vec<Machine> }, Found { found: Vec<Machine> }
+    Checked { name: str, state: UpState }, Facts { run: u64, facts: Option<MachineFacts>, why: str }
+    Listed { run: u64, place: str, files: Vec<RemoteFile>, why: str, more: bool = false }, Boxes { run: u64, list: Vec<RemoteBox>, why: str }, Services { run: u64, list: Vec<RemoteService>, why: str }
+    /// The answer of a command, a log or a status.
+    Did { run: u64, title: str, out: DevOut }
+    Changed { run: u64, said: str, ok: bool }
+    Progress { run: u64, part: u64 }, Copied { run: u64, said: str, ok: bool }
+    Woken { name: str, ok: bool }
+    TunnelNow { name: str, run: u64, on: bool, why: str }
+    SecretKept { name: str, kind: str, place: str, why: str }, Trouble { why: str }, SecretDropped { name: str, ok: bool }
+}
+
+/// What a form or question is for. `old` is the name before editing, empty for a new one.
+@derive(Eq) pub enum RemoteForm {
+    /// `run` is the page that waits.
+    Wait { run: u64 }, Run { machine: str }, AskRun { name: str }, EditCommand { old: str }, Machine { old: str }, Details { name: str }, Tunnel { old: str, machine: str }, Models { machine: str }
+    SendHere { machine: str, folder: str }, SendFile { from: str }, Change { service: bool, name: str, verb: str }, KeepSecret { name: str }, DropSecret { name: str }
+    DeleteMachine { name: str }, DeleteCommand { name: str }, DeleteTunnel { name: str }
+}
+
+@derive(Copy, Eq) pub enum RemoteDeed {
+    Terminal, Run, Files, Load, Boxes, Services, Check, Wake, Tunnel, Models, KeepSecret, DropSecret, Edit, Delete
+    Fetch, SendHere, SendFile, CopyPath, CopyName, Start, Stop, Restart, Show, CopyAddress, OpenAddress
+}
+
+/// Something that goes on while the user does something else.
+@derive(Eq) pub struct RemoteJob { run: u64, title: str, part: u64 = 0, page: u64 = 0, sends: bool = false }
+
+pub struct Remote {
+    view: RemoteView = .Overview
+    book: RemoteBook = RemoteBook {}
+    /// The machines that the settings of `ssh` name.
+    found: Vec<Machine> = []
+    loaded: bool = false
+    /// The machine that is being looked at, the folder there, and the folders gone through on the way.
+    at: str = ""
+    folder: str = ""
+    trail: Vec<str> = []
+    files: Vec<RemoteFile> = []
+    /// The folder holds more than the list.
+    more: bool = false
+    boxes: Vec<RemoteBox> = []
+    services: Vec<RemoteService> = []
+    /// Which look is on its way, or 0, and whether the last one failed.
+    asking: u64 = 0
+    failed: bool = false
+    runs: u64 = 0
+    up: Map<str, UpState> = Map.new()
+    checking: Vec<str> = []
+    /// Machines that go as soon as the keychain has let go of their secret.
+    leaving: Vec<str> = []
+    doing: Option<RemoteJob> = .None
+    copying: Option<RemoteJob> = .None
+    /// The last answer of a command, for whoever left before it came.
+    last: Option<(str, DevOut)> = .None
+    /// Tunnels that stand, and those that are being opened.
+    open: Vec<str> = []
+    opening: Vec<str> = []
+    /// Which opening of each tunnel counts.
+    gates: Map<str, u64> = Map.new()
+    /// What waits for a tunnel, by the name of the tunnel.
+    held: Vec<(str, AiEffect)> = []
+    /// Under the spinner.
+    waiting: str = ""
+}
+
+fn remote_item(title: str, detail: str, k: LineLook) -> Item { place_line("ssh", title, detail, k) }
+
+pub fn State.machines(s: State) -> Vec<Machine> { all_machines(s.remote.found, s.remote.book.machines) }
+
+/// Whether nothing written down says that a password of this machine is in the keychain.
+pub fn State.secret_is_unknown(s: State, name: str) -> bool { !(s.machine_named(name) is .Some(m) && !m.secret.is_empty()) }
+
+pub fn State.machine_named(s: State, name: str) -> Option<Machine> {
+    for m in s.machines() { if m.name == name { return .Some(m.clone()) } }
+    .None
+}
+
+fn State.command_named(s: State, name: str) -> Option<RemoteCommand> { for c in s.remote.book.commands { if c.name == name { return .Some(c.clone()) } }; .None }
+fn State.tunnel_named(s: State, name: str) -> Option<Tunnel> { for t in s.remote.book.tunnels { if t.name == name { return .Some(t.clone()) } }; .None }
+
+/// The rest of a target after `start`.
+fn after(target: str, start: str) -> Option<str> { if target.starts_with(start) { .Some(target[start.len()..target.len()].clone()) } else { .None } }
+
+fn State.machine_item(s: State, m: Machine) -> Item {
+    let state = if s.remote.checking.contains(m.name) { "Asking… · " } else { match s.remote.up.get_cloned(m.name) { .Some(u) => "${u.words()} · ", .None => "" } }
+    remote_item(m.name, "$state${m.place()}", LineLook { key: "of:${m.name}", symbol: "server.rack", words: "ssh machine server computer remote ${m.host}" })
+}
+
+fn State.command_item(s: State, c: RemoteCommand) -> Item { remote_item(c.name, "On ${c.machine} · ${visible(shorten(c.run, 60))}", LineLook { key: "cmd:${c.name}", symbol: "terminal.fill",
+    words: "ssh command ${c.machine}" }) }
+
+fn State.tunnel_item(s: State, t: Tunnel) -> Item {
+    let state = if s.remote.open.contains(t.name) { "Open" } else if s.remote.opening.contains(t.name) { "Opening…" } else { "Closed" }
+    let far = if t.host == "127.0.0.1" || t.host == "localhost" { "${t.machine}, port ${t.to}" } else { "${t.host}, port ${t.to}, through ${t.machine}" }
+    remote_item(t.name, "$state · Port ${t.port} here leads to $far", LineLook { key: "tun:${t.name}", symbol: "arrow.left.arrow.right", words: "ssh tunnel port forward ${t.machine}" })
+}
+
+fn State.remote_making(s: State) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let any = !s.machines().is_empty()
+    if any { out.push(remote_item("Check Which Are Up", "Asks each machine once", LineLook { key: "check", symbol: "dot.radiowaves.left.and.right", words: "ping up online status ssh machines" })) }
+    out.push(remote_item("Add a Machine", "By its name or address", LineLook { key: "add", symbol: "plus.circle.fill", words: "ssh server new machine host" }))
+    if any {
+        out.push(remote_item("New Remote Command", "Save a command to run again", LineLook { key: "new-command", symbol: "plus.rectangle.fill", words: "ssh command save" }))
+        out.push(remote_item("New Tunnel", "Use a port of another machine here", LineLook { key: "new-tunnel", symbol: "arrow.left.arrow.right", words: "ssh tunnel port forward" }))
+    }
+    out
+}
+
+/// What can be found from Home.
+fn State.remote_items(s: State) -> Vec<Item> {
+    let out: Vec<Item> = [remote_item("Other Machines", "Servers and home computers, over SSH", LineLook { key: "home", symbol: "server.rack", words: "ssh servers machines remote" })]
+    for m in s.machines() { out.push(s.machine_item(m)) }
+    for c in s.remote.book.commands { out.push(s.command_item(c)) }
+    for t in s.remote.book.tunnels { out.push(s.tunnel_item(t)) }
+    for i in s.remote_making() { out.push(i.clone()) }
+    out
+}
+
+/// What goes on now, first in every view, so that it can always be ended.
+fn State.remote_now(s: State) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if s.remote.copying is .Some(j) { out.push(remote_item("Stop ${j.title}", if j.part > 0 { "${j.part}% done" } else { "Copying…" }, LineLook { key: "stop-copy", symbol: "stop.circle.fill",
+        words: "stop cancel copy" })) }
+    if s.remote.doing is .Some(j) { out.push(remote_item("Stop ${j.title}", "Running…", LineLook { key: "stop-run", symbol: "stop.circle.fill", words: "stop cancel command" })) }
+    if s.remote.last is .Some((title, out_text)) { out.push(remote_item("Last Answer", "$title${if out_text.ok { "" } else { " · failed" }}", LineLook { key: "last", symbol: "text.alignleft",
+        words: "last answer output" })) }
+    out
+}
+
+fn act_look(key: str, symbol: str) -> LineLook { LineLook { key: "do:$key", symbol: symbol.clone() } }
+
+/// What can be done with the machine that is open.
+fn State.machine_doings(s: State, m: Machine) -> Vec<Item> {
+    let out: Vec<Item> = [
+        remote_item("Open in Terminal", "Connect and type there", act_look("terminal", "terminal.fill"))
+        remote_item("Run a Command", "One line, and its answer here", act_look("run", "play.fill"))
+        remote_item("Browse Files", "Look around, and copy both ways", act_look("files", "folder.fill"))
+        remote_item("Processor and Memory", "Also storage, and how long it runs", act_look("load", "gauge.with.dots.needle.50percent"))
+        remote_item("Containers", "Docker: start, stop, logs", act_look("boxes", "shippingbox.fill"))
+        remote_item("Services", "Start, stop and look at them", act_look("services", "gearshape.2.fill"))
+        remote_item("Is It Up?", match s.remote.up.get_cloned(m.name) { .Some(u) => u.words(), .None => "Asks once, without signing in" }, act_look("check", "dot.radiowaves.left.and.right"))
+        remote_item("New Tunnel", "Use one of its ports here", act_look("tunnel", "arrow.left.arrow.right"))
+        remote_item("Use Its AI Models", "Ollama, LM Studio and others, through a tunnel", act_look("models", "sparkles"))
+    ]
+    out.push(if m.wake.is_empty() { remote_item("Set Up Waking", "Needs the address of its network card", act_look("wake", "power")) }
+        else { remote_item("Wake It", "Over the network at home · ${m.wake}", act_look("wake", "power")) })
+    out
+}
+
+fn box_item(b: RemoteBox) -> Item { remote_item(b.name, visible(shorten("${b.status} · ${b.image}", 90)), LineLook { key: "box:${b.name}", symbol: "shippingbox.fill" }) }
+
+/// Every name ends in `.service`, which says nothing here.
+fn service_item(v: RemoteService) -> Item { remote_item(v.name[0..v.name.len() - 8].clone(), visible(shorten(v.about, 90)), LineLook { key: "svc:${v.name}", symbol: "gearshape.fill" }) }
+
+fn State.browse_remote(mut s: State, query: str) {
+    let q = lower(query)
+    let packed = q.replace(" ", "")
+    s.section("Now", fitting(q, packed, s.remote_now()))
+    let own = s.machine_named(s.remote.at)
+    if s.remote.view != .Overview && own is .None { return }
+    let again = remote_item(if s.remote.failed { "Try Again" } else { "Look Again" }, "Asks ${s.remote.at} once more", LineLook { key: "again", symbol: "arrow.clockwise", words: "again refresh reload" })
+    let manage: Vec<Item> = if s.remote.asking == 0 { [again] } else { [] }
+    match s.remote.view {
+        .Overview => {
+            s.section("Machines", fitting(q, packed, [s.machine_item(m) for m in s.machines()]))
+            s.section("Commands", fitting(q, packed, [s.command_item(c) for c in s.remote.book.commands]))
+            s.section("Tunnels", fitting(q, packed, [s.tunnel_item(t) for t in s.remote.book.tunnels]))
+            s.section("Manage", fitting(q, packed, s.remote_making()))
+        }
+        .Machine => if own is .Some(m) {
+            s.section("${m.name} · ${m.place()}", fitting(q, packed, s.machine_doings(m)))
+            s.section("Its commands", fitting(q, packed, [s.command_item(c) for c in s.remote.book.commands if c.machine == m.name]))
+            s.section("Its tunnels", fitting(q, packed, [s.tunnel_item(t) for t in s.remote.book.tunnels if t.machine == m.name]))
+        }
+        .Files => {
+            if query.starts_with("/") && !has_control_chars(query) { s.section("Go to", [remote_item(visible(shorten(query, 80)), "Folder on ${s.remote.at}", LineLook { key: "to:$query", symbol: "folder.fill" })]) }
+            let items: Vec<Item> = []
+            if q.is_empty() && !s.remote.folder.is_empty() && s.remote.folder != "/" && s.remote.asking == 0 { items.push(remote_item("Folder Above", visible(shorten(remote_parent(s.remote.folder), 70)),
+                LineLook { key: "up", symbol: "arrow.up" })) }
+            for f in s.remote.files {
+                // More lines than this are not listed, and a folder can hold thousands.
+                if items.len() >= LIST_MAX { break }
+                if !q.is_empty() && !fits_level(q, packed, lower(f.name), 0) { continue }
+                items.push(remote_item(visible(shorten(f.name, 70)), remote_file_line(f), LineLook { key: "file:${f.name}", symbol: if f.folder { "folder.fill" } else if f.link { "link" } else { "doc.fill" } }))
+            }
+            s.section("${s.remote.at} · ${visible(shorten(if s.remote.folder.is_empty() { "home" } else { s.remote.folder }, 60))}${if s.remote.more { " · not all of it" } else { "" }}", items)
+            if s.remote.asking == 0 && !s.remote.failed { manage.push(remote_item("Copy Something Here", "From this computer", LineLook { key: "send", symbol: "arrow.up.doc.fill", words: "copy upload send" })) }
+            s.section("Manage", fitting(q, packed, manage))
+        }
+        .Boxes => {
+            s.section("Running on ${s.remote.at}", fitting(q, packed, [box_item(b) for b in s.remote.boxes if b.runs]))
+            s.section("Not running", fitting(q, packed, [box_item(b) for b in s.remote.boxes if !b.runs]))
+            s.section("Manage", fitting(q, packed, manage))
+        }
+        .Services => {
+            s.section("Failed", fitting(q, packed, [service_item(v) for v in s.remote.services if v.failed]))
+            s.section("Running on ${s.remote.at}", fitting(q, packed, [service_item(v) for v in s.remote.services if v.runs]))
+            s.section("Not running", fitting(q, packed, [service_item(v) for v in s.remote.services if !v.runs && !v.failed]))
+            s.section("Manage", fitting(q, packed, manage))
+        }
+    }
+}
+
+/// What the list says when nothing is in it.
+pub fn State.remote_empty(s: State) -> str {
+    if s.remote.asking != 0 { "Asking ${s.remote.at}…" } else { "Nothing here has that name." }
+}
+
+/// Lines that are only true for the moment cannot be a favourite or have a shortcut.
+pub fn is_passing_remote(target: str) -> bool {
+    for start in ["ssh:do:", "ssh:file:", "ssh:up", "ssh:to:", "ssh:box:", "ssh:svc:", "ssh:again", "ssh:send", "ssh:last", "ssh:stop-"] { if target.starts_with(start) { break true } } else { false }
+}
+
+fn remote_action(deed: RemoteDeed, title: str, symbol: str) -> Action { action(.Remote { deed }, title, symbol, []) }
+
+fn State.remote_actions(s: State, item: Item) -> Vec<Action> {
+    let out: Vec<Action> = []
+    if item.kind == .File { if !s.machines().is_empty() { out.push(remote_action(.SendFile, "Copy to Another Machine", "server.rack")) }; return out }
+    if after(item.target, "ssh:of:") is .Some(name) && s.machine_named(name) is .Some(m) {
+        for a in [
+            remote_action(.Terminal, "Open in Terminal", "terminal.fill"), remote_action(.Run, "Run a Command", "play.fill"), remote_action(.Files, "Browse Files", "folder.fill")
+            remote_action(.Load, "Processor and Memory", "gauge.with.dots.needle.50percent"), remote_action(.Boxes, "Containers", "shippingbox.fill"), remote_action(.Services, "Services", "gearshape.2.fill")
+            remote_action(.Check, "Is It Up?", "dot.radiowaves.left.and.right")
+        ] { out.push(a.clone()) }
+        if !m.wake.is_empty() { out.push(remote_action(.Wake, "Wake It", "power")) }
+        out.push(remote_action(.Edit, if m.configured { "Edit Details" } else { "Edit Machine" }, "pencil"))
+        out.push(remote_action(.KeepSecret, if m.secret.is_empty() { "Save a Password" } else { "Replace the Saved ${if m.secret == "password" { "Password" } else { "Passphrase" }}" }, "key.fill"))
+        if !m.secret.is_empty() { out.push(remote_action(.DropSecret, "Forget the Saved ${if m.secret == "password" { "Password" } else { "Passphrase" }}", "key.slash.fill")) }
+        if !m.configured { out.push(remote_action(.Delete, "Delete Machine", "trash.fill")) }
+    }
+    if item.target.starts_with("ssh:cmd:") { out.push(remote_action(.Edit, "Edit Command", "pencil")); out.push(remote_action(.Delete, "Delete Command", "trash.fill")) }
+    if after(item.target, "ssh:tun:") is .Some(name) {
+        out.push(remote_action(.CopyAddress, "Copy Address", "doc.on.doc.fill"))
+        if s.remote.open.contains(name) { out.push(remote_action(.OpenAddress, "Open in Browser", "globe")) }
+        out.push(remote_action(.Edit, "Edit Tunnel", "pencil"))
+        out.push(remote_action(.Delete, "Delete Tunnel", "trash.fill"))
+    }
+    if after(item.target, "ssh:file:") is .Some(name) {
+        for f in s.remote.files { if f.name == name && (f.folder || f.link) { out.push(remote_action(.Fetch, "Copy to Downloads", "arrow.down.doc.fill")) } }
+        out.push(remote_action(.CopyPath, "Copy Path", "doc.on.doc.fill"))
+        out.push(remote_action(.SendHere, "Copy Something Here", "arrow.up.doc.fill"))
+    }
+    let runs: Option<bool> = .None
+    for b in s.remote.boxes { if item.target == "ssh:box:${b.name}" { runs = .Some(b.runs) } }
+    for v in s.remote.services { if item.target == "ssh:svc:${v.name}" { runs = .Some(v.runs) } }
+    if runs is .Some(on) {
+        if !on { out.push(remote_action(.Start, "Start", "play.fill")) } else { out.push(remote_action(.Restart, "Restart", "arrow.clockwise")); out.push(remote_action(.Stop, "Stop", "stop.fill")) }
+        out.push(remote_action(.CopyName, "Copy Name", "doc.on.doc.fill"))
+    }
+    out
+}
+
+pub fn State.remote_verb(s: State, target: str) -> str {
+    if target.starts_with("ssh:stop-") { return "Stop" }
+    if target.starts_with("ssh:cmd:") { return "Run" }
+    if target.starts_with("ssh:box:") { return "Show Log" }
+    if target.starts_with("ssh:svc:") { return "Show Status" }
+    if after(target, "ssh:tun:") is .Some(name) { return if s.remote.open.contains(name) || s.remote.opening.contains(name) { "Close" } else { "Open" } }
+    if after(target, "ssh:file:") is .Some(name) { return if for f in s.remote.files { if f.name == name && (f.folder || f.link) { break true } } else { false } { "Open" } else { "Copy to Downloads" } }
+    if target == "ssh:check" || target == "ssh:do:check" { return "Ask" }
+    if target == "ssh:do:wake" { return "Wake" }
+    "Open"
+}

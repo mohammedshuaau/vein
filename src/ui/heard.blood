@@ -1,0 +1,59 @@
+/// What a screen reader finds in a window, and what is wrong with it. The library builds the tree from what is drawn. This reads it, so that
+/// a test can ask whether every button has a name.
+namespace vein
+
+/// One thing in the tree. `depth` counts from the window.
+struct Heard { role: ui.engine.Role, name: str, value: str, flags: u8, depth: u64, inside: Option<u64> = .None }
+
+/// The tree of a scene that was drawn, in reading order.
+fn heard_in(scene: ui.Scene<Msg>) -> Vec<Heard> {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let gone: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = scene.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    let out: Vec<Heard> = []
+    for n in nodes {
+        let inside: Option<u64> = .None
+        for i in 0..out.len() { if nodes[i].id == n.parent { inside = .Some(i) } }
+        let depth = if inside is .Some(at) { out[at].depth + 1 } else { 0 }
+        out.push(Heard { role: role_from(n.role), name: words_at(bytes, n.label_at, n.label_len), value: words_at(bytes, n.value_at, n.value_len), flags: n.flags, depth, inside })
+    }
+    out
+}
+
+fn role_from(raw: u8) -> ui.engine.Role {
+    for r in [ui.engine.Role.Grid, .ScrollView, .List, .ListItem, .Heading, .Label, .Button, .TextField, .Switch, .Dialog, .Embed] { if r.raw() == raw { return r } }
+    .Group
+}
+
+fn words_at(bytes: Vec<u8>, at: u32, len: u32) -> str {
+    let from = at.to_u64()
+    if len == 0 || from + len.to_u64() > bytes.len() { return "" }
+    std.text.from_utf8_lossy(bytes.view_of()[from..from + len.to_u64()])
+}
+
+/// Everything in the tree that somebody who cannot see the window would stumble over, a line each.
+fn heard_problems(all: Vec<Heard>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        let h = all[i].clone()
+        let acts = h.role is .Button | .TextField | .Switch
+        if acts && h.name.trim().is_empty() && h.value.trim().is_empty() { out.push("without a name: ${h.role.name()} ${heard_path(all, i)}") }
+        // In a sentence a sign of a key can be understood. The name of something to press has to be right.
+        if acts { for c in h.name.chars() { let n: u32 = c; if is_unsayable(n) { out.push("a sign in a name: ${h.name}"); break } } }
+        // A screen reader takes a button as one thing and does not look inside.
+        let up = h.inside
+        while acts && up is .Some(at) {
+            if all[at].role is .Button { out.push("inside a button: ${h.role.name()} “${h.name}” in “${all[at].name}”"); break }
+            up = all[at].inside
+        }
+    }
+    out
+}
+
+/// Where a nameless thing is, by the named things around it.
+fn heard_path(all: Vec<Heard>, at: u64) -> str {
+    let near: Vec<str> = []
+    for i in (if at > 6 { at - 6 } else { 0 })..std.num.min<u64>(at + 7, all.len()) { if !all[i].name.is_empty() { near.push(shorten(all[i].name, 24)) } }
+    "near ${std.text.join(near, " | ")}"
+}

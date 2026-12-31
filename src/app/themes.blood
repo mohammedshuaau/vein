@@ -1,0 +1,144 @@
+/// Loading JSON skins and running security-hardened scripted dynamic themes in isolated child processes.
+namespace vein
+
+const THEME_MANIFEST_MAX: u64 = 262144
+const THEME_OUT_MAX: u64 = 262144
+const THEME_TIMEOUT_NS: u64 = 2_000_000_000
+
+/// Reads every `.json` skin and every `<folder>/theme.json` scripted theme from `<data>/skins/` with bounded reads.
+fn read_skin_entries(home: str, mut known: KnownCode) -> Vec<SkinEntry> needs { std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<SkinEntry> = []
+    let dir = skins_dir(home)
+    let files: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let origins = known_skin_sources(home)
+    let cut_short: Vec<str> = [f.name.clone() for f in files ?? [] if f.name.starts_with(PREVIOUS)]
+    if !cut_short.is_empty() {
+        for name in cut_short { restore_previous(home, dir, name) }
+        files = try std.sys.Fs.list(dir)
+    }
+    for f in files ?? [] {
+        if f.name.starts_with(".") { continue }
+        let full = "$dir/${f.name}"
+        if f.kind == .Dir {
+            let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("$full/theme.json", THEME_MANIFEST_MAX)
+            let .Some(b) = raw else { continue }
+            let text: Option<str> = try b.to_str()
+            let .Some(src) = text else { continue }
+            if parse_theme_manifest(full, src) is .Some(entry) {
+                let digest = known.digest(full, src, entry.run)
+                out.push(SkinEntry { digest, origin: origin_of(origins, entry.skin.name), ..entry })
+            } else { std.sys.Stdio.eprintln("vein: ${f.name}/theme.json is not a valid theme") }
+        } else if f.name.ends_with(".json") {
+            let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(full, THEME_MANIFEST_MAX)
+            let .Some(b) = raw else { std.sys.Stdio.eprintln("vein: ${f.name} could not be read"); continue }
+            let text: Option<str> = try b.to_str()
+            let .Some(src) = text else { std.sys.Stdio.eprintln("vein: ${f.name} is not valid UTF-8"); continue }
+            let parsed: Option<Skin> = try std.json.decode<Skin>(src)
+            if parsed is .Some(skin) {
+                let sane = skin.sane()
+                out.push(SkinEntry { skin: sane.clone(), source: .Json, path: full, description: sane.description.clone(), origin: origin_of(origins, sane.name) })
+            } else {
+                std.sys.Stdio.eprintln("vein: ${f.name} is not a valid skin")
+            }
+        }
+    }
+    out
+}
+
+fn origin_of(all: Vec<ExtSource>, name: str) -> ExtSource { for x in all { if x.name == name { return x.clone() } }; ExtSource {} }
+
+/// Runs a trusted scripted dynamic theme with a stripped environment, 2 s timeout, bounded log, and 256 KB cap.
+priv fn run_dynamic_theme(home: str, path_list: str, dark: bool, entry: SkinEntry) -> Answer needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if entry.run.is_empty() || entry.run[0].trim().is_empty() {
+        return .ThemeFailed { name: entry.skin.name.clone(), reason: "${entry.skin.name}: missing command." }
+    }
+    // An update waits until the check and the start are done.
+    let .Some(held) = hold_code(home) else { return .ThemeFailed { name: entry.skin.name.clone(), reason: "Could not start ${entry.skin.name}. Check the permissions of Vein's folder." } }
+    let started = start_theme(home, path_list, dark, entry)
+    std.sys.Fs.close_quiet(move held)
+    match move started { .Ok(child) => read_theme_output(move child, entry.skin.name), .Err(reason) => .ThemeFailed { name: entry.skin.name.clone(), reason } }
+}
+
+fn start_theme(home: str, path_list: str, dark: bool, entry: SkinEntry) -> Result<std.sys.IoChild, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if !unchanged_code(entry.folder, "theme.json", entry.run, entry.digest) {
+        return .Err("${entry.skin.name} changed since you allowed it. Choose it again to review it.")
+    }
+    let logs = "${data_folder(home)}/extensions-logs"
+    if !ensure_private_dir(logs) {
+        return .Err("Could not create the log folder for ${entry.skin.name}.")
+    }
+    let log_path = "$logs/theme-${entry.skin.name}.log"
+    prepare_log_file(log_path)
+    let full_path = tool_path(home, path_list)
+    let cmd = std.sys.command(resolve_program(entry.run[0], full_path))
+    for i in 1..entry.run.len() { cmd.args.push(entry.run[i].clone()) }
+    cmd.cwd = entry.folder.clone()
+    let wall = std.sys.Clock.wall()
+    let offset: i64 = match try std.sys.Clock.zone_offset(wall) {
+        .Ok(v) => v
+        .Err(_) => 0
+    }
+    cmd.env = .Some(theme_env(full_path, dark, wall.ns, offset))
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .File { path: log_path, append: true }
+        own_group: true
+        reset_sigpipe: false
+        detached: false
+    }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else {
+        return .Err("Could not start ${entry.skin.name}. Check that “${entry.run[0]}” is installed.")
+    }
+    .Ok(move child)
+}
+
+/// Stripped environment for scripted themes: no parent secrets, tokens or keys are passed.
+fn theme_env(full_path: str, dark: bool, wall_ns: i64, offset_sec: i64) -> Vec<str> {
+    let sec = wall_ns / 1_000_000_000 + offset_sec
+    let day_sec = ((sec % 86400) + 86400) % 86400
+    let hour = day_sec / 3600
+    let minute = (day_sec % 3600) / 60
+    let out: Vec<str> = [
+        "PATH=$full_path"
+        "VEIN=1"
+        "PYTHONDONTWRITEBYTECODE=1"
+        VERSION_LINE
+        "VEIN_DARK=${if dark { "1" } else { "0" }}"
+        "VEIN_HOUR=$hour"
+        "VEIN_MINUTE=$minute"
+        "VEIN_OS=${os_name()}"
+    ]
+    for word in system_env() { out.push(word.clone()) }
+    out
+}
+
+fn read_theme_output(move child: std.sys.IoChild, name: str) -> Answer needs { std.sys.Clock, std.sys.Process } {
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + THEME_TIMEOUT_NS
+    let failed = ""
+    loop {
+        if buf.len() > THEME_OUT_MAX { failed = "Stopped: $name sent too much data."; break }
+        let now = std.sys.Clock.now()
+        if now >= deadline { failed = "Stopped: $name took longer than 2 seconds."; break }
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, deadline - now)
+        match got {
+            .Ok(0) => break
+            .Ok(_) => {}
+            .Err(e) => {
+                failed = if e.kind == .TimedOut { "Stopped: $name took longer than 2 seconds." } else { "$name stopped unexpectedly." }
+                break
+            }
+        }
+    }
+    child.abort()
+    if !failed.is_empty() { return .ThemeFailed { name: name.clone(), reason: failed } }
+    let text: Option<str> = try buf.to_str()
+    let .Some(src) = text else { return .ThemeFailed { name: name.clone(), reason: "$name output was not valid UTF-8." } }
+    let parsed: Option<Skin> = try std.json.decode<Skin>(src.trim())
+    match parsed {
+        .Some(sk) => .ThemeReady { name: name.clone(), skin: sk.sane() }
+        .None => .ThemeFailed { name: name.clone(), reason: "$name did not output a valid skin JSON." }
+    }
+}

@@ -1,0 +1,294 @@
+/// The history: what comes in, what goes out, and what can be done with an entry.
+namespace vein
+
+fn State.clip_at(s: State, target: str) -> Option<Clip> {
+    for h in s.clips { if clip_target(h.clip.id) == target { return .Some(h.clip.clone()) } }
+    .None
+}
+
+/// Whether two entries hold the same. Pictures never do.
+fn same_content(a: Clip, b: Clip) -> bool { a.kind == b.kind && a.kind != "image" && a.size == b.size && a.text == b.text && (a.whole == b.whole || a.whole.is_empty() || b.whole.is_empty()) }
+
+fn hold(move c: Clip) -> Held { Held { low: clip_key(c), clip: c } }
+
+/// Whether nothing is kept for now (`SAFE-12`).
+fn State.clips_paused(s: State) -> bool {
+    s.clip_pause_pending_s > 0 || (s.clip_paused_until > 0 && s.now < s.clip_paused_until)
+}
+
+/// Whether a copy made in `app`, or in the app that was in front just before it, may be kept.
+fn State.keeps_copies_from(s: State, app: str, before: str) -> bool {
+    if !s.prefs.clipboard || s.clips_paused() { return false }
+    for id in s.prefs.clip_ignored { if lower(id) == lower(app) || (!before.is_empty() && lower(id) == lower(before)) { return false } }
+    true
+}
+
+/// Seconds until the next sensitive entry has to go.
+fn State.clip_expiry(s: State) -> Option<u64> {
+    let soonest: u64 = 0
+    for h in s.clips { if !h.clip.pinned && h.clip.expires_at > 0 && (soonest == 0 || h.clip.expires_at < soonest) { soonest = h.clip.expires_at } }
+    if soonest == 0 { .None } else if soonest > s.now { .Some(soonest - s.now) } else { .Some(1) }
+}
+
+/// Takes in something that was just copied. Filters private pause (`SAFE-12`), ignored apps, and hard secrets; tags soft PII (`CLIP-17`, `CLIP-26`).
+fn State.add_clip(mut s: State, move c: Clip, full_text: str, prev_app_id: str) {
+    // A picture was told when it was copied. Now, when it is saved, something else can be on the clipboard.
+    if c.kind != "image" { s.forget_now() }
+    if !s.keeps_copies_from(c.app_id, prev_app_id) {
+        // An image is saved before it comes here, so its files have to go as well.
+        if c.kind == "image" { s.effects.push(.DropClip { id: c.id }) }
+        return
+    }
+    let body = if full_text.is_empty() { c.text.clone() } else { full_text.clone() }
+    if c.kind != "image" && body.trim().is_empty() { return }
+    if (c.kind == "text" || c.kind == "link") && looks_sensitive(body) { return }
+    if c.at > s.now { s.now = c.at }
+    if c.kind == "text" {
+        let lbl = spot_sensitive_label(body)
+        if !lbl.is_empty() {
+            c.sensitive = lbl
+            if s.prefs.clip_sensitive_mins > 0 { c.expires_at = c.at + s.prefs.clip_sensitive_mins * MINUTE }
+        }
+    }
+    // Saving a picture can take longer than copying the next thing, so it goes where its time belongs. It has no text that could stand for the last copy.
+    if c.kind == "image" {
+        s.effects.push(.SaveClip { clip: c.clone() })
+        s.place_clip(c)
+        s.clip_news()
+        s.tidy_clips()
+        s.learn_clips()
+        if s.place == .Clipboard && s.page == .List { s.refresh_kept() }
+        return
+    }
+    // The same thing again moves up instead of filling the list, keeping pin/collection/tags.
+    let replaces = s.replace_same(mut c)
+    s.copied = .Entry { id: c.id }
+    s.clip_use += 1
+    s.clip_whole = if c.long { .Some((c.id, body.clone())) } else { .None }
+    s.effects.push(.SaveClip { clip: c.clone(), full_text: if c.long { body } else { "" }, replaces })
+    s.clips.insert(0, hold(c)) ?? ()
+    s.clip_news()
+    s.tidy_clips()
+    s.learn_clips()
+    if s.place == .Clipboard && s.page == .List { s.refresh() }
+}
+
+/// Takes the place of an entry with the same content, and answers which. Its files stay until the new entry is saved.
+fn State.replace_same(mut s: State, mut c: Clip) -> u64 {
+    for i in 0..s.clips.len() {
+        if !same_content(s.clips[i].clip, c) { continue }
+        let old = s.clips[i].clip.clone()
+        c.pinned = old.pinned
+        c.times = old.times + 1
+        c.collection = old.collection.clone()
+        c.tags = old.tags.clone()
+        // A clock that runs behind must not make the newer copy look older, or a deletion would miss the other one.
+        if copied_at(old) > copied_at(c) { c.born = copied_at(old) }
+        for q in mut s.clip_queue { if q == old.id { q = c.id } }
+        if s.copied is .Entry { id } && id == old.id { s.copied = .Entry { id: c.id } }
+        if s.clip_whole.clone() is .Some((id, text)) && id == old.id { s.clip_whole = .Some((c.id, text)) }
+        s.clips_gone.push(old.id)
+        s.clips.retain({ h => h.clip.id != old.id })
+        return old.id
+    }
+    0
+}
+
+fn State.drop_clip(mut s: State, id: u64) {
+    if s.clip_at(clip_target(id)) is .Some(c) && c.from.is_empty() { s.clip_news() }
+    s.clips.retain({ h => h.clip.id != id })
+    s.clip_queue.retain({ qid => qid != id })
+    s.clips_gone.push(id)
+    s.effects.push(.DropClip { id })
+}
+
+/// Lets go of expired sensitive clips (`CLIP-26`) and entries older than `clip_days` (`CLIP-14` keeps Forever when `clip_days == 0`).
+fn State.tidy_clips(mut s: State) {
+    let keep = s.prefs.clip_days * DAY
+    let gone: Vec<u64> = []
+    for h in s.clips {
+        if h.clip.pinned { continue }
+        if h.clip.expires_at > 0 && s.now >= h.clip.expires_at { gone.push(h.clip.id); continue }
+        if keep > 0 && h.clip.at + keep < s.now { gone.push(h.clip.id) }
+    }
+    for id in gone { s.drop_clip(id) }
+    // Another entry can be the last one now.
+    if !gone.is_empty() { s.fetch_now() }
+}
+
+/// Newest first; two copies in the same second keep their order.
+fn State.sort_clips(mut s: State) {
+    s.clips.sort_by { a, b =>
+        let by = b.clip.at.cmp(a.clip.at)
+        if by == .Equal { b.clip.id.cmp(a.clip.id) } else { by }
+    }
+}
+
+/// Puts an entry where its time belongs.
+fn State.place_clip(mut s: State, move c: Clip) {
+    let at = for i in 0..s.clips.len() { let x = s.clips[i].clip.at; if x < c.at || (x == c.at && s.clips[i].clip.id < c.id) { break i } } else { s.clips.len() }
+    s.clips.insert(at, hold(c)) ?? ()
+}
+
+/// What was saved on disk. Something copied meanwhile stays on top.
+fn State.load_clips(mut s: State, found: Vec<Clip>, whole: bool) {
+    let have = [h.clip.id for h in s.clips]
+    // One that went while the disk was read is still in the answer.
+    for c in found { if !have.contains(c.id) && !s.clips_gone.contains(c.id) { s.clips.push(hold(c.clone())) } }
+    s.clips_gone = []
+    s.sort_clips()
+    s.tidy_clips()
+    s.strip_clips()
+    s.learn_clips()
+    s.fetch_now()
+    // Part of a history must not pass for all of it.
+    s.sync.clips.ready = whole
+    s.sync.clips.trouble = if whole || !s.shares_clips() { "" } else { "Saved items are locked. Allow the keychain and reopen Vein" }
+    s.clips_with_clock()
+    if s.place == .Clipboard && s.page == .List { s.refresh() }
+}
+
+fn State.browse_clips(mut s: State, query: str) {
+    if !s.prefs.clipboard {
+        s.section("Vein keeps nothing you copy until you turn this on", [s.clip_switch(false)])
+        return
+    }
+    let q = std.text.lower(query.trim())
+    if !s.clip_queue.is_empty() && q.is_empty() {
+        let qn = s.clip_queue.len()
+        s.section("Paste Queue ($qn)", [
+            Item { kind: .Command, title: "Paste Next in Queue", detail: "Pastes queued item 1 of $qn in order", target: "clip-paste-next", symbol: "list.number" }
+            Item { kind: .Command, title: "Copy All Queued Items", detail: "Copies all $qn queued items joined together", target: "clip-copy-queue", symbol: "doc.on.doc.fill" }
+            Item { kind: .Command, title: "Clear Paste Queue", detail: "Keeps clipboard history intact", target: "clip-clear-queue", symbol: "xmark.circle" }
+        ])
+    }
+    let pinned: Vec<Item> = []
+    let recent: Vec<Item> = []
+    for h in s.clips {
+        if !q.is_empty() && !clip_fits(h, q) { continue }
+        if h.clip.pinned { pinned.push(found_clip(h.clip, q, s.now)) } else { recent.push(found_clip(h.clip, q, s.now)) }
+    }
+    s.section("Pinned", pinned)
+    s.section(if q.is_empty() { "Copied" } else { "Found" }, recent)
+    if s.results.is_empty() && q.is_empty() { s.section("Copy something, and it will be here", [s.clip_switch(true)]) }
+}
+
+fn State.clip_switch(s: State, on: bool) -> Item {
+    if on { Item { kind: .Command, title: "Turn Off Clipboard History", detail: "Keeps what is already there", target: "clip-off", symbol: "clipboard", words: "stop" } }
+    else { Item { kind: .Command, title: "Turn On Clipboard History", detail: s.clips_stay_words(), target: "clip-on", symbol: "clipboard.fill", words: "copy paste start" } }
+}
+
+fn State.clip_commands(s: State) -> Vec<Item> {
+    if !s.prefs.clipboard { return [s.clip_switch(false)] }
+    [
+        s.clip_switch(true)
+        Item { kind: .Command, title: "Clear Clipboard History", detail: "Pinned entries stay", target: "clip-clear", symbol: "trash.fill", words: "delete empty copy" }
+        Item { kind: .Command, title: "Paste Next in Queue", detail: "Pastes the next queued clipboard entry in order", target: "clip-paste-next", symbol: "list.number", words: "clipboard queue sequential multi" }
+        Item { kind: .Command, title: "Copy All Queued Items", detail: "Copies all queued clipboard entries joined together", target: "clip-copy-queue", symbol: "doc.on.doc.fill", words: "clipboard queue multi combine" }
+        Item { kind: .Command, title: "Sensitive Clipboard Auto-Clear"
+            detail: "Auto-expire detected cards, IBANs, SSNs, emails & phones", target: "pol:clip-sensitive-ttl", symbol: "timer", words: "clipboard privacy expire pii" }
+    ]
+}
+
+fn State.save_clip_tags(mut s: State, id: u64, collection: str, tags_csv: str) {
+    let col = collection.trim()
+    let tags = parse_clip_tags(tags_csv)
+    for h in mut s.clips {
+        if h.clip.id == id {
+            h.clip.collection = col.clone()
+            h.clip.tags = tags.clone()
+            h.low = clip_key(h.clip)
+            s.effects.push(.SaveClip { clip: h.clip.clone() })
+            break
+        }
+    }
+    s.settle("Updated clipboard collection & tags")
+}
+
+/// What the system says about its clipboard. Where no program may see it, the place is not offered.
+fn State.set_clip_access(mut s: State, access: u32) {
+    let was = s.offers(.Clipboard)
+    s.clip_access = access
+    if s.offers(.Clipboard) != was { s.reindex(); s.refresh() }
+}
+
+fn State.set_clipboard(mut s: State, on: bool) {
+    s.prefs.clipboard = on
+    // Nobody listened while it was off.
+    s.forget_now()
+    s.effects.push(.SavePrefs)
+    s.effects.push(.WatchClips { on })
+    if on { s.effects.push(.ReadClips) } else { s.withdraw_clips() }
+    s.reindex()
+    s.refresh()
+}
+
+/// Puts an entry back on the clipboard, and into the app in front when the system allows it.
+fn State.use_clip(mut s: State, c: Clip, paste: bool) {
+    s.copied = .Entry { id: c.id }
+    s.clip_use += 1
+    s.effects.push(.UseClip { clip: c.clone(), paste })
+    // Vein's own copies do not re-trigger clipboard capture, so bump recency when time has advanced (or for images).
+    for h in mut s.clips {
+        if h.clip.id == c.id && (c.kind == "image" || s.now > h.clip.at) {
+            h.clip.at = s.now
+            h.clip.times += 1
+            s.effects.push(.SaveClip { clip: h.clip.clone() })
+        }
+    }
+    s.sort_clips()
+    s.hide()
+}
+
+fn State.pin_clip(mut s: State, id: u64) {
+    let now_pinned = false
+    for h in mut s.clips { if h.clip.id == id { h.clip.pinned = !h.clip.pinned; now_pinned = h.clip.pinned; s.effects.push(.SaveClip { clip: h.clip.clone() }) } }
+    s.settle(if now_pinned { "Pinned: it stays until you delete it" } else { "No longer pinned" })
+}
+
+fn State.clear_clips(mut s: State) {
+    let gone = [h.clip.id for h in s.clips if !h.clip.pinned]
+    for id in gone { s.drop_clip(id) }
+    s.fetch_now()
+    // What is on its way from other computers comes with the next look.
+    for x in std.mem.take(mut s.sync.clips.left) { s.refuse_clip(x.clip) }
+    s.sync.clips.run = 0
+    // What is not in the list yet, or could not be read, goes on the disk. An older answer about the disk does not count any more.
+    s.effects.push(.ClearClips)
+    s.effects.push(.ReadClips)
+    s.settle("Clipboard history cleared")
+}
+
+fn State.ignore_app(mut s: State, c: Clip) {
+    if c.app_id.is_empty() { return }
+    s.prefs.clip_ignored.push(c.app_id.clone())
+    s.effects.push(.SavePrefs)
+    let gone = [h.clip.id for h in s.clips if h.clip.app_id == c.app_id && !h.clip.pinned]
+    for id in gone { s.drop_clip(id) }
+    s.fetch_now()
+    s.settle("Nothing copied in ${c.app} is kept any more")
+}
+
+/// Shows the whole of an entry.
+fn State.preview(mut s: State, c: Clip) {
+    s.heading = clip_title(c)
+    s.previewed = c.id
+    if c.kind == "image" { s.picture = .None; s.page = .Picture; s.offset = 0.0; s.effects.push(.ShowPicture { id: c.id }) }
+    else if c.long { s.effects.push(.LoadClip { id: c.id }) }
+    else { s.show_text(c.text) }
+}
+
+fn State.show_text(mut s: State, text: str) {
+    s.page = .Output
+    s.output = text.clone()
+    s.worked = true
+    s.lines = wrap(plain(text), ((s.skin.width - 48.0) / 7.6).to_u64())
+    s.offset = 0.0
+}
+
+/// The newest images whose small pictures are not here yet.
+fn State.missing_thumbs(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for h in s.clips { if h.clip.kind == "image" && out.len() < 60 && !s.thumbs.contains(h.clip.id) { out.push(h.clip.id) } }
+    out
+}

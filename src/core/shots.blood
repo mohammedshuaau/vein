@@ -1,0 +1,225 @@
+/// Captures in the launcher: what can be captured, the history, and what can be done with a picture.
+namespace vein
+
+@derive(Eq) pub enum ShotsEffect {
+    /// Reads the history, or looks again at what the computer can do and which files are gone.
+    Load { folder: str }, Look { paths: Vec<str> }, Save
+    Take { job: ShotJob }, EndFilm, PickColour
+    /// Changes the picture in the menu bar while it records.
+    Mark { on: bool }
+    /// Reads one picture for the search.
+    Learn { path: str }
+    Read { run: u64, path: str, codes: bool }
+    CopyPicture { path: str }, OpenFolder { folder: str }
+    Draw { work: DrawEffect }
+}
+
+/// One capture. `front` limits a recording to the window in front, `limit` ends it after so many seconds.
+@derive(Eq) pub struct ShotJob { run: u64, kind: ShotKind, prefs: ShotPrefs, front: bool = false, limit: u64 = 0 }
+
+/// What a capture leaves behind. All empty when the user changed their mind.
+@derive(Eq) pub struct ShotEnd { made: Vec<Shot> = [], text: str = "", problem: str = "", refused: bool = false }
+
+pub enum ShotsMsg {
+    Loaded { list: Vec<Shot> }
+    Can { can: u32, gone: Vec<str> }
+    Taken { run: u64, end: ShotEnd }
+    /// The region was chosen, and reading it can take a few seconds.
+    Reading { run: u64 }
+    /// The recording has begun.
+    Rolling { run: u64 }
+    /// None when the file is not there.
+    Learned { path: str, words: Option<str> }
+    Read { run: u64, codes: bool, text: str }
+    /// None when nothing was picked.
+    Colour { rgb: Option<u32> }
+    Copied { ok: bool }
+    Draw { msg: DrawMsg }
+}
+
+@derive(Copy, Eq) pub enum ShotForm { Film { gif: bool }, Settings, Forget }
+
+@derive(Copy, Eq) pub enum ShotDeed { Draw, CopyPicture, ReadWords, ReadCodes, Forget }
+
+pub struct Shots {
+    /// None until the computer was asked.
+    can: Option<u32> = .None
+    list: Vec<Shot> = []
+    /// What each is found by, in small letters, so that typing does not have to make it.
+    keys: Vec<str> = []
+    /// Files that were moved or deleted. They stay in the history, because a disk can come back.
+    gone: Vec<str> = []
+    loaded: bool = false
+    runs: u64 = 0
+    /// The capture that is waited for, and whether it already records.
+    taking: Option<ShotJob> = .None
+    rolling: bool = false
+    learning: str = ""
+    /// Words were read that are not on the disk yet.
+    unsaved: bool = false
+    drawing: Option<Drawing> = .None
+}
+
+fn shot_item(title: str, detail: str, k: LineLook) -> Item { place_line("shot", title, detail, k) }
+
+fn kind_item(k: ShotKind) -> Item { let g = k.sign(); shot_item(g.title, g.detail, LineLook { key: "do:${g.key}", symbol: g.symbol, words: g.words }) }
+
+fn State.can_shoot(s: State, k: ShotKind) -> bool { k.works(s.shots.can ?? 0) }
+
+/// Whether a recording is going on that can be ended.
+pub fn State.records(s: State) -> bool { s.shots.taking is .Some(j) && j.kind.moves() }
+
+fn stop_item() -> Item { shot_item("Stop Recording", "Saves it", LineLook { key: "stop", symbol: "stop.circle.fill", words: "end finish screen recording now" }) }
+
+/// What can be found from Home. The history is not among it, because it is personal and would be noise there.
+fn State.shot_items(s: State) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if s.records() { out.push(stop_item()) }
+    out.push(shot_item("Screenshots & Recording", "Capture, record, draw and search", LineLook { key: "home", symbol: "camera.viewfinder", words: "screen capture screenshots history" }))
+    for k in SHOT_KINDS { if s.can_shoot(k) { out.push(kind_item(k)) } }
+    out.push(shot_item("Screenshot Settings", "Folder, names, kind of file and search by text", LineLook { key: "settings", symbol: "slider.horizontal.3", words: "capture save folder name format compress" }))
+    out
+}
+
+/// The usual folder has another name on some desktops, so it is described.
+fn folder_words(p: ShotPrefs) -> str { let f = p.tidy().folder; if f == USUAL_SHOTS { "Screenshots, in your folder for pictures" } else { f } }
+
+fn State.shot_manage_items(s: State) -> Vec<Item> {
+    let out: Vec<Item> = [shot_item("Screenshot Settings", "Saved in ${folder_words(s.prefs.shots)}", LineLook { key: "settings", symbol: "slider.horizontal.3", words: "folder name format compress search text" })]
+    out.push(shot_item("Open Screenshots Folder", folder_words(s.prefs.shots), LineLook { key: "folder", symbol: "folder.fill", words: "show files" }))
+    if !s.shots.list.is_empty() { out.push(shot_item("Forget All Captures", "Clears this list. The files stay", LineLook { key: "forget", symbol: "clock.arrow.circlepath", words: "clear history delete" })) }
+    out
+}
+
+/// The place: a recording that goes on, what can be captured, then the history.
+fn State.browse_shots(mut s: State, query: str) {
+    let q = lower(query)
+    let packed = q.replace(" ", "")
+    if s.records() && fits_media(q, packed, stop_item()) { s.section("Now", [stop_item()]) }
+    s.section("Capture", [kind_item(k) for k in SHOT_KINDS if s.can_shoot(k) && fits_media(q, packed, kind_item(k))])
+    let typed = std.text.lower(query)
+    let found: Vec<Item> = []
+    for i in 0..s.shots.list.len() {
+        let shot = s.shots.list[i].clone()
+        if !shot_fits(typed, s.shots.keys[i]) || s.shots.gone.contains(shot.path) { continue }
+        let line = if typed.is_empty() { "" } else { shot_line(typed, shot) }
+        found.push(Item { kind: .File, title: visible(file_name(shot.path)), detail: if line.is_empty() { shot_detail(shot, s.tz_offset) } else { "“$line”" }, target: shot.path })
+    }
+    s.section(if typed.is_empty() { "Recent captures" } else { "Found" }, found)
+    s.section("Manage", [i.clone() for i in s.shot_manage_items() if fits_media(q, packed, i)])
+}
+
+fn State.open_shots(mut s: State, mut cmds: ui.Cmds<Msg>) { if s.place != .Shots { s.go(.Shots) } else { s.clear() }; s.focus_list(mut cmds) }
+
+/// Opens Vein on a capture that was just made. Someone who is in the middle of something in Vein keeps it, and gets a line instead.
+fn State.present_shot(mut s: State, path: str, said: str) {
+    let busy = if s.shown { s.place != .Shots || s.page != .List || !s.query.is_empty() } else { s.paused_panel && (s.page != .List || !s.query.is_empty()) }
+    if busy { s.say(said, true); return }
+    s.paused_panel = false
+    s.leave_page()
+    s.go(.Shots)
+    for i in 0..s.results.len() { if s.results[i].target == path { s.sel = i; s.follow() } }
+    if !s.shown { s.effects.push(.Place) }
+    s.hud = .None
+    s.note = .Some(Note { text: said.clone() })
+}
+
+fn State.begin_shots(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) {
+    if shot_kind_of(target) is .Some(k) { s.begin_shot(k, mut cmds); return }
+    match target {
+        "shot:home" => s.open_shots(mut cmds)
+        "shot:stop" => s.stop_film()
+        "shot:folder" => { if s.shown { s.hide() }; s.effects.push(.Shots { work: .OpenFolder { folder: s.prefs.shots.tidy().folder } }) }
+        "shot:forget" => { s.ask_about(.Shots { op: .Forget }, "Captures") }
+        "shot:settings" => s.ask_shot_settings(mut cmds)
+        _ => {}
+    }
+}
+
+fn State.stop_film(mut s: State) {
+    if !s.records() { return }
+    s.effects.push(.Shots { work: .EndFilm })
+    if s.shown { s.hide() }
+    s.hud = .Some(Note { text: "Saving the recording…" })
+}
+
+fn State.begin_shot(mut s: State, k: ShotKind, mut cmds: ui.Cmds<Msg>) {
+    if !s.can_shoot(k) { return }
+    if s.records() && k.moves() { s.stop_film(); return }
+    if s.shots.taking is .Some(j) && !j.kind.moves() { s.say("A capture is waiting for you. Press Escape to leave it", false); return }
+    if k == .Colour { s.remember(shot_target(k)); if s.shown { s.hide() }; s.effects.push(.Shots { work: .PickColour }); return }
+    // One capture is waited for at a time, so a picture during a recording would lose track of it.
+    if s.records() { s.say("Stop the recording first", false); return }
+    if k.moves() { s.ask_film(k == .Gif, mut cmds) } else { s.take_shot(ShotJob { run: 0, kind: k, prefs: ShotPrefs {} }) }
+}
+
+fn State.take_shot(mut s: State, job: ShotJob) {
+    s.shots.runs += 1
+    let full = ShotJob { run: s.shots.runs, prefs: s.prefs.shots.tidy(), ..job.clone() }
+    s.remember(shot_target(job.kind))
+    // Vein must not be in its own picture, nor a message of it. What was left open in a hidden panel stays as it is.
+    if s.shown { s.hide() }
+    s.hud = .None
+    s.shots.taking = .Some(full.clone())
+    s.shots.rolling = false
+    s.effects.push(.Shots { work: .Take { job: full } })
+}
+
+fn State.ask_film(mut s: State, gif: bool, mut cmds: ui.Cmds<Msg>) {
+    let what: Vec<Choice> = [option("The whole screen", "screen")]
+    if (s.shots.can ?? 0) & SHOT_FRONT != 0 { what.push(option("Where the window in front is", "front")) }
+    let long: Vec<Choice> = if gif { [option("10 seconds", "10"), option("30 seconds", "30"), option("1 minute", "60"), option("5 seconds", "5")] }
+        else { [option("Until I stop it, 2 hours at most", "$FILM_LIMIT"), option("10 seconds", "10"), option("1 minute", "60"), option("5 minutes", "300"), option("30 minutes", "1800")] }
+    let begin = if gif && what.len() > 1 { "front" } else { "screen" }
+    s.show_form(.Shots { op: .Film { gif } }, if gif { "Record a GIF" } else { "Record the Screen" }, [choices("Record", what), choices("For", long)], [begin, long[0].value.clone()], mut cmds)
+}
+
+fn State.ask_shot_settings(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let p = s.prefs.shots.tidy()
+    let ends: Vec<Choice> = [option("PNG, every detail", "png"), option("JPEG, much smaller", "jpg")]
+    for k in picture_formats() { if k == "heic" { ends.push(option("HEIC, smallest", "heic")) } else if k == "webp" { ends.push(option("WebP, smallest", "webp")) } }
+    let fields: Vec<Argument> = [
+        must_ask("Folder"), must_ask("Name.  {date}, {time}, {app} in front, {words} in the picture"), choices("Save pictures as", ends)
+        choices("Afterwards", [option("Show it in Vein", "show"), option("Open it to draw on", "draw"), option("Only say so", "quiet")])
+        choices("Copy each picture too", [option("No", "no"), option("Yes", "yes")]), choices("Wait before a picture", [option("No", "0"), option("3 seconds", "3"), option("5 seconds", "5"), option("10 seconds", "10")])
+    ]
+    let values: Vec<str> = [p.folder.clone(), p.name.clone(), p.end.clone(), p.after.clone(), if p.copy { "yes" } else { "no" }, "${p.wait}"]
+    if (s.shots.can ?? 0) & SHOT_WORDS != 0 {
+        fields.push(choices("Keep the words in pictures, to search them", [option("No", "no"), option("Yes, on this computer only", "yes")]))
+        values.push(if p.words { "yes" } else { "no" })
+    }
+    s.show_form(.Shots { op: .Settings }, "Screenshot Settings", move fields, move values, mut cmds)
+}
+
+fn State.is_shot(s: State, path: str) -> bool { for o in s.shots.list { if o.path == path { break true } } else { false } }
+
+/// For any picture in a list, not only for captures.
+fn State.shot_actions(s: State, item: Item) -> Vec<Action> {
+    if item.kind != .File { return [] }
+    let out: Vec<Action> = []
+    let can = s.shots.can ?? 0
+    // A moving picture would become a still one.
+    if (MediaFile { path: item.target.clone() }).kind() == .Picture && file_end(item.target) != "gif" {
+        if can & SHOT_DRAW != 0 {
+            out.push(action(.Shot { deed: .Draw }, "Draw on It", "pencil.tip.crop.circle", []))
+            out.push(action(.Shot { deed: .CopyPicture }, "Copy Picture", "photo.on.rectangle", []))
+        }
+        if can & SHOT_WORDS != 0 { out.push(action(.Shot { deed: .ReadWords }, "Copy Its Text", "text.viewfinder", [])) }
+        if can & SHOT_CODES != 0 { out.push(action(.Shot { deed: .ReadCodes }, "Read QR Codes in It", "qrcode.viewfinder", [])) }
+    }
+    if s.is_shot(item.target) { out.push(action(.Shot { deed: .Forget }, "Remove from Captures", "clock.arrow.circlepath", [])) }
+    out
+}
+
+fn State.perform_shot(mut s: State, deed: ShotDeed, item: Item) {
+    let path = item.target.clone()
+    match deed {
+        .Draw => { s.hide(); s.open_drawing(path) }
+        .CopyPicture => s.effects.push(.Shots { work: .CopyPicture { path } })
+        .ReadWords | .ReadCodes => {
+            s.run += 1; s.heading = item.title.clone(); s.note = .None; s.page = .Busy
+            s.effects.push(.Shots { work: .Read { run: s.run, path, codes: deed == .ReadCodes } })
+        }
+        .Forget => { s.shots.list.retain({ o => o.path != path }); s.keep_shots(); s.settle("Removed from captures. The file stays") }
+    }
+}

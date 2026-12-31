@@ -1,0 +1,227 @@
+/// Extension & Script platform handlers: script folders (`EXT-07`), script fallbacks (`EXT-10`),
+/// extension forms (`EXT-16`), preferences (`EXT-18`), local storage (`EXT-19`), deep links (`EXT-23`),
+/// search sources (`EXT-24`), MCP bridge (`EXT-25`), stats (`EXT-36`), install (`EXT-37`), and dev mode (`EXT-43`).
+namespace vein
+
+fn State.begin_ext_polish(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) -> bool {
+    match target {
+        "pol:script-folders" => {
+            s.show_form(.Polish { op: .ScriptFolders }, "Extra Script Folders", [
+                Argument { placeholder: "Comma-separated folder paths (e.g. ~/bin/vein-scripts)", optional: true }
+            ], [std.text.join(s.prefs.script_folders, ", ")], mut cmds)
+            true
+        }
+        "pol:ext-install" => {
+            s.show_form(.Polish { op: .ExtInstall }, "Install Extension", [
+                Argument { placeholder: "Folder, or address of a Git repository" }
+            ], [""], mut cmds)
+            true
+        }
+        "pol:ext-update" => { s.update_all_exts(); true }
+        "pol:ext-prefs" => {
+            let choices: Vec<Choice> = []
+            for e in s.extensions {
+                if !e.preferences.is_empty() { choices.push(Choice { title: e.title.clone(), value: e.name.clone() }) }
+            }
+            if choices.is_empty() { s.settle("No installed extensions declare preferences"); return true }
+            s.show_form(.Polish { op: .ExtPickPrefs }, "Extension Preferences", [
+                Argument { placeholder: "Choose extension", kind: "dropdown", data: choices.clone() }
+            ], [choices[0].value.clone()], mut cmds)
+            true
+        }
+        "pol:ext-stats" => {
+            let txt = format_ext_stats(s.ext_stats)
+            s.show_dev_output("Extension Stats", DevOut { ok: true, text: txt.clone(), copy: txt })
+            true
+        }
+        "pol:ext-dev" => {
+            s.prefs.ext_dev_mode = !s.prefs.ext_dev_mode
+            s.effects.push(.SavePrefs)
+            s.effects.push(.Polish { work: .ReadExtDevLogs { dev_on: s.prefs.ext_dev_mode } })
+            true
+        }
+        "pol:ext-reload" => {
+            s.effects.push(.Ext { work: .Scan })
+            s.effects.push(.ScanScripts)
+            s.settle("Reloading scripts & extensions…")
+            true
+        }
+        "pol:ext-mcp" => {
+            let bridged = ext_mcp_servers(s.extensions)
+            if bridged.is_empty() { s.settle("No installed extensions declare mcp: true"); return true }
+            let added: u64 = 0
+            for srv in bridged {
+                let exists = for cur in s.ai.mcp_servers { if cur.name == srv.name { break true } } else { false }
+                if !exists { s.ai.mcp_servers.push(srv.clone()); added += 1 }
+            }
+            if added > 0 { s.effects.push(.Ai { work: .SaveMcp }); s.reindex(); s.refresh() }
+            s.settle(if added > 0 { "Registered $added extension MCP servers (confirm trust in AI before running)" } else { "All extension MCP servers are already registered" })
+            true
+        }
+        _ => false
+    }
+}
+
+fn State.submit_ext_polish_form(mut s: State, op: PolishForm, mut cmds: ui.Cmds<Msg>) -> bool {
+    match op {
+        .ScriptFolders => {
+            let dirs: Vec<str> = []
+            for p in s.values[0].split(",") {
+                let t = p.trim()
+                if !t.is_empty() && !is_unc_path(t) && !has_control_chars(t) && !dirs.contains(t) { dirs.push(t) }
+            }
+            s.prefs.script_folders = dirs
+            s.effects.push(.SavePrefs)
+            s.effects.push(.ScanScripts)
+            s.settle("Updated script folders (${s.prefs.script_folders.len()} extra)")
+            true
+        }
+        .ExtInstall => {
+            let src = s.values[0].trim()
+            match validate_install_source(src) {
+                .Ok(_) => s.send_install(src)
+                .Err(msg) => s.note = .Some(Note { text: msg, ok: false })
+            }
+            true
+        }
+        .ExtUpdateFrom { name } => { s.submit_ext_source(name); true }
+        .ExtPickPrefs => {
+            let name = s.values[0].trim()
+            s.effects.push(.Polish { work: .LoadExtPrefs { name } })
+            let _ = cmds
+            true
+        }
+        .ExtEditPrefs { name } => {
+            let .Some(ext) = s.ext_manifest(name) else { s.leave_page(); return true }
+            let list: Vec<ExtKv> = []
+            for i in 0..ext.preferences.len() {
+                if i < s.values.len() { list.push(ExtKv { key: ext.preferences[i].name.clone(), value: s.values[i].clone() }) }
+            }
+            s.effects.push(.Polish { work: .SaveExtPrefs { name: ext.name, values: list } })
+            s.settle("")
+            s.note = .None
+            true
+        }
+        _ => false
+    }
+}
+
+/// Applies a validated `vein://` deep link (`EXT-23`), ALWAYS respecting trust gates for scripts & extensions.
+pub fn State.apply_deep_link(mut s: State, raw: str, mut cmds: ui.Cmds<Msg>) -> bool {
+    let .Some(link) = parse_deep_link(raw) else {
+        s.note = .Some(Note { text: "That link is not one that Vein knows, so nothing was opened", ok: false })
+        return false
+    }
+    match link {
+        .Settings => { s.settings = true; s.effects.push(.Login { want: 2 }); true }
+        .OpenPlace { key } => {
+            for p in TILES { if p.key() == key { s.go(p); return true } }
+            s.go(.Home); true
+        }
+        .Search { query } => { s.go(.Home); s.handle_typed(query, mut cmds); true }
+        .RunExt { ext, cmd } => {
+            let known = match s.ext_manifest(ext) { .Some(m) => for c in m.commands { if c.name == cmd { break true } } else { false }, .None => false }
+            if !known { s.leave_for_link(); s.note = .Some(Note { text: "“${one_line(shorten("$ext/$cmd", 60))}”, which the link wants, is not here", ok: false }); return false }
+            s.leave_for_link(); s.from_link = true; s.start_ext(ext_target(ext, cmd), mut cmds); s.end_link(); true
+        }
+        .RunScript { name } => {
+            let low = lower(name)
+            for k in s.scripts {
+                if lower(k.title) == low || lower(path_name(k.path)) == low { s.leave_for_link(); s.from_link = true; s.start(k.path, mut cmds); s.end_link(); return true }
+            }
+            s.note = .Some(Note { text: "Script “${one_line(shorten(name, 60))}” not found", ok: false }); false
+        }
+        .RunLink { name } => {
+            let low = lower(name)
+            for l in s.links {
+                if lower(l.name) == low || lower(l.keyword) == low { s.leave_for_link(); s.from_link = true; s.open_link(l.name, mut cmds); s.end_link(); return true }
+            }
+            s.note = .Some(Note { text: "Quicklink “${one_line(shorten(name, 60))}” not found", ok: false }); false
+        }
+    }
+}
+
+/// An extension that is open ends first. Its late answer would act on the question of the link.
+fn State.leave_for_link(mut s: State) { if s.ext is .Some(_) { s.ext_exit() }; s.leave_page() }
+
+/// When nothing was asked, the next thing the user starts did not come from a link.
+fn State.end_link(mut s: State) { if s.page != .Ask && s.page != .Arguments { s.from_link = false } }
+
+/// Toggles whether a 1-argument script appears in Home fallback searches (`EXT-10`).
+fn State.toggle_script_fallback(mut s: State, path: str) {
+    let on = false
+    if s.prefs.script_fallbacks.contains(path) { s.prefs.script_fallbacks.retain({ p => p != path }) }
+    else { s.prefs.script_fallbacks.push(path.clone()); on = true }
+    s.effects.push(.SavePrefs)
+    s.settle(if on { "Added script to Home fallback commands" } else { "Removed script from fallback commands" })
+}
+
+/// Triggers live queries on trusted `"mode": "source"` extensions (`EXT-24`).
+fn State.query_source_extensions(mut s: State, query: str) {
+    if s.place != .Home || query.trim().len() < 2 { s.ext_source_items = []; return }
+    let trusted: Vec<ExtManifest> = []
+    for ext in s.extensions {
+        if ext.mode == "source" && !ext.commands.is_empty() && s.prefs.trusted_extensions.contains(trust_key(ext)) {
+            trusted.push(ext.clone())
+        }
+    }
+    if trusted.is_empty() { return }
+    s.effects.push(.Polish { work: .QuerySourceExts { turn: s.turn, query: query.trim(), exts: trusted, dark: s.dark() } })
+}
+
+/// Edits a field inside an active extension Form view (`EXT-16`).
+fn State.ext_form_value(mut s: State, at: u64, text: str) {
+    let .Some(sess) = s.ext.clone() else { return }
+    if sess.stack.is_empty() { return }
+    let top = sess.stack.len() - 1
+    if at < sess.stack[top].form_vals.len() {
+        sess.stack[top].form_at = at
+        sess.stack[top].form_vals[at] = text.clone()
+        s.ext = .Some(sess)
+    }
+}
+
+/// Cycles a dropdown field in an extension Form view (`EXT-16`).
+fn State.ext_form_step(mut s: State, by: i64) {
+    let .Some(sess) = s.ext.clone() else { return }
+    if sess.stack.is_empty() { return }
+    let top = sess.stack.len() - 1
+    let .Form { fields, .. } = sess.stack[top].view.clone() else { return }
+    let idx = sess.stack[top].form_at
+    if idx >= fields.len() || idx >= sess.stack[top].form_vals.len() { return }
+    let opts = fields[idx].options.clone()
+    if fields[idx].kind != "dropdown" || opts.is_empty() { return }
+    let cur = sess.stack[top].form_vals[idx].clone()
+    let at: u64 = 0
+    for i in 0..opts.len() { if opts[i].value == cur { at = i } }
+    let n = opts.len()
+    sess.stack[top].form_vals[idx] = opts[if by > 0 { (at + 1) % n } else { (at + n - 1) % n }].value.clone()
+    s.ext = .Some(sess)
+}
+
+/// Validates and submits an active extension Form view via JSON-RPC `submit` (`EXT-16`).
+fn State.ext_form_submit(mut s: State) {
+    let .Some(sess) = s.ext.clone() else { return }
+    if sess.stack.is_empty() || sess.busy is .Running { .. } { return }
+    let top = sess.stack.len() - 1
+    let .Form { fields, submit_title, form, .. } = sess.stack[top].view.clone() else { return }
+    let vals = sess.stack[top].form_vals.clone()
+    let pairs: Vec<ExtKv> = []
+    for i in 0..fields.len() {
+        let v = if i < vals.len() { vals[i].clone() } else { "" }
+        if fields[i].required && v.trim().is_empty() {
+            s.note = .Some(Note { text: "${fields[i].title} is required", ok: false })
+            return
+        }
+        pairs.push(ExtKv { key: fields[i].name.clone(), value: v })
+    }
+    s.ext_req += 1
+    let req = s.ext_req
+    let payload = encode_submit(req, sess.command, form, pairs)
+    let ext = sess.ext.clone()
+    sess.loading = true
+    sess.busy = .Running { label: if submit_title.trim().is_empty() { "Submitting…" } else { "${submit_title.trim()}…" } }
+    s.ext = .Some(sess)
+    s.note = .None
+    s.effects.push(.Ext { work: .Call { req, ext, payload, push: false } })
+}

@@ -1,0 +1,62 @@
+/// Turning what a script prints into something to show.
+namespace vein
+
+/// `text` without terminal colours and other control codes, with tabs as spaces.
+pub fn plain(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        i += 1
+        if b == 27 {
+            if i < text.len() && text.byte(i) == '[' {
+                i += 1
+                while i < text.len() && (text.byte(i) < 64 || text.byte(i) > 126) { i += 1 }
+                i += 1
+            }
+        } else if b == 9 { out.push_str("    ") }
+        else if b >= 32 && b != 127 || b == 10 { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// The last line with anything on it.
+pub fn last_line(text: str) -> str {
+    let last = ""
+    for line in text.lines() { if !line.trim().is_empty() { last = line.trim() } }
+    last
+}
+
+pub fn first_line(text: str) -> str {
+    for line in text.lines() { if !line.trim().is_empty() { return line.trim() } }
+    ""
+}
+
+const LINES_MAX: u64 = 5000
+
+/// `text` in lines of at most `width` characters, broken between words where there is a gap.
+pub fn wrap(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if out.len() >= LINES_MAX { out.push("… and more. Copy to see everything."); break }
+        let from: u64 = 0
+        let count: u64 = 0
+        // Just after the last gap in this piece, and how many characters came after it.
+        let gap: u64 = 0
+        let since: u64 = 0
+        for i in 0..line.len() {
+            // Count where characters start, not bytes.
+            if line.byte(i) & 192 == 128 { continue }
+            if count == width {
+                if line.byte(i) == ' ' { out.push(line[from..i].clone()); from = i + 1; count = 0; gap = from; since = 0; continue }
+                if gap > from { out.push(line[from..gap - 1].clone()); from = gap; count = since } else { out.push(line[from..i].clone()); from = i; count = 0 }
+                gap = from
+            }
+            count += 1
+            since += 1
+            if line.byte(i) == ' ' { gap = i + 1; since = 0 }
+        }
+        out.push(line[from..line.len()].clone())
+    }
+    out
+}

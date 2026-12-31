@@ -1,0 +1,311 @@
+/// Everything that differs between systems and can be said in Blood. The rest of Vein calls only these functions and `Native`,
+/// and never asks which system it runs on. A system that is not finished answers with nothing, never with a guess.
+namespace vein
+
+/// Where Vein keeps settings, scripts, skins and the clipboard history.
+pub fn data_folder(home: str) -> str {
+    if home.is_empty() { return "" }
+    match std.os.target() {
+        .MacOs => mac_data_folder(home)
+        .Windows => win_data_folder(home)
+        _ => linux_data_folder(home)
+    }
+}
+
+/// Where an earlier version kept it, or nothing where it never was anywhere else.
+pub fn old_data_folder(home: str) -> str { if std.os.target() is .Windows && !home.is_empty() { win_old_data_folder(home) } else { "" } }
+
+/// Resolves the user's home directory across POSIX (`HOME`) and Windows (`USERPROFILE`).
+pub fn user_home(home: str, profile: str) -> str {
+    match std.os.target() {
+        .Windows => if !profile.is_empty() { profile.clone() } else { home.clone() }
+        _ => home.clone()
+    }
+}
+
+/// The folders in which scripts look for programs.
+pub fn tool_path(home: str, given: str) -> str {
+    match std.os.target() {
+        .MacOs => mac_tool_path(home, given)
+        .Windows => win_tool_path(home, given)
+        _ => linux_tool_path(home, given)
+    }
+}
+
+/// What a program is called here, from the name or place that a script gives.
+pub fn local_program(program: str) -> str { if std.os.target() is .Windows { win_program_name(program) } else { program.clone() } }
+
+/// Whether a program of this name in `dir` is only a stand-in for something else.
+pub fn only_stands_in(dir: str, name: str) -> bool { std.os.target() is .Windows && win_only_stands_in(dir, name) }
+
+/// Words without which no program starts here, for one that is given nothing else.
+pub fn system_env() -> Vec<str> { if std.os.target() is .Windows { ["SystemRoot=C:\\Windows"] } else { [] } }
+
+/// Whether two names of environment words are the same here.
+pub fn same_env_name(a: str, b: str) -> bool { if std.os.target() is .Windows { lower(a) == lower(b) } else { a == b } }
+
+/// The character between folders in `PATH`.
+pub fn path_sep() -> str { if std.os.target() is .Windows { ";" } else { ":" } }
+
+/// Executable filename suffixes to search on this OS when resolving bare program names.
+pub fn path_exts() -> Vec<str> { if std.os.target() is .Windows { [".exe", ".cmd", ".bat"] } else { [] } }
+
+/// Whether `path` is an absolute local filesystem path on POSIX or Windows (never UNC).
+pub fn is_abs_path(path: str) -> bool {
+    if is_unc_path(path) { return false }
+    if path.starts_with("/") { return true }
+    if path.len() >= 3 {
+        let d = path.byte(0)
+        let alpha = (d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z')
+        if alpha && path.byte(1) == ':' && (path.byte(2) == '\\' || path.byte(2) == '/') { return true }
+    }
+    false
+}
+
+/// Whether `path` points inside Vein's own scripts folder (case-insensitive on macOS/Windows).
+pub fn is_script_path(path: str) -> bool {
+    let norm = path.replace("\\", "/")
+    let check = match std.os.target() { .MacOs | .Windows => lower(norm), _ => norm }
+    check.contains("/vein/scripts/") || check.contains("/Vein/scripts/") || check.contains("/share/vein/scripts/")
+}
+
+/// Validates an extension or theme identifier so it is safe as a filename on macOS, Linux and Windows.
+pub fn valid_safe_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 80 { return false }
+    if name == "." || name == ".." { return false }
+    let last = name.byte(name.len() - 1)
+    if last == '.' || last == ' ' { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 { return false }
+        if b == '/' || b == '\\' || b == '|' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' { return false }
+    }
+    let stem = lower(name.split(".")[0].clone())
+    for reserved in ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"] {
+        if stem == reserved { return false }
+    }
+    true
+}
+
+/// Lowercase hexadecimal SHA-256 digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let raw = std.crypto.sha256(data)
+    let hex = "0123456789abcdef"
+    let out = ""
+    for b in raw {
+        let hi = (b / 16).to_u64()
+        let lo = (b % 16).to_u64()
+        out.push(hex[hi..hi + 1])
+        out.push(hex[lo..lo + 1])
+    }
+    out
+}
+
+/// Plain name of the current operating system for scripts and dynamic themes.
+pub fn os_name() -> str {
+    match std.os.target() { .MacOs => "macos", .Windows => "windows", _ => "linux" }
+}
+
+/// Every installed app. `vars` are the variables Vein was started with, in which some systems name folders for apps.
+pub fn find_apps(home: str, vars: Vec<(str, str)> = []) -> Vec<Item> needs { std.sys.Fs } {
+    match std.os.target() {
+        .MacOs => mac_find_apps(home)
+        .Windows => win_find_apps(home)
+        _ => linux_find_apps(home, vars)
+    }
+}
+
+/// Whether a path is an app rather than a folder or a document.
+pub fn is_app(path: str) -> bool {
+    match std.os.target() {
+        .MacOs => path.ends_with(".app")
+        .Windows => lower(path).ends_with(".exe") || lower(path).ends_with(".lnk") || path.starts_with(STORE_APP)
+        _ => path.ends_with(".desktop")
+    }
+}
+
+/// Files and folders in `home` whose name contains `query`.
+pub fn find_files(home: str, query: str) -> Vec<Item> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    match std.os.target() {
+        .MacOs => mac_find_files(home, query)
+        .Windows => win_find_files(home, query)
+        _ => linux_find_files(home, query)
+    }
+}
+
+/// The pages of the system's own settings. `apps` are the installed ones: a system can have several settings apps, and Vein knows the pages of one.
+pub fn settings_pages(apps: Vec<Item>) -> Vec<Item> {
+    match std.os.target() {
+        .MacOs => mac_settings_pages()
+        .Windows => win_settings_pages()
+        _ => if has_linux_settings(apps) { linux_settings_pages() } else { [] }
+    }
+}
+
+/// Apps whose copies are never kept.
+pub fn private_apps() -> Vec<str> {
+    match std.os.target() {
+        .MacOs => mac_private_apps()
+        .Windows => ["1password.exe", "bitwarden.exe", "keepassxc.exe", "keepass.exe", "dashlane.exe", "lastpass.exe", "protonpass.exe", "keeper.exe"]
+        _ => ["1password", "bitwarden", "keepassxc", "org.keepassxc.KeePassXC", "proton-pass", "com.bitwarden.desktop"]
+    }
+}
+
+/// Whether a key can be a shortcut without another one held, as F5 can.
+pub fn stands_alone(code: u32) -> bool {
+    let name = key_name(code)
+    let number: Option<u64> = if name.starts_with("F") { try std.num.parse_u64(name[1..name.len()]) } else { .None }
+    number is .Some(_)
+}
+
+/// The name of a key from its position on the keyboard.
+pub fn key_name(code: u32) -> str {
+    match std.os.target() {
+        .MacOs => mac_key_name(code)
+        .Windows => win_key_name(code)
+        _ => linux_key_name(code)
+    }
+}
+
+/// The keys that are held with another. `Main` is Command on a Mac and Control elsewhere, as Blood maps them.
+@derive(Copy, Eq) pub enum HeldKey { Main, Alt, Shift, Other }
+
+/// Whether the system leaves `Other` with a letter to programs. Windows and the Linux desktops keep it for themselves, so nothing is promised there.
+pub fn other_key_is_free() -> bool { std.os.target() == .MacOs }
+
+/// How a held key is written on this system's keyboards.
+pub fn held(k: HeldKey) -> str {
+    match std.os.target() {
+        .MacOs => match k { .Main => "⌘", .Alt => "⌥", .Shift => "⇧", .Other => "⌃" }
+        .Windows => match k { .Main => "Ctrl", .Alt => "Alt", .Shift => "Shift", .Other => "Win" }
+        _ => match k { .Main => "Ctrl", .Alt => "Alt", .Shift => "Shift", .Other => "Super" }
+    }
+}
+
+/// Whether this OS ships a fast built-in system file indexer. Without one Vein offers its own once.
+pub fn has_system_file_index() -> bool { std.os.target() is .MacOs }
+
+/// OS command, arguments, and parser tag for listing listening local TCP ports (`DEV-18`).
+pub fn dev_ports_command() -> (str, Vec<str>, str) {
+    match std.os.target() {
+        .MacOs => ("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"], "lsof")
+        .Windows => ("netstat", ["-ano", "-p", "TCP"], "netstat")
+        _ => ("ss", ["-tlnp"], "ss")
+    }
+}
+
+/// OS command, arguments, and parser tag for listing local IP addresses (`DEV-20`).
+pub fn dev_ips_command() -> (str, Vec<str>, str) {
+    match std.os.target() {
+        .MacOs => ("/sbin/ifconfig", [], "ifconfig")
+        .Windows => ("ipconfig", [], "ipconfig")
+        _ => ("ip", ["-o", "addr"], "ip")
+    }
+}
+
+/// OS command, arguments, and parser tag for listing top running processes (`DEV-24`).
+pub fn dev_processes_command() -> (str, Vec<str>, str) {
+    match std.os.target() {
+        .MacOs => ("/bin/ps", ["-arxo", "pid,pcpu,pmem,comm"], "ps")
+        .Windows => ("tasklist", ["/FO", "CSV", "/NH"], "tasklist")
+        _ => ("ps", ["-eo", "pid,pcpu,pmem,comm", "--sort=-pcpu"], "ps")
+    }
+}
+
+/// `~/x` for a path in someone's home folder, and other paths unchanged.
+pub fn home_relative(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let base = match std.os.target() { .MacOs => "/Users/", .Windows => "C:/Users/", _ => "/home/" }
+    if !norm.starts_with(base) { return norm }
+    let rest = norm[base.len()..norm.len()].clone()
+    let cut: Option<u64> = try rest.find("/")
+    match cut { .Some(at) => "~${rest[at..rest.len()]}", .None => "~" }
+}
+
+/// The same path without the second name a system gives its main disk.
+pub fn without_volume_alias(path: str) -> str {
+    if std.os.target() is .MacOs && path.starts_with("/system/volumes/data/") { path[20..path.len()].clone() } else { path.clone() }
+}
+
+/// Core OS shells and system processes that Focus Sessions must never block (`TOOLS-02`).
+pub fn protected_system_apps() -> Vec<str> {
+    match std.os.target() {
+        .MacOs => ["vein", "finder", "system settings", "windowserver", "loginwindow"]
+        .Windows => ["vein", "explorer", "taskmgr", "dwm", "shellhost", "shellexperiencehost"]
+        _ => ["vein", "gnome-shell", "plasmashell", "kwin", "sway", "hyprland"]
+    }
+}
+
+/// Returns `(program, argv)` to open `target` using a specific chosen application (`LINK-11`), zero shell. On Windows a backslash at the end of a folder would
+/// take the mark behind it for a letter, so it is written twice.
+pub fn open_with_app_command(target: str, app: str) -> (str, Vec<str>) {
+    match std.os.target() {
+        .MacOs => ("/usr/bin/open", ["-a", app.clone(), "--", target.clone()])
+        .Windows => ("powershell", ["-NoProfile", "-NonInteractive", "-Command"
+            "Start-Process -FilePath $$env:VEIN_OPEN_APP -ArgumentList ('\"' + ($$env:VEIN_OPEN_TARGET.Replace('\"', '') -replace '(\\\\+)$$', '$$1$$1') + '\"')"])
+        _ => (program_called(app), [target.clone()])
+    }
+}
+
+/// Whether what is open can be saved as a workspace.
+pub fn can_save_setup() -> bool { std.os.target() is .MacOs || std.os.target() is .Windows }
+
+pub fn space_key() -> u32 {
+    match std.os.target() { .MacOs => 49, .Windows => 32, _ => 57 }
+}
+
+/// The key with the letter I, by its place on the keyboard.
+pub fn icon_key() -> u32 { match std.os.target() { .MacOs => 34, .Windows => 73, _ => 23 } }
+
+pub fn desktop_mode_title() -> str { if std.os.target() is .MacOs { "Toggle Stage Manager" } else { "" } }
+
+pub fn hidden_system_path(path: str) -> bool {
+    std.os.target() is .MacOs && (path.starts_with("/Library/") || path.contains(".app/"))
+}
+
+/// Raw shortcut positions only belong to the desktop adapter.
+fn test_position(letter: u32) -> u32 {
+    match std.os.target() {
+        .MacOs => mac_test_position(letter)
+        .Windows => match letter { 1 => 123, 2 => 122, 27 => 27, 127 => 8, _ => letter - 32 }
+        _ => match letter { 1 => 88, 2 => 87, 'k' => 37, 'q' => 16, _ => 1 }
+    }
+}
+
+fn native_test_key(letter: u32, mods: u32) -> bool needs { Native } {
+    if !(std.os.target() is .MacOs) { return false }
+    Native.press(test_position(letter), mods, letter)
+    true
+}
+
+fn test_record(letter: u32, mods: u32) needs { Native } {
+    Native.press(test_position(letter), mods, if letter < 3 { 'x' } else { letter })
+}
+
+/// Whether Focus Mode can hide the apps of others.
+pub fn hides_apps() -> bool { !(std.os.target() is .Linux) }
+
+fn supports_global_keys() -> bool { std.os.target() is .MacOs || std.os.target() is .Windows }
+
+/// A watch must resolve on this host. Reject network shares, device paths and alternate streams.
+fn local_watch_path(path: str) -> bool {
+    if !is_abs_path(path) { return false }
+    if std.os.target() is .Windows { return !path.starts_with("/") && !path[2..path.len()].contains(":") }
+    path.starts_with("/")
+}
+
+/// Other hosts report accepted opens from Vein itself.
+fn system_launch_events() -> bool { std.os.target() is .MacOs }
+
+/// The app that a program belongs to, by its path, so that an app is counted together with its helpers.
+pub fn owner_app(path: str) -> str { if std.os.target() is .MacOs { mac_owner_app(path) } else { path.clone() } }
+
+/// What the file manager here calls a gigabyte.
+pub fn disk_giga() -> u64 { if std.os.target() is .Windows { 1_073_741_824 } else { 1_000_000_000 } }
+
+/// The name people know a program by: `/A/Mail.app` and `C:\\mail.exe` are both "Mail".
+pub fn program_name(path: str) -> str {
+    let name = path_name(path)
+    for end in if std.os.target() is .MacOs { [".app", ".xpc"] } else { [".exe", ".app"] } { if lower(name).ends_with(end) && name.len() > end.len() { return name[0..name.len() - end.len()].clone() } }
+    name
+}

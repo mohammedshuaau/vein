@@ -1,0 +1,27 @@
+/// The part of `vein --bench` about the words in pictures: as many as are ever kept, each with a screenful of text.
+namespace vein
+
+fn bench_pictures() needs { std.sys.Clock, std.sys.Stdio } {
+    let words: [str; 8] = ["invoice", "orchid", "garden", "total", "friday", "settings", "download", "message"]
+    let idx = FindIndex.new()
+    let book = WordBook {}
+    for d in 0..200u64 {
+        let folder = idx.add_dir("/home/ada/Pictures/Album $d", 1)
+        for f in 0..100u64 {
+            let n = d * 100 + f
+            let _ = idx.add_entry(folder, "IMG_$n.png", 50_000, n.to_i64(), 0)
+            let text = std.text.join(["${words[(n + k) % 8]} ${words[(n * 3 + k * 5) % 8]} ${n * 7 + k}" for k in 0..18u64], "\n")
+            let _ = book.keep(PictureJob { path: "/home/ada/Pictures/Album $d/IMG_$n.png", size: 50_000, mtime: n.to_i64() }, text)
+        }
+    }
+    let times: Vec<u64> = []
+    for _ in 0..8u64 { for q in ["orchid", "invoice 3500", "zebra"] { let from = std.sys.Clock.now(); let hits = book.search(q, 24); let _ = hits.len(); times.push(std.sys.Clock.now() - from) } }
+    times.sort()
+    let t0 = std.sys.Clock.now()
+    let files = picture_files(idx, { path => is_app_picture("", path) })
+    let t1 = std.sys.Clock.now()
+    let packed = encode_word_book(book)
+    let t2 = std.sys.Clock.now()
+    std.sys.Stdio.eprintln("words of ${book.list.len()} pictures (${format_bytes(book.bytes)}): a search takes ${times[times.len() / 2] / 1000} µs, slowest ${times[times.len() - 1] / 1000} µs")
+    std.sys.Stdio.eprintln("choosing ${files.len()} pictures: ${(t1 - t0) / 1000} µs, packing their words: ${(t2 - t1) / 1000} µs, ${format_bytes(packed.len())}")
+}

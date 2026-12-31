@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vein-ext"
+version = "0.8.0"
+description = "Zero-dependency Python kit for interactive Vein extensions"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+
+[tool.setuptools]
+py-modules = ["vein_ext"]

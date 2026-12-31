@@ -1,0 +1,76 @@
+/// One form for text that is compared: small letters, and an accent as part of its letter. Some systems write `é` in a file name as an `e` with a mark
+/// behind it, while a keyboard gives one letter.
+namespace vein
+
+pub fn folded(text: str) -> str { if is_plain(std.bytes.of_str(text)) { lower(text) } else { composed(std.text.lower(text)) } }
+
+fn is_plain(b: [u8]) -> bool { for x in b { if x >= 128 { break false } } else { true } }
+
+/// Whether bytes hold a word that is folded already. For plain words they are looked through as they are, without a copy.
+pub fn holds_word(raw: [u8], needle: [u8]) -> bool {
+    if is_plain(needle) { ascii_contains_ci(raw, needle) } else { folded(std.text.from_utf8_lossy(raw)).contains(std.text.from_utf8_lossy(needle)) }
+}
+
+/// A mark, then the letters it can stand on, and then the same letters with it, for Latin, Greek, Cyrillic, Hebrew and Arabic, from the tables of Unicode 17.
+/// Only small ones, because this comes after `lower`.
+const MARKS: [(u32, str, str); 32] = [
+    (0x300, "aeiouünеиēōwâăêôơưyἀἁἐἑἠἡἰἱὀὁὐὑὠὡαεηιουω᾿ϊ῾ϋ¨", "àèìòùǜǹѐѝḕṑẁầằềồờừỳἂἃἒἓἢἣἲἳὂὃὒὓὢὣὰὲὴὶὸὺὼ῍ῒ῝ῢ῭")
+    (0x301, "aeiouyclnrszügåæø¨ϊαεηιϋουωϒгкçēïkmõōpũwâăêôơưἀἁἐἑἠἡἰἱὀὁὐὑὠὡ᾿῾", "áéíóúýćĺńŕśźǘǵǻǽǿ΅ΐάέήίΰόύώϓѓќḉḗḯḱḿṍṓṕṹẃấắếốớứἄἅἔἕἤἥἴἵὄὅὔὕὤὥ῎῞")
+    (0x302, "aeioucghjswyzạẹọ", "âêîôûĉĝĥĵŝŵŷẑậệộ")
+    (0x303, "anoiuvâăeêôơưy", "ãñõĩũṽẫẵẽễỗỡữỹ")
+    (0x304, "aeiouüäȧæǫöõȯyиуgḷṛαιυ", "āēīōūǖǟǡǣǭȫȭȱȳӣӯḡḹṝᾱῑῡ")
+    (0x306, "aegiouиужаеȩạαιυ", "ăĕğĭŏŭйўӂӑӗḝặᾰῐῠ")
+    (0x307, "cegzaobdfhmnprsśšṣtwxyſ", "ċėġżȧȯḃḋḟḣṁṅṗṙṡṥṧṩṫẇẋẏẛ")
+    (0x308, "aeiouyιυϒеіаәжзиоөэучыhõūwxt", "äëïöüÿϊϋϔёїӓӛӝӟӥӧӫӭӱӵӹḧṏṻẅẍẗ")
+    (0x309, "aâăeêioôơuưy", "ảẩẳẻểỉỏổởủửỷ")
+    (0x30A, "auwy", "åůẘẙ")
+    (0x30B, "ouу", "őűӳ")
+    (0x30C, "cdelnrstzaiouügkʒjh", "čďěľňřšťžǎǐǒǔǚǧǩǯǰȟ")
+    (0x30F, "aeioruѵ", "ȁȅȉȍȑȕѷ")
+    (0x311, "aeioru", "ȃȇȋȏȓȗ")
+    (0x313, "αεηιουωρ", "ἀἐἠἰὀὐὠῤ")
+    (0x314, "αεηιουωρ", "ἁἑἡἱὁὑὡῥ")
+    (0x31B, "ou", "ơư")
+    (0x323, "bdhklmnrstvwzaeioơuưy", "ḅḍḥḳḷṃṇṛṣṭṿẉẓạẹịọợụựỵ")
+    (0x324, "u", "ṳ")
+    (0x325, "a", "ḁ")
+    (0x326, "st", "șț")
+    (0x327, "cgklnrstedh", "çģķļņŗşţȩḑḩ")
+    (0x328, "aeiuo", "ąęįųǫ")
+    (0x32D, "delntu", "ḓḙḽṋṱṷ")
+    (0x32E, "h", "ḫ")
+    (0x330, "eiu", "ḛḭṵ")
+    (0x331, "bdklnrtzh", "ḇḏḵḻṉṟṯẕẖ")
+    (0x342, "ἀἁἠἡἰἱὐὑὠὡα¨η᾿ιϊ῾υϋω", "ἆἇἦἧἶἷὖὗὦὧᾶ῁ῆ῏ῖῗ῟ῦῧῶ")
+    (0x345, "ἀἁἂἃἄἅἆἇἠἡἢἣἤἥἦἧὠὡὢὣὤὥὦὧὰαάᾶὴηήῆὼωώῶ", "ᾀᾁᾂᾃᾄᾅᾆᾇᾐᾑᾒᾓᾔᾕᾖᾗᾠᾡᾢᾣᾤᾥᾦᾧᾲᾳᾴᾷῂῃῄῇῲῳῴῷ")
+    (0x653, "ا", "آ")
+    (0x654, "اويەہے", "أؤئۀۂۓ")
+    (0x655, "ا", "إ")
+]
+
+fn composed(text: str) -> str {
+    let out: Vec<u32> = []
+    for c: u32 in text.chars() {
+        if !out.is_empty() && joined_letter(out[out.len() - 1], c) is .Some(one) { out[out.len() - 1] = one } else { out.push(c) }
+    }
+    let line = ""
+    for c in out { line.push(std.text.from_scalar(c)) }
+    line
+}
+
+fn joined_letter(b: u32, m: u32) -> Option<u32> {
+    // The voice marks of Japanese stand one and two places behind the plain sign.
+    if (m == 0x3099 || m == 0x309A) && b >= 0x3046 && b <= 0x30FD { return .Some(if b == 0x3046 || b == 0x30A6 { b + 78 } else { b + (m - 0x3098) }) }
+    // The parts of a Korean syllable: beginning and middle, then the end.
+    if b >= 0x1100 && b < 0x1113 && m >= 0x1161 && m < 0x1176 { return .Some(0xAC00 + ((b - 0x1100) * 21 + m - 0x1161) * 28) }
+    if b >= 0xAC00 && b < 0xD7A4 && (b - 0xAC00) % 28 == 0 && m > 0x11A7 && m < 0x11C3 { return .Some(b + m - 0x11A7) }
+    if m < 0x300 { return .None }
+    for (code, from, to) in MARKS {
+        if code != m { continue }
+        let i: u64 = 0
+        let at = for c: u32 in from.chars() { if c == b { break i }; i += 1 } else { return .None }
+        let k: u64 = 0
+        for c: u32 in to.chars() { if k == at { return .Some(c) }; k += 1 }
+    }
+    .None
+}

@@ -1,0 +1,252 @@
+/// End-to-end live panel walkthrough for `--selftest-polish` (Waves 1–5, isolated temp home, never takes the keyboard).
+namespace vein
+
+/// Seeds an isolated selftest home with a mini Grid+Form+Storage Python extension and a second folder to test `EXT-37` install.
+fn seed_polish_test(home: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let base = data_folder(home)
+    let _ = ensure_private_dir(base)
+    let _ = save(home, "settings.json", Prefs { asked_permissions: true, clipboard: true, ext_dev_mode: true })
+    let ext_dir = "${extensions_dir(home)}/mini-polish"
+    let _ = ensure_private_dir(ext_dir)
+    let manifest = """
+{"name":"mini-polish","title":"Mini Polish","version":"1.0.0","protocol":1,"run":["python3","main.py"],"permissions":["clipboard:write"],
+"preferences":[{"name":"prefix","title":"Prefix","default":"ok"}],
+"commands":[{"name":"grid","title":"Open Grid"},{"name":"form","title":"Open Form"}]}
+"""
+    let py = """
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id", 0)
+    m = req.get("method", "")
+    p = req.get("params", {})
+    if m == "open" and p.get("command") == "grid":
+        it = {"id":"c1","title":"Alpha","subtitle":"Card 1","icon":"⭐","actions":[{"title":"Copy","do":"copy","target":"alpha"}]}
+        res = {"view":"grid","title":"Cards","columns":3,"items":[it],"storage_set":[{"key":"opened","value":"yes"}]}
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":res}), flush=True)
+    elif m == "open" and p.get("command") == "form":
+        out = {"jsonrpc":"2.0","id":rid,"result":{"view":"form","title":"Quick Form","submit_title":"Send","fields":[{"name":"msg","title":"Message","value":"hi","required":True}]}}
+        print(json.dumps(out), flush=True)
+    elif m == "submit":
+        vals = p.get("values", {})
+        out = {"jsonrpc":"2.0","id":rid,"result":{"message":"Got: " + vals.get("msg",""),"close":False,"refresh":False}}
+        print(json.dumps(out), flush=True)
+"""
+    if (try std.sys.write_text("$ext_dir/vein.json", manifest)) is .Err { return }
+    if (try std.sys.write_text("$ext_dir/main.py", py)) is .Err { return }
+    // Second local extension folder outside extensions/ to test live EXT-37 folder install.
+    let src_dir = "$home/install-src"
+    let _ = ensure_private_dir(src_dir)
+    let m2 = r##"{"name":"fresh-ext","title":"Fresh Installed","version":"1.0.0","protocol":1,"run":["python3","main.py"],"commands":[{"name":"hi","title":"Hi"}]}"##
+    if (try std.sys.write_text("$src_dir/vein.json", m2)) is .Err { return }
+    if (try std.sys.write_text("$src_dir/main.py", "print('{}')\n")) is .Err { return }
+    let _ = std.sys.Stdio.eprintln("seeded polish selftest in $home")
+}
+
+/// Drives the compiled Vein app through Waves 1–5 end-to-end (encryption on disk, calc history, clip queue/tags/PII,
+/// live macOS windows list, extension grid/form/storage/stats/dev/install, and vein:// deep-link trust gate).
+fn self_test_polish(home: str, mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, Native } {
+    let ok = true
+    match step {
+        1201 => tell(mut r, mut s, .Summon)
+        1208 => {
+            // Enable AES-256-GCM storage encryption (`SAFE-05`, `CLIP-25`) via EnsureVaultKey.
+            s.effects.push(.Polish { work: .EnsureVaultKey })
+            // Record a calculation (`CALC-07`).
+            tell(mut r, mut s, .Typed { text: "12 * 8" })
+        }
+        1214 => {
+            ok = check("calculator computes 96 and encryption key is ready", s.prefs.encrypt_storage && !s.results.is_empty() && s.results[0].title == "96")
+            tell(mut r, mut s, .Run)
+        }
+        1218 => {
+            tell(mut r, mut s, .Summon)
+            // Save a clip with encryption enabled, tag it (`CLIP-15`), queue it (`CLIP-20`), and verify PII tag (`CLIP-17`).
+            let now_ts = if s.now > 0 { s.now } else { 1_766_750_400 }
+            tell(mut r, mut s, .Copied { clip: Clip { id: 777, at: now_ts, kind: "text", text: "secret-clip-alpha" } })
+            tell(mut r, mut s, .Copied { clip: Clip { id: 778, at: now_ts + 1, kind: "text", text: "alice@example.com" } })
+        }
+        1224 => {
+            // Verify raw bytes on disk for clip 777 are encrypted `VEINENC1` and NOT plaintext!
+            let raw_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("${clips_dir(home)}/777.json", 65_536)
+            let enc_ok = match raw_opt {
+                .Some(b) => {
+                    let s_txt = b.to_str() ?? ""
+                    is_vault_blob(b.view_of()) && !s_txt.contains("secret-clip-alpha")
+                }
+                .None => false
+            }
+            let back = read_clips(home)
+            let dec_ok = for c in back { if c.id == 777 && c.text == "secret-clip-alpha" { break true } } else { false }
+            let pii_ok = for h in s.clips { if h.clip.id == 778 && h.clip.sensitive == "Email" { break true } } else { false }
+            ok = check("AES-256-GCM encrypts clip on disk (VEINENC1), decrypts cleanly, and detects PII", enc_ok && dec_ok && pii_ok)
+            // Verify calc history persisted (`CALC-07`).
+            ok = ok && check("calculator history persisted", !s.calc_history.is_empty() && s.calc_history[0].answer == "96")
+            // Test live EXT-37 folder install.
+            s.effects.push(.Ext { work: .Install { run: 0, sources: ["$home/install-src"] } })
+        }
+        1236 => {
+            let installed = std.sys.Fs.exists("${extensions_dir(home)}/fresh-ext/vein.json") ?? false
+            ok = check("EXT-37 local folder install validated vein.json and copied safely", installed)
+            // Deep link to untrusted extension MUST open permission prompt (`EXT-23`, `EXT-34`).
+            tell(mut r, mut s, .Polish { msg: .DeepLink { url: "vein://ext/mini-polish/grid" } })
+        }
+        1242 => {
+            ok = check("EXT-23 deep link to untrusted extension enforces consent prompt", s.page == .Ask && s.ask_ext is .Some(_))
+            // Trust and open the Grid view (`EXT-14`) + write kv.json (`EXT-19`).
+            tell(mut r, mut s, .Run)
+        }
+        1256 => {
+            let is_grid = s.ext_top_view() is .Some(.Grid { columns: 3, .. })
+            let has_kv = std.sys.Fs.exists("${data_folder(home)}/extension-data/mini-polish/kv.json") ?? false
+            let has_stat = !s.ext_stats.is_empty() && !s.ext_logs.is_empty()
+            ok = check("EXT-14 Grid view, EXT-19 local storage kv.json, EXT-36 stats & EXT-43 dev logs all live", is_grid && has_kv && has_stat)
+            // Open Form view (`EXT-16`) and submit it.
+            tell(mut r, mut s, .Escape)
+            tell(mut r, mut s, .Polish { msg: .DeepLink { url: "vein://ext/mini-polish/form" } })
+        }
+        1260 => { ok = check("a link to an allowed extension still asks", s.page == .Ask && s.from_link); tell(mut r, mut s, .Run) }
+        1268 => {
+            ok = check("EXT-16 Form view opens cleanly", s.ext_top_view() is .Some(.Form { .. }))
+            tell(mut r, mut s, .Ext { msg: .FormValue { at: 0, text: "hello vein" } })
+            tell(mut r, mut s, .Run)
+        }
+        1280 => {
+            let got_reply = match s.note.clone() { .Some(n) => n.text == "Got: hello vein", .None => false }
+            ok = check("EXT-16 Form submit round-trips through live extension process", got_reply)
+            tell(mut r, mut s, .Hide)
+        }
+        1284 => tell(mut r, mut s, .Summon)
+        _ => return self_test_updates(home, mut step, mut r, mut s)
+    }
+    if ok { 0 } else { 9 }
+}
+
+/// Changes the version and the code of the fixture that `EXT-37` installed from, or of any other copy of it.
+fn write_fresh_ext(dir: str, version: str) -> bool needs { std.sys.Fs } {
+    let m: Option<str> = try std.sys.Fs.read_text("$dir/vein.json")
+    let .Some(old) = m else { return false }
+    let parsed = parse_manifest(dir, old)
+    let .Some(ext) = parsed else { return false }
+    (try std.sys.write_text("$dir/vein.json", old.replace(ext.version, version))) is .Ok && (try std.sys.write_text("$dir/main.py", "print('$version')\n")) is .Ok
+}
+
+/// `EXT-40` from the keyboard's point of view: update, approve again, keep local changes, survive a broken source.
+fn self_test_updates(home: str, mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, Native } {
+    let ok = true
+    let (src, own) = ("$home/install-src", "${extensions_dir(home)}/fresh-ext")
+    let code = std.sys.Fs.read_text("$own/main.py") ?? ""
+    let said = match s.note.clone() { .Some(n) => n.text, .None => "" }
+    match step {
+        1286 => {
+            ok = check("a second version is ready", write_fresh_ext(src, "1.1.0"))
+            tell(mut r, mut s, .Go { place: .Extensions })
+            tell(mut r, mut s, .Typed { text: "Fresh" })
+        }
+        1288 | 1302 => tell(mut r, mut s, .Menu)
+        1290 | 1304 => { tell(mut r, mut s, .MenuTyped { text: "Update Ext" }); tell(mut r, mut s, .Run) }
+        1293 => {
+            ok = check("EXT-40 updates from the action menu and says so", s.page == .List && said.starts_with("Updated Fresh Installed from 1.0.0 to 1.1.0") && code.contains("1.1.0"))
+            tell(mut r, mut s, .Run)
+        }
+        1296 => {
+            ok = check("EXT-40 new code asks before it runs", s.page == .Ask && s.ask_ext is .Some(e) && e.version == "1.1.0")
+            tell(mut r, mut s, .Escape)
+        }
+        1299 => ok = check("a third version is ready, and the installed one was changed by hand", write_fresh_ext(src, "1.2.0") && write_fresh_ext(own, "my-own"))
+        1307 => {
+            ok = check("EXT-40 changed files are kept until you say yes", s.page == .Ask && s.purpose is .Polish { op: .ExtReplace { .. } } && code.contains("my-own"))
+            tell(mut r, mut s, .Run)
+        }
+        1310 => {
+            ok = check("EXT-40 replaces them after a yes", s.page == .List && said.starts_with("Updated") && code.contains("1.2.0"))
+            if (try std.sys.Fs.remove("$src/main.py")) is .Err { return 9 }
+            tell(mut r, mut s, .Escape)
+            tell(mut r, mut s, .Escape)
+            tell(mut r, mut s, .Typed { text: "Update Extensions" })
+        }
+        1313 => {
+            ok = check("Update Extensions is found from Home", !s.results.is_empty() && s.results[0].target == "pol:ext-update")
+            tell(mut r, mut s, .Run)
+        }
+        1316 => {
+            ok = check("EXT-40 a broken new version leaves the working one", s.page == .Output && s.heading.contains("was not updated") && s.output.contains("main.py") && code.contains("1.2.0"))
+            step = LAST_STEP + 1
+        }
+        _ => {}
+    }
+    if ok { 0 } else { 9 }
+}
+
+/// Seeds `--shot polish-*` preview states cleanly outside `src/app/preview.blood`.
+fn seed_polish_shot(name: str, mut s: State) {
+    if name.starts_with("polish-apps") { seed_apps_shot(name, mut s) }
+    if name.starts_with("polish-day") { seed_day_shot(name, mut s) }
+    if name.starts_with("polish-moment") { seed_moment_shot(name, mut s) }; if name.starts_with("polish-shelf") { seed_shelf_shot(name, mut s) }; if name.starts_with("polish-sync") { seed_sync_shot(name, mut s) }
+    if name.starts_with("polish-ssh") { seed_remote_shot(name, mut s) }
+    else if name.starts_with("polish-media") { seed_media_shot(name, mut s) }
+    else if name.starts_with("polish-shots") { seed_shots_shot(name, mut s) }
+    else if name.starts_with("polish-monitor") { seed_monitor_shot(name, mut s) }
+    else if name.starts_with("polish-space") { seed_space_shot(name, mut s) }
+    else if name.starts_with("polish-update") {
+        let notes = ExtManifest { name: "notes", title: "Quick Notes", version: "1.2.0", protocol: 1, source: "/src/notes", commands: [ExtCommand { name: "go", title: "Quick Notes", description: "Jot something down" }] }
+        s.extensions = [notes.clone(), ExtManifest { name: "tools", title: "Text Tools", source: "", ..notes.clone() }]
+        s.reindex(); s.go(.Extensions)
+        let u = ext_update_of(notes)
+        if name.starts_with("polish-update-menu") { s.open_menu() }
+        else if name.starts_with("polish-update-ask") {
+            let long = name.contains("long")
+            s.purpose = .Polish { op: .ExtReplace { update: ExtUpdate { title: if long { "A Very Long Extension Name That Goes On And On Until The End" } else { "Quick Notes" }, ..u } } }
+            s.page = .Ask
+        } else if name.starts_with("polish-update-note") {
+            let (text, good) = update_note(ExtUpdated { update: u, end: .Updated { version: "1.3.0" } })
+            s.note = .Some(Note { text, ok: good })
+        } else if name.starts_with("polish-update-problem") {
+            let why = "Git could not fetch it. Check the address and your connection.\n\nThe version you have still works."
+            s.show_dev_output("Quick Notes was not updated", DevOut { ok: false, text: why.clone(), copy: why })
+        } else if name.starts_with("polish-update-form") {
+            s.fields = [Argument { placeholder: "Folder or https:// Git address of the new version" }]
+            s.values = ["https://github.com/example/quick-notes"]; s.heading = "Update Quick Notes"; s.purpose = .Polish { op: .ExtUpdateFrom { name: "notes" } }; s.page = .Arguments
+        } else {
+            let failed = ExtUpdated { update: ExtUpdate { title: "Git Helper", ..u.clone() }, end: .Failed { why: "Its command needs main.py, which is missing." } }
+            let edited = ExtUpdated { update: ExtUpdate { title: "My Timer", ..u.clone() }, end: .Edited }
+            let done = ExtUpdated { update: u.clone(), end: .Updated { version: "1.3.0" } }
+            let report = update_report([done, failed, edited, ExtUpdated { update: ExtUpdate { title: "Icon Pack", ..u }, end: .Current }], ["Text Tools"])
+            s.show_dev_output("Extension Updates", DevOut { ok: true, text: report.clone(), copy: report })
+        }
+    } else if name.starts_with("polish-grid") {
+        let ext = ExtManifest { name: "icons", title: "Icon Pack", protocol: 1, commands: [ExtCommand { name: "grid", title: "Icons" }] }
+        let items: Vec<ExtItem> = [
+            ExtItem { id: "1", title: "Sparkles", subtitle: "AI & Magic", icon: "✨" }
+            ExtItem { id: "2", title: "Shield", subtitle: "AES-256-GCM", icon: "🛡️" }
+            ExtItem { id: "3", title: "Rocket", subtitle: "Fast Launch", icon: "🚀" }
+            ExtItem { id: "4", title: "Terminal", subtitle: "Dev Toolkit", icon: "⌨️" }
+            ExtItem { id: "5", title: "Folder", subtitle: "Fast Index", icon: "📁" }
+            ExtItem { id: "6", title: "Palette", subtitle: "Live Skins", icon: "🎨" }
+        ]
+        let frame = ExtFrame { view: .Grid { title: "Icon Pack", placeholder: "Filter icons", empty: "", columns: 3, live: false, items }, sel: 1 }
+        s.ext = .Some(ExtSession { ext, command: "grid", stack: [frame], loading: false }); s.page = .Ext
+    } else if name.starts_with("polish-form") {
+        let ext = ExtManifest { name: "issue", title: "New Issue", protocol: 1, commands: [ExtCommand { name: "new", title: "New Issue" }] }
+        let fields: Vec<ExtField> = [
+            ExtField { name: "title", title: "Title", value: "Add window layout gaps", required: true }
+            ExtField { name: "prio", title: "Priority", kind: "dropdown", value: "high", options: [Choice { title: "High", value: "high" }, Choice { title: "Normal", value: "normal" }] }
+            ExtField { name: "notes", title: "Details", placeholder: "Optional context" }
+        ]
+        let frame = ExtFrame { view: .Form { title: "New Issue", submit_title: "Create Issue", fields }, form_vals: ["Add window layout gaps", "high", ""] }
+        s.ext = .Some(ExtSession { ext, command: "new", stack: [frame], loading: false }); s.page = .Ext
+    } else if name.starts_with("polish-win") {
+        s.can_paste = true; s.prefs.window_gap = 12
+        s.prefs.win_positions = [CustomWinPos { name: "Coding 60%", x_pct: 0, y_pct: 0, w_pct: 60, h_pct: 100 }]
+        s.open_windows = [OpenWin { id: "1:0", app: "Browser", title: "Vein Documentation" }, OpenWin { id: "2:0", app: "Terminal", title: "blood test" }]
+        s.reindex(); s.go(.Windows)
+    } else if name.starts_with("polish-clip") {
+        s.prefs.clipboard = true; s.now = 10_000
+        s.clips = [
+            hold(Clip { id: 1, at: 9990, kind: "text", text: "https://github.com/vein", app: "Browser", collection: "Work", tags: ["repo", "docs"] })
+            hold(Clip { id: 2, at: 9950, kind: "text", text: "alice@example.com", app: "Mail", sensitive: "Email", expires_at: 10_850 })
+        ]
+        s.clip_queue = [1, 2]; s.go(.Clipboard)
+    }
+}

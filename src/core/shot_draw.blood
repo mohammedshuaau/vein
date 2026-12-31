@@ -1,0 +1,203 @@
+/// Drawing on a picture, in a window of its own. The original is never changed: saving makes a new file beside it.
+namespace vein
+
+@derive(Eq) pub enum DrawEffect {
+    /// Reads the picture and draws the marks on it, for the window.
+    Paint { run: u64, path: str, marks: Vec<Mark> }
+    Save { run: u64, path: str, marks: Vec<Mark>, end: str }
+    Copy { run: u64, path: str, marks: Vec<Mark> }
+    /// Lets go of the picture.
+    Close
+}
+
+@derive(Copy, Eq) pub enum DragStep { Start, Move, End, Cancel }
+
+pub enum DrawMsg {
+    /// `count` marks are in this image. `w` and `h` are the size of the picture itself.
+    Painted { run: u64, image: ui.ImageId, w: f32, h: f32, count: u64 }
+    /// The marks changed before this image was ready, so it is not shown.
+    Skipped { run: u64 }
+    /// `saving` is set when it is a save that failed.
+    Trouble { run: u64, why: str, saving: bool }
+    Saved { run: u64, made: Shot }
+    Copied { run: u64, ok: bool }
+    Tool { tool: MarkTool }, Ink { ink: u32 }, Size { size: u64 }
+    /// Places are parts of the picture, from 0 to 1.
+    Drag { step: DragStep, x: f32, y: f32 }
+    /// From the keyboard: one in the middle, then the arrows move it, or its end.
+    Add, Nudge { dx: f32, dy: f32, end: bool }
+    Undo, Save, Copy, Escape, Close
+}
+
+pub struct Drawing {
+    path: str
+    run: u64
+    image: Option<ui.ImageId> = .None
+    /// The image of the picture that was open before, until it can be let go.
+    stale: Option<ui.ImageId> = .None
+    w: f32 = 0.0
+    h: f32 = 0.0
+    marks: Vec<Mark> = []
+    /// How many of them are already in the image. The others are drawn over it until the next one comes.
+    painted: u64 = 0
+    /// One image is made at a time. `again` says that the marks changed meanwhile.
+    painting: bool = false
+    again: bool = false
+    /// The one under the pointer.
+    live: Option<Mark> = .None
+    tool: MarkTool = .Arrow
+    ink: u32 = 0xff3b30
+    size: u64 = 2
+    note: Option<Note> = .None
+    /// Marks changed since the last save, and whether closing was asked for once already.
+    changed: bool = false
+    leaving: bool = false
+    saving: bool = false
+    /// The marks of the save that goes on. Later ones are not in that file.
+    sent: Vec<Mark> = []
+}
+
+fn State.open_drawing(mut s: State, path: str) {
+    let stale: Option<ui.ImageId> = .None
+    if s.shots.drawing is .Some(d) {
+        if d.changed { s.say("Save or close the other drawing first", false); return }
+        stale = if d.image is .Some(_) { d.image } else { d.stale }
+    }
+    s.shots.runs += 1
+    s.shots.drawing = .Some(Drawing { path: path.clone(), run: s.shots.runs, stale, painting: true })
+    s.effects.push(.Shots { work: .Draw { work: .Paint { run: s.shots.runs, path: path.clone(), marks: [] } } })
+}
+
+fn State.update_drawing(mut s: State, move msg: DrawMsg) {
+    let open: u64 = match s.shots.drawing { .Some(d) => d.run, .None => 0 }
+    // Whatever is open now, the clipboard holds the picture.
+    if msg is .Copied { ok, .. } && ok { s.forget_now() }
+    // The window is gone or shows another picture, but the file was made, or was not.
+    if msg is .Saved { run, made } && run != open { s.note_drawing(made); s.say("Saved ${shorten(visible(file_name(made.path)), 50)}", true); return }
+    if msg is .Trouble { run, why, saving } && run != open { if saving { s.say("The drawing was not saved. $why", false) }; return }
+    let .Some(d) = std.mem.take(mut s.shots.drawing) else { return }
+    if msg is .Close || (msg is .Escape && (!d.changed || d.leaving)) { s.effects.push(.Shots { work: .Draw { work: .Close } }); return }
+    let paint = d.take(move msg, mut s)
+    if paint && d.painting { d.again = true }
+    else if paint {
+        d.painting = true
+        d.again = false
+        s.effects.push(.Shots { work: .Draw { work: .Paint { run: d.run, path: d.path.clone(), marks: d.marks.clone() } } })
+    }
+    s.shots.drawing = .Some(d)
+}
+
+/// A new file from a drawing joins the history.
+fn State.note_drawing(mut s: State, made: Shot) {
+    add_shot(mut s.shots.list, made)
+    s.keep_shots()
+    s.learn_next()
+    if s.place == .Shots && s.page == .List { s.refresh_followed() }
+}
+
+/// Holds back quitting once, when a drawing would be lost.
+fn State.keeps_drawing(mut s: State) -> bool {
+    let .Some(d) = std.mem.take(mut s.shots.drawing) else { return false }
+    let hold = d.changed && !d.leaving
+    if hold {
+        d.leaving = true
+        d.note = .Some(Note { text: "The drawing is not saved. Quit again to leave it", ok: false })
+        s.say("A drawing is not saved. Quit again to leave it", false)
+    }
+    s.shots.drawing = .Some(d)
+    hold
+}
+
+/// Whether the marks have to be painted again.
+fn Drawing.take(mut d: Drawing, move msg: DrawMsg, mut s: State) -> bool {
+    // Answers from the thread are nothing the user did.
+    if !(msg is .Painted { .. } || msg is .Skipped { .. } || msg is .Saved { .. } || msg is .Copied { .. } || msg is .Trouble { .. }) { d.leaving = msg is .Escape }
+    match move msg {
+        .Painted { run, image, w, h, count } => if run == d.run {
+            d.image = .Some(image); d.stale = .None; d.w = w; d.h = h
+            d.painted = std.num.min<u64>(count, d.marks.len())
+            d.painting = false
+            return d.again
+        }
+        .Skipped { run } => if run == d.run { d.painting = false; return d.again }
+        .Trouble { run, why, saving } => if run == d.run { if saving { d.saving = false } else { d.painting = false }; d.note = .Some(Note { text: why, ok: false }) }
+        .Saved { run, made } => if run == d.run {
+            d.saving = false
+            let whole = d.marks == d.sent
+            d.changed = !whole && !d.marks.is_empty()
+            let name = shorten(visible(file_name(made.path)), 50)
+            d.note = .Some(Note { text: if whole { "Saved $name. The original stays" } else { "Saved $name without your last changes. Save again" }, ok: whole })
+            s.note_drawing(made)
+        }
+        .Copied { run, ok } => if run == d.run { d.saving = false; d.note = .Some(Note { text: if ok { "Copied" } else { "It could not be copied" }, ok }) }
+        .Tool { tool } => { d.tool = tool; d.note = .None }
+        .Ink { ink } => { d.ink = ink; d.note = .None }
+        .Size { size } => d.size = std.num.max<u64>(1, std.num.min<u64>(size, 3))
+        .Drag { step, x, y } => return d.drag(step, Spot { x: x * d.w, y: y * d.h })
+        .Add => {
+            if d.w <= 0.0 || d.full() { return false }
+            d.marks.push(middle_mark(d.tool, d.ink, mark_wide(d.w, d.h, d.size, d.tool), d.w, d.h))
+            d.changed = true
+            return true
+        }
+        .Nudge { dx, dy, end } => {
+            if d.marks.is_empty() { return false }
+            let i = d.marks.len() - 1
+            let m = d.marks[i].clone()
+            let step = (if d.w > d.h { d.w } else { d.h }) / 100.0
+            if end { m.stretch(dx * step, dy * step, d.w, d.h) } else { m.nudge(dx * step, dy * step, d.w, d.h) }
+            d.marks[i] = m
+            d.changed = true
+            return true
+        }
+        .Undo => {
+            if d.marks.is_empty() { return false }
+            d.marks.truncate(d.marks.len() - 1)
+            // What is gone must not stay in the image until the next one comes.
+            d.painted = std.num.min<u64>(d.painted, d.marks.len())
+            d.changed = !d.marks.is_empty()
+            return true
+        }
+        .Save => if d.marks.is_empty() { d.note = .Some(Note { text: "Draw something first", ok: false }) } else if !d.saving && d.live is .None {
+            d.saving = true
+            d.sent = d.marks.clone()
+            d.note = .Some(Note { text: "Saving…" })
+            s.effects.push(.Shots { work: .Draw { work: .Save { run: d.run, path: d.path.clone(), marks: d.marks.clone(), end: s.prefs.shots.tidy().end } } })
+        }
+        .Copy => if d.w > 0.0 && !d.saving && d.live is .None { d.saving = true; s.effects.push(.Shots { work: .Draw { work: .Copy { run: d.run, path: d.path.clone(), marks: d.marks.clone() } } }) }
+        .Escape => d.note = .Some(Note { text: "The drawing is not saved. Press Escape again to leave it", ok: false })
+        .Close => {}
+    }
+    false
+}
+
+fn Drawing.full(mut d: Drawing) -> bool {
+    if d.marks.len() < MARKS_MAX { return false }
+    d.note = .Some(Note { text: "That is as much as fits on one picture. Save it, and draw on the copy", ok: false })
+    true
+}
+
+fn Drawing.drag(mut d: Drawing, step: DragStep, at: Spot) -> bool {
+    if d.w <= 0.0 { return false }
+    match step {
+        .Start => {
+            d.note = .None
+            if d.full() { return false }
+            let m = Mark { tool: d.tool, ink: d.ink, wide: mark_wide(d.w, d.h, d.size, d.tool), spots: [] }
+            m.reach(at, d.w, d.h)
+            d.live = .Some(m)
+        }
+        .Move | .End => {
+            let .Some(m) = d.live.clone() else { return false }
+            m.reach(at, d.w, d.h)
+            if step == .Move { d.live = .Some(m); return false }
+            d.live = .None
+            if !m.counts() { return false }
+            d.marks.push(m)
+            d.changed = true
+            return true
+        }
+        .Cancel => d.live = .None
+    }
+    false
+}

@@ -1,0 +1,16 @@
+# Made while building and testing
+/.blood/
+/build/
+/Vein.app/
+__pycache__/
+node_modules/
+*.log
+
+# Files of the system
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Private notes and settings
+*.local.*
+.env

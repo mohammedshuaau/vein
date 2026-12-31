@@ -1,0 +1,81 @@
+/// End-to-end live panel walkthrough for `--selftest-tools` (never takes the keyboard, isolated temp home).
+namespace vein
+
+/// Seeds an isolated selftest home with a sample screenshot PNG, `.ics` file, and `.vcf` file.
+fn seed_tools_test(home: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let base = data_folder(home)
+    let _ = ensure_private_dir(base)
+    let _ = ensure_private_dir("${screenshot_dirs(home)[0]}")
+    let _ = save(home, "settings.json", Prefs { asked_permissions: true, panel_widgets: true })
+    let png_stub: Vec<u8> = [137u8, 80, 78, 71, 13, 10, 26, 10]
+    if (try std.sys.Fs.write("${screenshot_dirs(home)[0]}/Screenshot 2026-12-26 at 5.00.00 PM.png", png_stub)) is .Err { return }
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:t1\r\nSUMMARY:Team Demo\r\nDTSTART:20991230T140000\r\nURL:https://meet.google.com/abc-defg-hij\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    if (try std.sys.write_text("$home/demo.ics", ics)) is .Err { return }
+    let vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Nadia Hassan\r\nEMAIL:nadia@example.org\r\nTEL:+1-555-0199\r\nORG:Vein Labs\r\nEND:VCARD\r\n"
+    if (try std.sys.write_text("$home/demo.vcf", vcf)) is .Err { return }
+    let _ = std.sys.Stdio.eprintln("seeded tools selftest in $home")
+}
+
+/// Drives the live panel through Tools place, Floating Notes window, Focus blocking, Calendar/ICS, Contacts/VCF, Emoji, and Screenshots.
+fn self_test_tools(mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Stdio, ui.WindowHost, Native } {
+    let ok = true
+    match step {
+        1101 => tell(mut r, mut s, .Summon)
+        1106 => {
+            ok = check("panel opens with Home Panel Widgets enabled", s.shown && s.prefs.panel_widgets && s.widgets_h() > 0.0)
+            tell(mut r, mut s, .Go { place: .Tools })
+        }
+        1112 => {
+            ok = check("Tools place stays clean with Everyday Tools (no emoji clutter)", s.place == .Tools && s.results.len() >= 12 && s.results.len() < 40)
+            tell(mut r, mut s, .Typed { text: "Floating Notes" })
+        }
+        1114 => tell(mut r, mut s, .Run)
+        1118 => {
+            ok = check("Floating Notes window opens with editable scratchpad", s.tools.notes_open && r.is_open(.Notes) && !s.tools.notes.is_empty())
+            tell(mut r, mut s, .Tools { msg: .NoteBodyTyped { text: "Ship Everyday Tools in v0.15.0" } })
+            tell(mut r, mut s, .Tools { msg: .CloseNotesWindow })
+        }
+        1124 => {
+            tell(mut r, mut s, .Summon)
+            tell(mut r, mut s, .Go { place: .Tools })
+            tell(mut r, mut s, .Typed { text: "focus start" })
+        }
+        1126 => tell(mut r, mut s, .Run)
+        1128 => tell(mut r, mut s, .Run)
+        1130 => {
+            let blocked = s.check_focus_app_block("Discord")
+            ok = check("Focus session activates and blocks distracting apps", s.tools.focus.active && blocked)
+            // The same message closes an open panel.
+            if !s.shown { tell(mut r, mut s, .Summon) }
+            tell(mut r, mut s, .Go { place: .Tools })
+            tell(mut r, mut s, .Typed { text: "focus stop" })
+        }
+        1133 => tell(mut r, mut s, .Run)
+        1136 => {
+            ok = check("Stop Focus ends it", !s.tools.focus.active)
+            s.effects.push(.Tools { work: .ImportIcs { path: "~/demo.ics" } })
+            s.effects.push(.Tools { work: .ImportVcf { path: "~/demo.vcf" } })
+        }
+        1150 => {
+            let has_meet = !s.tools.events.is_empty() && !s.tools.events[0].meeting_url.is_empty()
+            let has_ct = !s.tools.contacts.is_empty() && s.tools.contacts[0].name == "Nadia Hassan"
+            ok = check("Calendar .ics and Contacts .vcf import into Tools state", has_meet && has_ct)
+            tell(mut r, mut s, .Go { place: .Home })
+            tell(mut r, mut s, .Typed { text: ":fire" })
+        }
+        1156 => {
+            let only_emoji = !s.results.is_empty() && (for it in s.results { if !it.target.starts_with("tool:emoji:") { break false } } else { true })
+            let found_fire = for it in s.results { if it.target == "tool:emoji:🔥" { break true } } else { false }
+            ok = check("Scoped :fire search on Home returns ONLY 🔥 Fire emoji", only_emoji && found_fire)
+            s.run += 1; s.heading = "Recent Screenshots"; s.page = .Busy
+            s.effects.push(.Tools { work: .ScanScreenshots { run: s.run } })
+        }
+        1170 => {
+            ok = check("Find Screenshots discovers seeded desktop screenshot PNG", s.page == .Output && s.output.contains("Screenshot 2026-12-26"))
+            tell(mut r, mut s, .Hide)
+        }
+        1174 => { step = LAST_STEP + 1 }
+        _ => {}
+    }
+    if ok { 0 } else { 9 }
+}

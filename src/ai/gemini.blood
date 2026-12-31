@@ -1,0 +1,80 @@
+/// Gemini speaks a form of its own: building a question for it, and reading what it says.
+namespace vein
+
+fn build_gemini_chat(system_prompt: str, messages: Vec<AiMessage>, tools: Vec<AiToolDef>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !system_prompt.is_empty() {
+        w.key("systemInstruction"); w.begin_object()
+        w.key("parts"); w.begin_array()
+        w.begin_object(); w.field_str("text", system_prompt); w.end_object()
+        w.end_array(); w.end_object()
+    }
+    w.key("contents")
+    w.begin_array()
+    for m in messages {
+        let role = if m.role == "assistant" { "model" } else { "user" }
+        w.begin_object()
+        w.field_str("role", role)
+        w.key("parts"); w.begin_array()
+        if !m.image_b64.is_empty() && !m.image_mime.is_empty() {
+            w.begin_object(); w.key("inlineData"); w.begin_object()
+            w.field_str("mimeType", m.image_mime); w.field_str("data", m.image_b64)
+            w.end_object(); w.end_object()
+        }
+        w.begin_object(); w.field_str("text", m.content); w.end_object()
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    if !tools.is_empty() {
+        w.key("tools"); w.begin_array(); w.begin_object()
+        w.key("functionDeclarations"); w.begin_array()
+        for t in tools {
+            w.begin_object()
+            w.field_str("name", t.name)
+            w.field_str("description", t.description)
+            // This field takes any JSON Schema, and the older `parameters` only a part of it.
+            if (try w.field_raw("parametersJsonSchema", t.schema_json)) is .Err { w.key("parametersJsonSchema"); w.begin_object(); w.end_object() }
+            w.end_object()
+        }
+        w.end_array(); w.end_object(); w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Why Gemini did not take a question at all.
+fn gemini_refusal(root: std.json.Value) -> Option<str> {
+    if root.get_view("promptFeedback") is .Some(f) && f.get_view("blockReason") is .Some(r) && r.as_str() is .Some(why) {
+        .Some("Gemini does not answer this question (${lower(why)}). Ask it in other words.")
+    } else { .None }
+}
+
+fn parse_gemini_reply(root: std.json.Value) -> AiReply {
+    let out = AiReply {}
+    if root.get_view("usageMetadata") is .Some(u) {
+        if u.get_view("promptTokenCount") is .Some(v) { out.usage.input_tokens = v.as_u64() ?? 0 }
+        if u.get_view("candidatesTokenCount") is .Some(v) { out.usage.output_tokens = v.as_u64() ?? 0 }
+        // What it thought before it answered costs as much as the answer.
+        if u.get_view("thoughtsTokenCount") is .Some(v) { out.usage.output_tokens = add_capped(out.usage.output_tokens, v.as_u64() ?? 0) }
+    }
+    let parts: Vec<str> = []
+    if root.get_view("candidates") is .Some(cands) && cands.at_view(0) is .Some(c0) {
+        if c0.get_view("content") is .Some(ct) && ct.get_view("parts") is .Some(ps) {
+            for i in 0..std.num.min<u64>(ps.len(), 16) {
+                if ps.at_view(i) is .Some(p) {
+                    if p.get_view("text") is .Some(tv) { parts.push(tv.as_str() ?? "") }
+                    if p.get_view("functionCall") is .Some(fc) {
+                        let name = if fc.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+                        let args = if fc.get_view("args") is .Some(av) { av.encode() } else { "{}" }
+                        if !name.is_empty() { out.tool_calls.push(AiToolCall { id: "gem_$i", name, args_json: args }) }
+                    }
+                }
+            }
+        }
+    }
+    out.text = std.text.join(parts, "\n")
+    if out.text.is_empty() && out.tool_calls.is_empty() { out.error = gemini_refusal(root) ?? "Empty response from Gemini." }
+    out
+}

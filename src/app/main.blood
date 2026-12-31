@@ -1,0 +1,347 @@
+/// Vein's entry: the windows and the loop that keeps them alive.
+namespace vein
+
+@derive(Copy, Eq) enum Win { Panel, Settings, Hud, AiChat, Notes, Draw, Sticky { id: u64 } }
+
+@derive(Copy, Eq) struct Shape { kind: u32, dark: bool, height: f32, width: f32, win_w: u32, win_h: u32, radius: f32 }
+
+fn glass_kind(name: str) -> u32 { if name == "clear" { 2 } else if name == "none" { 0 } else { 1 } }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, Native } {
+        // `ssh` starts Vein to ask for a saved secret. Nothing else of Vein may run then.
+        if std.sys.Env.var("VEIN_ASK_FILE") is .Some(file) { return answer_ssh(file) }
+        let args = std.os.args()
+        if run_command(args) is .Some(code) { return code }
+        let mode: Start = if args.contains("--selftest") { .SelfTest }
+            else if args.contains("--selftest-settings") { .SelfTestSettings }
+            else if args.contains("--selftest-ext") { .SelfTestExt }
+            else if args.contains("--selftest-skins") { .SelfTestSkins }
+            else if args.contains("--selftest-dev") { .SelfTestDev }
+            else if args.contains("--selftest-find") { .SelfTestFind } else if args.contains("--selftest-pictures") { .SelfTestPictures }
+            else if args.contains("--selftest-ai") { .SelfTestAi }
+            else if args.contains("--selftest-tools") { .SelfTestTools }
+            else if args.contains("--selftest-polish") { .SelfTestPolish }
+            else if args.contains("--selftest-reviews") { .SelfTestReviews }
+            else if args.contains("--selftest-spaces") { .SelfTestSpaces }
+            else if args.contains("--selftest-monitor") { .SelfTestMonitor }
+            else if args.contains("--selftest-media") { .SelfTestMedia }
+            else if args.contains("--selftest-shots") { .SelfTestShots }
+            else if args.contains("--selftest-apps") { .SelfTestApps }
+            else if args.contains("--selftest-remote") { .SelfTestRemote }
+            else if args.contains("--selftest-sync") { .SelfTestSync }
+            else if args.contains("--selftest-shelf") { .SelfTestShelf }
+            else if args.contains("--show") { .Show }
+            else { .Quiet }
+        live(mode, "")
+    }
+}
+
+/// How to start: waiting for the shortcut, with the panel open, or testing itself.
+@derive(Copy, Eq) enum Start { Quiet, Show, Look, SelfTest, SelfTestSettings, SelfTestExt, SelfTestSkins, SelfTestDev, SelfTestFind, SelfTestPictures, SelfTestAi, SelfTestTools, SelfTestPolish, SelfTestReviews
+    SelfTestSpaces, SelfTestMonitor, SelfTestMedia, SelfTestShots, SelfTestApps, SelfTestRemote, SelfTestSync, SelfTestShelf }
+
+fn Start.is_test(st: Start) -> bool {
+    !(st == .Quiet || st == .Show || st == .Look)
+}
+
+fn Start.is_aloof(st: Start) -> bool {
+    st == .Look || (st.is_test() && st != .SelfTestSettings)
+}
+
+fn make_selftest_home() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("vein-selftest")
+    let dir = "${std.sys.temp_dir()}/vein-selftest-$pid-$nonce"
+    if (try std.sys.Fs.create_dir_mode(dir, ONLY_OWNER)) is .Err {
+        std.sys.Stdio.eprintln("vein: could not create selftest folder $dir")
+        return ""
+    }
+    dir
+}
+
+/// The life of the program. Long, because the channels and threads that it starts have to be ended here too, in the right order.
+fn live(start: Start, query: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, Native } {
+    let testing = start.is_test()
+    // The self-test must not touch real settings, and creates an owner-only 0700 directory with a nonce.
+    let home = if testing { make_selftest_home() } else { user_home(std.sys.Env.var("HOME") ?? "", std.sys.Env.var("USERPROFILE") ?? "") }
+    if home.is_empty() { return 2 }
+    if start == .SelfTestReviews && !seed_review_test(home) { std.sys.Stdio.eprintln("Could not create review fixture"); return 2 }
+    if start == .SelfTestExt { seed_ext_test(home) }
+    if start == .SelfTestSkins { seed_skins_test(home) }
+    if start == .SelfTestDev { seed_dev_test(home) }
+    if start == .SelfTestFind { seed_find_test(home) }; if start == .SelfTestPictures { seed_pictures_test(home) }
+    if start == .SelfTestAi { seed_ai_test(home) }
+    if start == .SelfTestTools { seed_tools_test(home) }
+    if start == .SelfTestPolish { seed_polish_test(home) }
+    if start == .SelfTestMedia { seed_media_test(home) }
+    if start == .SelfTestShots { seed_shots_test(home) }
+    if start == .SelfTestApps { seed_apps_test(home) }
+    if start == .SelfTestRemote && !seed_remote_test(home, std.sys.Env.var("VEIN_TEST_SSH") ?? "") { std.sys.Stdio.eprintln("Start scripts/ssh-fixture.sh first, and name its folder in VEIN_TEST_SSH"); return 2 }
+    if start == .SelfTestSync { seed_sync_test(home) }
+    if start == .SelfTestShelf { seed_shelf_test(home) }
+    if start == .SelfTestSpaces { seed_spaces_test(home, std.sys.Env.var("VEIN_FIXTURE_APP") ?? "") }
+    let left_behind = ""
+    if !testing && start != .Look {
+        let (base, old) = (data_folder(home), old_data_folder(home))
+        // An older Vein that still runs comes to the front instead, and keeps its data.
+        if is_folder(old) && !(std.sys.Fs.exists(base) ?? true) && Native.only(std.bytes.of_str("$old/lock")) == 0 { return 0 }
+        match bring_old_data(old, base) {
+            .Stuck { why } => { tell_stuck(old, base, why); return 2 }
+            .Copied => left_behind = old
+            _ => {}
+        }
+        if ensure_private_dir(base) && Native.only(std.bytes.of_str("$base/lock")) == 0 { return 0 }
+    }
+    let unread = false
+    let known = load_or_tell<Prefs>("${data_folder(home)}/settings.json", mut unread)
+    let prefs = (known ?? Prefs {}).tidy()
+    // Without the settings nothing says that files are encrypted, except the files.
+    if unread && has_sealed_files(home) { prefs.encrypt_storage = true }
+    // Questions to AI were once written down here.
+    let uses = [u.clone() for u in load<Vec<Use>>("${data_folder(home)}/uses.json") ?? [] if !is_question(u.target)]
+    let s = State.new(prefs, uses)
+    s.aloof = start.is_aloof()
+    s.locked = [f.clone() for f in VAULT_FILES]
+    for f in LATE_FILES { s.locked.push(f.clone()) }
+    s.system_dark = Native.is_dark() == 1
+    if unread {
+        s.could_not_read("set")
+        s.tell_broken(["settings.json"])
+    }
+    if !left_behind.is_empty() { s.hud = .Some(Note { text: "Vein's data is in a new folder now. The old one is still there, and you can delete it: $left_behind", ok: false }) }
+    s.effects.push(.ScanApps)
+    // Shortcuts to scripts, extensions and links must work before Vein is first opened.
+    s.effects.push(.ScanScripts)
+    s.load_recipes(.None)
+    s.effects.push(.Ext { work: .Scan })
+    s.awaited = ["link", "snip"]
+    s.effects.push(.ReadLinks)
+    s.effects.push(.Spaces { work: .Load })
+    s.effects.push(.Media { work: .Look })
+    // Allowed on an earlier day.
+    s.watch_keywords(false)
+    // Clears what a dictation left behind when Vein could not end in order.
+    s.effects.push(.Reach { work: .Dictate { how: 2, run: 0 } })
+    s.effects.push(.Sync { work: .Load }); s.load_shelf(); if !s.prefs.background_commands.is_empty() { s.effects.push(.ReadScheduleClock) }
+    s.effects.push(.Remote { work: .Load }); s.effects.push(.Day { work: .Load })
+    s.effects.push(.Shots { work: .Look { paths: [] } })
+    s.effects.push(.Shots { work: .Load { folder: s.prefs.shots.tidy().folder } })
+    s.effects.push(.ReadSnippets)
+    s.effects.push(.ReadRates)
+    s.effects.push(.ReadClock)
+    s.effects.push(.Ai { work: .LoadAll })
+    s.effects.push(.Tools { work: .LoadAll })
+    s.effects.push(.Polish { work: .LoadCalcHistory })
+    if !testing && start != .Look {
+        let allowed = Native.can_paste(0) == 1
+        s.can_paste = allowed
+        s.set_clip_access(Native.clip_access())
+        if !allowed && !s.prefs.asked_permissions {
+            s.prefs.asked_permissions = true
+            s.effects.push(.SavePrefs)
+            s.can_paste = Native.can_paste(1) == 1
+        }
+    }
+    if prefs.clipboard { s.effects.push(.WatchClips { on: true }) }
+    // Also with the history off, because some of it can be due to go.
+    s.effects.push(.ReadClips)
+    if prefs.find_index { s.effects.push(.Find { work: .Load }) }
+    // Below zero where the system wakes the loop by itself. Watching nothing would make Blood look 250 times a second.
+    let wake = Native.wake_fd()
+    let stops = std.sync.Mutex.new<Vec<u64>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move stops) }
+    let find_idx = std.sync.Mutex.new<FindIndex>(FindIndex.new())
+    defer { let _ = std.sync.Mutex.into_inner(move find_idx) }
+    let minds = std.sync.Channel.new<AiEffect>(0); defer std.sync.Channel.release(move minds)
+    let talks = std.sync.Channel.new<AiEffect>(0); defer std.sync.Channel.release(move talks)
+    let desk = std.sync.Channel.new<DeskJob>(0); defer std.sync.Channel.release(move desk)
+    let controls = std.sync.Channel.new<DeskJob>(0); defer std.sync.Channel.release(move controls)
+    let jobs = std.sync.Channel.new<Job>(0)
+    defer std.sync.Channel.release(move jobs)
+    let runs = std.sync.Channel.new<Chore>(0); defer std.sync.Channel.release(move runs)
+    let opens = std.sync.Channel.new<Chore>(0); defer std.sync.Channel.release(move opens)
+    let errands = std.sync.Channel.new<Job>(0)
+    defer std.sync.Channel.release(move errands)
+    let ext_jobs = std.sync.Channel.new<ExtJob>(0)
+    defer std.sync.Channel.release(move ext_jobs)
+    let looks = std.sync.Channel.new<MonitorEffect>(0); defer std.sync.Channel.release(move looks)
+    let media = std.sync.Channel.new<MediaEffect>(0)
+    defer std.sync.Channel.release(move media)
+    let shots = std.sync.Channel.new<ShotsEffect>(0); defer std.sync.Channel.release(move shots)
+    let films = std.sync.Channel.new<ShotJob>(0); defer std.sync.Channel.release(move films)
+    let cut = std.sync.Channel.new<u64>(0)
+    defer std.sync.Channel.release(move cut)
+    let apps = std.sync.Channel.new<ManagerEffect>(0)
+    defer std.sync.Channel.release(move apps)
+    let asks = std.sync.Channel.new<ManagerEffect>(0)
+    defer std.sync.Channel.release(move asks)
+    let remote = std.sync.Channel.new<RemoteEffect>(0)
+    defer std.sync.Channel.release(move remote)
+    let moments = std.sync.Channel.new<MomentEffect>(0)
+    defer std.sync.Channel.release(move moments)
+    let syncs = std.sync.Channel.new<SyncEffect>(0); defer std.sync.Channel.release(move syncs); let reads = std.sync.Channel.new<ReadJob>(0); defer std.sync.Channel.release(move reads)
+    let saves = std.sync.Channel.new<SaveJob>(0); defer std.sync.Channel.release(move saves)
+    let answers = std.sync.Channel.new<Answer>(0)
+    defer std.sync.Channel.release(move answers)
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    let ready = false
+    // What the glass last looked like, and whether the system draws it.
+    let shape: Option<Shape> = .None
+    let glass = false
+    let code: u8 = 0
+    let step: u64 = 0
+    let stepped = std.sys.Clock.now()
+    let (notes_seen, chat_seen) = (false, false)
+    let dressed: Vec<Win> = []
+    let in_front = false
+    let (had_focus, away) = (false, false)
+    let turn = LookTurn { began: std.sys.Clock.now() }
+    let hud_placed = false
+    let path_list = std.sys.Env.var("PATH") ?? ""
+    let env_vars = std.sys.Env.vars()
+    s.reach.bare_windows = bare_windows(env_value(env_vars, "WAYLAND_DISPLAY"), env_value(env_vars, "XDG_CURRENT_DESKTOP"))
+    scope {
+        let worker = fork { work(home, path_list, env_vars, jobs, errands, false, answers, find_idx, start == .SelfTest || start == .SelfTestSettings) }
+        let messenger = fork { work(home, path_list, env_vars, errands, errands, true, answers, find_idx, false) }
+        let minder = fork { think(home, path_list, env_vars, minds, answers, find_idx, stops) }
+        // A question in the launcher does not wait for one in the Chat window.
+        let talker_a = fork { think(home, path_list, env_vars, talks, answers, find_idx, stops) }
+        let talker_b = fork { think(home, path_list, env_vars, talks, answers, find_idx, stops) }
+        let clerk = fork { run_desk(desk, controls, syncs, media, remote, false, answers) }
+        let switcher = fork { run_desk(controls, controls, syncs, media, remote, true, answers) }
+        // Two scripts can run at once without holding up a search.
+        let runner_a = fork { run_scripts(home, path_list, env_vars, runs, answers) }
+        let runner_b = fork { run_scripts(home, path_list, env_vars, runs, answers) }
+        // Opening an app never waits for two long scripts.
+        let opener = fork { run_scripts(home, path_list, env_vars, opens, answers) }
+        let ext_worker = fork { run_extensions(home, path_list, env_vars, EXT_IDLE_NS, ext_jobs, answers, stops, if start.is_aloof() { home } else { "" }) }
+        let watcher = fork { watch_computer(looks, answers) }
+        let maker = fork { run_media(home, path_list, env_vars, if start.is_aloof() { home } else { "" }, media, answers) }
+        let aloof_home = if start.is_aloof() { home } else { "" }
+        let area = if aloof_home.is_empty() { "" } else { std.sys.Env.var("VEIN_SHOT_AREA") ?? "" }
+        let studio = ShotRoom { media: MediaRoom { home: home.clone(), paths: tool_path(home, path_list), env_vars: env_vars.clone(), only_in: aloof_home.clone() }, area }
+        let shooter = fork { run_shots(studio, shots, answers) }
+        let keeper = fork { run_manager(studio.media, apps, answers) }
+        let asker = fork { run_look_ups(studio.media, asks, answers) }
+        let traveller = fork { run_remote(studio.media, remote, answers) }
+        let looker = fork { run_moments(studio.media, moments, answers) }
+        let syncer = fork { run_sync(studio.media, syncs, answers) }
+        let saver = fork { run_saver(studio.media, saves, syncs, answers) }
+        let reader = fork { run_reader(studio.media, reads, answers) }; let filmer = fork { run_films(studio, films, cut, answers) }
+        while r.next(
+            mut s,
+            { s, mut sh => declare(s, hud_placed, mut sh); if wake >= 0 { sh.fd(wake, .Woke) }; if testing || start == .Look { sh.every("selftest", std.time.millis(TEST_TICK), .Woke) } },
+            { id, s, mut v => draw(id, s, glass, mut v) },
+            { mut s, move m, mut c => act(mut s, move m, mut c) },
+        ) {
+            if !ready {
+                if !r.is_open(.Panel) { code = 2; break }
+                ready = true
+                r.with_window(.Panel) { mut w => let _ = w.set_dock_icon_visible(false) }
+                Native.start()
+                if !s.prefs.menu_icon.is_empty() { let _ = Native.set_menu_icon(std.bytes.of_str(s.prefs.menu_icon)) }
+                s.effects.push(.BindKey)
+                if start == .SelfTestSettings { step = SETTINGS_STEP }
+                if start == .SelfTestExt { step = EXT_STEP }
+                if start == .SelfTestSkins { step = SKINS_STEP }
+                if start == .SelfTestDev { step = DEV_STEP }
+                if start == .SelfTestFind { step = FIND_STEP }; if start == .SelfTestPictures { step = PICTURES_STEP }
+                if start == .SelfTestAi { step = AI_STEP }
+                if start == .SelfTestTools { step = TOOLS_STEP }
+                if start == .SelfTestPolish { step = POLISH_STEP }
+                if start == .SelfTestReviews { step = REVIEW_STEP }
+                if start == .SelfTestSpaces { step = SPACES_STEP }
+                if start == .SelfTestMonitor { step = MONITOR_STEP }
+                if start == .SelfTestMedia { step = MEDIA_STEP }
+                if start == .SelfTestShots { step = SHOTS_STEP }
+                if start == .SelfTestApps { step = APPS_STEP }
+                if start == .SelfTestRemote { step = REMOTE_STEP }; if start == .SelfTestSync { step = SYNC_STEP }; if start == .SelfTestShelf { step = SHELF_STEP }
+                if start == .Look {
+                    tell(mut r, mut s, .Summon)
+                    carry_out(home, path_list, jobs, stops, minds, talks, desk, runs, opens, ext_jobs, looks, reads, media, shots, films, cut, apps, asks, remote, moments, syncs, mut r, mut s)
+                }
+                if start == .Show {
+                    tell(mut r, mut s, .Summon)
+                    if !query.is_empty() { tell(mut r, mut s, .Polish { msg: .DeepLink { url: query.clone() } }) }
+                }
+            }
+            s.listens(Native.reader_on() == 1); hear(jobs, answers, mut r, mut s)
+            carry_out(home, path_list, jobs, stops, minds, talks, desk, runs, opens, ext_jobs, looks, reads, media, shots, films, cut, apps, asks, remote, moments, syncs, mut r, mut s)
+            hand_over(saves, mut s)
+            for w in all_windows(s) {
+                if r.is_open(w) == dressed.contains(w) { continue }
+                if dressed.contains(w) { dressed.retain({ d => d != w }) } else { dressed.push(w); r.with_window(w) { mut own => give_symbols(mut own) }; r.invalidate_all() }
+            }
+            if r.is_open(.Notes) != notes_seen {
+                notes_seen = !notes_seen
+                if notes_seen { let _ = r.send(mut s, .Notes, .Tools { msg: .FocusDraft { again: true } }, { mut s, move m, mut c => act(mut s, move m, mut c) }) }
+            }
+            if r.is_open(.AiChat) != chat_seen {
+                chat_seen = !chat_seen
+                if chat_seen { let _ = r.send(mut s, .AiChat, .Ai { msg: .FocusChat { again: true } }, { mut s, move m, mut c => act(mut s, move m, mut c) }) }
+            }
+            // Also when the user comes back to an open Vein, because another app can have been in front since.
+            if !s.shown { in_front = false; away = false } else if had_focus && !s.focused { away = true }
+            if s.shown && !s.aloof && (!in_front || (away && s.focused)) { in_front = Native.take_front() == 1; away = false }
+            had_focus = s.shown && s.focused
+            show_hud(mut hud_placed, mut r, s)
+            show_stickies(mut r, mut s)
+            fit_glass(mut shape, mut glass, mut r, s)
+            if start == .Look {
+                code = follow_script(query, mut turn, mut r, mut s)
+                if code != 0 { break }
+            }
+            let waited = std.sys.Clock.now() - stepped
+            if testing && waited >= TEST_STEP && !(still_working(s) && waited < TEST_PATIENCE) {
+                stepped = std.sys.Clock.now()
+                code = self_test(home, mut step, mut r, mut s)
+                if code != 0 || step > LAST_STEP { break }
+            }
+        }
+        // What still has to be written comes first.
+        hand_over(saves, mut s)
+        std.sync.Channel.close(saves)
+        let _ = Native.show_icon(0)
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(errands)
+        // Answers that are on their way end now.
+        stop_run(stops, ALL_STOPPED)
+        std.sync.Channel.close(minds); std.sync.Channel.close(talks); std.sync.Channel.close(desk)
+        std.sync.Channel.close(runs); std.sync.Channel.close(opens)
+        std.sync.Channel.close(ext_jobs)
+        std.sync.Channel.close(looks)
+        // A long video would keep Vein from quitting.
+        let _ = Native.media_stop(1)
+        let _ = Native.media_stop(4)
+        std.sync.Channel.close(media)
+        std.sync.Channel.close(apps)
+        std.sync.Channel.close(asks)
+        std.sync.Channel.close(moments); std.sync.Channel.close(reads)
+        // A recording that goes on is ended and saved.
+        std.sync.Channel.close(cut)
+        std.sync.Channel.close(films)
+        std.sync.Channel.close(shots)
+        std.tasks.Task.join_ok(move saver)
+        std.tasks.Task.join_ok(move worker); std.tasks.Task.join_ok(move messenger)
+        std.tasks.Task.join_ok(move minder); std.tasks.Task.join_ok(move talker_a); std.tasks.Task.join_ok(move talker_b); std.tasks.Task.join_ok(move clerk)
+        // The saving thread and the clerk speak to these.
+        std.sync.Channel.close(syncs); std.sync.Channel.close(remote)
+        // The clerk hands on to this one.
+        std.sync.Channel.close(controls); std.tasks.Task.join_ok(move switcher)
+        std.tasks.Task.join_ok(move runner_a)
+        std.tasks.Task.join_ok(move runner_b); std.tasks.Task.join_ok(move opener)
+        std.tasks.Task.join_ok(move ext_worker)
+        std.tasks.Task.join_ok(move watcher)
+        std.tasks.Task.join_ok(move maker)
+        std.tasks.Task.join_ok(move shooter)
+        std.tasks.Task.join_ok(move keeper)
+        std.tasks.Task.join_ok(move asker)
+        std.tasks.Task.join_ok(move traveller)
+        std.tasks.Task.join_ok(move looker); std.tasks.Task.join_ok(move syncer); std.tasks.Task.join_ok(move reader)
+        std.tasks.Task.join_ok(move filmer)
+        keep_last_words(home, answers, mut s)
+    }
+    code
+}

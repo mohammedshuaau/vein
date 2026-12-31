@@ -1,0 +1,88 @@
+/// Match one catalogue entry. A launch queues a review and never opens an approval window itself.
+namespace vein
+
+struct LaunchReview { name: str, digest: str, target: str, title: str, due: bool = false }
+
+const LAUNCH_EVENT: u32 = 0x40000000
+const LAUNCH_ID_LIMIT: u32 = LAUNCH_EVENT - 1
+
+fn State.launch_item(s: State) -> Item {
+    if s.automations.launch is .Some(watch) {
+        let title = if watch.due { "Dismiss App Review" } else { "Stop Watching App" }
+        return recipe_item(title, watch.title, LineLook { key: "unlaunch", symbol: "stop.circle" })
+    }
+    let detail = if system_launch_events() { "One review this session" } else { "When opened through Vein" }
+    recipe_item("Watch Next App Launch", detail, LineLook { key: "launch", symbol: "play.circle.fill" })
+}
+
+fn State.choose_launch(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.automations.launch is .Some(_) || s.automations.list.is_empty() { return }
+    let options = [Choice { title: recipe.name.clone(), value: recipe.digest() } for recipe in s.automations.list]
+    let heading = if system_launch_events() { "Watch Next App Launch" } else { "Watch Next Open Through Vein" }
+    s.show_form(.WatchLaunch, heading, [
+        choices("Automation", options), Argument { placeholder: "Exact name as shown in Apps" }
+    ], [options[0].value.clone(), ""], mut cmds)
+}
+
+fn State.launch_target(s: State, title: str) -> Option<Item> {
+    if title.is_empty() || title.len() > 256 || has_control_chars(title) { return .None }
+    let key = lower(title)
+    let found: Option<Item> = .None
+    for item in s.apps {
+        if item.kind != .App || lower(item.title) != key { continue }
+        if found is .Some(_) || item.target.is_empty() || has_control_chars(item.target) { return .None }
+        found = .Some(item.clone())
+    }
+    found
+}
+
+fn State.submit_launch(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.automations.launch is .Some(_) { return }
+    let .Some(item) = s.launch_target(s.values[1].trim()) else {
+        s.recipe_error("Enter a unique name from Apps.")
+        return
+    }
+    for recipe in s.automations.list.clone() {
+        if recipe.digest() != s.values[0] { continue }
+        s.automations.launch_id = s.automations.launch_id % LAUNCH_ID_LIMIT + 1
+        s.automations.launch = .Some(LaunchReview { name: recipe.name.clone(), digest: s.values[0].clone(), title: item.title.clone(), target: item.target.clone() })
+        s.effects.push(.WatchLaunch { id: s.automations.launch_id, target: item.target.clone() })
+        s.settle("Watching ${item.title} this session")
+        s.focus_recipes(mut cmds)
+        return
+    }
+    s.recipe_error("Automation changed. Reopen the form and choose again.")
+}
+
+fn State.cancel_launch(mut s: State) {
+    let .Some(watch) = s.automations.launch.clone() else { return }
+    if !watch.due { s.effects.push(.WatchLaunch { id: s.automations.launch_id, target: "" }) }
+    s.automations.launch = .None
+}
+
+fn State.validate_launch(mut s: State) {
+    let .Some(watch) = s.automations.launch.clone() else { return }
+    if s.launch_target(watch.title) is .Some(item) && item.target == watch.target {
+        for recipe in s.automations.list {
+            if recipe.name == watch.name && recipe.digest() == watch.digest { return }
+        }
+    }
+    s.cancel_launch()
+    s.recipe_error("App watch stopped. Check the app and automation.")
+}
+
+fn State.launch_notice(mut s: State, id: u32, ok: bool) {
+    let .Some(watch) = s.automations.launch.clone() else { return }
+    if id != s.automations.launch_id || watch.due { return }
+    if ok {
+        watch.due = true
+        s.automations.launch = .Some(watch)
+        s.effects.push(.WatchLaunch { id, target: "" })
+        s.hud = .Some(Note { text: "Open Automations for review" })
+    } else {
+        s.automations.launch = .None
+        s.recipe_error("Could not watch this app. Choose another app.")
+    }
+    s.reindex()
+    if s.place == .Automations && s.page == .List { s.refresh() }
+}

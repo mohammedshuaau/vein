@@ -1,0 +1,39 @@
+/// The part of `vein --bench` about copies from other computers: a very long history, and as many copies as one computer offers.
+namespace vein
+
+fn bench_clips() needs { std.sys.Clock, std.sys.Stdio } {
+    let s = State.new(Prefs {}, [])
+    s.now = 1_798_000_000
+    s.prefs.clipboard = true
+    s.prefs.clip_days = 0
+    s.sync.setup = SyncSetup { on: true, device: "aaaaaaaaaaaaaaaa", kinds: [CLIPS_KIND] }
+    s.sync.clips.ready = true
+    // Half of them came from elsewhere, and all are long.
+    for i in 0..10_000u64 {
+        let id = (1_797_999_000 - i) * 1000
+        s.clips.push(hold(Clip { id, at: id / 1000, from: if i % 2 == 0 { "Attic" } else { "" }, ..text_clip("${"some words that were copied and kept ".repeat(100)}$i") }))
+    }
+    let came = [CameClip { clip: Arriving { device: "bbbbbbbbbbbbbbbb", name: "Attic", shared: SharedClip { id: (1_797_999_900 - i) * 1000, text: "new $i" } }.as_clip(i + 1, 1_798_000_000_000) } for i in 0..100u64]
+    let gone: Vec<GoneClip> = [GoneClip { mark: "x$i", size: 3_700 + i, at: 1_798_000_000_000 } for i in 0..100u64]
+    let c = ui.Cmds.new<Msg>()
+    let t0 = std.sys.Clock.now()
+    s.start_clips(true)
+    let t1 = std.sys.Clock.now()
+    let run = s.sync.clips.run
+    s.clips_met(run, came, gone, mut c)
+    let slowest = std.sys.Clock.now() - t1
+    let all = slowest
+    while !s.sync.clips.left.is_empty() {
+        let from = std.sys.Clock.now()
+        s.take_more_clips(run, mut c)
+        let took = std.sys.Clock.now() - from
+        all += took
+        if took > slowest { slowest = took }
+    }
+    s.effects = []
+    let t2 = std.sys.Clock.now()
+    s.take_more_clips(run, mut c)
+    let quiet = std.sys.Clock.now() - t2
+    std.sys.Stdio.eprintln("copies of another computer in a history of 10,000: beginning ${(t1 - t0) / 1000} µs, a look with no news ${quiet / 1000} µs")
+    std.sys.Stdio.eprintln("taking in 100 with 100 deletions ${all / 1000} µs, the longest part ${slowest / 1000} µs, without the disk")
+}

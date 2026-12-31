@@ -1,0 +1,175 @@
+/// Encrypting and decrypting files with a password, in the open format of src/media/age.blood. The password comes from the clipboard or is
+/// made here. A copied one is read by the desk thread (`src/app/win_sys.blood`)
+/// and handed on in memory. It is never drawn, saved or logged.
+namespace vein
+
+/// Letters and digits that nobody mixes up, 24 of them: more than 130 bits.
+const PASSWORD_LENGTH: u64 = 24
+const PASSWORD_LETTERS: str = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+fn random_bytes(n: u64) -> Option<Vec<u8>> needs { std.sys.Random } {
+    let got: Option<Vec<u8>> = try std.sys.Random.bytes(n)
+    match move got { .Some(v) => if v.len() == n { .Some(v) } else { .None }, .None => .None }
+}
+
+/// Every letter is equally likely, so bytes that would favour some are left out.
+fn make_password(random: Vec<u8>) -> str {
+    let n = PASSWORD_LETTERS.len()
+    let out = ""
+    for b in random {
+        if out.len() == PASSWORD_LENGTH { break }
+        let v = b.to_u64()
+        if v < 256 / n * n { let at = v % n; out.push(PASSWORD_LETTERS[at..at + 1]) }
+    }
+    out
+}
+
+fn copied_password() -> Result<str, str> needs { Native } {
+    let buf: Vec<u8> = [0u8 for _ in 0..4096u64]
+    let got = Native.clip_read_secret(mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { return .Err(if got == 0 { "Copy the password first" } else { "What you copied does not look like a password" }) }
+    let text: Option<str> = try std.text.from_utf8_slice(buf.view_of()[0..got])
+    wipe(mut buf)
+    match text { .Some(t) => usable_password(t), .None => .Err("What you copied does not look like a password") }
+}
+
+/// `{clipboard}` must not stand for what was copied before it, so the loop is told.
+fn copy_made_password(password: str, answers: std.sync.Channel<Answer>) -> bool needs { Native } {
+    if Native.copy_secret(std.bytes.of_str(password)) != 1 { return false }
+    if answers.send(.Told { msg: .CopyNotKept }) is .Ok(_) { Native.post(EV_WORK) }
+    true
+}
+
+fn encrypt_files(files: Vec<MediaFile>, make: bool, copied: str, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) needs { std.sys.Fs, std.sys.Random, Native } {
+    let password = ""
+    if make {
+        let .Some(raw) = random_bytes(256) else { end.problems.push("The system gave no random numbers"); return }
+        password = make_password(raw)
+        if password.len() != PASSWORD_LENGTH { end.problems.push("No password could be made. Try again"); return }
+    } else { match good_password(copied) { .Ok(good) => password = good, .Err(why) => { end.problems.push(why); return } } }
+    // Without its password an encrypted file is worth nothing, so that is on the clipboard before the first file is there, and again at the end: something
+    // else may have been copied meanwhile.
+    if make && !copy_made_password(password, answers) { end.problems.push("The password could not be copied, so nothing was encrypted"); return }
+    let part = t
+    for i in 0..files.len() {
+        if stopped() { break }
+        part.at = i
+        if lock_file(files[i], password, part, answers, mut end) is .Some(why) { if !stopped() { end.problems.push("${shorten(visible(file_name(files[i].path)), 60)}: $why") } }
+    }
+    // Someone who quits may lose what was copied together with Vein.
+    let halted = stopped()
+    if make && !end.made.is_empty() && (halted || !copy_made_password(password, answers)) {
+        for f in end.made { drop_one(f.path) }
+        end.made = []
+        end.problems.push(if halted { "Stopped, so nothing was encrypted" } else { "The password could not be copied again, so nothing stayed encrypted" })
+    }
+    if end.made.is_empty() { return }
+    if make { end.said = "Encrypted. Keep the copied password: nothing else opens it" } else { end.said = "Encrypted ${how_many(end.made.len(), "file", "files")} with the copied password" }
+}
+
+fn open_to_read(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open_os(std.path.OsPath.from_str(path), .Read)
+    opened
+}
+
+fn open_new(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, ONLY_OWNER_FILE)
+    opened
+}
+
+fn write_bytes(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Fs } { (try std.sys.Fs.write_all(fd, bytes)) is .Ok }
+
+/// Exactly `len` bytes, or fewer only at the end of the file.
+fn read_part(fd: std.os.Fd, at: u64, len: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < len {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, at + buf.len(), len - buf.len(), mut buf)
+        match got { .Ok(0) => break, .Ok(_) => {}, .Err(_) => return .None }
+    }
+    .Some(buf)
+}
+
+fn lock_file(f: MediaFile, password: str, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) -> Option<str> needs { std.sys.Fs, std.sys.Random, Native } {
+    let (.Some(file_key), .Some(salt), .Some(nonce)) = (random_bytes(16), random_bytes(16), random_bytes(16)) else { return .Some("The system gave no random numbers") }
+    let .Some(header) = age_header(password, file_key, salt, AGE_WORK) else { return .Some("It could not be encrypted") }
+    let key = age_payload_key(file_key, nonce)
+    wipe(mut file_key)
+    let folder = folder_of(f.path)
+    let work = match work_folder(folder) { .Ok(dir) => dir, .Err(why) => return .Some(why) }
+    defer clear_work(work)
+    let to = inside(work, "out.age")
+    let .Some(from) = open_to_read(f.path) else { return .Some("It could not be read") }
+    let .Some(into) = open_new(to) else { std.sys.Fs.close_quiet(move from); return .Some("The new file could not be written") }
+    let trouble: Option<str> = if !write_bytes(into, std.bytes.of_str(header)) || !write_bytes(into, nonce) { .Some("The new file could not be written") }
+        else { pass_chunks(from, into, 0, f.size, .Seal { key }, t, answers) }
+    std.sys.Fs.close_quiet(move from)
+    std.sys.Fs.close_quiet(move into)
+    if trouble is .Some(why) { return .Some(why) }
+    land(to, NewName { folder, stem: file_name(f.path) }, mut end.made)
+}
+
+@derive(Copy) enum Passing { Seal { key: [u8; 32] }, Open { key: [u8; 32] } }
+
+/// Reads one part ahead, because the last one has to be known as the last.
+fn pass_chunks(from: std.os.Fd, into: std.os.Fd, start: u64, size: u64, how: Passing, t: MediaTell, answers: std.sync.Channel<Answer>) -> Option<str> needs { std.sys.Fs, Native } {
+    let step = if how is .Seal { .. } { AGE_CHUNK } else { AGE_SEALED }
+    let (at, n, told): (u64, u64, u64) = (start, 0, 0)
+    let first = read_part(from, at, step)
+    let .Some(now) = move first else { return .Some("It could not be read") }
+    loop {
+        if stopped() { return .Some("Stopped") }
+        at += now.len()
+        let after: Option<std.bytes.Bytes> = if now.len() < step { .Some(std.bytes.Bytes.new()) } else { read_part(from, at, step) }
+        let .Some(next) = move after else { return .Some("It could not be read") }
+        let last = next.is_empty()
+        let out = std.bytes.Bytes.new()
+        let good = match how { .Seal { key } => age_seal(key, n, last, now.view_of(), mut out), .Open { key } => age_open(key, n, last, now.view_of(), mut out) }
+        if !good { return .Some(AgeProblem.Damaged.words()) }
+        if !out.is_empty() && !write_bytes(into, out.view_of()) { return .Some("The new file could not be written") }
+        if last { return .None }
+        now = move next
+        n += 1
+        let part = if size == 0 { 0 } else { std.num.min<u64>(99, at / std.num.max<u64>(1, size / 100)) }
+        if part >= told + 5 { told = part; t.send(part, answers) }
+    }
+}
+
+fn decrypt_files(files: Vec<MediaFile>, password: str, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) needs { std.sys.Fs, Native } {
+    let part = t
+    for i in 0..files.len() {
+        if stopped() { return }
+        part.at = i
+        if unlock_file(files[i], password, part, answers, mut end) is .Some(why) { if !stopped() { end.problems.push(if files.len() == 1 { why } else { "${shorten(visible(file_name(files[i].path)), 60)}: $why" }) } }
+    }
+}
+
+/// The new file appears only when every part of it was checked.
+fn unlock_file(f: MediaFile, password: str, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) -> Option<str> needs { std.sys.Fs, Native } {
+    let .Some(from) = open_to_read(f.path) else { return .Some("It could not be read") }
+    let trouble = unlock_open(from, f, password, t, answers, mut end)
+    std.sys.Fs.close_quiet(move from)
+    trouble
+}
+
+fn unlock_open(from: std.os.Fd, f: MediaFile, password: str, t: MediaTell, answers: std.sync.Channel<Answer>, mut end: MediaEnd) -> Option<str> needs { std.sys.Fs, Native } {
+    let start = read_part(from, 0, AGE_HEADER_MAX)
+    let .Some(head) = move start else { return .Some("It could not be read") }
+    let (file_key, at) = match age_open_header(head.view_of(), password) { .Ok(found) => found, .Err(why) => return .Some(why.words()) }
+    let seed = read_part(from, at, 16)
+    let .Some(nonce) = move seed else { return .Some("It could not be read") }
+    if nonce.len() != 16 { return .Some(AgeProblem.Damaged.words()) }
+    let key = age_payload_key(file_key, nonce.view_of())
+    wipe(mut file_key)
+    let folder = folder_of(f.path)
+    let work = match work_folder(folder) { .Ok(dir) => dir, .Err(why) => return .Some(why) }
+    defer clear_work(work)
+    let name = file_stem(f.path)
+    let ending = written_end(name)
+    let to = inside(work, if ending.is_empty() { "out" } else { "out.$ending" })
+    let .Some(into) = open_new(to) else { return .Some("The new file could not be written") }
+    let trouble = pass_chunks(from, into, at + 16, f.size, .Open { key }, t, answers)
+    std.sys.Fs.close_quiet(move into)
+    if trouble is .Some(why) { return .Some(why) }
+    if Native.carry_origin(std.bytes.of_str(f.path), std.bytes.of_str(to)) != 1 { return .Some("It could not be marked as coming from the internet, so nothing was saved") }
+    land(to, NewName { folder, stem: file_stem(name) }, mut end.made)
+}

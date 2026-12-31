@@ -1,0 +1,7 @@
+/// The fields that can take the keyboard, by the way that leads to them in the window (`src/ui/panel.blood`).
+namespace vein
+
+fn panel_id() -> ui.Id { ui.key("window").child("panel") }
+pub fn field_id() -> ui.Id { panel_id().child("top").child("head").child("query") }
+pub fn menu_field_id() -> ui.Id { panel_id().child("top").child("head").child("action") }
+pub fn value_id(at: u64) -> ui.Id { panel_id().child("arguments").index(at).child("box").child("in").child("value") }

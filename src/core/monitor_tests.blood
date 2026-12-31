@@ -1,0 +1,235 @@
+/// The system monitor from the launcher: when it measures, what stays chosen, pages that live on, and alerts.
+namespace vein
+
+fn mail(share: u64, memory: u64) -> AppUse { AppUse { path: "/A/Mail.app", name: "Mail", share: .Some(share), memory, count: 1 } }
+
+fn busy_reading(share: u64) -> Readings {
+    Readings {
+        processor: .Some(300), core_count: 4, memory: .Some(MemoryNow { total: 1000, used: 500 }), connected: true, links: .Some([LinkUse { name: "en0", received: 10, sent: 5 }])
+        apps: [mail(share, 5000), AppUse { path: "/usr/bin/node", name: "node", share: .Some(100), memory: 9000, count: 1 }]
+        processes: [
+            ProcessUse { pid: 42, path: "/A/Mail.app/Mail", name: "Mail", share: .Some(share), memory: .Some(5000) }
+            ProcessUse { pid: 421, path: "/usr/bin/node", name: "node", share: .Some(100), memory: .Some(9000) }
+            ProcessUse { pid: 1, path: "/sbin/guard", name: "guard", share: .None, memory: .None }
+        ]
+    }
+}
+
+fn watching() -> State {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Monitor })
+    send(mut s, .Monitor { msg: .Read { now: busy_reading(200) } })
+    s.effects = []
+    s
+}
+
+fn asked(s: State) -> u64 { let n: u64 = 0; for e in s.effects { if e is .Monitor { work: .Read } { n += 1 } }; n }
+
+fn row_of(s: State, target: str) -> u64 { for i in 0..s.results.len() { if s.results[i].target == target { return i } }; 9999 }
+
+test "it measures only while someone is looking, and one reading at a time" {
+    let s = sample()
+    send(mut s, .Monitor { msg: .Tick })
+    send(mut s, .Go { place: .Monitor })
+    assert !s.watches_monitor() && asked(s) == 0
+    send(mut s, .Shown)
+    assert s.watches_monitor() && asked(s) == 1 && s.monitor_wait() == FIRST_WAIT
+    send(mut s, .Monitor { msg: .Tick })
+    assert asked(s) == 1
+    send(mut s, .Monitor { msg: .Read { now: busy_reading(200) } })
+    send(mut s, .Monitor { msg: .Tick })
+    assert asked(s) == 2 && s.monitor_wait() == NEXT_WAIT
+    send(mut s, .Menu)
+    assert s.page == .Actions && !s.watches_monitor()
+    send(mut s, .Escape)
+    send(mut s, .Go { place: .Home })
+    assert !s.watches_monitor()
+}
+
+test "hiding forgets the numbers, and a late answer does not bring them back" {
+    let s = watching()
+    send(mut s, .Monitor { msg: .Tick })
+    send(mut s, .Hide)
+    assert s.monitor.now is .None && s.trail(.Processor).is_empty()
+    send(mut s, .Monitor { msg: .Read { now: busy_reading(1) } })
+    assert s.monitor.now is .None && !s.monitor.waiting
+    // Coming back to it asks at once.
+    s.effects = []
+    send(mut s, .Shown)
+    assert s.place == .Monitor && asked(s) == 1
+}
+
+test "the chosen app stays chosen when the order changes" {
+    let s = watching()
+    assert row_of(s, "mon:app:/A/Mail.app") < row_of(s, "mon:app:/usr/bin/node")
+    s.sel = row_of(s, "mon:app:/A/Mail.app")
+    send(mut s, .Monitor { msg: .Read { now: busy_reading(50) } })
+    assert s.results[s.sel].target == "mon:app:/A/Mail.app" && row_of(s, "mon:app:/usr/bin/node") < s.sel
+    // It works no more, so it leaves that list. Something is still chosen.
+    send(mut s, .Monitor { msg: .Read { now: busy_reading(0) } })
+    assert row_of(s, "mon:app:/A/Mail.app") == 9999 && s.sel < s.results.len()
+}
+
+test "a process is found by name, number or place, an exact number first" {
+    let s = watching()
+    send(mut s, .Typed { text: "42" })
+    let processes: Vec<str> = [r.target.clone() for r in s.results if r.target.starts_with("mon:pid:")]
+    assert processes == ["mon:pid:42:/A/Mail.app/Mail", "mon:pid:421:/usr/bin/node"]
+    send(mut s, .Typed { text: "guard" })
+    assert s.results.len() == 1 && s.results[0].detail.contains("belongs to the system")
+    send(mut s, .Typed { text: "/usr/bin" })
+    assert s.results[0].target == "mon:pid:421:/usr/bin/node"
+    send(mut s, .Typed { text: "nothing like it" })
+    assert s.results.is_empty()
+    send(mut s, .Typed { text: "ram" })
+    assert s.results[0].target == "mon:dial:memory"
+}
+
+test "a page keeps its numbers fresh, and says when what it shows has ended" {
+    let s = watching()
+    let cmds = ui.Cmds.new<Msg>()
+    s.begin_monitor("mon:pid:42:/A/Mail.app/Mail", mut cmds)
+    assert s.page == .Output && s.watches_monitor() && s.output.contains("20%")
+    send(mut s, .Monitor { msg: .Read { now: busy_reading(300) } })
+    assert s.output.contains("30%") && s.note is .None
+    let gone = busy_reading(300)
+    // The same number, given to another program.
+    gone.processes[0].path = "/B/Other"
+    send(mut s, .Monitor { msg: .Read { now: gone } })
+    assert s.output.contains("30%") && s.note is .Some(n) && n.text.contains("ended")
+    send(mut s, .Escape)
+    assert s.page == .List && s.place == .Monitor && s.monitor.showing.is_empty()
+}
+
+test "a dial opens from Home, also before anything was measured" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "memory" })
+    assert s.results[0].target == "mon:dial:memory" && s.verb(s.results[0]) == "Open"
+    send(mut s, .Run)
+    assert s.place == .Monitor && s.page == .Output && s.output == "Measuring…" && asked(s) == 1
+    send(mut s, .Monitor { msg: .Read { now: busy_reading(1) } })
+    assert s.output.contains("50%")
+}
+
+test "actions copy and show what runs, and never offer what only fits things that stay" {
+    let s = watching()
+    let item = process_item(busy_reading(1).processes[1])
+    let titles: Vec<str> = [a.title.clone() for a in s.actions_for(item)]
+    assert titles.contains("Copy Process Number") && titles.contains("Copy Path") && !titles.contains("Add to Favourites") && !titles.contains("Set Shortcut")
+    let cmds = ui.Cmds.new<Msg>()
+    for a in s.actions_for(item) { if a.title == "Copy Process Number" { s.perform(a, item, mut cmds) } }
+    assert s.effects.contains(.CopyText { text: "421", how: .Plain })
+    for a in s.actions_for(item) { if a.title == show_in_files() { s.perform(a, item, mut cmds) } }
+    assert s.effects.contains(.Reveal { target: "/usr/bin/node" }) && !s.shown
+}
+
+test "limits are saved from the form, a bad one keeps it open, and nothing is checked while all are off" {
+    let s = watching()
+    send(mut s, .Monitor { msg: .CheckLimits })
+    assert s.effects.is_empty()
+    let cmds = ui.Cmds.new<Msg>()
+    s.begin_monitor("mon:limits", mut cmds)
+    // This computer has no battery, disk or thermometer.
+    assert s.page == .Arguments && s.fields.len() == 2
+    s.values = ["500", "80"]
+    send(mut s, .Run)
+    assert s.page == .Arguments && s.note is .Some(n) && !n.ok && !s.prefs.limits.any()
+    s.values = ["90%", "80"]
+    send(mut s, .Run)
+    assert s.page == .List && s.prefs.limits == Limits { processor: 90, memory: 80 } && s.effects.contains(.SavePrefs)
+    assert s.effects.contains(.Monitor { work: .Check { parts: PART_CPU | PART_MEMORY } })
+}
+
+test "an alert is said once with its time, stays in the list, and opens its dial" {
+    let s = watching()
+    s.prefs.limits = Limits { memory: 50 }
+    send(mut s, .Hide)
+    send(mut s, .Monitor { msg: .Checked { now: busy_reading(1), at: 86_400 + 15 * 3600 + 300, offset: 0 } })
+    assert s.hud is .Some(h) && h.text == "Memory at 50%" && !s.shown
+    s.hud = .None
+    send(mut s, .Monitor { msg: .Checked { now: busy_reading(1), at: 90_000, offset: 0 } })
+    assert s.hud is .None && s.monitor.alerts.len() == 1
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Monitor })
+    assert s.results[0].title == "Memory at 50%" && s.results[0].detail == "at 3:05 PM"
+    send(mut s, .Run)
+    assert s.page == .Output && s.heading == "Memory"
+}
+
+fn without_shares() -> Readings {
+    let r = busy_reading(200)
+    r.processor = .None
+    for a in mut r.apps { a.share = .None }
+    r
+}
+
+test "the chosen app is still chosen after a pause, when the first reading has no shares" {
+    let s = watching()
+    s.sel = row_of(s, "mon:app:/A/Mail.app")
+    send(mut s, .Monitor { msg: .Read { now: without_shares() } })
+    assert row_of(s, "mon:app:/A/Mail.app") == 9999 && !s.results[row_of(s, "mon:mem:/A/Mail.app")].detail.contains("%")
+    send(mut s, .Monitor { msg: .Read { now: busy_reading(200) } })
+    assert s.results[s.sel].target == "mon:app:/A/Mail.app"
+    // Someone who moved in between chose something else.
+    send(mut s, .Monitor { msg: .Read { now: without_shares() } })
+    s.sel = 0
+    send(mut s, .Monitor { msg: .Read { now: busy_reading(200) } })
+    assert s.sel == 0
+}
+
+test "saving the form again does not repeat an alert, and one look is asked for at a time" {
+    let s = watching()
+    s.prefs.limits = Limits { memory: 50 }
+    send(mut s, .Monitor { msg: .CheckLimits })
+    send(mut s, .Monitor { msg: .CheckLimits })
+    assert s.effects.len() == 1
+    send(mut s, .Monitor { msg: .Checked { now: busy_reading(1), at: 1, offset: 0 } })
+    assert s.monitor.alerts.len() == 1 && !s.monitor.checking
+    let cmds = ui.Cmds.new<Msg>()
+    s.begin_monitor("mon:limits", mut cmds)
+    s.values = ["90", "50"]
+    send(mut s, .Run)
+    send(mut s, .Monitor { msg: .Checked { now: busy_reading(1), at: 2, offset: 0 } })
+    assert s.monitor.alerts.len() == 1
+}
+
+test "a limit this computer cannot measure is turned off and named, but only right after it was set" {
+    let s = sample()
+    send(mut s, .Shown)
+    let cmds = ui.Cmds.new<Msg>()
+    s.begin_monitor("mon:limits", mut cmds)
+    assert s.fields.len() == LIMIT_KINDS.len()
+    s.values = ["", "80", "", "20", ""]
+    send(mut s, .Run)
+    send(mut s, .Monitor { msg: .Checked { now: busy_reading(1), at: 1, offset: 0 } })
+    assert s.prefs.limits == Limits { memory: 80 } && s.hud is .Some(n) && n.text.contains("battery")
+    // Later the battery may only have failed to answer, so what was chosen stays, and the form can still turn it off.
+    s.prefs.limits = Limits { battery: 20 }
+    send(mut s, .Monitor { msg: .Checked { now: busy_reading(1), at: 1, offset: 0 } })
+    assert s.prefs.limits.battery == 20
+    s.monitor.now = .Some(busy_reading(1))
+    s.begin_monitor("mon:limits", mut cmds)
+    assert s.monitor.asked.contains(.Battery)
+}
+
+test "an alert keeps its own page when a newer one arrives, and a page recovers when its program is back" {
+    let s = watching()
+    s.prefs.limits = Limits { memory: 50 }
+    send(mut s, .Monitor { msg: .Checked { now: busy_reading(1), at: 1, offset: 0 } })
+    let first = s.results[row_of(s, "mon:alert:0")].clone()
+    s.prefs.limits = Limits { memory: 50, processor: 20 }
+    send(mut s, .Monitor { msg: .Checked { now: busy_reading(1), at: 2, offset: 0 } })
+    assert s.results[0].target == "mon:alert:1"
+    let cmds = ui.Cmds.new<Msg>()
+    s.begin(first, mut cmds)
+    assert s.heading == "Memory"
+    s.show_monitor_page("mon:app:/A/Mail.app")
+    let gone = busy_reading(1)
+    gone.apps = []
+    send(mut s, .Monitor { msg: .Read { now: gone } })
+    assert s.note is .Some(_)
+    send(mut s, .Monitor { msg: .Read { now: busy_reading(1) } })
+    assert s.note is .None
+}

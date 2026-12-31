@@ -1,0 +1,107 @@
+/// What the review of 0.52.0 found, so that none of it comes back.
+namespace vein
+
+fn watched_words(s: State) -> Vec<str> { let out: Vec<str> = []; for w in reached(s) { if w is .Watch { words, .. } { out.push(words.clone()) } }; out }
+
+test "loaded, saved and deleted snippets change what is watched for" {
+    let s = with_keyword(";a", "x")
+    s.snippets = []
+    s.watch_keywords(false)
+    s.effects = []
+    send(mut s, .Snip { msg: .Loaded { found: [Snippet { name: "One", keyword: ";one", text: "1" }] } })
+    assert watched_words(s) == [";one"]
+    s.effects = []
+    s.delete_snippet("One")
+    assert watched_words(s) == [""]
+    let off = with_keyword(";a", "x")
+    off.prefs.unfold_snippets = false
+    send(mut off, .Snip { msg: .Loaded { found: [Snippet { name: "One", keyword: ";one", text: "1" }] } })
+    assert watched_words(off).is_empty()
+}
+
+test "leaving the page of a dictation ends the recording, and the same command does too" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.begin_reach("reach:dictate")
+    let run = s.reach.runs
+    s.effects = []
+    s.leave_page()
+    assert reached(s) == [.Dictate { how: 0, run }]
+    // Its last words are still on their way, and a second recording would mix with them.
+    s.effects = []
+    s.begin_reach("reach:dictate")
+    assert reached(s).is_empty() && s.reach.runs == run && s.note is .Some(_)
+    send(mut s, .Reach { msg: .Heard { run, state: "done", words: "Hello" } })
+    assert s.effects.contains(.CopyText { text: "Hello" }) && s.reach.dictating is .None
+    s.begin_reach("reach:dictate")
+    s.effects = []
+    s.begin_reach("reach:dictate")
+    assert reached(s) == [.Dictate { how: 0, run: run + 1 }]
+}
+
+test "a recording that fails after Vein was closed says so" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.begin_reach("reach:dictate")
+    s.conceal_panel()
+    send(mut s, .Reach { msg: .Heard { run: s.reach.runs, state: "bad", words: "No microphone" } })
+    assert s.hud is .Some(n) && !n.ok && n.text == "No microphone"
+}
+
+fn login_script() -> Script {
+    Script { path: "/s/a.sh", title: "Login", arguments: [Argument { placeholder: "Who" }, Argument { placeholder: "Where", encoded: true }, Argument { kind: "password", placeholder: "Password" }] }
+}
+
+test "a script gets its values in their places, and a password that is missing leaves its place empty" {
+    let k = login_script()
+    assert script_values(k, ["me", "a b"], false) == ["me", "a%20b", ""]
+    assert script_values(k, ["me", "x", "typed"], true) == ["me", "x", "typed"]
+    assert script_values(k, ["me"], true) == ["me", "", ""]
+    // An action can bring values that no argument was declared for.
+    assert script_values(Script { path: "/s/b.sh", title: "B" }, ["stop", "now"], true) == ["stop", "now"]
+}
+
+test "a script with a password is given neither to a model nor to what was typed in the search" {
+    let k = Script { words: "ai-tool", arguments: [Argument { kind: "password", placeholder: "Password" }], fallback: true, ..login_script() }
+    assert !script_is_ai_tool(k) && script_is_ai_tool(Script { arguments: [], ..k.clone() })
+    let s = sample()
+    send(mut s, .Shown)
+    s.scripts = [k]
+    send(mut s, .Typed { text: "nothing like it" })
+    assert !(for i in s.results { if i.target.starts_with("scriptfb:") { break true } } else { false })
+}
+
+test "Vein stays open while the system asks for a password, and closes otherwise" {
+    for secret in [true, false] {
+        let s = sample()
+        send(mut s, .Shown)
+        send(mut s, .Focused { on: true })
+        s.script = .Some(if secret { login_script() } else { Script { path: "/s/b.sh", title: "B" } })
+        s.page = .Busy
+        send(mut s, .Focused { on: false })
+        assert s.shown == secret
+    }
+}
+
+test "a desktop that never lets Vein arrange windows is not offered it" {
+    let s = sample()
+    send(mut s, .PasteAllowed { yes: true, access: 0 })
+    assert s.offers(.Windows) && s.shown_places().contains(.Windows)
+    send(mut s, .PasteAllowed { yes: false, access: 0 })
+    // Only Linux can lack this for good. Elsewhere the tile stays and shows a lock.
+    assert s.offers(.Windows) == arranges_windows(false) && s.shown_places().contains(.Windows) == arranges_windows(false)
+}
+
+test "pictures are let go of when there are too many, and when everything is deleted" {
+    let s = sample()
+    send(mut s, .Shown)
+    for i in 0..APP_PICTURES_MAX { s.reach.pictures.insert("/f/$i", .Some(ui.ImageId.none())) }
+    s.effects = []
+    s.drop_app_pictures()
+    assert s.reach.pictures.is_empty() && reached(s).len() == 1
+    s.reach.pictures.insert("/f/secret", .None)
+    s.start_over("test")
+    assert s.reach.pictures.is_empty()
+}
+
+test "Windows and the Mac always offer to arrange windows" { assert arranges_windows(false) == !(std.os.target() is .Linux) && arranges_windows(true) }

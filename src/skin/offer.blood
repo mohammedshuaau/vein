@@ -1,0 +1,75 @@
+/// Skins in an index (`LOOK-07`): what an entry may say, and where an installed skin stands beside it. An entry holds the look itself,
+/// so it can be tried without fetching anything. What is installed has to be exactly that.
+namespace vein
+
+pub const OFFERS_MAX: u64 = 500
+
+/// One skin in an index. `path` leads to a `.json` file, or to the folder of a scripted theme.
+@derive(Eq, std.Json) pub struct SkinOffer {
+    name: str = "", version: str = "", description: str = "", author: str = ""
+    keywords: Vec<str> = []
+    source: str = "", path: str = "", commit: str = ""
+    /// The fingerprint of its files, as `vein --check-skin` prints it.
+    digest: str = ""
+    /// Programs that a scripted theme is started with.
+    programs: Vec<str> = []
+    /// The look. A scripted theme shows this one until it is allowed to run.
+    preview: Option<Skin> = .None
+}
+
+pub fn SkinOffer.scripted(o: SkinOffer) -> bool { !o.path.ends_with(".json") }
+
+/// Why an entry cannot be used, or nothing.
+pub fn offer_problem(o: SkinOffer, index_source: str) -> str {
+    if !valid_safe_name(o.name) || visible(o.name) != o.name || o.name.starts_with(".") { return "The name cannot be used" }
+    if is_builtin_skin(o.name) { return "The name belongs to a skin that comes with Vein" }
+    if !is_hex_of(o.digest, 64) { return "digest has to be the 64 letters that vein --check-skin prints" }
+    if !o.path.is_empty() && !good_inner_path(o.path) { return "path has to be a file or folder inside the repository" }
+    if o.preview is .None { return "preview has to hold its look, as vein --check-skin prints it" }
+    if !o.scripted() && !o.programs.is_empty() { return "A skin that is only a file needs no programs" }
+    let needs = needs_problem(ExtNeeds { programs: o.programs.clone() })
+    if !needs.is_empty() { return needs }
+    source_problem(EntryFiles { source: o.source.clone(), path: o.path.clone(), commit: o.commit.clone() }, index_source)
+}
+
+pub fn is_builtin_skin(name: str) -> bool { for k in builtin_skins() { if lower(k.name) == lower(name) { return true } }; false }
+
+fn tidy_offer(o: SkinOffer) -> SkinOffer {
+    let author = one_line(shorten(o.author.trim(), 60))
+    let description = one_line(shorten(o.description.trim(), 200))
+    SkinOffer {
+        version: one_line(shorten(o.version.trim(), 40)), description: description.clone(), author: author.clone()
+        keywords: [one_line(shorten(o.keywords[i], 40)) for i in 0..std.num.min<u64>(o.keywords.len(), 16)], digest: lower(o.digest), commit: lower(o.commit)
+        preview: .Some(Skin { name: o.name.clone(), author, description, ..o.preview ?? Skin {} }.sane()), ..o.clone()
+    }
+}
+
+/// Whether two skins look the same, whatever they say about themselves.
+pub fn same_look(a: Skin, b: Skin) -> bool { Skin { name: "", author: "", description: "", ..a.clone() }.sane() == Skin { name: "", author: "", description: "", ..b.clone() }.sane() }
+
+/// The program that starts a theme, unless it brings its own.
+pub fn theme_programs(run: Vec<str>) -> Vec<str> { if run.is_empty() || needed_files([run[0].clone()]).len() > 0 { [] } else { [run[0].trim()] } }
+
+/// Stands for a skin of an index where an address is expected.
+pub const SKIN_SOURCE: str = "index-skin:"
+
+pub fn skin_address(slug: str, name: str) -> str { "$SKIN_SOURCE$slug/$name" }
+
+pub fn read_skin_address(source: str) -> Option<(str, str)> {
+    if !source.starts_with(SKIN_SOURCE) { return .None }
+    read_index_address("$INDEX_SOURCE${source[SKIN_SOURCE.len()..source.len()]}")
+}
+
+pub fn offer_in(indexes: Vec<ExtIndex>, source: str) -> Option<SkinOffer> {
+    let .Some((slug, name)) = read_skin_address(source) else { return .None }
+    for x in indexes { if x.slug == slug { for o in x.skins { if o.name == name { return .Some(o.clone()) } } } }
+    .None
+}
+
+/// What came of installing or updating a skin.
+@derive(Eq) pub enum SkinEnd {
+    Installed, Updated, Current
+    /// Its files are not the ones that Vein installed, so nothing was replaced.
+    Edited
+    Failed { why: str }
+}

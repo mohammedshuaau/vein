@@ -1,0 +1,126 @@
+/// Result icons, live miniature window placement glyphs, skin swatches, and clipboard thumbnails.
+namespace vein
+
+/// Draws a miniature display glyph showing where `window_rect_with_gap` or custom position places the window.
+fn draw_window_glyph(s: State, item: Item, size: f32, mut v: ui.View<Msg>) -> bool {
+    let box_w = size * 0.86
+    let box_h = size * 0.70
+    let pad: f32 = 2.0
+    let iw = (box_w - pad * 2.0).to_f64()
+    let ih = (box_h - pad * 2.0).to_f64()
+    let scr = WinRect { x: 0.0, y: 0.0, w: iw, h: ih }
+    let cur = WinRect { x: iw * 0.20, y: ih * 0.20, w: iw * 0.60, h: ih * 0.60 }
+    let glyph_gap = if s.prefs.window_gap > 0 { 1.2 } else { 0.0 }
+    let r: WinRect = if parse_window_target(item.target) is .Some(code) {
+        if code == WIN_NEXT_DISPLAY || code == WIN_RESTORE { return false }
+        window_rect_with_gap(code, scr, cur, .None, glyph_gap)
+    } else if item.target.starts_with("winpos:") {
+        let .Some(fr) = custom_pos_rect(s.prefs.win_positions, item.target[7..item.target.len()].clone(), iw, ih) else { return false }
+        fr
+    } else { return false }
+    let p = s.pal()
+    let frame_st = v.style(ui.Style { bg: .Some(p.hover), radius: size * 0.20, corners: .Squircle, border_w: 1.0, border: .Some(p.rim) })
+    let fill_st = v.style(ui.Style { bg: .Some(if s.can_paste { p.accent } else { p.faint }), radius: 2.0, corners: .Squircle })
+    let rx = pad + r.x.to_f32()
+    let ry = pad + r.y.to_f32()
+    let rw = if r.w.to_f32() < 3.0 { 3.0 } else { r.w.to_f32() }
+    let rh = if r.h.to_f32() < 3.0 { 3.0 } else { r.h.to_f32() }
+    v.row("i", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v =>
+        v.stack("scr", ui.Box { w: .Fixed(box_w), h: .Fixed(box_h), style: frame_st }) { mut v =>
+            v.col("pos", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if ry > 0.0 { v.spacer("ty", .Fixed(1.0), .Fixed(ry)) }
+                v.row("line", ui.Box { w: .Fill, h: .Fixed(rh) }) { mut v =>
+                    if rx > 0.0 { v.spacer("tx", .Fixed(rx), .Fixed(1.0)) }
+                    v.rect("win", ui.Box { w: .Fixed(rw), h: .Fixed(rh), style: fill_st })
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Draws a live two-tone swatch showing a skin's own background, border and accent colour.
+fn draw_skin_swatch(s: State, item: Item, size: f32, mut v: ui.View<Msg>) -> bool {
+    let .Some(look) = s.look_of(item.target) else { return false }
+    let sh = if s.dark() { look.dark } else { look.light }
+    let bg_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: colour(sh.solid), to: colour(sh.solid_low), vertical: look.gradient_angle != "horizontal" })
+        radius: if look.corners == "sharp" { 0.0 } else { size * 0.27 }
+        corners: if look.corners == "sharp" { .Sharp } else { .Squircle }
+        border_w: 1.5, border: .Some(colour(sh.accent))
+    })
+    let dot_st = v.style(ui.Style { bg: .Some(colour(sh.accent)), corners: .Circle })
+    v.row("i", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v =>
+        v.row("sw", ui.Box { w: .Fixed(size * 0.86), h: .Fixed(size * 0.86), align: .Center, justify: .Center, style: bg_st }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed(size * 0.34), h: .Fixed(size * 0.34), style: dot_st })
+        }
+    }
+    true
+}
+
+fn draw_clip_icon(s: State, item: Item, size: f32, mut v: ui.View<Msg>) -> bool {
+    let .Some(c) = s.clip_at(item.target) else { return false }
+    if c.kind == "image" {
+        let .Some(image) = s.thumbs.get_cloned(c.id) else { return false }
+        v.image("i", ui.Size { w: size, h: size }, image)
+        return true
+    }
+    if c.kind != "colour" { return false }
+    let st = v.style(ui.Style { bg: .Some(colour(full_hex(c.text))), radius: size * 0.27, corners: .Squircle, border_w: 1.0, border: .Some(s.pal().rim) })
+    v.row("i", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v => v.rect("c", ui.Box { w: .Fixed(size * 0.86), h: .Fixed(size * 0.86), style: st }) }
+    true
+}
+
+/// An emoji in its colours: Vein's own picture of it, or what the system draws.
+fn draw_emoji(s: State, emoji: str, size: f32, mut v: ui.View<Msg>) {
+    if s.picture_of("emoji:$emoji") is .Some(image) { v.image("i", ui.Size { w: size, h: size }, image); return }
+    v.icon("i", emoji, ui.Size { w: size, h: size }, ui.IconSpec { kind: .Emoji, pt_size: size * 0.8, tint: .Native {} })
+}
+
+fn draw_icon(item: Item, size: f32, mut v: ui.View<Msg>) {
+    if !item.emoji.is_empty() && !draws_emoji() && item.kind != .Tool {
+        let own = match item.kind { .Script => Place.Scripts.sign(), .Extension => Place.Extensions.sign(), _ => Place.Links.sign() }
+        v.row("i", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v => tile(mut v, "tile", own.symbol, size * 0.86, own.top, own.bottom) }
+        return
+    }
+    if !item.emoji.is_empty() {
+        v.icon("i", item.emoji, ui.Size { w: size, h: size }, ui.IconSpec { kind: .Emoji, pt_size: size * 0.8, tint: .Native {} })
+        return
+    }
+    if item.symbol.is_empty() && !draws_app_icons() {
+        let own = if item.kind == .App { Place.Apps.sign() } else { Place.Files.sign() }
+        v.row("i", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v => tile(mut v, "tile", own.symbol, size * 0.86, own.top, own.bottom) }
+        return
+    }
+    if item.symbol.is_empty() {
+        v.icon("i", item.target, ui.Size { w: size, h: size }, ui.IconSpec { kind: .File, tint: .Native {} })
+        return
+    }
+    let of_media = item.target.starts_with("media:")
+    let of_shots = item.target.starts_with("shot:")
+    let of_apps = item.target.starts_with("apps:")
+    let of_machines = item.target.starts_with("ssh:")
+    let of_place = item.target.starts_with("day:") || item.target.starts_with("sync:") || item.target.starts_with("shelf:") || item.target.starts_with("mon:")
+    let own = if of_apps { Place.Manager.sign() } else if of_machines { Place.Remote.sign() } else if of_media { Place.Media.sign() } else if of_shots { Place.Shots.sign() }
+        else if item.target.starts_with("day:") { Place.Day.sign() } else if item.target.starts_with("sync:") { Place.Sync.sign() }
+        else if item.target.starts_with("shelf:") { Place.Extensions.sign() } else { Place.Monitor.sign() }
+    let (top, bottom): (u32, u32) = if of_media || of_shots || of_apps || of_machines || of_place { (own.top, own.bottom) } else { match item.kind {
+        .Web => (0x4aa3ff, 0x1f6fe5)
+        .Calc => (0xffb340, 0xf08a00)
+        .Command => (0xff6b78, 0xd92c43)
+        .Script => (0x5fd38a, 0x27a35a)
+        .Link => (0x9a8cff, 0x6350e8)
+        .Clip => (0xff8fb1, 0xe0457b)
+        .Extension => (0x3ecfb2, 0x199482)
+        .Skin => (0xff9f5a, 0xe84878)
+        .Snippet => (0x38bdf8, 0x0284c7)
+        .Window => (0xa78bfa, 0x7c3aed)
+        .Dev => (0x34d399, 0x059669)
+        .Ai => (0xc084fc, 0x7c3aed)
+        .Tool => (0xf472b6, 0xdb2777)
+        _ => (0x8e8e99, 0x62626d)
+    } }
+    v.row("i", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v =>
+        tile(mut v, "tile", item.symbol, size * 0.86, top, bottom)
+    }
+}

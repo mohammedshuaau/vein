@@ -1,0 +1,135 @@
+/// What a screen reader finds in the windows.
+namespace vein
+
+fn heard_panel(s: State) -> Vec<Heard> {
+    let scene = ui.Scene.open<Msg>(1024, s.skin.width, s.window_h())
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_panel(s, false, mut v) })
+    heard_in(scene)
+}
+
+fn heard_settings(s: State) -> Vec<Heard> {
+    let scene = ui.Scene.open<Msg>(1024, SETTINGS_W, SETTINGS_H)
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_settings(s, s.pal(), mut v) })
+    heard_in(scene)
+}
+
+fn has_heard(all: Vec<Heard>, role: ui.engine.Role, name: str) -> bool { for h in all { if h.role == role && h.name.contains(name) { return true } }; false }
+
+test "everything to press or type into has a name, on every page and in every skin" {
+    let s = sample()
+    s.shown = true
+    s.heading = "Title"
+    s.script = .Some(Script { path: "/s", title: "A" })
+    s.fields = [Argument { placeholder: "Text" }, Argument { placeholder: "To", kind: "dropdown", data: [Choice { title: "One", value: "1" }] }]
+    s.values = ["", "1"]
+    s.lines = ["one"]
+    for k in s.skins.clone() {
+        s.skin = k.clone()
+        s.page = .List
+        s.refresh()
+        assert heard_problems(heard_panel(s)) == []
+        s.open_menu()
+        for page in [Page.Actions, Page.Ask, Page.Arguments, Page.Keys, Page.Busy, Page.Output, Page.Picture, Page.Ai] {
+            s.page = page
+            assert heard_problems(heard_panel(s)) == []
+        }
+    }
+}
+
+test "the search field is not inside a button, and the way back has a name" {
+    let s = sample()
+    let all = heard_panel(s)
+    for h in all { if h.role is .TextField { let up = h.inside; while up is .Some(at) { assert !(all[at].role is .Button); up = all[at].inside } } }
+    s.page = .Output
+    assert has_heard(heard_panel(s), .Button, "Back")
+}
+
+test "the chosen line is marked, and only that one" {
+    let s = sample()
+    send(mut s, .Typed { text: "s" })
+    send(mut s, .Move { by: 1 })
+    let marked = [h.value.clone() for h in heard_panel(s) if h.role is .ListItem && h.flags & ui.SELECTED != 0]
+    assert marked == [s.results[1].title.clone()]
+}
+
+@derive(Copy, Eq) enum Beside { Chat, Notes, Sticky, Draw }
+
+fn heard_beside(s: State, which: Beside) -> Vec<Heard> {
+    let scene = ui.Scene.open<Msg>(1024, 1040.0, 740.0)
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => match which {
+        .Chat => draw_ai_chat(s, s.pal(), mut v), .Notes => draw_notes_window(s, s.pal(), mut v), .Sticky => draw_sticky(s, 7, mut v), .Draw => draw_drawing_window(s, s.pal(), mut v)
+    } })
+    heard_in(scene)
+}
+
+test "the other windows have names for everything too" {
+    let s = sample()
+    s.ai.chats = [AiChat { id: "c", title: "T", turns: [AiTurn { role: "user", text: "Q" }] }]
+    s.ai.active_chat_id = "c"
+    assert heard_problems(heard_beside(s, .Chat)) == [] && has_heard(heard_beside(s, .Chat), .Button, "Send")
+    s.tools.notes = [NoteDoc { id: "n", title: "List", body: "# Title\n- [ ] Milk\n- [x] Bread\nplain", pinned: true, updated_at: 1 }]
+    s.tools.active_note_id = "n"
+    let notes = heard_beside(s, .Notes)
+    assert heard_problems(notes) == [] && has_heard(notes, .Button, "Not done, Milk") && has_heard(notes, .Button, "Delete note") && has_heard(notes, .Button, "Delete line 2")
+    s.day.book.stickies = [Sticky { id: 7, text: "Call" }]
+    assert heard_problems(heard_beside(s, .Sticky)) == [] && has_heard(heard_beside(s, .Sticky), .Button, "Hide note")
+    s.shots.drawing = .Some(Drawing { path: "/p.png", run: 1, image: .Some(ui.ImageId { raw: 3 }), w: 400.0, h: 300.0 })
+    assert heard_problems(heard_beside(s, .Draw)) == [] && has_heard(heard_beside(s, .Draw), .Button, "Yellow") && has_heard(heard_beside(s, .Draw), .Button, "Thick")
+}
+
+test "a field of a form has the name of what to type, also when it is empty" {
+    let s = sample()
+    s.fields = [Argument { placeholder: "City" }, Argument { placeholder: "Street", optional: true }]
+    s.values = ["", "Main"]
+    s.page = .Arguments
+    assert [h.name.clone() for h in heard_panel(s) if h.role is .TextField] == ["City", "Street"]
+}
+
+fn stands(s: State, id: ui.Id) -> bool {
+    let scene = ui.Scene.open<Msg>(1024, s.skin.width, s.window_h())
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_panel(s, false, mut v) })
+    scene.a11y.node(id) is .Some(n) && n.role is .TextField
+}
+
+test "the keyboard is sent to fields that are really there" {
+    let s = sample()
+    assert stands(s, field_id())
+    s.open_menu()
+    s.page = .Actions
+    assert stands(s, menu_field_id())
+    s.fields = [Argument { placeholder: "City" }, Argument { placeholder: "Street" }]
+    s.values = ["", ""]
+    s.page = .Arguments
+    assert stands(s, value_id(0)) && stands(s, value_id(1))
+    let ext = ExtManifest { name: "x", title: "X", protocol: 1 }
+    s.ext = .Some(ExtSession { ext, command: "c", stack: [ExtFrame { view: .List { title: "T", placeholder: "Find", empty: "", live: false, items: [ExtItem { id: "a", title: "A" }] } }], loading: false })
+    s.page = .Ext
+    assert stands(s, ext_field_id()) && heard_problems(heard_panel(s)) == []
+}
+
+test "a switch says On or Off, and a tab which one is chosen" {
+    let s = sample()
+    s.settings = true
+    assert has_heard(heard_settings(s), .Button, "General Chosen")
+    s.prefs.resume_panel = true
+    assert has_heard(heard_settings(s), .Button, "you back out. On")
+    s.prefs.resume_panel = false
+    assert has_heard(heard_settings(s), .Button, "you back out. Off")
+    for tab in SETTINGS_TABS { s.settings_tab = tab; assert heard_problems(heard_settings(s)) == [] }
+}
+
+test "a nameless button, one inside another and a sign for a name are found" {
+    let button = Heard { role: .Button, name: "", value: "", flags: 0, depth: 0 }
+    assert heard_problems([button.clone()]).len() == 1
+    assert heard_problems([Heard { name: "Out", ..button.clone() }, Heard { name: "In", depth: 1, inside: .Some(0), ..button.clone() }]).len() == 1
+    assert heard_problems([Heard { name: "Copy ${"\u{E8C8}"}", ..button.clone() }]).len() == 1
+    assert heard_problems([Heard { name: "Copy", ..button }]) == []
+}

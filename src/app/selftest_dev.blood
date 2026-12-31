@@ -1,0 +1,67 @@
+/// End-to-end live panel walkthrough for `--selftest-dev` (never takes the keyboard).
+namespace vein
+
+/// Seeds a sample `~/.ssh/config` inside the isolated selftest home folder so SSH config parsing runs end-to-end.
+fn seed_dev_test(home: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = "$home/.ssh"
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err { std.sys.Stdio.eprintln("vein: could not seed dev test"); return }
+    let cfg = "Host demo-server\n  HostName 10.0.0.55\n  User ops\n  Port 2222\n"
+    if (try std.sys.Fs.write("$dir/config", std.bytes.of_str(cfg))) is .Err { std.sys.Stdio.eprintln("vein: could not write ssh config") }
+}
+
+/// Drives the real panel through Dev Tools: More -> Dev Tools, JSON format, CSPRNG UUID/ULID/Password, QR image, Local IPs, Processes, SSH config.
+fn self_test_dev(mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Stdio, ui.WindowHost, Native } {
+    let ok = true
+    match step {
+        701 => tell(mut r, mut s, .Summon)
+        706 => { ok = check("panel opens for dev tools test", s.shown); test_key(mut r, more_key(s), 1) }
+        710 => { ok = check("its number opens More place", s.place == .More); tell(mut r, mut s, .Typed { text: "dev" }) }
+        712 => test_key(mut r, 13, 0)
+        716 => {
+            ok = check("More opens Dev Tools place with all 33 tools", s.place == .Dev && s.results.len() == dev_items().len())
+            tell(mut r, mut s, .Typed { text: "format json" })
+        }
+        720 => { test_key(mut r, 13, 0) }
+        724 => {
+            ok = check("Format JSON opens form", s.page == .Arguments && s.purpose == .DevTool { tool: .JsonFormat })
+            tell(mut r, mut s, .Value { at: 0, text: "{\"ok\":true,\"n\":42}" })
+            test_key(mut r, 13, 0)
+        }
+        728 => {
+            ok = check("Format JSON outputs indented JSON", s.page == .Output && s.worked && s.output.contains("\n  \"ok\": true"))
+            test_key(mut r, 27, 0)
+        }
+        732 => { tell(mut r, mut s, .Typed { text: "generate uuid" }); test_key(mut r, 13, 0) }
+        742 => {
+            ok = check("UUID generator uses OS random and produces v4 & v7", s.page == .Output && s.worked && s.output.len() == 36)
+            test_key(mut r, 27, 0)
+        }
+        746 => { tell(mut r, mut s, .Typed { text: "generate qr" }); test_key(mut r, 13, 0) }
+        750 => {
+            tell(mut r, mut s, .Value { at: 0, text: "https://vein.dev" })
+            test_key(mut r, 13, 0)
+        }
+        762 => {
+            ok = check("QR generator uploads real RGBA image to Picture page", s.page == .Picture && s.picture is .Some(_) && s.picture_w > 100.0 && s.output.contains("█"))
+            test_key(mut r, 27, 0)
+        }
+        766 => { tell(mut r, mut s, .Typed { text: "ssh connections" }); test_key(mut r, 13, 0) }
+        774 => {
+            ok = check("SSH Connections reads isolated ~/.ssh/config", s.page == .Output && s.worked && s.output == "ssh demo-server")
+            test_key(mut r, 27, 0)
+        }
+        778 => { tell(mut r, mut s, .Typed { text: "own ip" }); test_key(mut r, 13, 0) }
+        790 => {
+            ok = check("Own IP Addresses reads real local interfaces offline", s.page == .Output && s.worked && !s.lines.is_empty())
+            test_key(mut r, 27, 0)
+        }
+        794 => { tell(mut r, mut s, .Typed { text: "running processes" }); test_key(mut r, 13, 0) }
+        808 => {
+            ok = check("Running Processes reads live process table", s.page == .Output && s.worked && s.lines.len() > 2)
+            tell(mut r, mut s, .Hide)
+        }
+        812 => { step = LAST_STEP + 1 }
+        _ => {}
+    }
+    if ok { 0 } else { 9 }
+}

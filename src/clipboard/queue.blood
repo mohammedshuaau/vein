@@ -1,0 +1,35 @@
+/// The paste queue: entries that are pasted one after the other, or copied together.
+namespace vein
+
+fn State.toggle_queue_clip(mut s: State, id: u64) {
+    if s.clip_queue.contains(id) {
+        s.clip_queue.retain({ q => q != id })
+        s.settle("Removed from Paste Queue (${s.clip_queue.len()} left)")
+    } else {
+        s.clip_queue.push(id)
+        s.settle("Added to Paste Queue (#${s.clip_queue.len()})")
+    }
+}
+
+fn State.paste_next_queued(mut s: State) {
+    while !s.clip_queue.is_empty() {
+        let id = s.clip_queue[0]
+        s.clip_queue.retain({ q => q != id })
+        if s.clip_at(clip_target(id)) is .Some(c) {
+            s.use_clip(c, s.can_paste)
+            return
+        }
+    }
+    s.settle("Paste Queue is empty")
+}
+
+fn State.copy_all_queued(mut s: State) {
+    let list: Vec<Clip> = []
+    for id in s.clip_queue {
+        if s.clip_at(clip_target(id)) is .Some(c) && c.kind != "image" { list.push(c) }
+    }
+    if list.is_empty() { s.settle("Paste Queue has no text items to copy"); return }
+    s.clip_use += 1
+    s.settle("Copying ${how_many(list.len(), "queued item", "queued items")}…")
+    s.effects.push(.Polish { work: .CopyQueuedClips { clips: list } })
+}

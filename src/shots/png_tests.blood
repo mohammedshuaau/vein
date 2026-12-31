@@ -1,0 +1,107 @@
+/// Reading PNG files that other programs made. The bytes come from another encoder, so that a mistake cannot hide on both sides.
+namespace vein
+
+fn from_hex(lines: Vec<str>) -> Vec<u8> {
+    let text = std.text.join(lines, "")
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 { out.push((png_digit(text.byte(i * 2)) * 16 + png_digit(text.byte(i * 2 + 1))).to_u8()) }
+    out
+}
+
+fn png_digit(c: u8) -> u32 { if c >= 'a' { (c - 'a').to_u32() + 10 } else { (c - '0').to_u32() } }
+
+fn sample_png() -> Vec<u8> {
+    from_hex([
+        "89504e470d0a1a0a0000000d4948445200000005000000050802000000020db1b2000000384944415478da636460603042424c609a8bc14884c1488ec1488399c19b4152925f5252441204"
+        "e45840f20c5c0c0c220c0c724084c6d70000cf7004c46248dd880000000049454e44ae426082"
+    ])
+}
+
+/// Five by five pixels, each with a colour of its own place.
+fn is_pattern(p: Pixels) -> bool {
+    if p.w != 5 || p.h != 5 || p.rgba.len() != 100 { return false }
+    for y in 0..5u64 {
+        for x in 0..5u64 {
+            let at = (y * 5 + x) * 4
+            if p.rgba[at].to_u64() != x * 50 || p.rgba[at + 1].to_u64() != y * 50 || p.rgba[at + 2].to_u64() != x * y * 10 || p.rgba[at + 3] != 255 { return false }
+        }
+    }
+    true
+}
+
+test "a picture is read whatever way its rows are written" {
+    let all = sample_png()
+    let .Some(p) = pixels_of_png(all.view_of()) else { assert false; return }
+    assert is_pattern(p)
+    let laced = from_hex([
+        "89504e470d0a1a0a0000000d4948445200000005000000050802000001750a8124000000494944415478da258aa111c0301442d1d5d1d15fa33344743543641274c761acfe5e11ef781c40"
+        "273f9207eaa6ec06a48a3608b8476a580b4c39a715e4250e7386f55de8292ffb8ecf0b88391771dca771470000000049454e44ae426082"
+    ])
+    let .Some(q) = pixels_of_png(laced.view_of()) else { assert false; return }
+    assert is_pattern(q)
+}
+
+test "palettes, clear colours and sixteen bits are read" {
+    let palette = from_hex([
+        "89504e470d0a1a0a0000000d49484452000000050000000102030000006b908c600000000c504c5445ff000000ff000000ff0909095c717e860000000274524e53ff80080fb36a0000000b"
+        "4944415478da63907600000079005c9cd030f50000000049454e44ae426082"
+    ])
+    let .Some(p) = pixels_of_png(palette.view_of()) else { assert false; return }
+    assert p.rgba == [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 9, 9, 9, 255, 0, 255, 0, 128]
+    let grey = from_hex([
+        "89504e470d0a1a0a0000000d49484452000000020000000110040000000ebb6b42000000114944415478da6338c198c2c4cefc9f05000ad9023d6ccf99da0000000049454e44ae426082"
+    ])
+    let .Some(g) = pixels_of_png(grey.view_of()) else { assert false; return }
+    assert g.rgba == [200, 200, 200, 100, 7, 7, 7, 255]
+}
+
+test "a broken picture is refused and never stops the app" {
+    let good = sample_png()
+    for size in 0..good.len() - 12 { assert pixels_of_png(good.view_of()[0..size]) is .None }
+    // Any single byte that is wrong gives a refusal or a picture of the size that it says.
+    for i in 0..good.len() {
+        for value in [0u8, 127, 255] {
+            let bad = good.clone()
+            bad[i] = value
+            if pixels_of_png(bad.view_of()) is .Some(p) { assert p.rgba.len() == p.w * p.h * 4 }
+        }
+    }
+    let short = from_hex([
+        "89504e470d0a1a0a0000000d49484452000000050000000102030000006b908c6000000003504c5445ff000019e209370000000b4944415478da63907600000079005c9cd030f500000000"
+        "49454e44ae426082"
+    ])
+    let huge = from_hex([
+        "89504e470d0a1a0a0000000d494844520000ea600000ea6008020000000fb0e2150000000c4944415478da6360a03d000000640001b899ef990000000049454e44ae426082"
+    ])
+    let more = from_hex([
+        "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000001f4944415478daedc1010d000000c2a0f74f6d0f07140000000000000000fc1b232800012f6131"
+        "a80000000049454e44ae426082"
+    ])
+    assert pixels_of_png(short.view_of()) is .None && pixels_of_png(huge.view_of()) is .None && pixels_of_png(more.view_of()) is .None
+    assert pixels_of_png(std.bytes.of_str("only words, but more than thirty-three of their letters")) is .None
+}
+
+test "what Vein writes it can read again" {
+    let rgba: Vec<u8> = []
+    for i in 0..700u64 { for part in [i * 3 % 256, i * 7 % 256, i % 256, 255 - i % 200] { rgba.push(part.to_u8()) } }
+    let .Some(png) = png_of(Pixels { w: 35, h: 20, rgba: rgba.clone() }) else { assert false; return }
+    let .Some(p) = pixels_of_png(png.view_of()) else { assert false; return }
+    assert p.w == 35 && p.h == 20 && p.rgba == rgba
+}
+
+test "a small picture keeps its shape and its colours" {
+    // Two halves, one of them clear with a colour underneath that must not show.
+    let rgba: Vec<u8> = []
+    for y in 0..40u64 { for x in 0..200u64 { let a: u8 = if x < 100 { 255 } else { 0 }; for part in [200u8, 100, if x < 100 { 50 } else { 250 }, a] { rgba.push(part) } } }
+    let p = Pixels { w: 200, h: 40, rgba }
+    let small = p.shrunk(72)
+    assert small.w == 72 && small.h == 14 && small.rgba[0] == 200 && small.rgba[2] == 50 && small.rgba[3] == 255
+    // Where both halves meet, only the one that is seen gives its colour.
+    for i in 0..72 * 14u64 { if small.rgba[i * 4 + 3] > 0 { assert small.rgba[i * 4 + 2] == 50 } }
+    let boxed = p.boxed(72)
+    assert boxed.len() == 72 * 72 * 4 && boxed[3] == 0 && boxed[(36 * 72 + 1) * 4 + 3] == 255
+    let line = Pixels { w: 900, h: 1, rgba: Vec.filled<u8>(3600, 255) }.shrunk(72)
+    assert line.w == 72 && line.h == 1
+    let same = Pixels { w: 3, h: 2, rgba: Vec.filled<u8>(24, 7) }.shrunk(72)
+    assert same.w == 3 && same.h == 2
+}

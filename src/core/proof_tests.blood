@@ -1,0 +1,85 @@
+/// Finished features that no other test touched: each of these fails when its feature breaks.
+namespace vein
+
+fn with_mind() -> State { State.new(Prefs { ai_providers: [ai_provider_presets()[0].clone()], ai_active: "ollama" }, []) }
+
+/// What the AI was sent last: its instructions, and the last thing the user said.
+fn sent_to_ai(s: State) -> (str, str) {
+    for e in s.effects { if e is .Ai { work: .Chat { system_prompt, turns, .. } } { return (system_prompt.clone(), turns[turns.len() - 1].text.clone()) } }
+    ("", "")
+}
+
+test "the personal profile reaches the AI once it is saved" {
+    let s = with_mind()
+    s.values = ["Robin", "Gardener", "Short answers", ""]
+    assert s.submit_ai_form(.EditProfile) && s.effects.contains(.Ai { work: .SaveProfile })
+    s.values = ["When do I sow peas?"]
+    let _ = s.submit_ai_form(.Ask { web: false })
+    let (told, asked) = sent_to_ai(s)
+    assert told.contains("Robin") && told.contains("Gardener") && told.contains("Short answers") && asked.contains("peas")
+}
+
+test "a script and an extension that were allowed are there for the AI, and only those" {
+    let s = with_mind()
+    let tool = Script { path: "/s/a.sh", title: "Count", words: "ai-tool" }
+    s.scripts = [tool.clone(), Script { path: "/s/b.sh", title: "Plain" }]
+    s.extensions = [ExtManifest { name: "notes", title: "Notes", digest: "n1" }, ExtManifest { name: "other", title: "Other", digest: "o1" }]
+    s.prefs.trusted = [script_trust_key(tool), "/s/b.sh"]
+    s.prefs.trusted_extensions = [trust_key(s.extensions[0])]
+    assert [k.path.clone() for k in s.trusted_ai_scripts()] == ["/s/a.sh"] && [e.name.clone() for e in s.trusted_ai_extensions()] == ["notes"]
+}
+
+test "asking for commands sends the wish with the names of the commands that are there" {
+    let s = with_mind()
+    s.reindex()
+    s.values = ["Put two windows side by side"]
+    let _ = s.submit_ai_form(.SuggestCmds)
+    let (told, asked) = sent_to_ai(s)
+    assert "$told $asked".contains("Put two windows side by side") && "$told $asked".contains(s.index[0].item.title)
+}
+
+test "Return on a sum copies its answer" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "1200*250" })
+    assert s.results[s.sel].kind == .Calc && s.results[s.sel].title == "300,000"
+    send(mut s, .Run)
+    assert s.effects.contains(.CopyText { text: "300000", how: .Plain })
+}
+
+test "copied files are one entry with their paths, and are put back as files" {
+    let s = sample()
+    s.prefs.clipboard = true
+    s.add_clip(Clip { id: 3, kind: "files", text: "/a/one.txt\n/a/two.txt" }, "", "")
+    assert s.clips.len() == 1 && clip_title(s.clips[0].clip) == "one.txt and 1 more"
+    s.use_clip(s.clips[0].clip.clone(), true)
+    assert(for e in s.effects { if e is .UseClip { clip, paste } && clip.kind == "files" && paste { break true } } else { false })
+}
+
+test "an entry that was changed before pasting goes out as it was changed" {
+    let s = sample()
+    s.values = ["changed text"]
+    let c = ui.Cmds.new<Msg>()
+    let _ = s.submit_polish_form(.EditClip { id: 1, paste: true }, mut c)
+    assert s.effects.contains(.PasteText { text: "changed text" })
+}
+
+fn first_marble(mut s: State) -> str { s.query = "marble"; s.refresh(); s.results[0].target.clone() }
+
+test "of two names that fit alike, the one that is used more comes first, unless ranking is by name or exact" {
+    let s = State.new(Prefs {}, [Use { target: "/b", count: 9, last: 1 }])
+    s.apps = [Item { kind: .App, title: "Marble A", detail: "App", target: "/a" }, Item { kind: .App, title: "Marble B", detail: "App", target: "/b" }]
+    s.reindex()
+    assert first_marble(mut s) == "/b"
+    s.prefs.rank_mode = "alpha"
+    assert first_marble(mut s) == "/a"
+    s.prefs.rank_mode = "exact"
+    assert first_marble(mut s) == "/a"
+}
+
+test "a quicklink to an app opens it" {
+    let s = sample()
+    s.links = [Link { name: "Mail", link: own_app("Post") }]
+    s.follow_link(s.links[0].clone(), [])
+    assert s.effects.contains(.Open { target: own_app("Post") })
+}

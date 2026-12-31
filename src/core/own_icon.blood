@@ -1,0 +1,89 @@
+/// Vein's own icon, beside the clock or in the menu bar: hidden or shown by a switch in Settings, a command, or keys that work anywhere.
+namespace vein
+
+/// The command, and so also what its shortcut belongs to.
+pub const ICON_SWITCH: str = "own-icon"
+
+pub fn icon_commands() -> Vec<Item> {
+    if icon_place().is_empty() { return [] }
+    [Item { kind: .Command, title: "Hide or Show Vein's Icon", detail: "The icon ${icon_place()}", target: ICON_SWITCH, symbol: "menubar.rectangle", words: "menu bar taskbar tray icon hide show remove" }]
+}
+
+pub fn State.icon_keys(s: State) -> Option<Shortcut> {
+    for k in s.prefs.shortcuts { if k.target == ICON_SWITCH { return .Some(k.clone()) } }
+    .None
+}
+
+/// Gives the icon its first keys, once. With sync on this waits for the first round, so that keys removed elsewhere do not come back. Whoever removes or changes them is never given others.
+pub fn State.give_icon_keys(mut s: State) {
+    if s.prefs.icon_keys_given || icon_place().is_empty() { return }
+    s.prefs.icon_keys_given = true
+    s.effects.push(.SavePrefs)
+    let first = Shortcut { target: ICON_SWITCH, key: icon_key(), opt: true, shift: true }
+    if s.icon_keys() is .Some(_) || s.prefs.shortcuts.len() >= SHORTCUTS_MAX || s.keys_taken(first, ICON_SWITCH) is .Some(_) { return }
+    s.prefs.shortcuts.push(first)
+    s.icon_keys_new = true
+    s.effects.push(.BindKey)
+}
+
+/// Hides or shows the icon. In Settings the switch tells what happened, elsewhere a message does, with the way back.
+fn State.flip_icon(mut s: State, in_settings: bool) {
+    if icon_place().is_empty() { return }
+    if s.recording { s.stop_recording() }
+    s.prefs.show_icon = !s.prefs.show_icon
+    s.effects.push(.SavePrefs)
+    s.effects.push(.ShowIcon)
+    // What stands beside it is only worked out while somebody can see it.
+    s.effects.push(.ReadScheduleClock)
+    if in_settings { return }
+    let text = if s.prefs.show_icon { "Vein's icon is back" } else if s.icon_stands() { "The icon stays until opening Vein has keys that work" } else { "Vein's icon is hidden. ${s.icon_way_back()}" }
+    let note = Note { text, long: !s.prefs.show_icon }
+    if s.shown { s.note = .Some(note) } else { s.hud = .Some(note) }
+}
+
+fn State.icon_way_back(s: State) -> str {
+    match s.icon_keys() { .Some(k) => "${std.text.join(k.names(), " ")} shows it", .None => "Vein Settings shows it" }
+}
+
+/// The line under the switch.
+pub fn State.icon_words(s: State) -> str {
+    if s.prefs.show_icon { return icon_use() }
+    if s.own_keys_refused { return "Shown until opening Vein has keys that work" }
+    match s.icon_keys() { .Some(k) => "Hidden. ${std.text.join(k.names(), " ")} or this switch shows it", .None => "Hidden. This switch shows it again" }
+}
+
+/// Whether the icon stands there. Without keys to open Vein it would be the only way in, so it does not go then.
+pub fn State.icon_stands(s: State) -> bool { s.prefs.show_icon || s.own_keys_refused }
+
+/// Starts recording in Settings, for the icon or for opening Vein. The same button again stops, the other one takes over.
+fn State.record_for(mut s: State, icon: bool) {
+    let again = s.recording && s.recording_icon == icon
+    if s.recording { s.stop_recording() }
+    if again { return }
+    s.recording = true
+    s.recording_icon = icon
+    s.key_problem = ""
+    s.effects.push(.Record { on: true })
+}
+
+/// Takes the keys that were pressed for the icon in Settings.
+fn State.icon_recorded(mut s: State, key: u32, mods: u32) {
+    if key == NO_KEY { s.stop_recording(); return }
+    let others = [k.clone() for k in s.prefs.shortcuts if k.target != ICON_SWITCH]
+    if key != NO_KEYS_AT_ALL {
+        let next = Shortcut.of(ICON_SWITCH, key, mods)
+        if s.keys_taken(next, ICON_SWITCH) is .Some(owner) { s.other_keys("$owner already uses ${std.text.join(next.names(), " ")}. Press different keys."); return }
+        if others.len() >= SHORTCUTS_MAX { s.stop_recording(); s.hud = .Some(Note { text: "Vein can hold $SHORTCUTS_MAX shortcuts. Remove one first", ok: false }); return }
+        others.push(next)
+    }
+    s.prefs.shortcuts = others
+    s.effects.push(.SavePrefs)
+    s.stop_recording()
+}
+
+/// For a screen reader, after the keys that open Vein.
+fn State.icon_said(s: State) -> str {
+    if icon_place().is_empty() { return "" }
+    let state = if s.icon_stands() { "shown" } else { "hidden" }
+    match s.icon_keys() { .Some(k) => ". The icon is $state, ${key_words(k.names())} changes that", .None => ". The icon is $state" }
+}

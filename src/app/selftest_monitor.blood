@@ -1,0 +1,95 @@
+/// `--selftest-monitor`: real readings in the real panel: live numbers, finding this very process, a page that stays fresh, and an alert.
+namespace vein
+
+const MONITOR_STEP: u64 = 1710
+/// Put on the page by the test. The next reading has to replace it.
+const OLD_PAGE: str = "old"
+
+fn self_test_monitor(home: str, mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, Native } {
+    let ok = true
+    let now = s.monitor.now.clone() ?? Readings {}
+    match step - MONITOR_STEP {
+        1 => tell(mut r, mut s, .Summon)
+        6 => tell(mut r, mut s, .Typed { text: "mon:" })
+        // The first reading, and the second half a second later, which has the speeds.
+        24 => {
+            ok = check("mon: opens the monitor with real numbers", s.place == .Monitor && now.memory is .Some(m) && m.used > 0 && !now.disks.is_empty())
+            ok = ok && check("the processor was measured between two moments", now.processor is .Some(p) && p <= 1000 && now.cores.len() == now.core_count)
+            let sum: u64 = 0
+            let measured: u64 = 0
+            for a in now.apps { if a.share is .Some(part) { sum += part; measured += 1 } }
+            // On a fast computer that rests, each share can round to nothing.
+            ok = ok && check("the apps together are no more than the whole computer ($measured measured, $sum of 1000)", measured > 0 && sum <= 1100)
+        }
+        26 => { s.sel = s.results.len() - 1; tell(mut r, mut s, .Typed { text: "vein" }) }
+        28 => {
+            // The folder of the test has the number of this process in its name. Other copies can be running.
+            let words = path_name(home).split("-")
+            let mine = "mon:pid:${if words.len() > 2 { words[2].clone() } else { "" }}:"
+            let found = for i in 0..s.results.len() { if s.results[i].target.starts_with(mine) { s.sel = i; break true } } else { false }
+            ok = check("it finds its own process", found)
+            tell(mut r, mut s, .Run)
+        }
+        30 => { ok = check("its page is open", s.page == .Output && s.output.contains("Found at")); s.output = OLD_PAGE }
+        55 => { ok = check("the page got new numbers by itself", s.output != OLD_PAGE && s.output.contains("Found at")) && check("and this process still runs", s.note is .None); tell(mut r, mut s, .Escape) }
+        57 => { tell(mut r, mut s, .Typed { text: "alerts" }); tell(mut r, mut s, .Run) }
+        59 => {
+            ok = check("the alerts form offers what this computer can measure", s.page == .Arguments && s.fields.len() >= 3)
+            // Less than this many gigabytes is always free.
+            tell(mut r, mut s, .Value { at: 2, text: "90000" })
+            tell(mut r, mut s, .Run)
+        }
+        66 => {
+            ok = check("the first look already told that a limit is reached", s.monitor.alerts.len() == 1 && s.hud is .Some(_))
+            ok = ok && check("the limit is on the disk", (try std.sys.Fs.read("${data_folder(home)}/settings.json")) is .Ok(_) && s.prefs.limits.storage == 90_000)
+            tell(mut r, mut s, .Hide)
+        }
+        72 => {
+            ok = check("hidden, nothing is measured", !s.watches_monitor() && s.monitor.now is .None && !s.monitor.waiting)
+            step = LAST_STEP + 1
+        }
+        _ => {}
+    }
+    if ok { 0 } else { 9 }
+}
+
+/// Pictures of the monitor for `--shot polish-monitor*`.
+fn seed_monitor_shot(name: str, mut s: State) {
+    let gb: u64 = 1_073_741_824
+    let made = Readings {
+        processor: .Some(342), cores: [910, 640, 402, 377, 220, 34, 120, 88, 12, 5]
+        core_count: 10, load: .Some(4.2), up: 412_000
+        connected: true
+        memory: .Some(MemoryNow { total: 16 * gb, used: 12 * gb + gb / 2, apps: 6 * gb, wired: 3 * gb, compressed: 3 * gb + gb / 2, cached: 2 * gb, swap: gb, pressure: .Tight })
+        graphics: [GraphicsNow { name: "Graphics M5", busy: 27, memory: gb }]
+        battery: .Some(BatteryNow { level: 72, charge: .Used, cycles: .Some(224), health: .Some(91), minutes: .Some(312), milliwatts: .Some(8450) })
+        disks: [DiskNow { name: "Main Disk", path: "/", total: 994_000_000_000, free: 212_000_000_000 }
+            DiskNow { name: "Backup", path: "/backup", total: 2_000_000_000_000, free: 1_400_000_000_000 }]
+        warm: [WarmNow { name: "Battery", value: 3094 }], heat: .Fine, links: .Some([LinkUse { name: "en0", received: 1_260_000, sent: 41_000 }])
+        apps: [
+            AppUse { path: "/A/long", name: "An application with a name that goes on for much longer than anyone would like to read", share: .Some(121), memory: 2 * gb, count: 24 }
+            AppUse { path: "/A/Editor", name: "Editor", share: .Some(64), memory: gb, count: 3 }, AppUse { path: "/A/node", name: "node", share: .Some(9), memory: gb / 3, count: 1 }
+        ]
+        processes: [ProcessUse { pid: 501, path: "/A/Editor", name: "Editor", share: .Some(60), memory: .Some(gb / 2) }, ProcessUse { pid: 777, path: "/A/Editor", name: "Editor", share: .Some(4), memory: .Some(gb / 4) }]
+    }
+    s.shown = true
+    s.go(.Monitor)
+    if name.contains("-fresh") { s.refresh(); return }
+    for i in 0..TRAIL_MAX {
+        let wave = (i * 37 + i * i * 11) % 500
+        s.follow_dials(Readings { processor: .Some(200 + wave), graphics: [GraphicsNow { name: "", busy: 10 + wave / 9, memory: 0 }]
+            links: .Some([LinkUse { name: "en0", received: wave * wave, sent: 9 }]), ..made.clone() })
+    }
+    s.prefs.limits = Limits { processor: 90, battery: 20 }
+    if name.contains("-alert") { s.monitor.alerts = [Alert { id: 0, kind: .Processor, text: "Processor at 96% for a minute", at: 54_300, offset: 0 }] }
+    s.monitor.now = .Some(made)
+    s.refresh()
+    let cmds = ui.Cmds.new<Msg>()
+    if name.contains("-apps") { s.sel = 9; s.follow() }
+    else if name.contains("-cpu") { s.show_monitor_page("mon:dial:cpu") }
+    else if name.contains("-disk") { s.show_monitor_page("mon:dial:disk") }
+    else if name.contains("-app") { s.show_monitor_page("mon:app:/A/Editor") }
+    else if name.contains("-form") { s.ask_limits(mut cmds) }
+    else if name.contains("-find") { s.query = "edit"; s.refresh() }
+    else if name.contains("-none") { s.query = "zzz"; s.refresh() }
+}

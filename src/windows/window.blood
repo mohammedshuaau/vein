@@ -1,0 +1,109 @@
+/// Window management: placement actions (`WIN-01` to `WIN-09`, `WIN-12`) and pure frame geometry.
+namespace vein
+
+pub const WIN_LEFT: u32 = 1
+pub const WIN_RIGHT: u32 = 2
+pub const WIN_TOP: u32 = 3
+pub const WIN_BOTTOM: u32 = 4
+pub const WIN_FIRST_THIRD: u32 = 5
+pub const WIN_CENTER_THIRD: u32 = 6
+pub const WIN_LAST_THIRD: u32 = 7
+pub const WIN_FIRST_TWO_THIRDS: u32 = 8
+pub const WIN_LAST_TWO_THIRDS: u32 = 9
+pub const WIN_TOP_LEFT: u32 = 10
+pub const WIN_TOP_RIGHT: u32 = 11
+pub const WIN_BOTTOM_LEFT: u32 = 12
+pub const WIN_BOTTOM_RIGHT: u32 = 13
+pub const WIN_MAXIMIZE: u32 = 14
+pub const WIN_CENTER: u32 = 15
+pub const WIN_RESTORE: u32 = 16
+pub const WIN_NEXT_DISPLAY: u32 = 17
+pub const WIN_GROW: u32 = 18
+pub const WIN_SHRINK: u32 = 19
+
+/// A rectangle in top-left screen coordinates.
+@derive(Copy, Eq) pub struct WinRect { x: f64, y: f64, w: f64, h: f64 }
+
+/// Computes the target window frame for `action` inside `screen`, given `cur` and optional saved `prev`.
+pub fn window_rect(action: u32, screen: WinRect, cur: WinRect, prev: Option<WinRect>) -> WinRect {
+    let hw = screen.w / 2.0
+    let hh = screen.h / 2.0
+    let tw = screen.w / 3.0
+    match action {
+        WIN_LEFT => WinRect { x: screen.x, y: screen.y, w: hw, h: screen.h }
+        WIN_RIGHT => WinRect { x: screen.x + hw, y: screen.y, w: hw, h: screen.h }
+        WIN_TOP => WinRect { x: screen.x, y: screen.y, w: screen.w, h: hh }
+        WIN_BOTTOM => WinRect { x: screen.x, y: screen.y + hh, w: screen.w, h: hh }
+        WIN_FIRST_THIRD => WinRect { x: screen.x, y: screen.y, w: tw, h: screen.h }
+        WIN_CENTER_THIRD => WinRect { x: screen.x + tw, y: screen.y, w: tw, h: screen.h }
+        WIN_LAST_THIRD => WinRect { x: screen.x + tw * 2.0, y: screen.y, w: screen.w - tw * 2.0, h: screen.h }
+        WIN_FIRST_TWO_THIRDS => WinRect { x: screen.x, y: screen.y, w: tw * 2.0, h: screen.h }
+        WIN_LAST_TWO_THIRDS => WinRect { x: screen.x + tw, y: screen.y, w: screen.w - tw, h: screen.h }
+        WIN_TOP_LEFT => WinRect { x: screen.x, y: screen.y, w: hw, h: hh }
+        WIN_TOP_RIGHT => WinRect { x: screen.x + hw, y: screen.y, w: hw, h: hh }
+        WIN_BOTTOM_LEFT => WinRect { x: screen.x, y: screen.y + hh, w: hw, h: hh }
+        WIN_BOTTOM_RIGHT => WinRect { x: screen.x + hw, y: screen.y + hh, w: hw, h: hh }
+        WIN_MAXIMIZE => screen
+        WIN_CENTER => WinRect {
+            x: screen.x + (screen.w - cur.w) / 2.0
+            y: screen.y + (screen.h - cur.h) / 2.0
+            w: std.f64.min(cur.w, screen.w)
+            h: std.f64.min(cur.h, screen.h)
+        }
+        WIN_RESTORE => prev ?? cur
+        WIN_GROW => resize_step(screen, cur, 1.1)
+        WIN_SHRINK => resize_step(screen, cur, 0.9)
+        _ => cur
+    }
+}
+
+fn resize_step(screen: WinRect, cur: WinRect, scale: f64) -> WinRect {
+    let min_w = std.f64.min(320.0, screen.w)
+    let min_h = std.f64.min(240.0, screen.h)
+    let nw = std.f64.clamp(cur.w * scale, min_w, screen.w)
+    let nh = std.f64.clamp(cur.h * scale, min_h, screen.h)
+    let nx = std.f64.clamp(cur.x + (cur.w - nw) / 2.0, screen.x, screen.x + screen.w - nw)
+    let ny = std.f64.clamp(cur.y + (cur.h - nh) / 2.0, screen.y, screen.y + screen.h - nh)
+    WinRect { x: nx, y: ny, w: nw, h: nh }
+}
+
+pub fn window_target(action: u32) -> str { "win:$action" }
+
+pub fn parse_window_target(target: str) -> Option<u32> {
+    if !target.starts_with("win:") { return .None }
+    let no: Option<u32> = try std.num.parse_u32(target[4..target.len()].clone())
+    let .Some(n) = no else { return .None }
+    if n >= WIN_LEFT && n <= WIN_SHRINK { .Some(n) } else { .None }
+}
+
+struct WinSpec { code: u32, title: str, detail: str, symbol: str, words: str }
+
+fn make_win_item(w: WinSpec) -> Item {
+    Item { kind: .Window, title: w.title.clone(), detail: w.detail.clone(), target: window_target(w.code), symbol: w.symbol.clone(), words: "window tile snap arrange ${w.words}" }
+}
+
+/// Every built-in window management command, each bindable to its own global shortcut (`WIN-12`).
+pub fn window_items() -> Vec<Item> {
+    let specs: Vec<WinSpec> = [
+        WinSpec { code: WIN_LEFT, title: "Left Half", detail: "Move window to the left half", symbol: "rectangle.lefthalf.filled", words: "left half split" }
+        WinSpec { code: WIN_RIGHT, title: "Right Half", detail: "Move window to the right half", symbol: "rectangle.righthalf.filled", words: "right half split" }
+        WinSpec { code: WIN_TOP, title: "Top Half", detail: "Move window to the top half", symbol: "rectangle.tophalf.filled", words: "top upper half" }
+        WinSpec { code: WIN_BOTTOM, title: "Bottom Half", detail: "Move window to the bottom half", symbol: "rectangle.bottomhalf.filled", words: "bottom lower half" }
+        WinSpec { code: WIN_MAXIMIZE, title: "Maximize", detail: "Fill the current display", symbol: "arrow.up.left.and.arrow.down.right", words: "full screen big fill" }
+        WinSpec { code: WIN_CENTER, title: "Center", detail: "Center the window without resizing", symbol: "rectangle.center.inset.filled", words: "middle center" }
+        WinSpec { code: WIN_RESTORE, title: "Restore Previous Size", detail: "Return the window to its previous position", symbol: "arrow.uturn.backward", words: "undo reset restore" }
+        WinSpec { code: WIN_FIRST_THIRD, title: "First Third", detail: "Left third of the screen", symbol: "rectangle.split.3x1.fill", words: "third left 1/3" }
+        WinSpec { code: WIN_CENTER_THIRD, title: "Center Third", detail: "Middle third of the screen", symbol: "rectangle.split.3x1.fill", words: "third center middle" }
+        WinSpec { code: WIN_LAST_THIRD, title: "Last Third", detail: "Right third of the screen", symbol: "rectangle.split.3x1.fill", words: "third right 3/3" }
+        WinSpec { code: WIN_FIRST_TWO_THIRDS, title: "First Two Thirds", detail: "Left two thirds of the screen", symbol: "rectangle.split.3x1.fill", words: "two thirds left 2/3" }
+        WinSpec { code: WIN_LAST_TWO_THIRDS, title: "Last Two Thirds", detail: "Right two thirds of the screen", symbol: "rectangle.split.3x1.fill", words: "two thirds right 2/3" }
+        WinSpec { code: WIN_TOP_LEFT, title: "Top Left Quarter", detail: "Upper-left corner quarter", symbol: "rectangle.split.2x2.fill", words: "quarter corner top left" }
+        WinSpec { code: WIN_TOP_RIGHT, title: "Top Right Quarter", detail: "Upper-right corner quarter", symbol: "rectangle.split.2x2.fill", words: "quarter corner top right" }
+        WinSpec { code: WIN_BOTTOM_LEFT, title: "Bottom Left Quarter", detail: "Lower-left corner quarter", symbol: "rectangle.split.2x2.fill", words: "quarter corner bottom left" }
+        WinSpec { code: WIN_BOTTOM_RIGHT, title: "Bottom Right Quarter", detail: "Lower-right corner quarter", symbol: "rectangle.split.2x2.fill", words: "quarter corner bottom right" }
+        WinSpec { code: WIN_NEXT_DISPLAY, title: "Next Display", detail: "Move window to the next monitor", symbol: "display.2", words: "monitor screen external display" }
+        WinSpec { code: WIN_GROW, title: "Make Larger", detail: "Grow the window by 10%", symbol: "plus.magnifyingglass", words: "grow larger bigger" }
+        WinSpec { code: WIN_SHRINK, title: "Make Smaller", detail: "Shrink the window by 10%", symbol: "minus.magnifyingglass", words: "shrink smaller" }
+    ]
+    [make_win_item(w) for w in specs]
+}

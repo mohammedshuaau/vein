@@ -1,0 +1,148 @@
+/// The app in front, read when a command asks. One thread looks and hands on, and another runs what can take long, so that looking never waits.
+namespace vein
+
+/// Named as the app in front in a test, which never looks at real ones.
+const TEST_FRONT: str = "moment.txt"
+
+fn carry_moment(home: str, work: MomentEffect, moments: std.sync.Channel<MomentEffect>, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { std.sys.Fs, ui.WindowHost, Native } {
+    // Asked before Vein's own window can be the one in front.
+    if work is .Front { again } {
+        if s.aloof || tells_front_at_once() {
+            let app = if s.aloof { read_test_moment(home).app } else { read_moment(ask_native(0, READ_APP)).app }
+            if !again || app.at != 0 { tell(mut r, mut s, .Moment { msg: .Front { app } }) }
+            return
+        }
+        // Vein has the keyboard there by now.
+        if again { return }
+    }
+    if moments.send(work.clone()) is .Err { tell(mut r, mut s, .Moment { msg: .Failed { why: "Could not start. Reopen Vein." } }) }
+}
+
+fn ask_native(at: u64, parts: u32) -> str needs { Native } {
+    // What a window shows can change between two calls, so there is room for more from the start.
+    let size: u64 = if parts == READ_APP { 16_384 } else { 262_144 }
+    for _ in 0..3u64 {
+        let buf: Vec<u8> = [0u8 for _ in 0..size]
+        let need = Native.moment(at, parts, mut buf.view_of_mut())
+        if need == 0 || need > 8_000_000 { return "" }
+        if need <= size { return std.text.from_utf8_lossy(buf.view_of()[0..need]) }
+        size = need * 2
+    }
+    ""
+}
+
+fn read_test_moment(home: str) -> MomentRead needs { std.sys.Fs } {
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow("$home/$TEST_FRONT", 1_000_000)
+    match raw { .Some(b) => read_moment(b.to_str() ?? ""), .None => MomentRead {} }
+}
+
+fn tell_moment(move msg: MomentMsg, answers: std.sync.Channel<Answer>) -> bool needs { Native } {
+    if answers.send(.Moment { msg: move msg }) is .Err { return false }
+    Native.post(EV_WORK)
+    true
+}
+
+fn run_moments(room: MediaRoom, moments: std.sync.Channel<MomentEffect>, answers: std.sync.Channel<Answer>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Native } {
+    let starts = std.sync.Channel.new<MomentEffect>(0)
+    defer std.sync.Channel.release(move starts)
+    // The number of the run that is to stop. It can arrive before the run has begun.
+    let cut = std.sync.Mutex.new<Vec<u64>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move cut) }
+    scope {
+        let doer = fork { run_plans(room, starts, cut, answers) }
+        loop {
+            let next: Option<MomentEffect> = try moments.recv()
+            let .Some(work) = move next else { break }
+            match move work {
+                .Start { run, plan } => { let _ = starts.send(.Start { run, plan }) }
+                .Stop { run } => stop_run(cut, run)
+                .Read { run, app, what } => if !tell_moment(look_at_moment(room, run, app, what), answers) { break }
+                .Presets { run, project } => {
+                    let msg: MomentMsg = .Presets { run, project: project.clone(), list: godot_presets(small_file(room, "${project.folder}/export_presets.cfg")) }
+                    if !tell_moment(move msg, answers) { break }
+                }
+                .SwitchTab { app, tab } => {
+                    let said: i32 = if room.only_in.is_empty() { Native.moment_tab(app.at, tab.at.to_u32(), std.bytes.of_str(tab.title)) } else { 0 }
+                    let why = if said == -3 { "${app.name} takes too long to answer" } else { "That tab is not there any more" }
+                    if said != 1 && !tell_moment(.Failed { why }, answers) { break }
+                }
+                .OpenTerminal { folder, app } => {
+                    let (program, args) = terminal_command(folder, if is_safe_open_app(app) { app } else { "" })
+                    let ok = is_folder(folder) && !is_unc_path(folder) && start_terminal(program, args, folder, room.paths, room.env_vars)
+                    if !ok && !tell_moment(.Failed { why: "The terminal could not be opened there. Choose another one with Choose Terminal App" }, answers) { break }
+                }
+                .Launch { program, args, folder } => {
+                    let ok = may_open(program, room.only_in) && is_folder(folder) && start_briefly(program, args, folder, room.paths, room.env_vars, [])
+                    if !ok && !tell_moment(.Failed { why: "${visible(path_name(program))} did not start" }, answers) { break }
+                }
+                .Front { .. } => if !tell_moment(.Front { app: read_moment(ask_native(0, READ_APP)).app }, answers) { break }
+            }
+        }
+        std.sync.Channel.close(starts)
+        std.tasks.Task.join_ok(move doer)
+    }
+}
+
+fn run_plans(room: MediaRoom, starts: std.sync.Channel<MomentEffect>, cut: std.sync.Mutex<Vec<u64>>, answers: std.sync.Channel<Answer>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    loop {
+        let next: Option<MomentEffect> = try starts.recv()
+        let .Some(work) = move next else { return }
+        let .Start { run, plan } = move work else { continue }
+        if !tell_moment(.Did { run, out: run_plan(room, run, plan, cut) }, answers) { return }
+    }
+}
+
+/// Reads only what this command needs.
+fn look_at_moment(room: MediaRoom, run: u64, app: FrontApp, what: MomentDo) -> MomentMsg needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    if what == .History { return .History { run, lines: read_histories(room) } }
+    if what == .Projects { return .Projects { run, work: .None, list: godot_projects(room) } }
+    if what == .Ask { return look_around(room, run, app) }
+    let parts: u32 = match what { .Compress | .Rename | .CopyPath | .Terminal => READ_FILES, .Tabs => READ_TABS, .Rewrite | .TextSummary => READ_TEXT, _ => READ_WINDOW }
+    let seen = if !room.only_in.is_empty() { read_test_moment(room.home) } else { read_moment(ask_native(app.at, parts)) }
+    if parts == READ_FILES && room.only_in.is_empty() && chosen_files_command(app.at) is .Some((program, args, extra)) { seen = read_moment(ask_file_manager(room, program, args, extra)) }
+    // Godot says which project it shows in its title. Without that, there is still its list.
+    let godot = family_of(app) == .Godot
+    if seen.denied && !godot { return .Denied { run } }
+    let files: Vec<MediaFile> = [f.clone() for p in seen.files if look_at(room, p) is .Some(f)]
+    seen.app = app.clone()
+    // A terminal needs only the folder, whatever is selected in it.
+    if what == .Terminal { seen.count = 0 }
+    if !godot { if seen.problem(files.len()) is .Some(why) { return .Trouble { run, why } } }
+    match what {
+        .Compress | .Rename | .CopyPath | .Terminal => .Files { run, what, files, folder: seen.folder.clone() }
+        .Tabs => .Tabs { run, tabs: seen.tabs.clone() }
+        .Rewrite | .TextSummary => .Text { run, what, text: seen.text.clone() }
+        .Address | .PageSummary => .Page { run, what, address: if is_abs_path(seen.doc) { "" } else { seen.doc.trim() } }
+        .Convert | .Resize => {
+            let found: Option<MediaFile> = if is_abs_path(seen.doc) { look_at(room, seen.doc) } else { .None }
+            match found { .Some(f) => .Files { run, what, files: [f], folder: "" }, .None => .Trouble { run, why: "Save the picture first. ${app.name} does not tell a file" } }
+        }
+        .Work { work } => if godot { plan_godot(room, run, app, seen.title, work) } else { plan_project(room, run, seen, work) }
+        .History | .Projects | .Machines | .Ask => .Trouble { run, why: "Vein cannot do this here" }
+    }
+}
+
+/// The file manager of Windows answers a small script, which takes about half a second.
+fn ask_file_manager(room: MediaRoom, program: str, args: Vec<str>, extra: Vec<str>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let end = run_here(room, HereRun { program: program.clone(), args: args.clone(), folder: room.home.clone(), extra: extra.clone(), patience_ns: 8_000_000_000 }, { _ => false })
+    if end.ok { end.text } else { "" }
+}
+
+/// All shells that were used here, the one with the most recent file first.
+fn read_histories(room: MediaRoom) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<(i64, Vec<str>)> = []
+    for (path, kind) in history_files(room.home) {
+        let info: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+        let .Ok(st) = info else { continue }
+        // The file can be a link to where someone keeps all their settings.
+        let real: Option<str> = try std.sys.Fs.resolve(path)
+        let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(real ?? path, 64_000_000)
+        let .Some(b) = raw else { continue }
+        let text = if kind == .Zsh { std.text.from_utf8_lossy(unmask_zsh(b.view_of()).view_of()) } else { std.text.from_utf8_lossy(b.view_of()) }
+        found.push((st.modified.ns, read_history(text, kind)))
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<str> = []
+    for f in found { for l in f.1 { if out.len() < HISTORY_MAX { out.push(l.clone()) } } }
+    out
+}

@@ -1,0 +1,348 @@
+/// Running interactive extensions: trust, JSON-RPC lifecycle and view stack.
+namespace vein
+
+/// Work for the extension host thread.
+@derive(Eq) pub enum ExtEffect {
+    Scan
+    OpenFolder
+    Install { run: u64, sources: Vec<str> }
+    Update { run: u64, updates: Vec<ExtUpdate> }
+    /// Ends its process, so that the next call starts the code on disk.
+    Stop { name: str }
+    Call { req: u64, ext: ExtManifest, payload: str, push: bool }
+    Close { name: str, payload: str }
+    /// Nobody waits for this answer, or an earlier one, any more.
+    GiveUp { req: u64 }
+}
+
+/// Messages for interactive extensions.
+pub enum ExtMsg {
+    Found { exts: Vec<ExtManifest> }
+    Updated { run: u64, results: Vec<ExtUpdated> }
+    Typed { text: str }
+    Pause { req: u64 }
+    Replied { req: u64, name: str, line: str, push: bool, ms: u64 = 0, memory: u64 = 0 }
+    Failed { req: u64, name: str, reason: str }
+    Pick { at: u64 }
+    FormValue { at: u64, text: str }
+    FormFocus { at: u64 }
+    CopyDetail
+    FocusField
+}
+
+/// One screen on an extension's navigation stack.
+pub struct ExtFrame {
+    view: ExtView
+    query: str = ""
+    sel: u64 = 0
+    offset: f32 = 0.0
+    md: Vec<MdLine> = []
+    form_vals: Vec<str> = []
+    form_at: u64 = 0
+    /// What was typed has not been asked yet, or its answer never came.
+    stale: bool = false
+}
+
+/// Whether an extension is idle, refreshing a live query, or running an explicit action/submit.
+@derive(Eq) pub enum ExtBusy { Idle, Searching, Running { label: str } }
+
+/// State of the currently open extension session.
+pub struct ExtSession {
+    ext: ExtManifest
+    command: str
+    stack: Vec<ExtFrame> = []
+    loading: bool = true
+    busy: ExtBusy = .Idle
+    error: str = ""
+}
+
+pub fn ext_field_id() -> ui.Id { panel_id().child("top").child("head").child("ext_query") }
+
+/// Handles all extension messages cleanly.
+fn State.update_ext(mut s: State, move msg: ExtMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Found { exts } => if exts != s.extensions { s.extensions = exts; s.follow_ext_servers(); s.check_terms(); s.renew_menu_lines(); s.reindex(); s.refresh_kept()
+        if !s.prefs.background_commands.is_empty() { s.effects.push(.ReadScheduleClock) } }
+        .Updated { run, results } => s.exts_updated(run, results, mut cmds)
+        .Typed { text } => s.ext_typed(text, mut cmds)
+        .Pause { req } => s.ext_pause(req)
+        .Replied { req, name, line, push, ms, memory } => { record_ext_stat(mut s.ext_stats, name, ms, line.len(), memory); s.ext_replied(req, name, line, push, ms, mut cmds) }
+        .Failed { req, name, reason } => s.ext_failed(req, name, reason)
+        .Pick { at } => {
+            if s.ext.clone() is .Some(sess) && !sess.stack.is_empty() {
+                let top = sess.stack.len() - 1
+                sess.stack[top].sel = at
+                s.ext = .Some(sess)
+            }
+            s.ext_run_primary(mut cmds)
+        }
+        .FormValue { at, text } => s.ext_form_value(at, text)
+        .FormFocus { at } => if s.ext.clone() is .Some(sess) && !sess.stack.is_empty() {
+            let top = sess.stack.len() - 1
+            sess.stack[top].form_at = at
+            s.ext = .Some(sess)
+        }
+        .CopyDetail => if s.ext_top_view() is .Some(.Detail { markdown, .. }) {
+            s.effects.push(.CopyText { text: markdown })
+            s.note = .Some(.{ text: "Copied" })
+        }
+        .FocusField => if s.page == .Ext { s.focus_panel(mut cmds) }
+    }
+}
+
+pub fn State.ext_manifest(s: State, name: str) -> Option<ExtManifest> {
+    for e in s.extensions { if e.name == name { return .Some(e.clone()) } }
+    .None
+}
+
+/// Starts an extension command, asking for permission consent on first run or after permissions change.
+fn State.start_ext(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some((ext_name, cmd_name)) = parse_ext_target(target) else { return }
+    let .Some(ext) = s.ext_manifest(ext_name) else { return }
+    if ext.digest == TOO_MUCH_CODE { s.note = .Some(Note { text: "${ext.title} has more files than Vein can check, so it does not run", ok: false }); return }
+    let lacks = s.ext_lacks(ext)
+    if !lacks.is_empty() { s.note = .Some(Note { text: lacks, ok: false }); return }
+    s.note = .None
+    if s.from_link || !s.prefs.trusted_extensions.contains(trust_key(ext)) {
+        s.ask_ext = .Some(ext.clone())
+        s.ask_about(.RunExt { name: ext.name.clone(), cmd: cmd_name }, ext.title)
+        return
+    }
+    s.open_ext(ext, cmd_name, mut cmds)
+}
+
+/// Remembers permission trust for the extension being asked about and opens its command.
+fn State.trust_and_open_ext(mut s: State, name: str, cmd_name: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some(ext) = s.ext_manifest(name) else { s.leave_page(); return }
+    let key = trust_key(ext)
+    // A new scan can bring other code while the page is open. What was read is what gets allowed.
+    let same = match s.ask_ext.clone() { .Some(read) => trust_key(read) == key, .None => true }
+    if !same {
+        s.ask_ext = .Some(ext)
+        s.review_offset = 0.0
+        s.note = .Some(Note { text: "It changed while you were reading. Review it again.", ok: false })
+        return
+    }
+    s.from_link = false
+    if !s.prefs.trusted_extensions.contains(key) {
+        s.prefs.trusted_extensions.retain({ k => !k.starts_with("${ext.name}|") })
+        s.prefs.trusted_extensions.push(key)
+        s.effects.push(.SavePrefs)
+    }
+    s.ask_ext = .None
+    s.open_ext(ext, cmd_name, mut cmds)
+}
+
+fn State.open_ext(mut s: State, ext: ExtManifest, cmd_name: str, mut cmds: ui.Cmds<Msg>) {
+    s.remember(ext_target(ext.name, cmd_name))
+    s.ext_req += 1
+    let req = s.ext_req
+    let title = ext_cmd_title(ext, cmd_name)
+    s.ask_ext = .None
+    s.purpose = .Script
+    s.heading = title
+    s.note = .None
+    s.offset = 0.0
+    s.wheel = false
+    s.page = .Ext
+    s.ext = .Some(ExtSession { ext: ext.clone(), command: cmd_name.clone(), loading: true, busy: .Running { label: "Starting ${ext.title}…" } })
+    s.effects.push(.Ext { work: .Call { req, ext: ext.clone(), payload: encode_open(req, cmd_name), push: false } })
+    s.wake_background(ext.name)
+    // Allowing it again lets what waited in the background go on.
+    if !s.prefs.background_commands.is_empty() { s.effects.push(.ReadScheduleClock) }
+    let _ = cmds
+}
+
+fn ext_cmd_title(ext: ExtManifest, cmd_name: str) -> str {
+    for c in ext.commands { if c.name == cmd_name { return c.title.clone() } }
+    ext.title.clone()
+}
+
+fn State.ext_typed(mut s: State, text: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some(sess) = s.ext.clone() else { return }
+    if sess.stack.is_empty() { return }
+    let top = sess.stack.len() - 1
+    sess.stack[top].query = text.clone()
+    sess.stack[top].sel = 0
+    sess.stack[top].offset = 0.0
+    let live = sess.stack[top].view is .List { live: true, .. } || sess.stack[top].view is .Grid { live: true, .. }
+    sess.stack[top].stale = live
+    // Whoever waits for an action gets its answer first. The search follows then.
+    let waits = sess.busy is .Running { .. }
+    s.ext = .Some(sess)
+    s.note = .None
+    s.wheel = false
+    if live && !waits {
+        s.ext_req += 1
+        let req = s.ext_req
+        cmds.after(std.time.millis(TYPING_PAUSE), .Ext { msg: .Pause { req } })
+    }
+}
+
+fn State.ext_pause(mut s: State, req: u64) {
+    if req != s.ext_req { return }
+    let .Some(sess) = s.ext.clone() else { return }
+    if sess.stack.is_empty() { return }
+    let top = sess.stack[sess.stack.len() - 1].clone()
+    if !(top.view is .List { live: true, .. } || top.view is .Grid { live: true, .. }) { return }
+    let ext = sess.ext.clone()
+    let cmd = sess.command.clone()
+    sess.loading = true
+    sess.busy = .Searching
+    s.ext = .Some(sess)
+    s.effects.push(.Ext { work: .Call { req, ext, payload: encode_query(req, cmd, top.query), push: false } })
+}
+
+/// Long, because what an answer may still do depends on the page, the request and the process together.
+fn State.ext_replied(mut s: State, req: u64, name: str, line: str, push: bool, ms: u64, mut cmds: ui.Cmds<Msg>) {
+    if s.prefs.ext_dev_mode { push_ext_log(mut s.ext_logs, ExtLogEntry { ext: name.clone(), dir: "←", ms, bytes: line.len(), summary: line.clone() }) }
+    let reply = parse_reply(line)
+    // What it wants to keep counts also when nobody looks at the answer any more.
+    match reply { .ShowView { id, storage, .. } | .ActionDone { id, storage, .. } => if id == req { s.keep_ext_storage(name, storage) }, _ => {} }
+    if req != s.ext_req { return }
+    let .Some(sess) = s.ext.clone() else { return }
+    if sess.ext.name != name { return }
+    let cols = ((s.skin.width - 52.0) / 7.8).to_u64()
+    let acted = sess.busy is .Running { .. }
+    match reply {
+        .ShowView { id, view, .. } => {
+            if id != req { s.ext_failed(req, name, "Extension sent a mismatched reply."); return }
+            let has_search = view is .List { .. } || view is .Grid { .. }
+            let md = match view.clone() { .Detail { markdown, .. } => parse_markdown(markdown, cols), _ => [] }
+            let fvals: Vec<str> = match view.clone() { .Form { fields, .. } => [f.value.clone() for f in fields], _ => [] }
+            let next = ExtFrame { view: view.clone(), md, form_vals: fvals }
+            sess.loading = false
+            sess.busy = .Idle
+            sess.error = ""
+            if push || sess.stack.is_empty() {
+                if sess.stack.len() >= EXT_STACK_MAX { sess.stack[sess.stack.len() - 1] = next } else { sess.stack.push(next) }
+            } else {
+                let top = sess.stack.len() - 1
+                let keep_q = sess.stack[top].query.clone()
+                let same_search = has_search && (sess.stack[top].view is .List { .. } || sess.stack[top].view is .Grid { .. })
+                let stale = same_search && acted && sess.stack[top].stale
+                sess.stack[top] = ExtFrame { query: if same_search { keep_q } else { "" }, stale, ..next }
+            }
+            s.ext = .Some(sess)
+            s.wheel = false
+            s.focus_panel(mut cmds)
+            cmds.after(std.time.millis(40), .Ext { msg: .FocusField })
+            if s.ext_top_is_stale() { s.ext_refresh_top() }
+        }
+        .ActionDone { id, message, close, refresh, .. } => {
+            if id != req { s.ext_failed(req, name, "Extension sent a mismatched reply."); return }
+            sess.loading = false
+            sess.busy = .Idle
+            let title = sess.ext.title.clone()
+            // The answer to a search, also one that shows nothing.
+            if !acted && !sess.stack.is_empty() { sess.stack[sess.stack.len() - 1].stale = false }
+            s.ext = .Some(sess)
+            if close {
+                s.ext_exit()
+                s.hide()
+                if !message.is_empty() { s.hud = .Some(Note { text: "${shorten(title, 24)}: ${one_line(shorten(message, 120))}" }) }
+                return
+            }
+            if s.ext is .Some(now) && now.stack.is_empty() {
+                // It has nothing to show, so nothing stays open for it.
+                s.ext_exit()
+                s.focus_list(mut cmds)
+                s.note = .Some(Note { text: if message.is_empty() { "$title: Done" } else { message } })
+                return
+            }
+            if !message.is_empty() { s.note = .Some(Note { text: message }) }
+            // Only an action can ask for the page again. A search that did would be asked for ever.
+            if acted && (refresh || s.ext_top_is_stale()) { s.ext_refresh_top() }
+        }
+        .Error { id, message } => {
+            if id != 0 && id != req { s.ext_failed(req, name, "Extension sent a mismatched reply."); return }
+            s.ext_failed(req, name, message)
+        }
+    }
+}
+
+fn State.keep_ext_storage(mut s: State, name: str, ops: ExtStorageOps) {
+    if !ops.set.is_empty() || !ops.del.is_empty() { s.effects.push(.Polish { work: .SaveExtStorage { name: name.clone(), ops: ops.clone() } }) }
+}
+
+fn State.ext_top_is_stale(s: State) -> bool { match s.ext { .Some(x) => !x.stack.is_empty() && x.stack[x.stack.len() - 1].stale, .None => false } }
+
+fn State.ext_failed(mut s: State, req: u64, name: str, reason: str) {
+    if req != s.ext_req { return }
+    let .Some(sess) = s.ext.clone() else { return }
+    if sess.ext.name != name { return }
+    let acted = sess.busy is .Running { .. }
+    sess.loading = false
+    sess.busy = .Idle
+    let empty_stack = sess.stack.is_empty()
+    if empty_stack { sess.error = reason.clone() }
+    s.ext = .Some(sess)
+    if !empty_stack { s.note = .Some(Note { text: reason.clone(), ok: false }) }
+    // What was typed while the action ran is asked now, however it ended.
+    if acted && s.ext_top_is_stale() { s.ext_refresh_top() }
+}
+
+fn State.ext_refresh_top(mut s: State) {
+    let .Some(sess) = s.ext.clone() else { return }
+    s.ext_req += 1
+    let req = s.ext_req
+    let searches = !sess.stack.is_empty() && match sess.stack[sess.stack.len() - 1].view { .List { live, .. } | .Grid { live, .. } => live, _ => false }
+    let payload = if searches {
+        encode_query(req, sess.command, sess.stack[sess.stack.len() - 1].query)
+    } else { encode_open(req, sess.command) }
+    let ext = sess.ext.clone()
+    sess.loading = true
+    sess.busy = .Searching
+    s.ext = .Some(sess)
+    s.effects.push(.Ext { work: .Call { req, ext, payload, push: false } })
+}
+
+/// Steps one level back inside an extension: cancels a running action, clears query, pops view stack, or exits to launcher.
+fn State.ext_back(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let .Some(sess) = s.ext.clone() else { s.leave_page(); cmds.focus(field_id()); return }
+    if !sess.stack.is_empty() {
+        if sess.busy is .Running { .. } {
+            s.effects.push(.Ext { work: .GiveUp { req: s.ext_req } })
+            s.ext_req += 1
+            sess.loading = false
+            sess.busy = .Idle
+            s.ext = .Some(sess)
+            s.note = .Some(Note { text: "Cancelled" })
+            if s.ext_top_is_stale() { s.ext_refresh_top() }
+            return
+        }
+        let top = sess.stack.len() - 1
+        if (sess.stack[top].view is .List { .. } || sess.stack[top].view is .Grid { .. }) && !sess.stack[top].query.is_empty() {
+            s.ext_typed("", mut cmds)
+            cmds.focus(ext_field_id())
+            return
+        }
+        if sess.stack.len() > 1 {
+            // An answer that is still on its way was for the page that goes now.
+            if sess.loading { s.effects.push(.Ext { work: .GiveUp { req: s.ext_req } }) }
+            s.ext_req += 1
+            sess.stack.truncate(sess.stack.len() - 1)
+            sess.loading = false
+            sess.busy = .Idle
+            sess.error = ""
+            s.ext = .Some(sess)
+            s.note = .None
+            if s.ext_top_is_stale() { s.ext_refresh_top() }
+            s.focus_panel(mut cmds)
+            cmds.after(std.time.millis(40), .Ext { msg: .FocusField })
+            return
+        }
+    }
+    s.ext_exit()
+    cmds.focus(field_id())
+}
+
+/// Ends the active extension session and notifies its process.
+fn State.ext_exit(mut s: State) {
+    if s.ext.clone() is .Some(sess) {
+        if sess.loading { s.effects.push(.Ext { work: .GiveUp { req: s.ext_req } }) }
+        s.effects.push(.Ext { work: .Close { name: sess.ext.name, payload: encode_close(sess.command) } })
+    }
+    s.ext = .None
+    s.leave_page()
+}

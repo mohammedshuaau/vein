@@ -1,0 +1,13 @@
+{
+  "name": "vein-ext",
+  "version": "0.8.0",
+  "description": "Zero-dependency TypeScript kit for interactive Vein extensions",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./vein_ext.ts"
+  },
+  "scripts": {
+    "test": "node --test vein_ext.test.ts"
+  }
+}

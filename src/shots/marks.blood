@@ -1,0 +1,107 @@
+/// What is drawn on a picture. Places are in pixels of the picture, counted from its top left, so a drawing is the same at any size.
+namespace vein
+
+@derive(Copy, Eq) pub enum MarkTool { Arrow, Box, Pen, Marker, Line, Blur, Cover }
+
+pub const MARK_TOOLS: [MarkTool; 7] = [.Arrow, .Box, .Pen, .Marker, .Line, .Blur, .Cover]
+
+pub const MARK_INKS: [u32; 6] = [0xff3b30, 0xffcc00, 0x34c759, 0x0a84ff, 0x111111, 0xffffff]
+const INK_NAMES: [str; 6] = ["Red", "Yellow", "Green", "Blue", "Black", "White"]
+
+/// What a colour is called, for somebody who does not see it.
+pub fn ink_name(ink: u32) -> str {
+    for i in 0..MARK_INKS.len() { if MARK_INKS[i] == ink { return INK_NAMES[i].clone() } }
+    "Another colour"
+}
+
+pub fn width_name(size: u64) -> str { if size == 1 { "Thin" } else if size == 2 { "Medium" } else { "Thick" } }
+
+@derive(Copy, Eq) pub struct Spot { x: f32, y: f32 }
+
+@derive(Eq) pub struct Mark { tool: MarkTool, ink: u32, wide: f32, spots: Vec<Spot> }
+
+pub const MARKS_MAX: u64 = 200
+const SPOTS_MAX: u64 = 2000
+
+pub fn MarkTool.sign(t: MarkTool) -> (str, str) {
+    match t {
+        .Arrow => ("Arrow", "arrow.up.right"), .Box => ("Box", "rectangle"), .Pen => ("Pen", "pencil.tip"), .Marker => ("Marker", "highlighter"), .Line => ("Line", "line.diagonal")
+        .Blur => ("Blur", "square.grid.3x3.fill"), .Cover => ("Cover", "rectangle.fill")
+    }
+}
+
+/// Follows the hand. The others only have a start and an end.
+pub fn MarkTool.free(t: MarkTool) -> bool { t == .Pen || t == .Marker }
+
+/// How thick a line is on a picture of this size: `size` is 1 to 3.
+pub fn mark_wide(w: f32, h: f32, size: u64, t: MarkTool) -> f32 {
+    let side = if w > h { w } else { h }
+    let thin = if side < 600.0 { 3.0 } else { side / 220.0 }
+    thin * size.to_f32() * (if t == .Marker { 5.0 } else { 1.0 })
+}
+
+fn keep_in(x: f32, most: f32) -> f32 { if !(x > 0.0) { 0.0 } else if x > most { most } else { x } }
+
+/// Takes the next place of the pointer. Outside the picture it stays at its edge.
+pub fn Mark.reach(mut m: Mark, to: Spot, w: f32, h: f32) {
+    let at = Spot { x: keep_in(to.x, w), y: keep_in(to.y, h) }
+    if !m.tool.free() && m.spots.len() >= 2 { m.spots[1] = at; return }
+    if m.spots.len() >= SPOTS_MAX { return }
+    if !m.spots.is_empty() {
+        let last = m.spots[m.spots.len() - 1]
+        if (last.x - at.x).abs() + (last.y - at.y).abs() < 1.0 { return }
+    }
+    m.spots.push(at)
+}
+
+/// A press without a drag leaves nothing to see.
+pub fn Mark.counts(m: Mark) -> bool {
+    if m.spots.len() < 2 { return false }
+    let (x, y, to_x, to_y) = m.bounds()
+    to_x - x + to_y - y >= 4.0
+}
+
+/// Left, top, right and bottom of its places.
+pub fn Mark.bounds(m: Mark) -> (f32, f32, f32, f32) {
+    if m.spots.is_empty() { return (0.0, 0.0, 0.0, 0.0) }
+    let (x, y, to_x, to_y) = (m.spots[0].x, m.spots[0].y, m.spots[0].x, m.spots[0].y)
+    for s in m.spots {
+        if s.x < x { x = s.x }
+        if s.y < y { y = s.y }
+        if s.x > to_x { to_x = s.x }
+        if s.y > to_y { to_y = s.y }
+    }
+    (x, y, to_x, to_y)
+}
+
+/// Moves it with the arrow keys, as far as the edge.
+pub fn Mark.nudge(mut m: Mark, dx: f32, dy: f32, w: f32, h: f32) {
+    let (x, y, to_x, to_y) = m.bounds()
+    let by_x = if x + dx < 0.0 { -x } else if to_x + dx > w { w - to_x } else { dx }
+    let by_y = if y + dy < 0.0 { -y } else if to_y + dy > h { h - to_y } else { dy }
+    for s in mut m.spots { s = Spot { x: s.x + by_x, y: s.y + by_y } }
+}
+
+/// Moves only its end, which makes it larger or smaller.
+pub fn Mark.stretch(mut m: Mark, dx: f32, dy: f32, w: f32, h: f32) {
+    if m.spots.is_empty() { return }
+    let i = m.spots.len() - 1
+    let s = m.spots[i]
+    m.spots[i] = Spot { x: keep_in(s.x + dx, w), y: keep_in(s.y + dy, h) }
+}
+
+/// One in the middle, for those who draw with the keyboard.
+pub fn middle_mark(t: MarkTool, ink: u32, wide: f32, w: f32, h: f32) -> Mark {
+    Mark { tool: t, ink, wide, spots: [Spot { x: w * 0.4, y: h * 0.4 }, Spot { x: w * 0.6, y: h * 0.6 }] }
+}
+
+/// The two short lines of an arrow's head, from its point.
+pub fn arrow_head(from: Spot, to: Spot, wide: f32) -> (Spot, Spot) {
+    let (dx, dy) = (from.x - to.x, from.y - to.y)
+    let long = (dx * dx + dy * dy).sqrt()
+    if !(long > 0.0) { return (to, to) }
+    let size = if wide * 4.5 > long * 0.5 { long * 0.5 } else { wide * 4.5 }
+    let (ux, uy) = (dx / long * size, dy / long * size)
+    // Turned by 30 degrees to each side.
+    (Spot { x: to.x + ux * 0.866 - uy * 0.5, y: to.y + ux * 0.5 + uy * 0.866 }, Spot { x: to.x + ux * 0.866 + uy * 0.5, y: to.y - ux * 0.5 + uy * 0.866 })
+}

@@ -1,0 +1,25 @@
+{
+  "name": "Time of Day",
+  "author": "Vein",
+  "version": "1.0.0",
+  "protocol": 1,
+  "description": "Dynamic Python theme that shifts colours from sunrise to midnight",
+  "run": ["python3", "theme.py"],
+  "preview": {
+    "glass": "none",
+    "layout": "floating",
+    "corners": "rounded",
+    "tile_style": "pills",
+    "gradient_angle": "horizontal",
+    "radius": 24,
+    "pick_radius": 12,
+    "row_gap": 5,
+    "dark": {
+      "solid": "#1E1B3A",
+      "solid_low": "#2D1E4F",
+      "accent": "#F59E0B",
+      "pick": "#F59E0B22",
+      "rim": "#F59E0B44"
+    }
+  }
+}

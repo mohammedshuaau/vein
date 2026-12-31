@@ -1,0 +1,137 @@
+/// Hiding and showing Vein's own icon.
+namespace vein
+
+fn pushed(s: State, what: Effect) -> u64 { let n: u64 = 0; for e in s.effects { if e == what { n += 1 } }; n }
+
+test "the switch in Settings hides the icon, saves that, and says nothing over it" {
+    if icon_place().is_empty() { return }
+    let s = sample()
+    s.settings = true
+    assert s.prefs.show_icon && s.icon_stands()
+    send(mut s, .Customize { change: .ShowIcon })
+    assert !s.prefs.show_icon && !s.icon_stands() && s.hud is .None && pushed(s, .SavePrefs) == 1 && pushed(s, .ShowIcon) == 1
+    send(mut s, .Customize { change: .ShowIcon })
+    assert s.prefs.show_icon
+}
+
+test "the first keys come once, and never again after they were removed" {
+    if icon_place().is_empty() { return }
+    let s = sample()
+    s.give_icon_keys()
+    assert s.icon_keys() is .Some(k) && k.opt && k.shift && key_name(k.key) == "I"
+    s.recording = true; s.recording_icon = true
+    send(mut s, .Recorded { key: NO_KEYS_AT_ALL, mods: 0 })
+    assert s.icon_keys() is .None && !s.recording
+    s.give_icon_keys()
+    assert s.icon_keys() is .None
+}
+
+test "keys that something else has are neither given nor accepted" {
+    if icon_place().is_empty() { return }
+    let s = sample()
+    s.prefs.shortcuts = [Shortcut { target: "/Applications/Mail.app", key: icon_key(), opt: true, shift: true }]
+    s.give_icon_keys()
+    assert s.icon_keys() is .None
+    send(mut s, .Customize { change: .IconKeys })
+    assert s.recording && s.recording_icon
+    send(mut s, .Recorded { key: icon_key(), mods: 6 })
+    assert s.recording && !s.key_problem.is_empty() && s.icon_keys() is .None
+    send(mut s, .Recorded { key: s.prefs.key, mods: 6 })
+    assert s.icon_keys() is .None
+    send(mut s, .Recorded { key: icon_key(), mods: 5 })
+    assert !s.recording && s.key_problem.is_empty() && s.icon_keys() is .Some(k) && k.cmd && k.opt && s.prefs.shortcuts.len() == 2
+    // Those that open Vein stay what they were.
+    assert s.prefs.key == Prefs {}.key
+}
+
+test "its shortcut hides it with a message that says the way back, and leaves what is open alone" {
+    if icon_place().is_empty() { return }
+    let s = sample()
+    s.give_icon_keys()
+    send(mut s, .Hot { at: 0 })
+    assert !s.prefs.show_icon && !s.shown && s.hud is .Some(n) && n.text.contains("hidden") && n.text.contains("shows it")
+    s.shown = true
+    s.fields = [Argument { placeholder: "Text" }]; s.values = ["half a word"]; s.page = .Arguments
+    send(mut s, .Hot { at: 0 })
+    assert s.prefs.show_icon && s.page == .Arguments && s.values[0] == "half a word"
+}
+
+test "the icon stays while nothing else opens Vein" {
+    if icon_place().is_empty() { return }
+    let s = sample()
+    s.prefs.show_icon = false
+    send(mut s, .KeysBound { ok: false })
+    assert s.icon_stands() && s.icon_words().contains("until")
+    send(mut s, .KeysBound { ok: true })
+    assert !s.icon_stands() && pushed(s, .ShowIcon) == 2
+}
+
+test "first keys that another app has go without a word, chosen ones with one" {
+    if icon_place().is_empty() { return }
+    let s = sample()
+    s.give_icon_keys()
+    send(mut s, .ShortcutRefused { target: ICON_SWITCH })
+    assert s.icon_keys() is .None && s.hud is .None
+    send(mut s, .KeysBound { ok: true })
+    s.prefs.shortcuts = [Shortcut { target: ICON_SWITCH, key: icon_key(), cmd: true }]
+    send(mut s, .ShortcutRefused { target: ICON_SWITCH })
+    assert s.hud is .Some(_)
+}
+
+test "the command is found, and settings of older versions show the icon" {
+    let s = sample()
+    send(mut s, .Typed { text: "hide icon" })
+    let found = for r in s.results { if r.target == ICON_SWITCH { break true } } else { false }
+    assert found == !icon_place().is_empty()
+    assert std.json.decode<Prefs>("{}")?.show_icon
+}
+
+test "after one shortcut was refused the others are bound again, at their new places" {
+    let s = sample()
+    s.prefs.shortcuts = [Shortcut { target: "a", key: 1, cmd: true }, Shortcut { target: "b", key: 2, cmd: true }]
+    send(mut s, .ShortcutRefused { target: "a" })
+    assert s.prefs.shortcuts.len() == 1 && pushed(s, .BindKey) == 1
+}
+
+test "one recorder takes over from the other, and the same one stops" {
+    let s = sample()
+    send(mut s, .Customize { change: .IconKeys })
+    send(mut s, .StartRecording)
+    assert s.recording && !s.recording_icon
+    send(mut s, .Customize { change: .IconKeys })
+    assert s.recording && s.recording_icon
+    send(mut s, .KeysBound { ok: false })
+    assert s.key_problem.is_empty()
+    send(mut s, .Customize { change: .IconKeys })
+    assert !s.recording && !s.recording_icon
+}
+
+test "with sync on the first keys wait for the others" {
+    if icon_place().is_empty() { return }
+    let s = sample()
+    send(mut s, .Sync { msg: .Loaded { setup: SyncSetup { on: true }, teams: [] } })
+    assert !s.prefs.icon_keys_given
+    let t = sample()
+    send(mut t, .Sync { msg: .Loaded { setup: SyncSetup {}, teams: [] } })
+    assert t.prefs.icon_keys_given && t.icon_keys() is .Some(_)
+}
+
+test "a hidden icon has no text beside it and wakes nobody for it" {
+    if icon_place().is_empty() { return }
+    let s = sample()
+    s.prefs.day.menu_tasks = true
+    assert s.needs_day_clock()
+    s.prefs.show_icon = false
+    assert !s.needs_day_clock()
+    s.advance_day(1_766_750_400, 0)
+    assert s.day.delay is .None && s.day.menu.is_empty()
+}
+
+test "a window that was closed is no longer the one in use" {
+    let s = sample()
+    s.side = .Settings
+    s.settings = true
+    assert s.side_in_use() == .Settings
+    s.settings = false
+    assert s.side_in_use() == .None
+}

@@ -1,0 +1,125 @@
+/// Code that changed is code that was not allowed.
+namespace vein
+
+fn put(folder: str, name: str, text: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.write("$folder/$name", std.bytes.of_str(text))) is .Ok }
+
+test "any change to an extension's code changes its fingerprint" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-digest")?
+        defer { let _ = try dir.close() }
+        let f = dir.path()
+        assert put(f, "vein.json", "{}") && put(f, "main.py", "one") && put(f, "helper.py", "one")
+        std.sys.Fs.make_dir_all("$f/lib")?
+        assert put(f, "lib/deep.py", "one") && put(f, "big.bin", "x".repeat(2_000_000))
+        for run in ["python3 main.py", "python3 -u main.py", "./main.py"] {
+            let argv = run.split(" ")
+            let before = code_digest(f, "{}", argv)
+            assert before == code_digest(f, "{}", argv) && unchanged_code(f, "vein.json", argv, before)
+            for name in ["main.py", "helper.py", "lib/deep.py", "big.bin", "new.py"] {
+                let old = std.sys.Fs.read_text("$f/$name") ?? ""
+                assert put(f, name, "${old}changed")
+                assert !unchanged_code(f, "vein.json", argv, before)
+                if old.is_empty() { std.sys.Fs.remove("$f/$name")? } else { assert put(f, name, old) }
+                before = code_digest(f, "{}", argv)
+            }
+        }
+        let argv: Vec<str> = ["python3", "main.py"]
+        let before = code_digest(f, "{}", argv)
+        for name in any_litter() { assert put(f, name, "x") }
+        assert code_digest(f, "{}", argv) == before
+    }
+}
+
+test "a scan remembers what it read, and reads again after a change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-known")?
+        defer { let _ = try dir.close() }
+        let f = dir.path()
+        assert put(f, "vein.json", "{}") && put(f, "main.py", "one")
+        let argv: Vec<str> = ["python3", "main.py"]
+        let known = KnownCode {}
+        let first = known.digest(f, "{}", argv)
+        assert first == code_digest(f, "{}", argv) && known.digest(f, "{}", argv) == first
+        // The same length, so only the times tell.
+        assert put(f, "main.py", "two")
+        let second = known.digest(f, "{}", argv)
+        assert second != first && second == code_digest(f, "{}", argv)
+        assert put(f, "helper.py", "new") && known.digest(f, "{}", argv) != second
+    }
+}
+
+test "an extension that changed after it was allowed does not start" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-changed")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let folder = "${extensions_dir(home)}/echo"
+        std.sys.Fs.make_dir_all(folder)?
+        let manifest = r#"{"name":"echo","title":"Echo","protocol":1,"run":["python3","-u","main.py"],"commands":[{"name":"go"}]}"#
+        std.sys.Fs.write("$folder/vein.json", std.bytes.of_str(manifest))?
+        std.sys.Fs.write("$folder/main.py", std.bytes.of_str("print('one')"))?
+        let known = KnownCode {}
+        let found = find_extensions(home, mut known)
+        assert found.len() == 1
+        std.sys.Fs.write("$folder/main.py", std.bytes.of_str("print('two')"))?
+        let (live, warm, answer) = call_ext(.None, home, language_paths(), [], ExtCall { req: 1, ext: found[0].clone(), payload: encode_open(1, "go"), push: false, dark: true })
+        stop_ext(move live)
+        assert !warm && answer is .ExtFailed { .. }
+    }
+}
+
+test "the repository list reads a branch and never runs Git" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-git")?
+        defer { let _ = try dir.close() }
+        std.sys.Fs.make_dir_all("${dir.path()}/.git")?
+        std.sys.Fs.write("${dir.path()}/.git/HEAD", std.bytes.of_str("ref: refs/heads/feature/é\n"))?
+        assert git_branch(dir.path()) == "feature/é"
+        std.sys.Fs.write("${dir.path()}/.git/HEAD", std.bytes.of_str("0123456789abcdef0123\n"))?
+        assert git_branch(dir.path()) == "detached at 0123456789"
+    }
+}
+
+test "a tool cannot follow a link into a private place" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-link")?
+        defer { let _ = try dir.close() }
+        let home = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$home/.ssh")?
+        std.sys.Fs.make_dir_all("$home/Projects")?
+        std.sys.Fs.write("$home/.ssh/config", std.bytes.of_str("secret"))?
+        std.sys.Fs.write("$home/Projects/a.txt", std.bytes.of_str("hello"))?
+        if !may_link(home) { return }
+        std.sys.Fs.symlink("$home/.ssh", "$home/Projects/notes")?
+        assert agent_path(home, "~/Projects/a.txt") is .Some(_) && agent_path(home, "~/Projects/new.txt") is .Some(_)
+        assert agent_path(home, "~/Projects/notes/config") is .None
+    }
+}
+
+test "a script that changed is not run, and the next start reads it again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-script")?
+        defer { let _ = try dir.close() }
+        let text = "#!/bin/sh\n# @vein.title One\necho one\n"
+        assert put(dir.path(), "one.sh", text)
+        let .Some(k) = parse_script("${dir.path()}/one.sh", text) else { assert false; return }
+        assert unchanged_script(k)
+        assert put(dir.path(), "one.sh", "${text}echo two\n") && !unchanged_script(k)
+    }
+    let s = sample()
+    s.effects = []
+    send(mut s, .Ran { run: 3, path: "/s/one.sh", text: SCRIPT_CHANGED, ok: false })
+    assert s.effects.contains(.ScanScripts) && s.hud is .Some(_)
+}
+
+test "a file name search cannot be turned into a look inside files" {
+    provide { std.sys.Host } {
+        let idx = FindIndex.new()
+        for q in ["in:secret", "regex:s.*", "pdf:x", "zip:x"] {
+            let ask = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_search_files\",\"arguments\":{\"query\":\"$q\"}}}"
+            let dir = idx.add_dir("/h", 1)
+            assert idx.add_entry(dir, "a.txt", 1, 1, 0u8)
+            assert handle_mcp_server_line(ask, "/h", Prefs { find_index: true }, [], [], idx, 0, fixed_zone(0)).contains("only searches names")
+        }
+    }
+}

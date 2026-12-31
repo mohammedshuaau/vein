@@ -1,0 +1,202 @@
+/// What passes between Vein and a running extension, with a real process.
+namespace vein
+
+const ECHO_KIT: str = """
+import json, sys
+told = {}
+sys.stdin.reconfigure(encoding="utf-8")
+for line in sys.stdin:
+    req = json.loads(line)
+    p = req.get("params", {})
+    if req.get("method") == "open":
+        told = {"tokens": p.get("tokens"), "storage": p.get("storage")}
+    if p.get("text") == "hang":
+        import time; time.sleep(60)
+    if p.get("text") == "flood":
+        sys.stdout.write("x" * 3_000_000)
+        sys.stdout.flush()
+        import time; time.sleep(60)
+    if p.get("text") == "heavy":
+        import subprocess
+        # Not itself but a helper of it, which counts as well.
+        held = subprocess.Popen([sys.executable, "-c", "x = b'7' * 90_000_000; import time; time.sleep(60)"], stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        if p.get("command") != "rest":
+            import time
+            # It says something all the time, which is no answer.
+            while True: print(json.dumps({"jsonrpc": "2.0", "id": 999, "result": {}}), flush=True); time.sleep(0.04)
+    if p.get("text") == "chatty":
+        print(json.dumps({"jsonrpc": "2.0", "id": 999, "result": {"view": "list", "items": []}}))
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"view": "detail", "markdown": json.dumps(told)}}), flush=True)
+"""
+
+fn echo_ext(home: str) -> ExtManifest needs { std.sys.Fs, std.sys.Stdio } {
+    let folder = "${extensions_dir(home)}/echo"
+    let _ = try std.sys.Fs.make_dir_all(folder)
+    let _ = put(folder, "vein.json", r#"{"name":"echo","title":"Echo","protocol":1,"run":["python3","-u","main.py"],"commands":[{"name":"go"}]}"#) && put(folder, "main.py", ECHO_KIT)
+    let known = KnownCode {}
+    find_extensions(home, mut known)[0].clone()
+}
+
+test "an extension with all the storage it may have can still be opened, and hears its tokens again after a rest" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-host")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let ext = echo_ext(home)
+        let many = [ExtKv { key: "k$i", value: "é".repeat(12_000) } for i in 0..8u64]
+        assert apply_ext_storage_ops(home, "echo", ExtStorageOps { set: many })
+        let accounts: Vec<str> = ["echo/mail"]
+        let mail = ExtService { name: "mail", title: "Mail", client_id: "c", code_url: "https://a.example/c", token_url: "https://a.example/t" }
+        let told = ExtManifest { sign_in: [mail.clone()], ..ext }
+        assert keep_tokens("echo", "mail", ExtTokens { access: "secret-7", place: token_place(mail) }) && save(home, SIGN_INS, accounts)
+        // The first thing a new process is asked is a search, so it was told nothing before.
+        let first = ExtCall { req: 5, ext: told.clone(), payload: encode_query(5, "go", "x"), push: false, dark: true, renews: false }
+        let (live, warm, answer) = call_ext(.None, home, language_paths(), [], first)
+        assert warm && answer is .ExtReplied { line, .. } && line.contains("secret-7") && line.contains("k7")
+        // A line about something else does not put every later answer one behind.
+        let (after, _, second) = call_ext(move live, home, language_paths(), [], ExtCall { req: 6, ext: told.clone(), payload: encode_query(6, "go", "chatty"), push: false, dark: true })
+        stop_ext(move after)
+        assert second is .ExtReplied { line, .. } && answers_request(line, 6)
+    }
+}
+
+test "giving up on an answer ends the wait at once" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-host")?
+        defer { let _ = try dir.close() }
+        let ext = echo_ext(dir.path())
+        let stops = std.sync.Mutex.new<Vec<u64>>([7, EXT_CALLS + 4])
+        defer { let _ = std.sync.Mutex.into_inner(move stops) }
+        let from = std.sys.Clock.now()
+        let (live, _, answer) = call_ext_until(.None, dir.path(), language_paths(), [], ExtCall { req: 3, ext, payload: encode_query(3, "go", "hang"), push: false, dark: true }, stops)
+        stop_ext(move live)
+        assert answer is .ExtFailed { .. } && std.sys.Clock.now() - from < 5_000_000_000
+        // Giving up one gives up what came before it, and nothing after it.
+        assert gave_up(stops, 1) && gave_up(stops, 4) && !gave_up(stops, 5)
+    }
+}
+
+test "a broken file of an extension is kept before it is written anew" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-host")?
+        defer { let _ = try dir.close() }
+        let folder = "${data_folder(dir.path())}/extension-data/x"
+        assert ensure_private_dir(folder) && put(folder, "kv.json", "{broken")
+        assert apply_ext_storage_ops(dir.path(), "x", ExtStorageOps { set: [ExtKv { key: "a", value: "b" }] })
+        assert text_at("$folder/kv.json.broken") == "{broken" && read_ext_kv(dir.path(), "x").len() == 1
+    }
+}
+
+test "a file that starts a program is known behind a link and without an ending" {
+    provide { std.sys.Host } {
+        if !has_modes() { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-host")?
+        defer { let _ = try dir.close() }
+        let d = dir.path()
+        assert put(d, "x.command", "#!/bin/sh") && put(d, "notes.txt", "hello") && write_private_mode("$d/Report", std.bytes.of_str("#!/bin/sh"), ONLY_OWNER) is .Ok
+        std.sys.Fs.symlink("$d/x.command", "$d/letter.txt")?
+        assert starts_a_program("$d/letter.txt") && starts_a_program("$d/Report") && !starts_a_program("$d/notes.txt") && !starts_a_program(d)
+    }
+}
+
+test "code beyond what can be looked at is refused, and a linked folder counts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-host")?
+        defer { let _ = try dir.close() }
+        let f = "${dir.path()}/ext"
+        std.sys.Fs.make_dir_all("${dir.path()}/lib")?
+        std.sys.Fs.make_dir_all(f)?
+        assert put(f, "vein.json", "{}") && put("${dir.path()}/lib", "a.py", "one")
+        if (try std.sys.Fs.symlink("${dir.path()}/lib", "$f/lib")) is .Err { return }
+        let before = code_digest(f, "{}", [])
+        assert put("${dir.path()}/lib", "a.py", "two") && code_digest(f, "{}", []) != before
+        std.sys.Fs.make_dir_all("$f/${"d/".repeat(45)}end")?
+        assert code_digest(f, "{}", []) == TOO_MUCH_CODE && !unchanged_code(f, "vein.json", [], TOO_MUCH_CODE)
+    }
+}
+
+test "very deep folders are removed whole" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-host")?
+        defer { let _ = try dir.close() }
+        std.sys.Fs.make_dir_all("${dir.path()}/top/${"d/".repeat(90)}end")?
+        remove_dir_safe("${dir.path()}/top")
+        assert !std.sys.Fs.exists("${dir.path()}/top")?
+    }
+}
+
+test "somebody else's extension of the same name does not get the data of the first" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-host")?
+        defer { let _ = try dir.close() }
+        let (home, data) = (dir.path(), "${data_folder(dir.path())}/extension-data/echo")
+        assert ensure_private_dir(data) && put(data, "kv.json", "[]")
+        remember_source(home, ExtSource { name: "echo", source: "/a", key: "k1" })
+        set_data_aside(home, ExtSource { name: "echo", source: "/b", key: "k1" })
+        assert std.sys.Fs.exists("$data/kv.json")?
+        set_data_aside(home, ExtSource { name: "echo", source: "/b", key: "k2" })
+        assert !std.sys.Fs.exists(data)? && std.sys.Fs.exists("${data_folder(home)}/extension-data/.echo-before-1/kv.json")?
+        // Another index with the same name gives another extension under the same address.
+        remember_source(home, ExtSource { name: "echo", source: "index:acme/echo", index: "https://a.example/index.json" })
+        assert ensure_private_dir(data) && put(data, "kv.json", "[]")
+        set_data_aside(home, ExtSource { name: "echo", source: "index:acme/echo", index: "https://b.example/index.json" })
+        assert !std.sys.Fs.exists(data)?
+        // An index that was only taken out is not another one.
+        assert !is_other_index(home, ExtSource { name: "echo", source: "index:acme/echo", index: "https://a.example/index.json" })
+        // Settings that fit are read back, and larger ones are refused with a reason.
+        let long: Vec<ExtKv> = [ExtKv { key: "note", value: "x".repeat(100_000) }]
+        assert write_ext_prefs(home, "echo", long) is .Ok(_) && read_ext_prefs(home, "echo") == long
+        assert write_ext_prefs(home, "echo", [ExtKv { key: "note", value: "x".repeat(300_000) }]) is .Err(_) && read_ext_prefs(home, "echo") == long
+    }
+}
+
+test "an extension that never answers or floods is ended" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-host")?
+        defer { let _ = try dir.close() }
+        let ext = echo_ext(dir.path())
+        let from = std.sys.Clock.now()
+        for (what, why) in [("hang", "took too long"), ("flood", "too much data")] {
+            let patience: u64 = if what == "hang" { 2_000_000_000 } else { 10_000_000_000 }
+            let (live, _, answer) = call_ext(.None, dir.path(), language_paths(), [], ExtCall { req: 3, ext: ext.clone(), payload: encode_query(3, "go", what), push: false, dark: true, patience_ns: patience })
+            let running = live is .Some(_)
+            stop_ext(move live)
+            assert answer is .ExtFailed { reason, .. } && reason.contains(why) && !running
+        }
+        assert std.sys.Clock.now() - from < 20_000_000_000
+    }
+}
+
+test "an extension that takes too much memory is ended, also through a helper and while it rests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-heavy")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let ext = echo_ext(home)
+        let (paths, words) = (std.sys.Env.var("PATH") ?? "", std.sys.Env.vars())
+        let most: u64 = 70_000_000
+        let (live, warm, light) = call_ext(.None, home, paths, words, ExtCall { req: 1, ext: ext.clone(), payload: encode_query(1, "go", "small"), push: false, dark: true, memory: most })
+        assert warm && light is .ExtReplied { memory, .. } && memory > 1_000_000 && memory < most
+        let (gone, still, answer) = call_ext(move live, home, paths, words, ExtCall { req: 2, ext: ext.clone(), payload: encode_query(2, "go", "heavy"), push: false, dark: true, memory: most })
+        stop_ext(move gone)
+        assert !still && answer is .ExtFailed { reason, .. } && reason.contains("memory")
+        // It answers at once here, and grows afterwards.
+        let jobs = std.sync.Channel.new<ExtJob>(0)
+        defer std.sync.Channel.release(move jobs)
+        let answers = std.sync.Channel.new<Answer>(0)
+        defer std.sync.Channel.release(move answers)
+        let stops = std.sync.Mutex.new<Vec<u64>>([])
+        defer { let _ = std.sync.Mutex.into_inner(move stops) }
+        let log = "${data_folder(home)}/extensions-logs/echo.log"
+        let told = false
+        scope {
+            let worker = fork { run_extensions(home, paths, words, 30_000_000_000, jobs, answers, stops, "", 300_000_000) }
+            let _ = jobs.send(.Call { call: ExtCall { req: 3, ext: ext.clone(), payload: encode_query(3, "rest", "heavy"), push: false, dark: true, memory: most } })
+            let _ = try answers.recv()
+            for _ in 0..80u64 { told = text_in(log).contains("while it rested"); if told { break }; let _ = answers.recv_timeout(100_000_000) }
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert told
+    }
+}

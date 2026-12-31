@@ -1,0 +1,126 @@
+/// Skins, layout/chrome clamping, built-ins and scripted dynamic theme manifests.
+namespace vein
+
+test "a skin file needs only what it changes, and odd sizes and invalid modes are kept in bounds" {
+    let raw = r##"{"name":"Mine","radius":900,"border_w":99,"row_gap":-5,"layout":"weird","bar_position":"left","corners":"star","font":"comic","dark":{"accent":"#00FF00"}}"##
+    let k = std.json.decode<Skin>(raw)?.sane()
+    assert k.radius == 60.0 && k.border_w == 6.0 && k.row_gap == 0.0
+    assert k.layout == "list" && k.bar_position == "top" && k.corners == "rounded" && k.font == "sans"
+    assert k.row == liquid().row && k.dark.text == liquid().dark.text
+    let s = sample()
+    s.set_skins([k])
+    s.prefs.skin = "Mine"; s.wear()
+    assert s.skin.name == "Mine" && s.dark_pal.accent == colour("#00FF00")
+    // Deleting the file falls back to the default.
+    s.set_skins([])
+    assert s.skin.name == "Liquid"
+}
+
+fn valid_shades(sh: Shades) -> bool {
+    let m = ui.Color.from_rgb(0xff00ff, 1.0)
+    colour(sh.fill) != m && colour(sh.solid) != m && colour(sh.solid_low) != m && colour(sh.rim) != m
+        && colour(sh.line) != m && colour(sh.text) != m && colour(sh.soft) != m && colour(sh.faint) != m
+        && colour(sh.pick) != m && colour(sh.hover) != m && colour(sh.chip) != m && colour(sh.accent) != m
+}
+
+test "all built-in skins have unique names, sane bounds, valid colours and distinct styles" {
+    let skins = builtin_skins()
+    assert skins.len() == 6
+    let seen: Vec<str> = []
+    let saw_bottom = false
+    let saw_grid = false
+    let saw_mono = false
+    let saw_floating = false
+    for k in skins {
+        assert !k.name.is_empty() && !seen.contains(k.name)
+        seen.push(k.name.clone())
+        assert k == k.sane()
+        assert valid_shades(k.dark) && valid_shades(k.light)
+        if k.bar_position == "bottom" { saw_bottom = true }
+        if k.layout == "grid" { saw_grid = true }
+        if k.font == "mono" { saw_mono = true }
+        if k.layout == "floating" { saw_floating = true }
+    }
+    assert saw_bottom && saw_grid && saw_mono && saw_floating
+}
+
+test "a user skin can replace a built-in skin or add more beyond six" {
+    let s = sample()
+    let custom = Skin { name: "Terminal", dark: Shades { accent: "#00FFAA" } }
+    let extra = Skin { name: "Solar", dark: Shades { accent: "#FFAA00" } }
+    s.set_skins([custom, extra])
+    assert s.skins.len() == 7
+    s.prefs.skin = "Terminal"; s.wear()
+    assert s.dark_pal.accent == colour("#00FFAA")
+    s.prefs.skin = "Solar"; s.wear()
+    assert s.skin.name == "Solar"
+}
+
+test "scripted theme manifests validate protocol, command and safe preview fallback" {
+    let raw = """
+    {
+      "name": "Time of Day",
+      "author": "You",
+      "version": "1.0.0",
+      "protocol": 1,
+      "description": "Shifts colours through the day",
+      "run": ["python3", "theme.py"],
+      "preview": { "glass": "none", "layout": "floating", "dark": { "accent": "#FFAA44" } }
+    }
+    """
+    let parsed = parse_theme_manifest("/skins/time", raw)
+    assert parsed is .Some(_)
+    if parsed is .Some(entry) {
+        assert entry.source == .Script && entry.skin.name == "Time of Day"
+        assert entry.skin.layout == "floating" && entry.skin.dark.accent == "#FFAA44"
+        assert skin_target(entry.skin.name) == "skin:Time of Day"
+        assert parse_skin_target("skin:Time of Day") == .Some("Time of Day")
+        let k1 = skin_trust_key(entry)
+        let changed = SkinEntry { run: ["node", "other.js"], ..entry }
+        assert k1 != skin_trust_key(changed)
+    }
+    assert parse_theme_manifest("/s", r#"{"name":"Bad","protocol":2,"run":["python3"]}"#) is .None
+    assert parse_theme_manifest("/s", r#"{"name":"Bad","protocol":1,"run":[]}"#) is .None
+    assert parse_theme_manifest("/s", r#"{"name":"../evil","protocol":1,"run":["python3"]}"#) is .None
+}
+
+test "button text can be read on every built-in accent" {
+    for entry in builtin_skin_entries() {
+        for pal in [Pal.of(entry.skin.dark, true), Pal.of(entry.skin.light, false)] {
+            let back = pal.accent.r * 0.2126 + pal.accent.g * 0.7152 + pal.accent.b * 0.0722
+            let front = pal.on_accent().r
+            let contrast = if front > back { (front + 0.05) / (back + 0.05) } else { (back + 0.05) / (front + 0.05) }
+            assert contrast >= 2.3
+        }
+    }
+}
+
+fn brightness(c: ui.Color) -> f32 { c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722 }
+
+fn over(top: ui.Color, below: ui.Color) -> ui.Color {
+    let a = top.a
+    ui.Color { r: top.r * a + below.r * (1.0 - a), g: top.g * a + below.g * (1.0 - a), b: top.b * a + below.b * (1.0 - a), a: 1.0 }
+}
+
+fn stands_out(words: ui.Color, ground: ui.Color) -> f32 {
+    let (a, b) = (brightness(over(words, ground)), brightness(ground))
+    if a > b { (a + 0.05) / (b + 0.05) } else { (b + 0.05) / (a + 0.05) }
+}
+
+test "words can be read in every built-in skin, dark and light" {
+    let hard: Vec<str> = []
+    for k in builtin_skins() {
+        for dark in [true, false] {
+            let p = Pal.of(if dark { k.dark } else { k.light }, dark)
+            // The chosen row is only a tint, and what is on it is short: the lower limit for marks and large words counts there.
+            let grounds: Vec<(ui.Color, f32)> = [(p.solid, 4.5), (over(p.pick, p.solid), 3.0)]
+            for (ground, least) in grounds {
+                for (what, words) in [("text", p.text), ("soft", p.soft), ("good", p.good()), ("wary", p.wary()), ("grave", p.grave())] {
+                    let r = stands_out(words, ground)
+                    if r < least { hard.push("${k.name} dark=$dark $what: $r") }
+                }
+            }
+        }
+    }
+    assert std.text.join(hard, ", ") == ""
+}

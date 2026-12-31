@@ -1,0 +1,8 @@
+/// Small facts about Linux.
+namespace vein
+
+fn linux_data_folder(home: str) -> str { "$home/.local/share/vein" }
+
+fn linux_tool_path(home: str, given: str) -> str {
+    "/usr/local/bin:/usr/bin:/bin:$given:$home/.local/bin"
+}

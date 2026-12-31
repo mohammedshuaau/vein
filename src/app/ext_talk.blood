@@ -1,0 +1,112 @@
+/// What passes between Vein and a running extension, and how much of the computer it may take meanwhile.
+namespace vein
+
+/// What an extension may hold, with every program it started. Far more than an honest one needs, and far less than what makes a computer slow.
+const EXT_MEMORY_MAX: u64 = 1_073_741_824
+/// It is looked at once a second at most while somebody waits for an answer, and this often while it rests.
+const EXT_WEIGH_NS: u64 = 1_000_000_000
+const EXT_LOOK_NS: u64 = 5_000_000_000
+
+/// What stays of its log when Vein adds a line.
+const LOG_KEPT: u64 = 65_536
+
+/// What a process held when it was last looked at.
+@derive(Copy) struct Weight { at: u64 = 0, bytes: u64 = 0, most: u64 = EXT_MEMORY_MAX, told: u64 = 0 }
+
+/// Looks again when it is time. False when it holds too much.
+fn Weight.look(mut w: Weight, pid: u32) -> bool needs { std.sys.Clock, Native } {
+    let now = std.sys.Clock.now()
+    if w.at == 0 || now >= w.at + EXT_WEIGH_NS { w.at = now; w.bytes = Native.family_memory(pid) }
+    w.bytes <= w.most
+}
+
+/// What is told with an answer. A program that has only just begun held nothing yet when it was looked at before, so that does not count.
+fn LiveExt.weigh_now(mut p: LiveExt) -> bool needs { std.sys.Clock, Native } {
+    let now = std.sys.Clock.now()
+    if p.weight.told == 0 || now >= p.weight.told + EXT_WEIGH_NS { p.weight.told = now; p.weight.at = 0 }
+    p.weigh()
+}
+
+fn LiveExt.weigh(mut p: LiveExt) -> bool needs { std.sys.Clock, Native } { p.weight.look(p.child.pid()) }
+
+fn too_heavy(title: str) -> str { "Stopped: $title took more than ${format_bytes(EXT_MEMORY_MAX)} of memory." }
+
+/// Ends a resting process when its time is over or it grew too large. What it holds can grow while nobody asks it anything.
+fn after_rest(move live: Option<LiveExt>, home: str, over: bool) -> Option<LiveExt> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let .Some(p) = move live else { return .None }
+    let (heavy, name) = (!p.weigh(), p.name.clone())
+    if !over && !heavy { return .Some(move p) }
+    stop_ext(.Some(move p))
+    if heavy { note_too_heavy(home, name) }
+    .None
+}
+
+/// Nobody is looking when it happens at rest, so it goes where the makers of an extension look. Only once the process is gone, which writes there too.
+fn note_too_heavy(home: str, name: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let path = "${data_folder(home)}/extensions-logs/$name.log"
+    let log = read_end(path, LOG_KEPT)
+    log.push_str("\nvein: ended while it rested, because it held more than ${format_bytes(EXT_MEMORY_MAX)} of memory\n")
+    if write_private_atomic(path, log.view_of()) is .Err { std.sys.Stdio.eprintln("vein: $name was ended, because it held too much memory") }
+}
+
+/// Sends one line and reads the answer to it. Lines that answer something else are left out.
+fn ask_ext(mut proc: LiveExt, title: str, line: str, until: u64, call: ExtCall, stops: std.sync.Mutex<Vec<u64>>) -> Result<str, str> needs { std.sys.Clock, Native } {
+    if line.len() > EXT_SEND_MAX { return .Err("Request for $title was too large.") }
+    send_line(mut proc, title, line, until)?
+    loop {
+        let got = read_line_bounded(mut proc, title, until, { _ => gave_up(stops, call.req) })?
+        if answers_request(got, call.req) { return if proc.weigh_now() { .Ok(got) } else { .Err(too_heavy(title)) } }
+    }
+}
+
+/// Writes without waiting for ever for a process that does not read.
+fn send_line(mut proc: LiveExt, title: str, line: str, until: u64) -> Result<(), str> needs { std.sys.Clock, Native } {
+    let bytes = std.bytes.of_str("$line\n")
+    let at: u64 = 0
+    while at < bytes.len() {
+        match try proc.child.write_some(bytes[at..bytes.len()]) {
+            .Ok(n) => at += n
+            .Err(e) => {
+                if e.kind != .WouldBlock { return .Err("$title stopped unexpectedly.") }
+                if std.sys.Clock.now() >= until { return .Err("Stopped: $title took too long to answer.") }
+                if !proc.weigh() { return .Err(too_heavy(title)) }
+                // It may be waiting for its own answer to be read.
+                let heard: Result<u64, std.sys.IoError> = try proc.child.read_stdout_within(mut proc.buf, 20_000_000)
+                let ended = match heard { .Ok(n) => n == 0, .Err(x) => x.kind != .TimedOut }
+                if ended { return .Err("$title stopped unexpectedly.") }
+                if proc.buf.len() > EXT_LINE_MAX { return .Err("Stopped: $title sent too much data.") }
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn read_line_bounded(mut proc: LiveExt, title: str, deadline: u64, given_up: |u64| -> bool) -> Result<str, str> needs { std.sys.Clock, Native } {
+    loop {
+        let nl = proc.buf.view_of().find_byte(0, proc.buf.len(), '\n')
+        if nl < proc.buf.len() {
+            let line = proc.buf.to_str_range(0, nl) ?? ""
+            proc.buf.consume(nl + 1)
+            return .Ok(line)
+        }
+        if proc.buf.len() > EXT_LINE_MAX {
+            return .Err("Stopped: $title sent too much data.")
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .Err("Stopped: $title took too long to answer.") }
+        if given_up(0) { return .Err("Cancelled") }
+        // Also while it keeps writing something else.
+        if !proc.weigh() { return .Err(too_heavy(title)) }
+        // Only while somebody waits for an answer, and ten times a second.
+        let left = std.num.min<u64>(deadline - now, 100_000_000)
+        let got: Result<u64, std.sys.IoError> = try proc.child.read_stdout_within(mut proc.buf, left)
+        match got {
+            .Ok(0) => return .Err("$title stopped unexpectedly. Check its log in extensions-logs.")
+            .Ok(_) => {}
+            .Err(e) => {
+                if e.kind == .TimedOut { continue }
+                return .Err("$title stopped unexpectedly.")
+            }
+        }
+    }
+}

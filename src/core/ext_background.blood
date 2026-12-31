@@ -1,0 +1,214 @@
+/// Commands of extensions that run by themselves (`EXT-20`, `EXT-21`), and signing in to services (`EXT-22`): when, one at a time, and what follows.
+namespace vein
+
+/// Vein has just started, or a command was switched on. The computer has other things to do then.
+const FIRST_RUN_AFTER: u64 = 20
+
+fn State.turn_background(mut s: State, target: str) {
+    let .Some((ext, _)) = s.background_command(target) else { return }
+    if s.runs_alone(target) {
+        s.forget_terms(target)
+        s.shelf.back.retain({ b => b.target != target })
+        s.effects.push(.SavePrefs)
+        s.renew_menu_lines()
+        s.renew_shelf()
+        s.say("It no longer runs by itself", true)
+        return
+    }
+    if !s.prefs.trusted_extensions.contains(trust_key(ext)) { s.say("Open it once first, so that you can allow it to run", false); return }
+    s.ask_about(.Shelf { op: .Background { target: target.clone() } }, ext.title)
+}
+
+fn State.forget_terms(mut s: State, target: str) { s.prefs.background_commands.retain({ t => t.split("|")[0] != target }) }
+
+/// A yes ends with what it was for: an extension that is gone, or a command that wants to run on other terms.
+fn State.check_terms(mut s: State) {
+    let still = s.lone_targets()
+    if still.len() == s.prefs.background_commands.len() { return }
+    s.prefs.background_commands.retain({ t => still.contains(t.split("|")[0]) })
+    s.shelf.back.retain({ b => still.contains(b.target) })
+    s.effects.push(.SavePrefs)
+    s.hud = .Some(Note { text: "A command no longer runs by itself, because its extension changed. Switch it on again", ok: false, long: true })
+}
+
+fn State.start_background(mut s: State, target: str) {
+    let .Some((_, c)) = s.background_command(target) else { return }
+    if s.runs_alone(target) { return }
+    s.forget_terms(target)
+    s.prefs.background_commands.push(background_terms(target, c))
+    s.effects.push(.SavePrefs)
+    s.effects.push(.ReadScheduleClock)
+    s.renew_shelf()
+    s.say("It runs by itself now", true)
+}
+
+/// Whoever opens an extension by hand wants to see it work again.
+fn State.wake_background(mut s: State, name: str) {
+    for b in mut s.shelf.back { if b.target.starts_with("ext:$name/") && b.failures > 0 { b.failures = 0; b.why = ""; b.next = 0; s.effects.push(.ReadScheduleClock) } }
+}
+
+/// Starts what is due, one at a time, and says when to look again. Without anything switched on, no timer runs.
+fn State.advance_background(mut s: State, now: u64) {
+    s.shelf.delay = .None
+    let next: Option<u64> = .None
+    for target in s.lone_targets() {
+        let .Some((ext, c)) = s.background_command(target) else { continue }
+        if !s.prefs.trusted_extensions.contains(trust_key(ext)) || !s.ext_lacks(ext).is_empty() { continue }
+        let known = s.back_at(target)
+        if known is .None { s.shelf.back.push(BackgroundRun { target: target.clone(), next: now + FIRST_RUN_AFTER }) }
+        let run = s.back_at(target) ?? BackgroundRun { target: target.clone() }
+        if run.rests() { continue }
+        // A clock that was set back must not hold a command up for days.
+        let due = std.num.min<u64>(run.next, now + EVERY_MOST)
+        if due <= now {
+            if s.shelf.busy != 0 { continue }
+            s.shelf.runs += 1
+            s.shelf.busy = s.shelf.runs
+            s.effects.push(.Shelf { work: .Background { req: s.shelf.busy, ext, command: c.name.clone(), dark: s.dark() } })
+            continue
+        }
+        if next is .None || next is .Some(at) && due < at { next = .Some(due) }
+    }
+    if next is .Some(at) { s.shelf.delay = .Some(std.num.max<u64>(at - now, 1)) }
+}
+
+fn State.background_ran(mut s: State, req: u64, name: str, target: str, reply: Result<BackgroundReply, str>, now: u64) {
+    if req != s.shelf.busy { return }
+    s.shelf.busy = 0
+    let every = match s.background_command(target) { .Some((_, c)) => read_every(c.every), .None => EVERY_MOST }
+    let wanted = s.runs_alone(target)
+    for b in mut s.shelf.back {
+        if b.target != target { continue }
+        match reply {
+            .Ok(r) => { b.failures = 0; b.why = ""; b.last = now; if r.menu is .Some(m) { b.menu = m.clone() } }
+            .Err(why) => { b.failures += 1; b.why = why.clone() }
+        }
+        b.next = next_after(now, every, b.failures)
+    }
+    if wanted && reply is .Ok(r) {
+        if !r.storage.set.is_empty() || !r.storage.del.is_empty() { s.effects.push(.Polish { work: .SaveExtStorage { name: name.clone(), ops: r.storage.clone() } }) }
+        if !r.message.is_empty() { s.hud = .Some(Note { text: "${match s.ext_manifest(name) { .Some(e) => shorten(e.title, 24), .None => name.clone() }}: ${r.message}", long: true }) }
+    }
+    s.renew_menu_lines()
+    if s.shown && s.place == .Extensions && s.page == .List && s.query.is_empty() { s.refresh() }
+    s.advance_background(now)
+}
+
+/// Gives the system the lines for Vein's menu when they are not those it shows.
+fn State.renew_menu_lines(mut s: State) {
+    let (words, lines, beside): (Vec<str>, Vec<(str, MenuLine)>, Vec<str>) = ([], [], [])
+    for target in s.lone_targets() {
+        let (Option.Some((ext, c)), Option.Some(b)) = (s.background_command(target), s.back_at(target)) else { continue }
+        // Lines of code that is not allowed any more are not shown either.
+        if !c.menu || !s.prefs.trusted_extensions.contains(trust_key(ext)) { continue }
+        if !b.menu.text.is_empty() { beside.push(b.menu.text.clone()) }
+        if b.menu.items.is_empty() { continue }
+        words.push("h\t${one_line(shorten(ext.title, 40)).replace("\t", " ")}")
+        lines.push((target.clone(), MenuLine {}))
+        for i in b.menu.items { words.push("${if i.kind.is_empty() { "t" } else { "i" }}\t${i.title.replace("\t", " ")}"); lines.push((target.clone(), i.clone())) }
+    }
+    let text = std.text.join(words, "\n")
+    let short = std.text.join(beside, " · ")
+    if short != s.shelf.menu_text { s.shelf.menu_text = short; s.effects.push(.ReadScheduleClock) }
+    if lines == s.shelf.menu_lines { return }
+    s.shelf.menu_lines = lines
+    s.shelf.menu_gen = (s.shelf.menu_gen + 1) % 4096
+    s.effects.push(.Shelf { work: .MenuLines { gen: s.shelf.menu_gen, text } })
+}
+
+/// What a click on line `at` of the lines `gen` brings back.
+fn menu_tag(gen: u32, at: u32) -> u32 { gen * 256 + at }
+
+/// A line was clicked. `tag` holds which lines the user was looking at, because they can have changed meanwhile.
+fn State.menu_picked(mut s: State, tag: u32, mut cmds: ui.Cmds<Msg>) {
+    let (gen, at) = (tag / 256, (tag % 256).to_u64())
+    if gen != s.shelf.menu_gen || at >= s.shelf.menu_lines.len() { s.hud = .Some(Note { text: "That changed just now. Open the menu again", ok: false }); return }
+    let (target, line) = s.shelf.menu_lines[at].clone()
+    let .Some((name, _)) = parse_ext_target(target) else { return }
+    match line.kind {
+        "open" => s.effects.push(.Open { target: line.target })
+        "run" => if s.shown { if s.ext is .Some(_) { s.ext_exit() }; s.leave_page(); s.start_ext(ext_target(name, line.target), mut cmds) } else { s.leave_page(); s.go(.Home)
+        s.pending = .Some(ext_target(name, line.target)); s.effects.push(.Moment { work: .Front {} }); s.effects.push(.Place) }
+        _ => {}
+    }
+}
+
+fn State.start_sign_in(mut s: State, account: str) {
+    let .Some((ext, x)) = s.service_at(account) else { return }
+    s.shelf.runs += 1
+    s.shelf.sign = .Some(SignInNow { run: s.shelf.runs, account: account.clone(), ext: ext.name.clone(), service: x.clone() })
+    s.note = .Some(Note { text: "Asking ${x.title} for a code…" })
+    s.effects.push(.Shelf { work: .BeginSignIn { run: s.shelf.runs, service: x } })
+}
+
+fn State.code_ready(mut s: State, run: u64, answer: Result<DeviceCode, str>) {
+    let .Some(n) = s.shelf.sign.clone() else { return }
+    if n.run != run { return }
+    match answer {
+        .Err(why) => { s.shelf.sign = .None; s.say(why, false) }
+        .Ok(c) => {
+            // Whoever went on to something else is not interrupted, and a code that nobody sees is of no use.
+            if !s.shown || s.page != .List { s.shelf.sign = .None; s.say("The sign-in was ended, because you went on", false); return }
+            s.shelf.sign = .Some(SignInNow { code: .Some(c.clone()), ..n.clone() })
+            s.ask_about(.Shelf { op: .Code }, n.service.title)
+        }
+    }
+}
+
+/// The panel closes, because the page of the service comes to the front.
+fn State.open_code_page(mut s: State) {
+    let .Some(n) = s.shelf.sign.clone() else { s.leave_page(); return }
+    let .Some(c) = n.code.clone() else { s.leave_page(); return }
+    s.shelf.sign = .Some(SignInNow { opened: true, ..n })
+    s.effects.push(.CopyText { text: c.user_code })
+    s.effects.push(.Open { target: c.verification_uri })
+    s.leave_page()
+    s.hide()
+}
+
+/// Leaving the page with the code ends the sign-in, unless it goes on in the browser.
+fn State.drop_code(mut s: State) { if s.shelf.sign is .Some(n) && !n.opened { s.shelf.sign = .None } }
+
+/// How long until the service is asked again, while a code is being typed.
+fn State.sign_in_wait(s: State) -> Option<(u64, u64)> {
+    match s.shelf.sign { .Some(n) => match n.code { .Some(c) => if n.asking || !n.opened { .None } else { .Some((n.run, c.interval)) }, .None => .None }, .None => .None }
+}
+
+fn State.poll_sign_in(mut s: State, run: u64) {
+    let .Some(n) = s.shelf.sign.clone() else { return }
+    let .Some(c) = n.code.clone() else { return }
+    if n.run != run || n.asking { return }
+    let waited = n.waited + c.interval
+    if waited > c.expires_in { s.shelf.sign = .None; s.say("Nobody typed the code for ${n.service.title}. Sign in again", false); return }
+    // The extension can have gone or changed meanwhile, and then it gets nothing.
+    let still = match s.service_at(n.account) { .Some((_, x)) => x == n.service, .None => false }
+    if !still { s.shelf.sign = .None; return }
+    s.shelf.sign = .Some(SignInNow { asking: true, waited, ..n.clone() })
+    s.effects.push(.Shelf { work: .PollSignIn { run, ext: n.ext, service: n.service, device_code: c.device_code } })
+}
+
+fn State.sign_in_polled(mut s: State, run: u64, state: SignInState) {
+    let current = match s.shelf.sign { .Some(n) => n.run == run, .None => false }
+    if state is .Done { account } && !current {
+        // Unless the same account was signed in again meanwhile.
+        if s.shelf.signed_in.contains(account) { return }
+        // It was ended here while the service was answering.
+        s.send_shelf(.SignOut { account: account.clone() })
+        return
+    }
+    let .Some(n) = s.shelf.sign.clone() else { return }
+    if n.run != run { return }
+    match state {
+        .Wait => s.shelf.sign = .Some(SignInNow { asking: false, ..n })
+        .Slower => { let c = n.code ?? DeviceCode {}; s.shelf.sign = .Some(SignInNow { asking: false, code: .Some(DeviceCode { interval: std.num.min<u64>(c.interval + 5, 60), ..c }), ..n }) }
+        .Failed { why } => { s.shelf.sign = .None; s.say("${n.service.title}: $why", false) }
+        .Done { account } => {
+            s.shelf.sign = .None
+            if !s.shelf.signed_in.contains(account) { s.shelf.signed_in.push(account.clone()) }
+            // A process that is still warm began without the token.
+            s.effects.push(.Ext { work: .Stop { name: n.ext.clone() } })
+            s.renew_shelf()
+            s.say("Signed in to ${n.service.title}", true)
+        }
+    }
+}

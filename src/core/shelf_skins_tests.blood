@@ -1,0 +1,170 @@
+/// Skins of an index as the launcher sees them.
+namespace vein
+
+fn shown_offer(name: str) -> SkinOffer {
+    let look = Skin { name: name.clone(), width: 700.0, dark: Shades { accent: "#22D3EE" } }
+    SkinOffer { name: name.clone(), version: "1.0", path: "$name.json", digest: "a".repeat(64), keywords: ["ocean"], preview: .Some(look) }
+}
+
+fn tide() -> SkinOffer { SkinOffer { name: "Tide", path: "tide", digest: "b".repeat(64), programs: ["python3"], description: "Moves", preview: .Some(Skin { name: "Tide", font: "mono" }) } }
+
+fn with_offers() -> State {
+    let s = sample()
+    send(mut s, .Shown)
+    s.shelf.indexes = [ExtIndex { slug: "acme", name: "Acme", source: "/a", skins: [shown_offer("Mint"), tide()] }]
+    s.renew_shelf()
+    send(mut s, .Go { place: .Skins })
+    s.effects = []
+    s
+}
+
+fn choose_skin_line(mut s: State, title: str) -> bool {
+    for i in 0..s.results.len() { if s.results[i].title == title { s.sel = i; s.preview_selected_skin(); return true } }
+    false
+}
+
+fn installs(s: State) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    for e in s.effects { if e is .Shelf { work: .InstallSkin { run, replace, .. } } { out.push((run, replace)) } }
+    out
+}
+
+fn mint_here(origin: str, digest: str) -> SkinEntry {
+    SkinEntry { skin: Skin { name: "Mint", width: 710.0 }, source: .Json, path: "/s/Mint.json", origin: ExtSource { name: "Mint", source: origin.clone(), digest: digest.clone() } }
+}
+
+test "moving over a skin of an index wears it, and nothing is fetched, saved or started" {
+    let s = with_offers()
+    assert choose_skin_line(mut s, "Mint") && s.skin.width == 700.0 && s.prefs.skin == "Liquid"
+    assert s.dark_pal.accent == colour("#22D3EE")
+    assert choose_skin_line(mut s, "Tide") && s.skin.font == "mono" && s.themes_ran.is_empty()
+    // A skin of another width only puts the panel back into the middle.
+    for e in s.effects { assert e is .MovePanel { .. } }
+    send(mut s, .Escape)
+    assert s.skin.name == "Liquid" && s.preview_skin is .None
+}
+
+test "Return asks, a yes installs once, and the new skin is chosen when it is here" {
+    let s = with_offers()
+    assert choose_skin_line(mut s, "Mint")
+    send(mut s, .Run)
+    assert s.page == .Ask && installs(s).is_empty() && s.shelf_question(.Skin { source: "index-skin:acme/Mint" }).0 == "Install “Mint” 1.0?"
+    send(mut s, .Run)
+    assert s.page == .Busy && installs(s).len() == 1
+    let run = installs(s)[0].0
+    send(mut s, .Shelf { msg: .SkinDone { run: run + 7, source: "index-skin:acme/Mint", end: .Installed } })
+    assert s.page == .Busy
+    send(mut s, .Shelf { msg: .SkinDone { run, source: "index-skin:acme/Mint", end: .Installed } })
+    assert s.page == .List && s.effects.contains(.ReadSkins)
+    send(mut s, .Skin { msg: .Entries { found: [mint_here("index-skin:acme/Mint", "a".repeat(64))] } })
+    assert s.results[s.sel].target == "skin:Mint" && s.skin.width == 710.0 && s.prefs.skin == "Liquid"
+    // It is here in this state, so the index has nothing more to offer.
+    assert !(for i in s.results { if i.target == "shelf:skin:acme/Mint" { break true } } else { false })
+    send(mut s, .Run)
+    assert s.prefs.skin == "Mint"
+}
+
+test "an answer that comes after the user went on does not take the screen" {
+    let s = with_offers()
+    s.send_skin("index-skin:acme/Mint", false)
+    let run = installs(s)[0].0
+    send(mut s, .Escape)
+    s.send_skin("index-skin:acme/Tide", false)
+    assert installs(s).len() == 1 && s.page == .List
+    send(mut s, .Go { place: .Home })
+    send(mut s, .Shelf { msg: .SkinDone { run, source: "index-skin:acme/Mint", end: .Failed { why: "no" } } })
+    assert s.page == .List && s.place == .Home && s.shelf.skin_run == 0 && s.shelf.fresh.is_empty()
+}
+
+test "a newer version is offered for a skin from there, and never for one that the user made" {
+    let s = with_offers()
+    send(mut s, .Skin { msg: .Entries { found: [mint_here("index-skin:acme/Mint", "old")] } })
+    assert choose_skin_line(mut s, "Mint") && s.results[s.sel].target == "skin:Mint"
+    let at = for i in 0..s.results.len() { if s.results[i].target == "shelf:skin:acme/Mint" { break i } } else { 0 }
+    assert at > 0 && s.results[at].detail == "Update to 1.0"
+    s.sel = at
+    send(mut s, .Run)
+    assert s.page == .Busy && installs(s) == [(s.shelf.skin_run, false)]
+    send(mut s, .Shelf { msg: .SkinDone { run: s.shelf.skin_run, source: "index-skin:acme/Mint", end: .Edited } })
+    assert s.page == .Ask && s.purpose == .Shelf { op: .ReplaceSkin { source: "index-skin:acme/Mint" } }
+    send(mut s, .Run)
+    assert installs(s).len() == 2 && installs(s)[1].1
+    let own = with_offers()
+    send(mut own, .Skin { msg: .Entries { found: [mint_here("", "")] } })
+    assert !(for i in own.results { if i.target == "shelf:skin:acme/Mint" { break true } } else { false })
+}
+
+test "removing the skin that is worn asks, and goes back to the default one everywhere" {
+    let s = with_offers()
+    send(mut s, .Skin { msg: .Entries { found: [mint_here("", "")] } })
+    s.prefs.skin = "Mint"
+    s.prefs.skin_dark = "Mint"
+    s.prefs.trusted_themes = ["Mint|x", "Minty|x"]
+    assert choose_skin_line(mut s, "Mint")
+    assert s.own_skin_actions(s.results[s.sel]).len() == (if has_trash() { 1 } else { 0 })
+    s.ask_remove_skin("Mint")
+    send(mut s, .Run)
+    send(mut s, .Shelf { msg: .SkinRemoved { run: s.shelf.skin_run, name: "Mint", why: "" } })
+    send(mut s, .Skin { msg: .Entries { found: [] } })
+    assert s.prefs.skin == "Liquid" && s.prefs.skin_dark.is_empty() && s.prefs.trusted_themes == ["Minty|x"]
+    assert s.skin.name == "Liquid" && s.results[s.sel].target == "skin:Liquid"
+    assert s.own_skin_actions(skin_item(SkinEntry { skin: liquid() }, .Ready)).is_empty()
+}
+
+test "typing finds skins of an index by name and word, only under Skins" {
+    let s = with_offers()
+    send(mut s, .Typed { text: "ocean" })
+    assert std.text.join([i.title.clone() for i in s.results], "|") == "Mint" && s.results[0].target == "shelf:skin:acme/Mint" && s.skin.width == 700.0
+    send(mut s, .Typed { text: "" })
+    send(mut s, .Go { place: .Extensions })
+    assert !(for i in s.results { if i.target.starts_with(SKIN_LINE) { break true } } else { false })
+}
+
+test "a skin whose index went away while it was tried on is taken off" {
+    let s = with_offers()
+    assert choose_skin_line(mut s, "Mint")
+    s.shelf.indexes = []
+    s.renew_shelf()
+    assert s.skin.width != 700.0
+}
+
+test "a question about a stranger's skin is asked in the user's own, and the look comes back after Escape" {
+    let s = with_offers()
+    let hidden = Skin { name: "Tide", dark: Shades { text: "#00000000", soft: "#00000000" }, light: Shades { text: "#00000000", soft: "#00000000" } }
+    s.shelf.indexes[0].skins[1].preview = .Some(hidden.clone())
+    assert choose_skin_line(mut s, "Tide")
+    send(mut s, .Run)
+    assert s.page == .Ask && s.skin.name == "Liquid"
+    send(mut s, .Escape)
+    assert s.page == .List && s.results[s.sel].title == "Tide" && s.skin.name == "Tide"
+    let theme = SkinEntry { skin: hidden, source: .Script, folder: "/s/Tide", path: "/s/Tide/theme.json", run: ["python3"] }
+    send(mut s, .Skin { msg: .Entries { found: [theme] } })
+    assert choose_skin_line(mut s, "Tide")
+    send(mut s, .Run)
+    assert s.page == .Ask && s.ask_theme is .Some(_) && s.skin.name == "Liquid"
+}
+
+test "an entry that changes while its question is open is shown again before anything is installed" {
+    let s = with_offers()
+    assert choose_skin_line(mut s, "Mint")
+    send(mut s, .Run)
+    s.shelf.indexes[0].skins[0] = SkinOffer { version: "2", digest: "c".repeat(64), ..shown_offer("Mint") }
+    assert s.shelf_question(.Skin { source: "index-skin:acme/Mint" }).0.contains("1.0")
+    send(mut s, .Run)
+    assert s.page == .Ask && installs(s).is_empty() && s.shelf_question(.Skin { source: "index-skin:acme/Mint" }).0.contains(" 2?")
+    s.hold_indexes([])
+    send(mut s, .Run)
+    assert s.page == .List && installs(s).is_empty() && s.note is .Some(n) && !n.ok
+}
+
+test "a skin that arrives above does not move what is chosen, and an older list does not count as its arrival" {
+    let s = with_offers()
+    s.send_skin("index-skin:acme/Mint", false)
+    send(mut s, .Escape)
+    assert choose_skin_line(mut s, "Tide")
+    send(mut s, .Skin { msg: .Entries { found: [mint_here("index-skin:acme/Mint", "a".repeat(64))] } })
+    assert s.results[s.sel].title == "Tide" && s.skin.font == "mono"
+    s.shelf.fresh = "Reef"
+    send(mut s, .Skin { msg: .Entries { found: [] } })
+    assert s.shelf.fresh == "Reef"
+}

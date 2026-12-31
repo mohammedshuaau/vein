@@ -1,0 +1,73 @@
+/// The pages of an extension: searches that end, forms of any length, and what is typed while something runs.
+namespace vein
+
+fn ext_asked(s: State) -> u64 { let n: u64 = 0; for e in s.effects { if e is .Ext { work: .Call { .. } } { n += 1 } }; n }
+
+fn ext_result(mut s: State, result: str) {
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":${s.ext_req},\"result\":$result}"
+    s.effects = []
+    send(mut s, .Ext { msg: .Replied { req: s.ext_req, name: "guide", line, push: false } })
+}
+
+fn ext_opened() -> State {
+    let ext = demo_ext()
+    let s = with_ext(ext)
+    s.prefs.trusted_extensions = [trust_key(ext)]
+    send(mut s, .Shown)
+    send(mut s, .Run)
+    s
+}
+
+fn live_page() -> str { r#"{"view":"list","live":true,"items":[{"id":"a","title":"A","actions":[{"title":"Go","do":"run","target":"go"}]}]}"# }
+
+test "a search that is answered without a page is not asked again and again" {
+    for reply in [r#"{"message":""}"#, r#"{"message":"","refresh":true}"#] {
+        let s = ext_opened()
+        ext_result(mut s, live_page())
+        send(mut s, .Ext { msg: .Typed { text: "te" } })
+        send(mut s, .Ext { msg: .Pause { req: s.ext_req } })
+        ext_result(mut s, reply)
+        assert ext_asked(s) == 0
+    }
+}
+
+test "what was typed while an action ran is asked however the action ends" {
+    for end in 0..3u64 {
+        let s = ext_opened()
+        ext_result(mut s, live_page())
+        send(mut s, .Run)
+        send(mut s, .Ext { msg: .Typed { text: "tea" } })
+        s.effects = []
+        match end {
+            0 => ext_result(mut s, r#"{"message":"Done"}"#)
+            1 => send(mut s, .Ext { msg: .Failed { req: s.ext_req, name: "guide", reason: "No" } })
+            _ => send(mut s, .Escape)
+        }
+        assert ext_asked(s) == 1 && s.note is .Some(_)
+    }
+}
+
+test "a form with many fields scrolls to the one in use" {
+    let s = ext_opened()
+    let fields = std.text.join(["{\"name\":\"f$i\",\"title\":\"Field $i\"}" for i in 0..12u64], ",")
+    ext_result(mut s, "{\"view\":\"form\",\"fields\":[$fields]}")
+    for _ in 0..11u64 { send(mut s, .Move { by: 1 }) }
+    let .Some(x) = s.ext else { assert false; return }
+    let top = x.stack[0].clone()
+    assert top.form_at == 11 && top.offset > 0.0 && top.offset + s.list_h() >= 12.0 * EXT_FIELD_H
+    send(mut s, .Move { by: 1 })
+    assert(match s.ext { .Some(y) => y.stack[0].offset == 0.0, .None => false })
+}
+
+test "a result of an extension on Home offers nothing that needs it to stay" {
+    let s = ext_opened()
+    let item = Item { kind: .Extension, title: "One", detail: "", target: ext_result_target("guide", "https://a.example") }
+    for a in s.actions_for(item) { assert a.deed != .Favour && a.deed != .HideCmd }
+}
+
+test "a link from outside ends the extension that is open" {
+    let s = ext_opened()
+    s.links = [Link { name: "Find", link: "https://e.example/", keyword: "f" }]
+    send(mut s, .Polish { msg: .DeepLink { url: "vein://link/f" } })
+    assert s.page == .Ask && s.ext is .None
+}

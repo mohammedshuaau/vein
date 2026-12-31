@@ -1,0 +1,189 @@
+/// One thing that travels between computers, and what happens when two computers changed it. Every computer counts its own changes to
+/// each thing, so “newer” and “changed at the same time” are told apart without trusting any clock.
+namespace vein
+
+/// How often the computer `by` changed something.
+@derive(Eq, std.Json) pub struct Tick { by: str = "", n: u64 = 0 }
+
+/// `value` is JSON, and empty once the thing is deleted; `was` is then a fingerprint of what was deleted. `by` wrote this version as its change
+/// number `n`, and `seen` is all that is known to be older. `at` only decides between changes made at the same time.
+@derive(Eq, std.Json) pub struct Record { key: str = "", value: str = "", gone: bool = false, was: str = "", at: u64 = 0, by: str = "", n: u64 = 0, seen: Vec<Tick> = [] }
+
+/// A record as this computer keeps it. `here` is a fingerprint of the thing as it stands here, and empty when it is not here. `base` is what was known
+/// when it got here, so a change made here never claims to know more. `tried` is a fingerprint of the version that was last taken over.
+@derive(Eq, std.Json) pub struct Kept { rec: Record = Record {}, here: str = "", base: Vec<Tick> = [], tried: str = "" }
+
+/// Ends counting before a number could overflow.
+const CHANGES_MAX: u64 = 1_000_000_000_000
+
+pub fn count_of(seen: Vec<Tick>, by: str) -> u64 {
+    for t in seen { if t.by == by { return t.n } }
+    0
+}
+
+/// Whether whoever knows `seen` has already replaced this version, or has it.
+fn covers(seen: Vec<Tick>, r: Record) -> bool { count_of(seen, r.by) >= r.n }
+
+/// Everything either of them knows, in one order, so that two computers write the same.
+pub fn join_seen(a: Vec<Tick>, b: Vec<Tick>) -> Vec<Tick> {
+    let out: Vec<Tick> = [Tick { by: t.by.clone(), n: std.num.max<u64>(t.n, count_of(b, t.by)) } for t in a]
+    for t in b { if count_of(a, t.by) == 0 { out.push(t.clone()) } }
+    out.sort_by { x, y => x.by.cmp(y.by) }
+    out
+}
+
+/// Which of two changes made at the same time stays. The same on every computer. An edit always wins over a deletion.
+fn wins(a: Record, b: Record) -> bool {
+    if a.gone != b.gone { return !a.gone }
+    if a.at != b.at { return a.at > b.at }
+    if a.by != b.by { return a.by > b.by }
+    a.value.cmp(b.value) == .Greater
+}
+
+/// The version that stays, and the one that would be lost, if there is one.
+pub fn merge_record(a: Record, b: Record) -> (Record, Option<Record>) {
+    let seen = join_seen(a.seen, b.seen)
+    let (best, rest) = if wins(a, b) { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
+    if a.gone == b.gone && a.value == b.value { return (Record { seen, ..best }, .None) }
+    // One count with two contents means that two computers believed to be one.
+    let twins = a.by == b.by && a.n == b.n
+    match (covers(a.seen, b), covers(b.seen, a)) {
+        (true, false) => (Record { seen, ..a.clone() }, .None)
+        (false, true) => (Record { seen, ..b.clone() }, .None)
+        (true, true) => (Record { seen, ..best }, if twins && !rest.gone { .Some(rest) } else { .None })
+        (false, false) => (Record { seen, ..best }, if rest.gone { .None } else { .Some(rest) })
+    }
+}
+
+/// A short fingerprint of a value.
+pub fn mark_of(text: str) -> str { sha256_hex(std.bytes.of_str(text))[0..16].clone() }
+
+/// A thing as it stands on this computer.
+@derive(Eq) pub struct Piece { key: str, value: str }
+
+/// `joining` holds the kinds that this computer shares for the first time, and `unread` those whose file could not be read.
+pub struct Notice { me: str, now: u64, joining: Vec<str> = [], unread: Vec<str> = [] }
+
+/// Where each key stands in a list.
+fn places_of(keys: Vec<str>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for i in 0..keys.len() { out.insert(keys[i].clone(), i) }
+    out
+}
+
+/// A change made here to something that was known as `base`. Its number is new, also when the book knows more of this computer than `base` does.
+fn own_change(old: Kept, base: Vec<Tick>, value: str, at: u64, me: str) -> Record {
+    let n = std.num.min<u64>(std.num.max<u64>(count_of(old.rec.seen, me), count_of(base, me)) + 1, CHANGES_MAX - 1)
+    let gone = value.is_empty()
+    Record { key: old.rec.key.clone(), value: value.clone(), gone, was: if gone { old.here.clone() } else { "" }, at, by: me.clone(), n, seen: join_seen(base, [Tick { by: me.clone(), n }]) }
+}
+
+/// Finds what was changed here since the last time, after the book has learned what the others have. `mine` says which keys take part, so a kind that
+/// is held back is never taken for deleted. Answers with the versions that lost.
+pub fn notice_changes(mut book: Vec<Kept>, pieces: Vec<Piece>, mine: |str| -> bool, starters: Vec<Piece>, n: Notice) -> Vec<Record> {
+    let lost: Vec<Record> = []
+    let at = places_of([k.rec.key.clone() for k in book])
+    let there = places_of([p.key.clone() for p in pieces])
+    let now = std.num.min<u64>(n.now, TIME_MAX - 1)
+    for p in pieces {
+        let mark = mark_of(p.value)
+        let Option.Some(i) = at.get_cloned(p.key) else {
+            let joining = n.joining.contains(kind_of(p.key))
+            let blank = Kept { rec: Record { key: p.key.clone() }, here: mark.clone() }
+            // The others have used this kind and do not have what Vein comes with, so somebody took it away.
+            let unwanted = joining && starters.contains(p)
+            let rec = own_change(blank, [], if unwanted { "" } else { p.value }, if joining { 0 } else { now }, n.me)
+            book.push(Kept { base: rec.seen.clone(), tried: mark.clone(), here: mark, rec })
+            continue
+        }
+        let old = book[i].clone()
+        if old.here == mark { continue }
+        if !old.rec.gone && (old.rec.value == p.value || same_meaning(p.key, old.rec.value, p.value)) {
+            book[i] = Kept { rec: old.rec.clone(), here: mark, base: old.rec.seen.clone(), tried: mark_of(old.rec.value) }
+            continue
+        }
+        let own = if !old.here.is_empty() {
+            // Later than what it replaces, also when this clock is behind.
+            let knows = covers(old.base, old.rec)
+            own_change(old, old.base, p.value, if knows { std.num.max<u64>(now, std.num.min<u64>(old.rec.at + 1, TIME_MAX - 1)) } else { now }, n.me)
+        } else if old.rec.gone {
+            // What was here all along and was deleted elsewhere goes here too. Otherwise it was made anew, also when it looks the same.
+            let kind = kind_of(p.key)
+            if old.rec.was == mark && (n.joining.contains(kind) || n.unread.contains(kind)) { book[i].here = mark; continue }
+            own_change(old, old.rec.seen, p.value, now, n.me)
+        } else {
+            // Here on its own until now, so it knows nothing of the version in the book, and has no known age.
+            own_change(old, [], p.value, 0, n.me)
+        }
+        let (best, rest) = merge_record(old.rec, own)
+        let stays = best.by == own.by && best.n == own.n
+        book[i] = Kept { base: if stays { best.seen.clone() } else { own.seen.clone() }, rec: best, here: mark.clone(), tried: if stays { mark } else { "" } }
+        if rest is .Some(x) { lost.push(x) }
+    }
+    for i in 0..book.len() {
+        let old = book[i].clone()
+        if old.here.is_empty() || !mine(old.rec.key) || there.get_cloned(old.rec.key) is .Some(_) { continue }
+        if old.rec.gone { book[i].here = ""; continue }
+        let (best, _) = merge_record(old.rec, own_change(old, old.base, "", now, n.me))
+        book[i] = Kept { base: best.seen.clone(), rec: best, here: "" }
+    }
+    lost
+}
+
+/// No date anybody means lies behind this, and numbers up to it can still be counted up.
+const TIME_MAX: u64 = 100_000_000_000
+
+/// How many things of a kind would be deleted everywhere, and how many there were.
+@derive(Eq) pub struct Loss { kind: str, lost: u64, had: u64 }
+
+/// Kinds of which so much is gone that it looks like an accident.
+pub fn big_losses(book: Vec<Kept>, pieces: Vec<Piece>, mine: |str| -> bool) -> Vec<Loss> {
+    let there = places_of([p.key.clone() for p in pieces])
+    let out: Vec<Loss> = []
+    for k in book {
+        if k.here.is_empty() || !mine(k.rec.key) { continue }
+        let kind = kind_of(k.rec.key)
+        let i = for i in 0..out.len() { if out[i].kind == kind { break i } } else { out.push(Loss { kind, lost: 0, had: 0 }); out.len() - 1 }
+        out[i].had += 1
+        if there.get_cloned(k.rec.key) is .None { out[i].lost += 1 }
+    }
+    // Settings that go back to their defaults are no loss.
+    out.retain({ l => l.kind != "set" && (l.lost > 20 || (l.lost > 5 && l.lost * 2 > l.had) || (l.lost == l.had && l.had > 1)) })
+    out
+}
+
+/// Takes the missing things as never having been here, so that they come back.
+pub fn bring_back(mut book: Vec<Kept>, pieces: Vec<Piece>, mine: |str| -> bool) {
+    let there = places_of([p.key.clone() for p in pieces])
+    for i in 0..book.len() { if mine(book[i].rec.key) && there.get_cloned(book[i].rec.key) is .None { book[i].here = ""; book[i].base = [] } }
+}
+
+/// The part of a key before its first colon.
+pub fn kind_of(key: str) -> str { key.split(":")[0].clone() }
+
+/// Puts what another computer has into the book. Answers with the versions that lost against one made at the same time.
+pub fn merge_records(mut book: Vec<Kept>, theirs: Vec<Record>) -> Vec<Record> {
+    let at = places_of([k.rec.key.clone() for k in book])
+    let lost: Vec<Record> = []
+    for r in theirs {
+        if at.get_cloned(r.key) is .Some(i) {
+            let (best, rest) = merge_record(book[i].rec, r)
+            book[i].rec = best
+            if rest is .Some(x) { lost.push(x) }
+        } else {
+            at.insert(r.key.clone(), book.len())
+            book.push(Kept { rec: r.clone() })
+        }
+    }
+    lost
+}
+
+/// Deleted things are remembered, so that they do not come back from a computer that was away. Only the newest of them, because the list would grow for ever.
+pub fn forget_old_deletions(mut book: Vec<Kept>, most: u64) {
+    let old: Vec<(u64, str)> = [(k.rec.at, k.rec.key.clone()) for k in book if k.rec.gone && k.here.is_empty()]
+    if old.len() <= most { return }
+    old.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let out: Map<str, u64> = Map.new()
+    for i in most..old.len() { out.insert(old[i].1.clone(), 1) }
+    book.retain({ k => !k.rec.gone || out.get_view(k.rec.key) is .None })
+}

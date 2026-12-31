@@ -1,0 +1,106 @@
+/// The home screen's tiles: two clean rows of cards or compact pills, or hidden depending on the active skin.
+namespace vein
+
+pub fn draw_tiles(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let tiles = s.tiles()
+    if tiles.is_empty() || s.skin.tile_style == "hidden" { return }
+    let split = tile_split(tiles.len())
+    let h = s.tiles_h()
+    if s.skin.tile_style == "pills" {
+        v.col("tiles", ui.Box { h: .Fixed(h), justify: .Center, gap: 4.0, pad: ui.Insets.xy(12.0, 2.0) }) { mut v =>
+            v.row("r0", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 5.0 }) { mut v =>
+                for i in 0..split { draw_pill_tile(s, tiles[i], i, p, mut v) }
+            }
+            if split < tiles.len() {
+                v.row("r1", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 5.0 }) { mut v =>
+                    for i in split..tiles.len() { draw_pill_tile(s, tiles[i], i, p, mut v) }
+                }
+            }
+        }
+        return
+    }
+    v.col("tiles", ui.Box { h: .Fixed(h), justify: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 } }) { mut v =>
+        v.row("r0", ui.Box { w: .Fill, h: .Fixed(66.0), align: .Center, gap: 6.0 }) { mut v =>
+            for i in 0..split { draw_tile(s, tiles[i], i, p, mut v) }
+        }
+        if split < tiles.len() {
+            v.row("r1", ui.Box { w: .Fill, h: .Fixed(66.0), align: .Center, gap: 6.0 }) { mut v =>
+                for i in split..tiles.len() { draw_tile(s, tiles[i], i, p, mut v) }
+            }
+        }
+    }
+}
+
+fn tiles_across(s: State) -> u64 {
+    let count = s.tiles().len()
+    std.num.max<u64>(tile_split(count), count - tile_split(count))
+}
+
+/// The more tiles stand in a row, the narrower they are.
+fn label_size(s: State, across: u64) -> f32 {
+    let size: f32 = if s.skin.font == "mono" { 10.0 } else { 11.5 }
+    if across > 10 { size - 2.5 } else if across > 8 { size - 1.0 } else { size }
+}
+
+/// On `one_line` a word is cut at its end. Otherwise it would be broken in the middle.
+fn tile_label(mut v: ui.View<Msg>, title: str, one_line: bool, size: f32, style: ui.StyleId) {
+    if one_line { v.text_box("t", title, .Fill, .Fixed(size + 3.0), style) } else { v.text("t", title, style) }
+}
+
+fn draw_tile(s: State, place: Place, i: u64, p: Pal, mut v: ui.View<Msg>) {
+    let k = s.skin.clone()
+    let sign = place.sign()
+    let on = s.tile == .Some(i)
+    let locked = tile_locked(s, place)
+    let st = v.style(ui.Style {
+        radius: k.pick_radius, corners: k.pick_shape(), bg: .Some(if on { p.pick } else { p.hover }), hover_bg: .Some(p.pick)
+    })
+    let text_color = if locked { p.faint } else if on { p.text } else { p.soft }
+    let across = tiles_across(s)
+    let size = label_size(s, across)
+    let label = v.style(ui.Style { font: ui.Font.aligned(size, k.face(ui.FACE_MEDIUM), .Center), color: .Some(text_color) })
+    let top = if locked { 0x6e6e78 } else { sign.top }
+    let bot = if locked { 0x4b4b54 } else { sign.bottom }
+    v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed(66.0), style: st }) { mut v =>
+        v.on_click(.Go { place })
+        if on { v.describe(ui.SELECTED, "") }
+        // The name lies behind the drawn one, which can be wider than the tile and would then not count as part of it.
+        v.text_box("n", tile_words(sign, locked), .Fill, .Fill, unseen(mut v))
+        v.col("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
+            tile(mut v, "i", sign.symbol, 28.0, top, bot)
+            // Two words may stand below each other.
+            let one_word = across > 8 && !sign.title.contains(" ")
+            v.row("lbl", ui.Box { w: if one_word { .Fill } else { .Hug }, align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
+                if locked { draw_symbol(mut v, "lk", "lock.fill", 11.0, 9.5, 1, p.wary()) }
+                tile_label(mut v, sign.title, one_word, size, label)
+            }
+        }
+        v.decorative()
+    }
+}
+
+fn draw_pill_tile(s: State, place: Place, i: u64, p: Pal, mut v: ui.View<Msg>) {
+    let k = s.skin.clone()
+    let sign = place.sign()
+    let on = s.tile == .Some(i)
+    let locked = tile_locked(s, place)
+    let st = v.style(ui.Style {
+        radius: k.pick_radius, corners: if k.corners == "sharp" { .Sharp } else { .Capsule }
+        bg: .Some(if on { p.pick } else { p.hover }), hover_bg: .Some(p.pick)
+        border_w: if on { 1.0 } else { 0.0 }, border: .Some(p.accent)
+    })
+    let text_color = if locked { p.faint } else if on { p.text } else { p.soft }
+    let across = tiles_across(s)
+    let size = label_size(s, across)
+    let label = v.style(ui.Style { font: ui.Font.aligned(size, k.face(ui.FACE_MEDIUM), .Center), color: .Some(text_color) })
+    v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed(30.0), style: st }) { mut v =>
+        v.on_click(.Go { place })
+        if on { v.describe(ui.SELECTED, "") }
+        v.text_box("n", tile_words(sign, locked), .Fill, .Fill, unseen(mut v))
+        v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 4.0, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+            if locked { draw_symbol(mut v, "lk", "lock.fill", 11.0, 9.5, 1, p.wary()) }
+            tile_label(mut v, sign.title, across > 8, size, label)
+        }
+        v.decorative()
+    }
+}

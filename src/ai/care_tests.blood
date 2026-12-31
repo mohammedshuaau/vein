@@ -1,0 +1,107 @@
+/// AI in rare cases: calls with something missing, lists of models in their own spelling, servers that fail, and prices nobody knows.
+namespace vein
+
+test "what the question shows of an argument is what the work gets" {
+    let args = r#"{"path":"~/a.json","content":{"a":1},"n":5,"none":null}"#
+    assert json_arg_str(args, "content") == r#"{"a":1}"# && json_arg_str(args, "n") == "5" && json_arg_str(args, "none").is_empty()
+    let shown = describe_arguments("/h", args)
+    for key in ["content", "n"] { assert shown.contains("$key: ${json_arg_str(args, key)}") }
+}
+
+test "a call without what the tool needs is sent back" {
+    let need = r#"{"type":"object","properties":{},"required":["path","content"]}"#
+    assert missing_argument(need, r#"{"path":"a"}"#) == .Some("content") && missing_argument(need, r#"{"path":"a","content":null}"#) == .Some("content")
+    assert missing_argument(need, r#"{"path":"a","content":""}"#) is .None && missing_argument("{}", "{}") is .None
+    assert keeps_to_places("write_file") && !keeps_to_places("mcp_files__write_file")
+}
+
+test "a model stays when the list names it with its version" {
+    let p = ai_provider_presets()[0].clone()
+    assert p.model == "llama3.2"
+    assert p.settled_model(["mistral:7b", "llama3.2:latest"]) == "llama3.2"
+    assert p.settled_model(["babbage-002", "nomic-embed-text:latest", "mistral:7b"]) == "mistral:7b"
+    let long = "{\"data\":[${std.text.join(["{\"id\":\"m$i\"}" for i in 0..200u64], ",")}]}"
+    assert parse_model_list(long).len() == 200
+}
+
+test "no price is made up for a model that Vein does not know" {
+    let p = AiProvider {}
+    for x in ai_provider_presets() { if x.input_usd_per_m > 0.0 { p = x.clone(); break } }
+    let ledger: Vec<AiProviderUsage> = []
+    record_ai_usage(mut ledger, p, AiTokenUsage { input_tokens: 1_000_000 })
+    let cost = ledger[0].cost_micro_usd
+    p.model = "another"
+    record_ai_usage(mut ledger, p, AiTokenUsage { input_tokens: 1_000_000 })
+    assert cost > 0 && ledger[0].cost_micro_usd == cost && ledger[0].unpriced == 1 && ledger[0].requests == 2
+    assert format_usage_report(ledger).contains("does not know")
+    // Somebody else can sell the same model for another price.
+    let elsewhere = AiProvider { base_url: "https://ai.example.org/v1", input_usd_per_m: 1.0 }
+    record_ai_usage(mut ledger, elsewhere, AiTokenUsage { input_tokens: 1_000_000 })
+    assert ledger[ledger.len() - 1].unpriced == 1 && ledger[ledger.len() - 1].cost_micro_usd == 0
+    // A picture has another price than the words of the same provider.
+    let before = ledger[0].unpriced
+    for x in ai_provider_presets() { if x.id == ledger[0].provider_id { record_ai_usage(mut ledger, AiProvider { model: IMAGE_MODEL, ..x.clone() }, AiTokenUsage {}) } }
+    assert ledger[0].unpriced == before + 1
+    // One that was saved with an older price costs what the model costs now.
+    let again: Vec<AiProviderUsage> = []
+    for x in ai_provider_presets() { if x.id == "gemini" { record_ai_usage(mut again, AiProvider { input_usd_per_m: 0.15, output_usd_per_m: 0.60, ..x.clone() }, AiTokenUsage { output_tokens: 1_000_000 }) } }
+    assert again[0].cost_micro_usd == 2_500_000
+}
+
+test "Claude says that it refuses, also in the middle of an answer" {
+    let whole = parse_chat_reply(.Anthropic, r#"{"content":[{"type":"text","text":"Some"}],"stop_reason":"refusal"}"#)
+    assert whole.error.contains("other words") && parse_chat_reply(.Anthropic, r#"{"content":[{"type":"text","text":"Some"}],"stop_reason":"max_tokens"}"#).cut == AT_LIMIT
+    let s = AiStream { proto: .Anthropic }
+    let begin = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Some\"}}\n"
+    let _ = s.consume(std.bytes.of_str("${begin}data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\ndata: {\"type\":\"message_stop\"}\n"))
+    assert s.result().error.contains("other words")
+}
+
+test "the tools of a server whose name begins with a line can be told apart" {
+    assert !mcp_slug("_files").starts_with("_") && mcp_slug("_files") != mcp_slug("files")
+}
+
+test "an MCP server that says an error or nothing is not ready, and its command keeps spaces in quotes" {
+    assert mcp_result(r#"{"id":2,"result":{"tools":[]}}"#) is .Ok(_)
+    assert mcp_result(r#"{"id":2,"error":{"message":"no database"}}"#) == .Err("no database") && mcp_result("{") is .Err(_)
+    assert split_command(r#"node "/a b/server.js" --x ''"#) == .Some(["node", "/a b/server.js", "--x", ""])
+    assert split_command("say \"open") is .None && split_command("  ") == .Some([])
+    assert command_line(["node", "/a b/s.js"]) == r#"node "/a b/s.js""#
+}
+
+test "Gemini says that it refuses, and ComfyUI why" {
+    let s = AiStream { proto: .Gemini }
+    assert s.consume(std.bytes.of_str("data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n"))
+    assert s.result().error.contains("safety") && !s.result().error.contains("Interrupted")
+    assert comfyui_refusal(r#"{"error":{"message":"Prompt failed","details":"model.safetensors is missing"}}"#) == "Prompt failed. model.safetensors is missing"
+}
+
+test "saved chats have a limit in size, and the oldest go first" {
+    let chats: Vec<AiChat> = []
+    for i in 0..6u64 { upsert_chat(mut chats, AiChat { id: "c$i", turns: [AiTurn { text: "x".repeat(2_000_000) }] }) }
+    assert chats.len() == 4 && chats[0].id == "c5"
+    upsert_chat(mut chats, AiChat { id: "long", turns: [AiTurn { text: "$i${"y".repeat(1_000_000)}" } for i in 0..20u64] })
+    assert chats[0].id == "long" && chats[0].turns.len() < 10 && chats[0].turns[chats[0].turns.len() - 1].text.starts_with("19")
+}
+
+test "a tunnel is known by every name of this computer" {
+    for url in ["http://127.0.0.1:11434/v1", "http://localhost:11434", "http://[::1]:11434/v1"] { assert leads_to_port(url, 11434) }
+    assert !leads_to_port("http://127.0.0.1:1143/v1", 11434) && !leads_to_port("http://nas:11434/v1", 11434)
+}
+
+test "each command that comes with Vein sends its task and the text that was given" {
+    let tasks: Vec<(str, str)> = [("fix-grammar", "grammar"), ("summarize", "bullet points"), ("change-tone", "tone"), ("write-code", "code"), ("explain-code", "Explain"), ("find-bugs", "bugs")]
+    for (id, about) in tasks {
+        let cmd = for c in builtin_ai_commands() { if c.id == id { break c.clone() } } else { AiCommand {} }
+        let two = id == "change-tone" || id == "write-code"
+        let sent = render_ai_command(cmd, ExpandCtx { clipboard: "copied", values: if two { ["friendly", "the text"] } else { ["the text"] } })
+        assert cmd.system_prompt.contains(about) && sent.contains("the text") && !sent.contains("{") && sent.contains("friendly") == two
+        // Without a text, those that say so take what was copied.
+        if !two { assert render_ai_command(cmd, ExpandCtx { clipboard: "copied", values: [""] }) == "copied" }
+    }
+}
+
+test "LM Studio is asked on this computer, without a key" {
+    let p = for x in ai_provider_presets() { if x.id == "lmstudio" { break x.clone() } } else { AiProvider {} }
+    assert !p.needs_key && stays_here(p.base_url) && chat_endpoint(p) == "http://127.0.0.1:1234/v1/chat/completions"
+}

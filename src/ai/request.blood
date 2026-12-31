@@ -1,0 +1,94 @@
+/// What an AI tool call asks for, read once. The words on the approval page and the work itself come from this same reading.
+namespace vein
+
+/// What someone deciding needs to see first.
+const FIRST_KEYS: [str; 12] = ["path", "from", "to", "folder", "agent", "extension", "url", "prompt", "query", "title", "date", "start_hm"]
+
+/// More than the 256 KB that a file may have, with room for its signs.
+const ARGS_MAX: u64 = 600_000
+
+/// The arguments when they can be read in only one way: one JSON object that names nothing twice. Two values for one name
+/// could show one of them and run the other.
+pub fn clear_arguments(args_json: str) -> Option<str> {
+    let text = if args_json.trim().is_empty() { "{}" } else { args_json.trim() }
+    if text.len() > ARGS_MAX { return .None }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    let .Ok(root) = parsed else { return .None }
+    if !names_once(root) || !root.is_object() { return .None }
+    .Some(text)
+}
+
+fn names_once(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let seen: Map<str, bool> = Map.new()
+            for i in 0..keys.len() {
+                if seen.get_cloned(keys[i]) is .Some(_) { return false }
+                seen.insert(keys[i].clone(), true)
+                if !names_once(values[i]) { return false }
+            }
+            true
+        }
+        .List { items } => { for i in 0..items.len() { if !names_once(items[i]) { return false } }; true }
+        _ => true
+    }
+}
+
+/// Every argument in full, the deciding ones first. `~` in a path is written out.
+pub fn describe_arguments(home: str, args_json: str) -> str {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(args_json)
+    let .Ok(root) = parsed else { return "" }
+    let first: Vec<str> = []
+    let rest: Vec<str> = []
+    if root is .Object { keys, values } {
+        for want in FIRST_KEYS { for i in 0..keys.len() { if keys[i] == want { first.push(argument_line(home, keys[i], values[i])) } } }
+        for i in 0..keys.len() { if !is_first_key(keys[i]) { rest.push(argument_line(home, keys[i], values[i])) } }
+    }
+    for line in rest { first.push(line.clone()) }
+    if first.is_empty() { "No details" } else { std.text.join(first, "\n") }
+}
+
+/// One argument as text. The question and the work both read it here, so that what was shown is what happens.
+pub fn argument_text(value: std.json.Value) -> str { if value is .Null { "" } else { value.as_str() ?? value.encode() } }
+
+/// The first argument that a tool cannot do without and did not get.
+pub fn missing_argument(schema_json: str, args_json: str) -> Option<str> {
+    let (schema, args): (Option<std.json.Value>, Option<std.json.Value>) = (try std.json.Value.parse(schema_json), try std.json.Value.parse(args_json))
+    let (.Some(rules), .Some(given)) = (schema, args) else { return .None }
+    let .Some(names) = rules.get_view("required") else { return .None }
+    for i in 0..names.len() {
+        let .Some(entry) = names.at_view(i) else { continue }
+        let name = entry.as_str() ?? ""
+        let there = match given.get_view(name) { .Some(v) => !(v is .Null), .None => false }
+        if !name.is_empty() && !there { return .Some(name) }
+    }
+    .None
+}
+
+/// Whether Vein itself does the work and keeps it out of private places. Everything else is a program of its own that goes where it wants.
+pub fn keeps_to_places(tool: str) -> bool {
+    match tool { "list_directory" | "read_text_file" | "write_file" | "move_file" | "coding_agent" => true, _ => false }
+}
+
+fn argument_line(home: str, key: str, value: std.json.Value) -> str {
+    let raw = argument_text(value)
+    let is_path = key == "path" || key == "from" || key == "to" || key == "folder"
+    let shown = visible(if is_path { expand(home, raw.trim()) } else { raw })
+    if shown.contains("\n") { "${visible(key)}:\n$shown" } else { "${visible(key)}: $shown" }
+}
+
+/// Text in which nothing can hide: no colour codes, and marks that turn the direction of writing or have no width show as `�`.
+pub fn visible(text: str) -> str {
+    let out = ""
+    for c in plain(text).chars() {
+        let n: u32 = c
+        let hides = (n >= 0x200B && n <= 0x200F) || (n >= 0x202A && n <= 0x202E) || (n >= 0x2060 && n <= 0x2069) || n == 0xFEFF || n == 0x00AD || n == 0x061C
+        if hides { out.push("�") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+fn is_first_key(key: str) -> bool {
+    for k in FIRST_KEYS { if k == key { return true } }
+    false
+}

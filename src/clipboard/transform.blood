@@ -1,0 +1,164 @@
+/// Clipboard smart transforms (`CLIP-23` Markdown, `CLIP-24` JSON), tags (`CLIP-15`), and soft-sensitive PII detection (`CLIP-17`, `CLIP-26`).
+namespace vein
+
+/// Normalizes a comma- or space-separated tag list into unique lowercase tag names (without leading `#`, capped at 12).
+pub fn parse_clip_tags(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        for tok in part.trim().split(" ") {
+            let t = tok.trim()
+            while t.starts_with("#") { t = t[1..t.len()].clone() }
+            let low = lower(t)
+            if low.is_empty() || low.len() > 32 || has_control_chars(low) { continue }
+            if !out.contains(low) { out.push(low) }
+            if out.len() >= 12 { return out }
+        }
+    }
+    out
+}
+
+/// Standard Luhn mod-10 validation on a string of ASCII digits (13..19 digits).
+pub fn luhn_valid(digits: str) -> bool {
+    let n = digits.len()
+    if n < 13 || n > 19 { return false }
+    let sum: u64 = 0
+    let dbl = false
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b = digits.byte(i)
+        if b < '0' || b > '9' { return false }
+        let d = (b - '0').to_u64()
+        if dbl {
+            d *= 2
+            if d > 9 { d -= 9 }
+        }
+        sum += d
+        dbl = !dbl
+    }
+    sum % 10 == 0
+}
+
+/// Detects soft-sensitive personal data (`Credit Card`, `IBAN`, `SSN`, `Email`, `Phone`) for tagging & auto-expiry (`CLIP-17`, `CLIP-26`).
+/// Hard secrets (passwords, OTPs, API keys, private keys, secret URLs) are blocked earlier by `looks_sensitive`.
+pub fn spot_sensitive_label(text: str) -> str {
+    let t = text.trim()
+    if t.is_empty() || t.len() > 256 || t.contains("\n") { return "" }
+    if looks_like_credit_card(t) { return "Credit Card" }
+    if looks_like_iban(t) { return "IBAN" }
+    if looks_like_ssn(t) { return "SSN" }
+    if looks_like_email(t) { return "Email" }
+    if looks_like_phone(t) { return "Phone" }
+    ""
+}
+
+fn looks_like_credit_card(t: str) -> bool {
+    let digits = ""
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' { digits.push(t[i..i + 1]) }
+        else if b != ' ' && b != '-' { return false }
+    }
+    luhn_valid(digits)
+}
+
+fn looks_like_iban(t: str) -> bool {
+    let clean = ""
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == ' ' || b == '-' { continue }
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { clean.push(t[i..i + 1]) }
+        else { return false }
+    }
+    if clean.len() < 15 || clean.len() > 34 { return false }
+    let c0 = clean.byte(0); let c1 = clean.byte(1); let c2 = clean.byte(2); let c3 = clean.byte(3)
+    let alpha0 = (c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')
+    let alpha1 = (c1 >= 'A' && c1 <= 'Z') || (c1 >= 'a' && c1 <= 'z')
+    let dig2 = c2 >= '0' && c2 <= '9'
+    let dig3 = c3 >= '0' && c3 <= '9'
+    if !(alpha0 && alpha1 && dig2 && dig3) { return false }
+    // Verify IBAN mod-97 checksum = 1.
+    let rearr = "${clean[4..clean.len()]}${clean[0..4]}"
+    let rem: u64 = 0
+    for i in 0..rearr.len() {
+        let b = rearr.byte(i)
+        if b >= '0' && b <= '9' { rem = (rem * 10 + (b - '0').to_u64()) % 97 }
+        else {
+            let v = if b >= 'A' && b <= 'Z' { (b - 'A').to_u64() + 10 } else { (b - 'a').to_u64() + 10 }
+            rem = (rem * 100 + v) % 97
+        }
+    }
+    rem == 1
+}
+
+fn looks_like_ssn(t: str) -> bool {
+    if t.len() != 11 { return false }
+    if t.byte(3) != '-' || t.byte(6) != '-' { return false }
+    all_digits(t[0..3].clone()) && all_digits(t[4..6].clone()) && all_digits(t[7..11].clone())
+}
+
+fn looks_like_email(t: str) -> bool {
+    if t.contains(" ") || t.contains("://") { return false }
+    let .Ok(at) = try t.find("@") else { return false }
+    if at == 0 || at + 3 >= t.len() { return false }
+    let dom = t[at + 1..t.len()].clone()
+    if dom.contains("@") || !dom.contains(".") || dom.starts_with(".") || dom.ends_with(".") { return false }
+    true
+}
+
+fn looks_like_phone(t: str) -> bool {
+    let digits: u64 = 0
+    let has_sep = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' { digits += 1 }
+        else if b == '+' || b == '-' || b == ' ' || b == '(' || b == ')' || b == '.' { has_sep = true }
+        else { return false }
+    }
+    digits >= 10 && digits <= 15 && (has_sep || t.starts_with("+"))
+}
+
+/// Converts a clipboard entry into clean Markdown (`CLIP-23`).
+pub fn clip_as_markdown(c: Clip, full: str) -> str {
+    let body = if full.is_empty() { c.text.clone() } else { full.clone() }
+    let t = body.trim()
+    if c.kind == "link" {
+        let host = match try std.url.parse(t) { .Ok(u) => if u.host.is_empty() { t.clone() } else { u.host }, .Err(_) => t.clone() }
+        return "[$host]($t)"
+    }
+    if c.kind == "colour" { return "`$t`" }
+    if c.kind == "files" {
+        let out: Vec<str> = []
+        for line in t.lines() {
+            let p = line.trim()
+            if !p.is_empty() { out.push("- `${path_name(p)}` (`$p`)") }
+        }
+        return std.text.join(out, "\n")
+    }
+    if body.contains("\n") && looks_like_code(body) { return "```\n$body\n```" }
+    body
+}
+
+fn looks_like_code(s: str) -> bool {
+    s.contains("fn ") || s.contains("def ") || s.contains("function ") || s.contains("const ")
+        || s.contains("import ") || s.contains("SELECT ") || (s.contains("{") && s.contains("}"))
+}
+
+/// Converts a clipboard entry into valid pretty JSON (`CLIP-24`).
+pub fn clip_as_json(c: Clip, full: str) -> str {
+    let body = if full.is_empty() { c.text.clone() } else { full.clone() }
+    let t = body.trim()
+    if c.kind == "files" {
+        let paths: Vec<str> = []
+        for line in t.lines() {
+            let p = line.trim()
+            if !p.is_empty() { paths.push(p) }
+        }
+        let raw = std.json.encode(paths)
+        return std.json.format_pretty(raw) ?? raw
+    }
+    if (t.starts_with("{") || t.starts_with("[")) && (try std.json.format_pretty(t)) is .Ok(pretty) {
+        return pretty
+    }
+    std.json.encode(body)
+}

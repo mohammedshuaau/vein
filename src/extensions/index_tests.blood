@@ -1,0 +1,94 @@
+/// What an index may say, who may sign, and which addresses are private.
+namespace vein
+
+fn an_entry() -> IndexEntry { IndexEntry { name: "tickets", title: "Tickets", version: "1.0", path: "extensions/tickets", digest: "ab".repeat(32) } }
+
+fn index_text(entries: Vec<IndexEntry>) -> str { std.json.encode(IndexFile { format: INDEX_FORMAT, name: "Acme Index", extensions: entries.clone() }) }
+
+test "an index keeps what is right and counts what is not" {
+    let far = IndexEntry { name: "far", source: "https://github.com/a/b", commit: "c0".repeat(20), path: "", ..an_entry() }
+    let list: Vec<IndexEntry> = [an_entry(), far, IndexEntry { version: "9", ..an_entry() }, IndexEntry { name: "../x", ..an_entry() }, IndexEntry { name: "b", digest: "short", ..an_entry() }]
+    let .Ok(x) = read_index(index_text(list), "~/index") else { assert false; return }
+    assert x.slug == "acme-index" && [e.name.clone() for e in x.entries] == ["tickets", "far"] && x.left_out == 3
+    assert x.entries[0].version == "1.0"
+}
+
+test "an entry has to name exact files in a place that is allowed" {
+    assert entry_problem(an_entry(), "~/index") == ""
+    let far = IndexEntry { source: "https://github.com/a/b", commit: "c0".repeat(20), ..an_entry() }
+    assert entry_problem(far, "~/index") == ""
+    for bad in [IndexEntry { commit: "main", ..far.clone() }, IndexEntry { commit: "c0".repeat(32), ..far.clone() }, IndexEntry { source: "/etc", ..far.clone() },
+        IndexEntry { source: "https://127.0.0.1/a", ..far.clone() }, IndexEntry { source: "https://me:pw@github.com/a", ..far.clone() }] {
+        assert !entry_problem(bad, "~/index").is_empty()
+    }
+    for path in ["../x", "/etc", "a/../b", "a\\b", ".git", "a/.hidden", "c:x", "a//b"] { assert !entry_problem(IndexEntry { path: path.clone(), ..an_entry() }, "~/index").is_empty() }
+    assert !entry_problem(IndexEntry { path: "", ..an_entry() }, "~/index").is_empty()
+    assert !entry_problem(IndexEntry { key: "xyz", ..an_entry() }, "~/index").is_empty()
+}
+
+test "an index can only use SSH on its own server" {
+    let e = IndexEntry { source: "git@git.acme.example:team/x.git", commit: "c0".repeat(20), ..an_entry() }
+    assert entry_problem(e, "git@git.acme.example:team/index.git") == "" && entry_problem(e, "ssh://git@GIT.acme.example:22/index") == ""
+    assert !entry_problem(e, "https://git.acme.example/index").is_empty() && !entry_problem(e, "git@other.example:index").is_empty()
+}
+
+test "broken index files say what is wrong" {
+    for text in ["", "{", "[]", r#"{"format":"other","name":"x"}"#, r#"{"format":"vein-index-v1","name":""}"#] { assert read_index(text, "x") is .Err(_) }
+}
+
+test "what an extension needs is installed before it, once, also in a circle" {
+    let lib = IndexEntry { name: "lib", needs: ExtNeeds { extensions: ["base", "app"] }, ..an_entry() }
+    let base = IndexEntry { name: "base", ..an_entry() }
+    let app = IndexEntry { name: "app", needs: ExtNeeds { extensions: ["lib", "gone"] }, ..an_entry() }
+    let index = ExtIndex { entries: [app.clone(), lib, base] }
+    let plan = plan_install(index, app, [])
+    assert [e.name.clone() for e in plan.entries] == ["base", "lib", "app"] && plan.missing == ["gone"]
+    assert [e.name.clone() for e in plan_install(index, app, ["lib", "gone"]).entries] == ["app"]
+}
+
+test "extensions that use each other are found, and a missing one is named" {
+    let a = ExtManifest { name: "a", needs: ExtNeeds { extensions: ["b"] } }
+    let b = ExtManifest { name: "b", needs: ExtNeeds { extensions: ["c", "a"] } }
+    assert needed_extensions([a.clone(), b.clone()], "a") is .Err(why) && why.contains("“c”")
+    let .Ok(list) = needed_extensions([a.clone(), b, ExtManifest { name: "c" }], "a") else { assert false; return }
+    assert [x.name.clone() for x in list] == ["b", "c"]
+}
+
+test "a changed extension that another uses asks again for both" {
+    let a = ExtManifest { name: "a", digest: "1" }
+    let used = NeededExt { name: "b", digest: "2" }
+    assert trust_key(ExtManifest { beside: [used.clone()], ..a.clone() }) != trust_key(ExtManifest { beside: [NeededExt { digest: "3", ..used }], ..a.clone() })
+    assert !trust_key(a).contains("b:")
+}
+
+test "a signature fits one name, one version and one set of files" {
+    let seed = key_of("07".repeat(32))
+    let text = sign_extension(seed, "tickets", "1.0", "d1")
+    let .Ok(key) = check_signature(.Some(text.clone()), "tickets", "1.0", "d1") else { assert false; return }
+    assert is_hex_of(key, 64) && key == hex_text(std.crypto.ed25519_public(seed))
+    assert check_signature(.Some(text.clone()), "tickets", "1.0", "d2") is .Err(_) && check_signature(.Some(text.clone()), "tickets", "1.1", "d1") is .Err(_) && check_signature(.Some(text.clone()),
+        "other", "1.0", "d1") is .Err(_)
+    assert check_signature(.None, "tickets", "1.0", "d1") == .Ok("")
+    for bad in ["", "{}", "[1]", r#"{"key":"zz","signature":"zz"}"#, std.json.encode(SignatureFile { key: "00".repeat(32), signature: "00".repeat(64) })] { assert check_signature(.Some(bad.clone()),
+        "tickets", "1.0", "d1") is .Err(_) }
+}
+
+test "an update has to come from the same signer" {
+    assert same_signer("", "") == "" && same_signer("", "aa") == "" && same_signer("aa", "aa") == ""
+    assert !same_signer("aa", "").is_empty() && !same_signer("aa", "bb").is_empty()
+}
+
+test "SSH addresses hold nothing that could be an option or a command" {
+    for good in ["git@github.com:a/b.git", "ssh://git@git.example.org:2222/a/b", "me_x@host:~/x"] { assert validate_install_source(good) is .Ok(.GitSsh { .. }) }
+    for bad in ["git@-oProxyCommand=x:a", "-x@host:a", "git@host:-x", "git@host:a b", "git@host:a;b", "git@host:../x", "ssh://host/x", "ssh://a@b:0/x", "ssh://a@b:99999/x", "a@b@c:x", "git@host:$(x)", "git@host"] {
+        assert validate_install_source(bad) is .Err(_)
+    }
+    assert ssh_host("git@GitHub.com:a/b") == "github.com" && ssh_host("ssh://me@h.example:22/x") == "h.example" && ssh_host("https://h.example/x") == ""
+}
+
+test "a token is given only for its own server and user" {
+    assert token_host("https://GitHub.com/a/b") == .Some("github.com") && token_host("gitlab.example.org") == .Some("gitlab.example.org")
+    for bad in ["", "localhost", "10.0.0.1", "http://github.com", "a b.com", "-x.com", "me@github.com"] { assert token_host(bad) is .None }
+    assert answers_git("Username for 'https://github.com': ", "git", "github.com") == .Some(false) && answers_git("Password for 'https://git@github.com': ", "git", "github.com") == .Some(true)
+    for other in ["Password for 'https://git@github.com.evil.example': ", "Password for 'https://github.com': ", "Password for 'http://git@github.com': ", ""] { assert answers_git(other, "git", "github.com") is .None }
+}

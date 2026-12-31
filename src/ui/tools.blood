@@ -1,0 +1,88 @@
+/// Draws Vein's Home Panel Widgets strip (`TOOLS-12`) and Tools confirmation prompts (`U6`).
+namespace vein
+
+/// Compact keyboard-navigable live Widgets strip drawn on Home below the tiles (`TOOLS-12`):
+/// Widget 0 = Calendar / Join Meeting, Widget 1 = Focus Mode timer, Widget 2 = Pinned Floating Note.
+pub fn draw_panel_widgets(s: State, p: Pal, mut v: ui.View<Msg>) {
+    if s.widgets_h() <= 0.0 { return }
+    let rad = s.skin.pick_radius * 0.85
+    let shp = s.skin.pick_shape()
+    let card_idle = v.style(ui.Style { bg: .Some(p.hover), hover_bg: .Some(p.pick), radius: rad, corners: shp, border_w: 1.0, border: .Some(p.line) })
+    let card_sel = v.style(ui.Style { bg: .Some(p.pick), hover_bg: .Some(p.pick), radius: rad, corners: shp, border_w: 1.0, border: .Some(p.rim) })
+    let card_focus_on = v.style(ui.Style {
+        bg: .Some(ink(0x9333ea, if p.dark { 0.22 } else { 0.12 }))
+        hover_bg: .Some(ink(0x9333ea, if p.dark { 0.30 } else { 0.18 }))
+        radius: rad, corners: shp, border_w: 1.0, border: .Some(ink(0xc084fc, 0.55))
+    })
+    let card_focus_sel = v.style(ui.Style {
+        bg: .Some(ink(0x9333ea, if p.dark { 0.36 } else { 0.22 }))
+        hover_bg: .Some(ink(0x9333ea, if p.dark { 0.36 } else { 0.22 }))
+        radius: rad, corners: shp, border_w: 1.0, border: .Some(ink(0xc084fc, 0.75))
+    })
+    let title_st = v.style(type_of(11.5, s.skin.face(ui.FACE_SEMIBOLD), p.text))
+    let sub_st = v.style(type_of(11.0, s.skin.face(ui.FACE_REGULAR), p.soft))
+    let today = local_iso_date(s.now, s.tz_offset)
+    let next_ev = upcoming_events(s.tools.events, today, 1, local_hm(s.now, s.tz_offset))
+    let focus_on = s.tools.focus.active
+    let apps_n = s.tools.focus_cfg.blocked_apps.len()
+    let pinned = widget_pinned_note(s.tools.notes)
+    v.row("widgets", ui.Box { w: .Fill, h: .Fixed(WIDGETS_H), align: .Center, gap: 8.0, pad: ui.Insets { left: 16.0, top: 2.0, right: 16.0, bottom: 6.0 } }) { mut v =>
+        let visible = s.prefs.visible_tools()
+        for slot in 0..visible.len() {
+            if visible[slot] == 0 {
+                let st0 = if s.widget == .Some(slot) { card_sel } else { card_idle }
+                v.row("w_cal", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: st0 }) { mut v =>
+                    v.on_click(.Tools { msg: .ActivateWidget { at: slot } })
+                    if s.widget == .Some(slot) { v.describe(ui.SELECTED, "") }
+                    if !next_ev.is_empty() && !next_ev[0].meeting_url.is_empty() {
+                        tile(mut v, "ic", "video.fill", 22.0, 0x38bdf8, 0x0284c7)
+                        v.col("tx", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                            v.text_box("t", shorten(next_ev[0].title, 20), .Fill, .Fixed(15.0), title_st)
+                            v.text_box("s", "${format_hm_12h(next_ev[0].start_hm)} · Join", .Fill, .Fixed(14.0), sub_st)
+                        }
+                    } else {
+                        tile(mut v, "ic", "calendar", 22.0, 0x5ea0ff, 0x2f6fe8)
+                        v.col("tx", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                            let lbl = if !next_ev.is_empty() { shorten(next_ev[0].title, 20) } else { "Today · ${format_short_date(today)}" }
+                            let sub = if !next_ev.is_empty() { "${format_short_date(next_ev[0].date)} · ${format_hm_12h(next_ev[0].start_hm)}" } else { "No events · Add one" }
+                            v.text_box("t", lbl, .Fill, .Fixed(15.0), title_st)
+                            v.text_box("s", sub, .Fill, .Fixed(14.0), sub_st)
+                        }
+                    }
+                }
+            }
+            if visible[slot] == 1 {
+                let st1 = if focus_on { if s.widget == .Some(slot) { card_focus_sel } else { card_focus_on } }
+                    else if s.widget == .Some(slot) { card_sel } else { card_idle }
+                v.row("w_focus", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: st1 }) { mut v =>
+                    v.on_click(.Tools { msg: .ActivateWidget { at: slot } })
+                    if s.widget == .Some(slot) { v.describe(ui.SELECTED, "") }
+                    tile(mut v, "ic", if focus_on { "moon.fill" } else { "timer" }, 22.0, if focus_on { 0xf472b6 } else { 0xa78bfa }, if focus_on { 0xdb2777 } else { 0x7c3aed })
+                    v.col("tx", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                        let ft = if focus_on { "Focus · ${focus_live_label(s.tools.focus, s.now)}" } else { "Focus Mode" }
+                        let fs = if focus_on { if hides_apps() { "Hiding $apps_n apps · Stop" } else { "Running · Stop" } }
+                            else if hides_apps() { "${s.tools.focus_cfg.default_minutes}m · hides $apps_n apps" } else { "${s.tools.focus_cfg.default_minutes} minutes" }
+                        v.text_box("t", ft, .Fill, .Fixed(15.0), title_st)
+                        v.text_box("s", fs, .Fill, .Fixed(14.0), sub_st)
+                    }
+                }
+            }
+            if visible[slot] == 2 {
+                let st2 = if s.widget == .Some(slot) { card_sel } else { card_idle }
+                v.row("w_note", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: st2 }) { mut v =>
+                    v.on_click(.Tools { msg: .ActivateWidget { at: slot } })
+                    if s.widget == .Some(slot) { v.describe(ui.SELECTED, "") }
+                    tile(mut v, "ic", "note.text", 22.0, 0xffb340, 0xf08a00)
+                    v.col("tx", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                        let (nt, nb) = match pinned {
+                            .Some(n) => (shorten(n.title, 20), if n.body.trim().is_empty() { "Empty · Click to write" } else { shorten(n.body.replace("\n", " "), 24) })
+                            .None => ("Floating Notes", "Click to write a note")
+                        }
+                        v.text_box("t", nt, .Fill, .Fixed(15.0), title_st)
+                        v.text_box("s", nb, .Fill, .Fixed(14.0), sub_st)
+                    }
+                }
+            }
+        }
+    }
+}

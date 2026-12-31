@@ -1,0 +1,111 @@
+/// Draws marks into the pixels of a picture. The window shows what this made, so what is seen is what is saved.
+namespace vein
+
+/// Red, green, blue and alpha, a byte each, row by row from the top.
+pub struct Pixels { w: u64, h: u64, rgba: Vec<u8> }
+
+/// `scale` is how large these pixels are beside the picture that the marks belong to.
+pub fn Pixels.paint(mut p: Pixels, marks: Vec<Mark>, scale: f32) {
+    if p.w == 0 || p.h == 0 || p.rgba.len() < p.w * p.h * 4 { return }
+    for m in marks {
+        if m.spots.len() < 2 { continue }
+        let s = [Spot { x: o.x * scale, y: o.y * scale } for o in m.spots]
+        let wide = if m.wide * scale < 1.0 { 1.0 } else { m.wide * scale }
+        let (a, b) = (s[0], s[1])
+        match m.tool {
+            .Arrow => { let (l, r) = arrow_head(a, b, wide); p.stroke([a, b, l, b, r], wide, m.ink, 255) }
+            .Line => p.stroke([a, b], wide, m.ink, 255)
+            .Box => p.stroke([a, Spot { x: b.x, y: a.y }, b, Spot { x: a.x, y: b.y }, a], wide, m.ink, 255)
+            .Pen => p.stroke(s, wide, m.ink, 255)
+            .Marker => p.stroke(s, wide, m.ink, 110)
+            .Cover => { let (x, y, to_x, to_y) = p.area(m.bounds(), scale); p.fill(x, y, to_x, to_y, m.ink) }
+            .Blur => { let (x, y, to_x, to_y) = p.area(m.bounds(), scale); p.blur(x, y, to_x, to_y, scale) }
+        }
+    }
+}
+
+/// Whole pixels, a little larger rather than smaller, because something is hidden under it.
+fn Pixels.area(p: Pixels, b: (f32, f32, f32, f32), scale: f32) -> (u64, u64, u64, u64) {
+    (pixel(b.0 * scale, p.w), pixel(b.1 * scale, p.h), pixel(b.2 * scale + 1.0, p.w), pixel(b.3 * scale + 1.0, p.h))
+}
+
+fn pixel(x: f32, most: u64) -> u64 { if !(x > 0.0) { 0 } else if x >= most.to_f32() { most } else { x.to_u64() } }
+
+fn mix(under: u8, over: u32, a: u32) -> u8 { ((under.to_u32() * (255 - a) + over * a + 127) / 255).to_u8() }
+
+fn Pixels.put(mut p: Pixels, at: u64, ink: u32, a: u32) {
+    p.rgba[at] = mix(p.rgba[at], ink >> 16 & 255, a)
+    p.rgba[at + 1] = mix(p.rgba[at + 1], ink >> 8 & 255, a)
+    p.rgba[at + 2] = mix(p.rgba[at + 2], ink & 255, a)
+    p.rgba[at + 3] = mix(p.rgba[at + 3], 255, a)
+}
+
+fn Pixels.fill(mut p: Pixels, x: u64, y: u64, to_x: u64, to_y: u64, ink: u32) {
+    for row in y..to_y { for col in x..to_x { p.put((row * p.w + col) * 4, ink, 255) } }
+}
+
+/// Lines from place to place with round ends. All of them are measured first and coloured once, so a see-through line that crosses
+/// itself is not darker there.
+fn Pixels.stroke(mut p: Pixels, s: Vec<Spot>, wide: f32, ink: u32, strength: u32) {
+    let r = wide / 2.0
+    let (x, y, to_x, to_y) = (Mark { tool: .Pen, ink, wide, spots: s.clone() }).bounds()
+    let (left, top, right, bottom) = (pixel(x - r - 1.0, p.w), pixel(y - r - 1.0, p.h), pixel(to_x + r + 2.0, p.w), pixel(to_y + r + 2.0, p.h))
+    if right <= left || bottom <= top { return }
+    let across = right - left
+    let cover: Vec<u8> = [0u8 for _ in 0..across * (bottom - top)]
+    for i in 1..s.len() {
+        let (a, b) = (s[i - 1], s[i])
+        let (dx, dy) = (b.x - a.x, b.y - a.y)
+        let long = dx * dx + dy * dy
+        let (low_x, high_x) = if a.x < b.x { (a.x, b.x) } else { (b.x, a.x) }
+        let (low_y, high_y) = if a.y < b.y { (a.y, b.y) } else { (b.y, a.y) }
+        for row in pixel(low_y - r - 1.0, p.h)..pixel(high_y + r + 2.0, p.h) {
+            for col in pixel(low_x - r - 1.0, p.w)..pixel(high_x + r + 2.0, p.w) {
+                if row < top || col < left || row >= bottom || col >= right { continue }
+                let (px, py) = (col.to_f32() + 0.5, row.to_f32() + 0.5)
+                let t = if long > 0.0 { ((px - a.x) * dx + (py - a.y) * dy) / long } else { 0.0 }
+                let near = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+                let (ex, ey) = (px - a.x - dx * near, py - a.y - dy * near)
+                let inside = r + 0.5 - (ex * ex + ey * ey).sqrt()
+                if !(inside > 0.0) { continue }
+                let c: u8 = if inside >= 1.0 { 255 } else { (inside * 255.0).to_u8() }
+                let at = (row - top) * across + col - left
+                if c > cover[at] { cover[at] = c }
+            }
+        }
+    }
+    for row in top..bottom {
+        for col in left..right {
+            let c = cover[(row - top) * across + col - left].to_u32()
+            if c > 0 { p.put((row * p.w + col) * 4, ink, c * strength / 255) }
+        }
+    }
+}
+
+/// Large squares of one colour each. A soft blur could be undone, and small squares can be guessed from the shapes of letters, so a
+/// square is never smaller than a third of the shorter side, nor than 24 pixels of the picture.
+fn Pixels.blur(mut p: Pixels, x: u64, y: u64, to_x: u64, to_y: u64, scale: f32) {
+    if to_x <= x || to_y <= y { return }
+    let (w, h) = (to_x - x, to_y - y)
+    let short = if w < h { w } else { h }
+    let least = pixel(24.0 * scale, 100_000)
+    let size = std.num.max<u64>(1, std.num.max<u64>(least, short / 3))
+    // The last square takes what is left, because a narrow one would show more than it may.
+    let top = y
+    while top < to_y {
+        let end_y = if to_y - top < size * 2 { to_y } else { top + size }
+        let left = x
+        while left < to_x {
+            let end_x = if to_x - left < size * 2 { to_x } else { left + size }
+            let (r, g, b, n): (u64, u64, u64, u64) = (0, 0, 0, 0)
+            for row in top..end_y { for col in left..end_x {
+                let at = (row * p.w + col) * 4
+                r += p.rgba[at].to_u64(); g += p.rgba[at + 1].to_u64(); b += p.rgba[at + 2].to_u64(); n += 1
+            } }
+            let ink = ((r / n) << 16 | (g / n) << 8 | b / n).to_u32()
+            p.fill(left, top, end_x, end_y, ink)
+            left = end_x
+        }
+        top = end_y
+    }
+}

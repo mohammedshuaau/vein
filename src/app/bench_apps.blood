@@ -1,0 +1,65 @@
+/// What the app manager costs: typing in it, a reading that also names apps, and looking at the apps that are here. It only reads.
+namespace vein
+
+const BENCH_SIZES_NS: u64 = 10_000_000_000
+
+fn bench_apps() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, Native } {
+    let meters = Meters {}
+    let s = State.new(Prefs {}, [])
+    let reads: Vec<u64> = []
+    for _ in 0..20u64 {
+        let from = std.sys.Clock.now()
+        if read_monitor(.ReadApps, mut meters) is .Monitor { msg: .Read { now } } { s.monitor.now = .Some(now) }
+        reads.push(std.sys.Clock.now() - from)
+    }
+    reads.sort()
+    let began = std.sys.Clock.now()
+    let here = [look_at_app(a.target, a.title, 0) for a in find_apps(user_home(std.sys.Env.var("HOME") ?? "", std.sys.Env.var("USERPROFILE") ?? ""))]
+    let looked = std.sys.Clock.now()
+    let measured: u64 = 0
+    for a in here { if a.system { continue }; if std.sys.Clock.now() - looked > BENCH_SIZES_NS { break }; let _ = tree_size(a.path); measured += 1 }
+    let done = std.sys.Clock.now()
+    // More apps than most people have, all of them listed.
+    s.place = .Manager
+    s.now = 1_798_500_000
+    s.manager.apps = [ManagedApp { path: "/A/Orchid $i.app", name: "Orchid $i", size: .Some(i * 1_000_000), facts: AppFacts { id: "com.test.orchid$i", version: "1.$i",
+        used: .Some(1_700_000_000 + i) } } for i in 0..400u64]
+    let typed: Vec<u64> = []
+    for view in [ManagerView.Overview, .Installed] {
+        s.manager.view = view
+        for _ in 0..20u64 { for query in ["o", "orchid 3", "orc", "zzzz", ""] {
+            s.query = query.clone()
+            let from = std.sys.Clock.now()
+            s.refresh()
+            typed.push(std.sys.Clock.now() - from)
+        } }
+    }
+    typed.sort()
+    std.sys.Stdio.eprintln("one key press in the app manager with 400 apps: median ${typed[100] / 1000} µs, slowest 1% ${typed[197] / 1000} µs")
+    std.sys.Stdio.eprintln("one reading that names apps: ${reads[10] / 1000} µs. Looking at ${here.len()} apps: ${(looked - began) / 1_000_000} ms. Sizes of $measured apps: ${(done - looked) / 1_000_000} ms")
+}
+
+/// Typing in a folder of another machine that holds as many files as are kept, and reading its list.
+fn bench_remote() needs { std.sys.Clock, std.sys.Stdio } {
+    let said = "Remote working directory: /srv\n"
+    for i in 0..REMOTE_FILES_MAX { said.push("-rw-r--r--    ? me  staff   $i Dec 29 02:49 orchid report $i.txt\n") }
+    let from = std.sys.Clock.now()
+    let (place, files) = read_listing(said)
+    let read = std.sys.Clock.now() - from
+    let s = State.new(Prefs {}, [])
+    s.remote.found = [Machine { name: "orchid", configured: true }]
+    s.remote.at = "orchid"
+    s.remote.folder = place
+    s.remote.files = files
+    s.remote.view = .Files
+    s.place = .Remote
+    let typed: Vec<u64> = []
+    for _ in 0..20u64 { for query in ["o", "orchid 3", "rep", "zzzz", ""] {
+        s.query = query.clone()
+        let began = std.sys.Clock.now()
+        s.refresh()
+        typed.push(std.sys.Clock.now() - began)
+    } }
+    typed.sort()
+    std.sys.Stdio.eprintln("one key press in $REMOTE_FILES_MAX files of another machine: median ${typed[50] / 1000} µs, slowest 1% ${typed[98] / 1000} µs. Reading the list: ${read / 1000} µs")
+}

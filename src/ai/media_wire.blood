@@ -1,0 +1,160 @@
+/// Pure JSON wire builders & parsers for image generation (`AI-09`), ComfyUI (`AI-40`), and embeddings (`FIND-14`).
+namespace vein
+
+/// The model that makes pictures when none is named.
+const IMAGE_MODEL: str = "gpt-image-1"
+
+/// Builds an OpenAI-compatible image generation payload (`AI-09`).
+pub fn build_image_gen_body(model: str, prompt: str, size: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", if model.is_empty() { IMAGE_MODEL } else { model })
+    w.field_str("prompt", prompt)
+    w.field_u64("n", 1)
+    w.field_str("size", if size.is_empty() { "1024x1024" } else { size })
+    // Newer models always answer this way and refuse to be asked for it.
+    if !(if model.is_empty() { IMAGE_MODEL } else { model }).starts_with("gpt-image") { w.field_str("response_format", "b64_json") }
+    w.end_object()
+    w.finish()
+}
+
+/// Parses an OpenAI-compatible `/v1/images/generations` response: returns `(b64_png, remote_url, error)`.
+pub fn parse_image_gen_reply(raw: str) -> (str, str, str) {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    let .Ok(root) = parsed else { return ("", "", "What came back is no answer of an AI. Check the address of the provider.") }
+    if root.get_view("error") is .Some(e) && !(e is .Null) {
+        let msg = if e.get_view("message") is .Some(m) { m.as_str() ?? "Image generation failed." } else { "Image generation failed." }
+        return ("", "", msg)
+    }
+    if root.get_view("data") is .Some(arr) && arr.at_view(0) is .Some(item) {
+        if item.get_view("b64_json") is .Some(b) {
+            let data = b.as_str() ?? ""
+            if !data.is_empty() { return (data, "", "") }
+        }
+        if item.get_view("url") is .Some(u) {
+            let link = u.as_str() ?? ""
+            if validate_request_url(link) is .Some(safe) { return ("", safe, "") }
+        }
+    }
+    ("", "", "Provider did not return image data.")
+}
+
+/// Builds an OpenAI-compatible `/v1/embeddings` payload (`FIND-14`).
+pub fn build_embeddings_body(model: str, texts: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    w.key("input")
+    w.begin_array()
+    for t in texts { w.str(t) }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Parses OpenAI/Ollama `/v1/embeddings` response vectors (`FIND-14`).
+pub fn parse_embeddings_reply(raw: str) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    let .Ok(root) = parsed else { return out }
+    if root.get_view("data") is .Some(arr) {
+        // Each vector goes where its text stood. One that is missing leaves its place empty.
+        for _ in 0..std.num.min<u64>(arr.len(), 64) { out.push([]) }
+        for i in 0..out.len() {
+            if arr.at_view(i) is .Some(row) && row.get_view("embedding") is .Some(emb) {
+                let at = match row.get_view("index") { .Some(n) => n.as_u64() ?? i, .None => i }
+                let vec: Vec<f32> = []
+                for j in 0..std.num.min<u64>(emb.len(), 4096) {
+                    if emb.at_view(j) is .Some(nv) { vec.push((nv.as_f64() ?? 0.0).to_f32()) }
+                }
+                if at < out.len() { out[at] = vec }
+            }
+        }
+    }
+    out
+}
+
+/// Builds a ComfyUI `/prompt` JSON payload (`AI-40`) using a clean default txt2img workflow.
+pub fn build_comfyui_prompt_body(prompt: str, checkpoint: str, seed: u64) -> str {
+    let ckpt = if checkpoint.trim().is_empty() { "v1-5-pruned-emaonly.safetensors" } else { checkpoint.trim() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("prompt"); w.begin_object()
+    w.key("4"); w.begin_object(); w.field_str("class_type", "CheckpointLoaderSimple")
+    w.key("inputs"); w.begin_object(); w.field_str("ckpt_name", ckpt); w.end_object(); w.end_object()
+    w.key("5"); w.begin_object(); w.field_str("class_type", "EmptyLatentImage")
+    w.key("inputs"); w.begin_object(); w.field_u64("width", 512); w.field_u64("height", 512); w.field_u64("batch_size", 1); w.end_object(); w.end_object()
+    w.key("6"); w.begin_object(); w.field_str("class_type", "CLIPTextEncode")
+    w.key("inputs"); w.begin_object(); w.field_str("text", prompt); w.key("clip"); w.begin_array(); w.str("4"); w.u64(1); w.end_array(); w.end_object(); w.end_object()
+    w.key("7"); w.begin_object(); w.field_str("class_type", "CLIPTextEncode")
+    w.key("inputs"); w.begin_object(); w.field_str("text", "blurry, low quality"); w.key("clip"); w.begin_array(); w.str("4"); w.u64(1); w.end_array(); w.end_object(); w.end_object()
+    w.key("3"); w.begin_object(); w.field_str("class_type", "KSampler")
+    w.key("inputs"); w.begin_object()
+    w.field_u64("seed", seed); w.field_u64("steps", 20); w.field_f64("cfg", 7.0); w.field_str("sampler_name", "euler")
+    w.field_str("scheduler", "normal"); w.field_f64("denoise", 1.0)
+    w.key("model"); w.begin_array(); w.str("4"); w.u64(0); w.end_array()
+    w.key("positive"); w.begin_array(); w.str("6"); w.u64(0); w.end_array()
+    w.key("negative"); w.begin_array(); w.str("7"); w.u64(0); w.end_array()
+    w.key("latent_image"); w.begin_array(); w.str("5"); w.u64(0); w.end_array()
+    w.end_object(); w.end_object()
+    w.key("8"); w.begin_object(); w.field_str("class_type", "VAEDecode")
+    w.key("inputs"); w.begin_object()
+    w.key("samples"); w.begin_array(); w.str("3"); w.u64(0); w.end_array()
+    w.key("vae"); w.begin_array(); w.str("4"); w.u64(2); w.end_array()
+    w.end_object(); w.end_object()
+    w.key("9"); w.begin_object(); w.field_str("class_type", "SaveImage")
+    w.key("inputs"); w.begin_object(); w.field_str("filename_prefix", "vein"); w.key("images"); w.begin_array(); w.str("8"); w.u64(0); w.end_array(); w.end_object(); w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Validates a ComfyUI output filename/subfolder strictly against path traversal before `GET /view`.
+pub fn is_safe_comfy_part(part: str, allow_empty: bool) -> bool {
+    if part.is_empty() { return allow_empty }
+    if part.len() > 128 || part.contains("..") || part.contains("/") || part.contains("\\") || has_control_chars(part) { return false }
+    true
+}
+
+/// Whether ComfyUI ended this one with an error.
+pub fn comfyui_failed(raw: str, prompt_id: str) -> bool {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(raw)
+    let .Some(root) = parsed else { return false }
+    let .Some(job) = root.get_view(prompt_id) else { return false }
+    match job.get_view("status") { .Some(st) => match st.get_view("status_str") { .Some(w) => (w.as_str() ?? "") == "error", .None => false }, .None => false }
+}
+
+/// Why ComfyUI did not take a job, in its own words.
+pub fn comfyui_refusal(raw: str) -> str {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(raw)
+    let .Some(root) = parsed else { return "" }
+    let .Some(e) = root.get_view("error") else { return "" }
+    let why = if e.get_view("message") is .Some(m) { m.as_str() ?? "" } else { e.as_str() ?? "" }
+    let more = if e.get_view("details") is .Some(d) { d.as_str() ?? "" } else { "" }
+    shorten(visible(if more.is_empty() { why } else { "$why. $more" }), 300)
+}
+
+/// Parses ComfyUI `/history/<prompt_id>` JSON and extracts `(filename, subfolder, kind)` if finished.
+pub fn parse_comfyui_history(raw: str, prompt_id: str) -> Option<(str, str, str)> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    let .Ok(root) = parsed else { return .None }
+    let .Some(job) = root.get_view(prompt_id) else { return .None }
+    let .Some(outputs) = job.get_view("outputs") else { return .None }
+    let enc = outputs.encode()
+    let cur = std.json.Cursor.new(std.bytes.of_str(enc))
+    loop {
+        let next: Result<Option<std.json.Field>, std.json.Bad> = try cur.next_field()
+        let .Ok(.Some(f)) = next else { break }
+        let k_opt: Option<str> = try std.text.from_utf8_slice(f.key_raw)
+        let .Some(key_name) = k_opt else { continue }
+        if outputs.get_view(key_name) is .Some(node) && node.get_view("images") is .Some(imgs) && imgs.at_view(0) is .Some(im) {
+            let fname = if im.get_view("filename") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let sub = if im.get_view("subfolder") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let kind = if im.get_view("type") is .Some(v) { v.as_str() ?? "output" } else { "output" }
+            if is_safe_comfy_part(fname, false) && is_safe_comfy_part(sub, true) && is_safe_comfy_part(kind, false) {
+                return .Some((fname, sub, kind))
+            }
+        }
+    }
+    .None
+}

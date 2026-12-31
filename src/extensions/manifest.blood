@@ -1,0 +1,314 @@
+/// Extension manifests (`vein.json`), command items, and plain permission descriptions.
+namespace vein
+
+pub const EXT_PROTOCOL: u64 = 1
+const PERMISSIONS_MAX: u64 = 24
+
+/// One command offered by an interactive extension.
+@derive(Eq, std.Json) pub struct ExtCommand {
+    name: str = ""
+    title: str = ""
+    description: str = ""
+    icon: str = ""
+    keywords: Vec<str> = []
+    /// Apps that this command suits, instead of those of the extension.
+    apps: Vec<str> = []
+    /// How often it may run by itself once the user switched that on (`EXT-20`), such as `15m`.
+    every: str = ""
+    /// Whether it also puts lines into Vein's menu then (`EXT-21`).
+    menu: bool = false
+}
+
+/// An extension whose files another one uses, as they are now.
+@derive(Eq, std.Json) pub struct NeededExt { name: str = "", folder: str = "", run: Vec<str> = [], digest: str = "" }
+
+/// One user-configurable preference declared in `vein.json` (`EXT-18`).
+@derive(Eq, std.Json) pub struct ExtPref {
+    name: str = ""
+    title: str = ""
+    @std.Json(rename: "type") kind: str = "text"
+    @std.Json(rename: "default") default_val: str = ""
+    placeholder: str = ""
+    required: bool = false
+}
+
+/// What an extension declares in `vein.json`.
+@derive(Eq, std.Json) pub struct ExtManifest {
+    name: str = ""
+    title: str = ""
+    version: str = ""
+    protocol: u64 = 0
+    icon: str = ""
+    description: str = ""
+    run: Vec<str> = []
+    commands: Vec<ExtCommand> = []
+    permissions: Vec<str> = []
+    /// Optional user preferences (`EXT-18`).
+    preferences: Vec<ExtPref> = []
+    /// Optional `"source"` mode to contribute live Home search results when trusted (`EXT-24`).
+    mode: str = ""
+    /// Optional `true` when this extension also acts as an MCP server (`EXT-25`).
+    mcp: bool = false
+    /// Apps it suits: names, identifiers, or kinds such as `kind:browser` (`CTX-08`). It is offered while one of them is in front.
+    apps: Vec<str> = []
+    /// Programs and other extensions it cannot do without (`EXT-42`).
+    needs: ExtNeeds = ExtNeeds {}
+    /// Services the user can sign in to for it (`EXT-22`).
+    sign_in: Vec<ExtService> = []
+    /// The extensions it uses, and the key it is signed with. Both are filled in when loaded, never read from JSON.
+    beside: Vec<NeededExt> = []
+    signer: str = ""
+    /// The extension's folder on disk; filled in when loaded, never read from JSON.
+    folder: str = ""
+    /// SHA-256 of `vein.json` and every file beside it; filled in when loaded.
+    digest: str = ""
+    /// Where updates come from, when Vein knows it; filled in when loaded, never read from JSON.
+    source: str = ""
+}
+
+/// Parses and validates a `vein.json` file. Returns `.None` when required fields are missing or unsupported.
+pub fn parse_manifest(folder: str, text: str) -> Option<ExtManifest> {
+    let parsed: Option<ExtManifest> = try std.json.decode<ExtManifest>(text)
+    let .Some(m) = parsed else { return .None }
+    let name = m.name.trim()
+    // The page that asks for consent has to be readable.
+    if m.permissions.len() > PERMISSIONS_MAX || m.run.len() > 32 || m.title.len() > 120 || m.version.len() > 40 || visible(m.title) != m.title { return .None }
+    for p in m.permissions { if p.len() > 120 || has_control_chars(p) || visible(p) != p { return .None } }
+    if m.protocol != EXT_PROTOCOL || !valid_ext_name(name) { return .None }
+    if m.run.is_empty() || m.run[0].trim().is_empty() || !needs_problem(m.needs).is_empty() { return .None }
+    let cmds: Vec<ExtCommand> = []
+    for c in m.commands {
+        let cname = c.name.trim()
+        if !valid_ext_name(cname) { continue }
+        let title = c.title.trim()
+        cmds.push(ExtCommand {
+            name: cname.clone()
+            title: if title.is_empty() { cname } else { title }
+            description: c.description.trim()
+            icon: c.icon.trim()
+            keywords: c.keywords.clone()
+            apps: tidy_apps(if c.apps.is_empty() { m.apps } else { c.apps })
+            every: if read_every(c.every) == 0 { "" } else { c.every.trim() }
+            menu: c.menu && read_every(c.every) > 0
+        })
+    }
+    if cmds.is_empty() { return .None }
+    let title = m.title.trim()
+    let perms: Vec<str> = []
+    for p in m.permissions {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() && !perms.contains(trimmed) { perms.push(trimmed) }
+    }
+    let prefs: Vec<ExtPref> = []
+    for pr in m.preferences {
+        let pname = pr.name.trim()
+        // What is typed is shown, and the file is plain text, so a password cannot be asked for yet.
+        if !valid_ext_name(pname) || lower(pr.kind.trim()) == "password" { continue }
+        let ptitle = pr.title.trim()
+        prefs.push(ExtPref {
+            name: pname.clone(), title: if ptitle.is_empty() { pname } else { ptitle }
+            kind: pr.kind.trim(), default_val: pr.default_val.clone(), placeholder: pr.placeholder.trim(), required: pr.required
+        })
+        if prefs.len() >= 16 { break }
+    }
+    .Some(ExtManifest {
+        name: name.clone()
+        title: if title.is_empty() { name } else { title }
+        version: m.version.trim()
+        protocol: m.protocol
+        icon: m.icon.trim()
+        description: m.description.trim()
+        run: m.run.clone()
+        commands: cmds
+        permissions: perms
+        preferences: prefs
+        mode: lower(m.mode.trim())
+        mcp: m.mcp
+        apps: tidy_apps(m.apps)
+        needs: ExtNeeds { programs: m.needs.programs.clone(), extensions: [x.clone() for x in m.needs.extensions if x != name] }
+        sign_in: tidy_services(m.sign_in, perms)
+        folder: folder.clone()
+    })
+}
+
+/// At most 32 names, none of them long.
+fn tidy_apps(apps: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in apps { let name = a.trim(); if !name.is_empty() && name.len() <= 100 && out.len() < 32 && !out.contains(name) { out.push(name) } }
+    out
+}
+
+/// Vein does not look at folders that begin with a dot, and uses such names itself.
+pub fn valid_ext_name(name: str) -> bool { valid_safe_name(name) && !name.starts_with(".") }
+
+/// Stands where a fingerprint would, when there are too many files to look at. Such code does not run.
+pub const TOO_MUCH_CODE: str = "too much code"
+
+/// The target identifier for one command of an extension.
+pub fn ext_target(ext_name: str, cmd_name: str) -> str { "ext:$ext_name/$cmd_name" }
+
+/// Splits `"ext:name/command"` back into its extension and command names.
+pub fn parse_ext_target(target: str) -> Option<(str, str)> {
+    if !target.starts_with("ext:") { return .None }
+    let rest = target[4..target.len()].clone()
+    let at: Option<u64> = try rest.find("/")
+    let .Some(cut) = at else { return .None }
+    let ext_name = rest[0..cut].clone()
+    let cmd_name = rest[cut + 1..rest.len()].clone()
+    if ext_name.is_empty() || cmd_name.is_empty() { return .None }
+    .Some((ext_name, cmd_name))
+}
+
+/// Turns one command of an extension into a searchable item.
+pub fn ext_item(ext: ExtManifest, cmd: ExtCommand) -> Item {
+    let chosen_icon = if !cmd.icon.is_empty() { cmd.icon.clone() } else { ext.icon.clone() }
+    let (symbol, emoji) = ext_icon_parts(chosen_icon, "puzzlepiece.extension.fill")
+    let detail = if !cmd.description.is_empty() { cmd.description.clone() } else if cmd.title != ext.title { ext.title.clone() } else { ext.description.clone() }
+    let words = "${ext.name} ${ext.title} ${cmd.name} ${cmd.description} ${ext.description} ${std.text.join(cmd.keywords, " ")} extension"
+    Item { kind: .Extension, title: cmd.title.clone(), detail, target: ext_target(ext.name, cmd.name), symbol, emoji, words }
+}
+
+/// Splits an emoji or SF Symbol name for drawing; falls back to `fallback` when empty or a file path.
+pub fn ext_icon_parts(icon: str, fallback: str) -> (str, str) {
+    let t = icon.trim()
+    if t.is_empty() || t.contains("/") { return (fallback.clone(), "") }
+    if t.byte(0) >= 128 { ("", t) } else { (t, "") }
+}
+
+/// Plain-English explanation of one declared permission.
+pub fn describe_permission(perm: str) -> str {
+    let p = perm.trim()
+    if p == "clipboard:read" { return "Read your clipboard" }
+    if p == "clipboard:write" { return "Copy to your clipboard" }
+    if p == "run" { return "Run programs on this computer" }
+    if p == "notify" { return "Show notifications" }
+    if p == "ai" { return "Use AI models" }
+    if p.starts_with("network:") {
+        let host = p[8..p.len()].trim()
+        return if host.is_empty() || host == "*" { "Connect to the internet" } else { "Connect to $host" }
+    }
+    if p.starts_with("files:") {
+        let where = p[6..p.len()].trim()
+        return if where.is_empty() || where == "*" { "Read and write files" }
+            else if !is_path(where) { "Read and write files in $where, which is no full path and so opens nothing" } else { "Read and write files in $where" }
+    }
+    "Permission: $p"
+}
+
+/// Fingerprint of an extension's name, folder, command, declared permissions and content digest.
+pub fn trust_key(ext: ExtManifest) -> str {
+    let perms = ext.permissions.clone()
+    perms.sort()
+    // Code of another extension that it uses runs with it, so a change there asks again too.
+    let beside = std.text.join(["|${x.name}:${x.digest}" for x in ext.beside], "")
+    "${ext.name}|${ext.folder}|${std.json.encode(ext.run)}|${std.text.join(perms, ",")}|${ext.digest}$beside"
+}
+
+/// Orders permissions with the highest-risk capabilities first so nothing sensitive can be buried.
+pub fn sorted_permissions_for_display(perms: Vec<str>) -> Vec<str> {
+    let out = perms.clone()
+    out.sort_by { a, b =>
+        let by = perm_risk(b).cmp(perm_risk(a))
+        if by == .Equal { a.cmp(b) } else { by }
+    }
+    out
+}
+
+fn perm_risk(perm: str) -> u64 {
+    let p = perm.trim()
+    if p == "run" { 6 }
+    else if p.starts_with("files:") { 5 }
+    else if p == "clipboard:read" { 4 }
+    else if p == "clipboard:write" { 3 }
+    else if p.starts_with("network:") { 2 }
+    else if p == "ai" { 1 }
+    else { 0 }
+}
+
+/// Enforces declared permissions and safe URL/path schemes on host-mediated extension actions.
+pub fn ext_allows_action(ext: ExtManifest, a: ExtAction) -> Result<(), str> {
+    match a.kind {
+        "copy" | "paste" => {
+            if !ext.permissions.contains("clipboard:write") {
+                return .Err("${ext.title} did not declare clipboard:write permission.")
+            }
+            .Ok(())
+        }
+        "reveal" => {
+            if !has_files_perm(ext.permissions) {
+                return .Err("${ext.title} did not declare files permission.")
+            }
+            if !files_perm_covers(ext.permissions, a.target.trim()) { return .Err("${ext.title} may not show files there.") }
+            if a.target.trim().is_empty() || is_unc_path(a.target) || has_control_chars(a.target) {
+                return .Err("Refused to reveal an unsafe path.")
+            }
+            .Ok(())
+        }
+        "open" => {
+            let t = a.target.trim()
+            if t.is_empty() || is_unc_path(t) || has_control_chars(t) {
+                return .Err("Refused to open an unsafe target.")
+            }
+            let low = lower(t)
+            if low.starts_with("mailto:") { return .Ok(()) }
+            if low.starts_with("https://") || low.starts_with("http://") {
+                if !ext_allows_network_url(ext.permissions, t) {
+                    return .Err("${ext.title} is not allowed to open this network domain.")
+                }
+                return .Ok(())
+            }
+            if is_path(t) {
+                if ext.permissions.contains("run") { return .Ok(()) }
+                if files_perm_covers(ext.permissions, t) {
+                    return if runs_when_opened(t) { .Err("${ext.title} did not declare run permission to open programs.") } else { .Ok(()) }
+                }
+                if has_files_perm(ext.permissions) { return .Err("${ext.title} may not open files there.") }
+                return .Err("${ext.title} did not declare files or run permission to open local paths.")
+            }
+            .Err("Refused to open disallowed link scheme.")
+        }
+        _ => .Ok(())
+    }
+}
+
+/// Whether a declared `files:<folder>` holds `target`. A bare `files:` or `files:*` holds everything.
+fn files_perm_covers(perms: Vec<str>, target: str) -> bool {
+    if target.replace("\\", "/").contains("/../") || target.ends_with("/..") { return false }
+    let place = home_relative(target)
+    for p in perms {
+        if !p.starts_with("files:") { continue }
+        let rule = p[6..p.len()].trim()
+        if rule.is_empty() || rule == "*" { return true }
+        let folder = home_relative(rule)
+        while folder.len() > 1 && folder.ends_with("/") { folder = folder[0..folder.len() - 1].clone() }
+        if place == folder || place.starts_with("$folder/") { return true }
+    }
+    false
+}
+
+/// Whether the system can hold it to what it declares. Not when it starts other programs, which have to work as everywhere.
+pub fn is_fenced(ext: ExtManifest) -> bool { can_fence() && !ext.permissions.contains("run") }
+
+pub fn files_rules(perms: Vec<str>) -> Vec<str> { [p[6..p.len()].trim() for p in perms if p.starts_with("files:")] }
+
+pub fn has_network_perm(perms: Vec<str>) -> bool { for p in perms { if p.starts_with("network:") { break true } } else { false } }
+
+fn has_files_perm(perms: Vec<str>) -> bool {
+    for p in perms { if p.starts_with("files:") { return true } }
+    false
+}
+
+/// Enforces `network:<domain>` permission rules when an extension declares network restrictions (`SAFE-09`).
+fn ext_allows_network_url(perms: Vec<str>, url: str) -> bool {
+    let net_rules: Vec<str> = []
+    for p in perms { if p.starts_with("network:") { net_rules.push(lower(p[8..p.len()].trim())) } }
+    if net_rules.is_empty() { return true }
+    let parsed: Option<std.url.Url> = try std.url.parse(url)
+    let .Some(u) = parsed else { return false }
+    let host = lower(u.host)
+    if host.is_empty() { return false }
+    for rule in net_rules {
+        if rule == "*" || host == rule || host.ends_with(".$rule") { return true }
+    }
+    false
+}

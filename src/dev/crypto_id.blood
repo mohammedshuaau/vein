@@ -1,0 +1,166 @@
+/// Hashes (`DEV-06`), UUID v4/v7 (`DEV-07`), ULID (`DEV-08`), and CSPRNG passwords (`DEV-13`).
+namespace vein
+
+const CROCKFORD: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+const PW_STRONG: str = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*()-_=+[]?"
+const PW_ALNUM: str = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+/// With eleven bits for each word it takes this many to be out of reach for a computer that tries them all.
+const PHRASE_LEAST: u64 = 7
+const PHRASE_MOST: u64 = 24
+
+/// Computes MD5, SHA-256, and SHA-512 hex digests of `text`.
+pub fn dev_hashes(text: str) -> DevOut {
+    let raw = std.bytes.of_str(text)
+    let m5 = std.enc.hex_str(std.crypto.md5(raw))
+    let s256 = std.enc.hex_str(std.crypto.sha256(raw))
+    let s512 = std.enc.hex_str(std.crypto.sha512(raw))
+    let out = "SHA-256:\n$s256\n\nSHA-512:\n$s512\n\nMD5 (legacy checksum only):\n$m5"
+    DevOut { ok: true, text: out, copy: s256 }
+}
+
+/// Builds an RFC 4122 UUID v4 string from 16 cryptographically random bytes.
+pub fn uuid_v4_from_bytes(raw: [u8]) -> str {
+    if raw.len() < 16 { return std.Uuid.nil().text() }
+    let b: Vec<u8> = [raw[i] for i in 0..16u64]
+    b[6] = (b[6] & 0x0f) | 0x40
+    b[8] = (b[8] & 0x3f) | 0x80
+    let hex = std.enc.hex_str(b)
+    "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+/// Builds an RFC 9562 UUID v7 string from Unix milliseconds and 10 random bytes.
+pub fn uuid_v7_from_bytes(now_ms: u64, raw: [u8]) -> str {
+    if raw.len() < 10 { return std.Uuid.nil().text() }
+    let ms = now_ms & 0xffffffffffff
+    let rand_a = ((raw[0].to_u64() << 8) | raw[1].to_u64()) & 0x0fff
+    let rand_b: u64 = 0
+    for i in 2..10u64 { rand_b = (rand_b << 8) | raw[i].to_u64() }
+    rand_b &= std.uuid.LOW_BITS
+    std.Uuid.v7_from(ms, rand_a, rand_b).text()
+}
+
+/// Inspects a UUID string, showing its version and (for v7) embedded UTC timestamp.
+pub fn dev_uuid_inspect(raw: str) -> DevOut {
+    let t = raw.trim()
+    let parsed = match try std.Uuid.parse(t) {
+        .Ok(u) => u
+        .Err(_) => return DevOut { ok: false, text: "Invalid UUID: expected 8-4-4-4-12 hexadecimal format.", copy: "" }
+    }
+    let canon = parsed.text()
+    let ver = parsed.version()
+    let lines: Vec<str> = ["UUID:    $canon", "Version: v$ver"]
+    if ver == 7 {
+        let hex_ms = "${canon[0..8]}${canon[9..13]}"
+        if parse_hex_u64(hex_ms) is .Some(ms) {
+            lines.push("Time:    ${iso_utc_from_unix((ms / 1000).to_i64())} (${ms % 1000} ms)")
+            lines.push("Unix ms: $ms")
+        }
+    }
+    DevOut { ok: true, text: std.text.join(lines, "\n"), copy: canon }
+}
+
+/// Builds a 26-character Crockford Base32 ULID from Unix milliseconds and 10 random bytes.
+pub fn ulid_from_bytes(now_ms: u64, raw: [u8]) -> str {
+    let ms = now_ms & 0xffffffffffff
+    let time_chars: Vec<str> = ["" for _ in 0..10u64]
+    let v = ms
+    for i in 0..10u64 {
+        let d = v % 32
+        time_chars[9 - i] = CROCKFORD[d..d + 1].clone()
+        v /= 32
+    }
+    let rand_chars: Vec<str> = Vec.with_capacity(16)
+    if raw.len() >= 10 {
+        // Pack 80 bits (10 bytes) into 16 5-bit Crockford symbols, MSB first.
+        let acc: u64 = 0
+        let bits: u64 = 0
+        for i in 0..10u64 {
+            acc = (acc << 8) | raw[i].to_u64()
+            bits += 8
+            while bits >= 5 {
+                bits -= 5
+                let d = (acc >> bits) & 31
+                rand_chars.push(CROCKFORD[d..d + 1].clone())
+            }
+        }
+    }
+    if rand_chars.len() < 16 {
+        let need = 16 - rand_chars.len()
+        rand_chars.reserve(need)
+        for _ in 0..need { rand_chars.push("0") }
+    }
+    "${std.text.join(time_chars, "")}${std.text.join(rand_chars, "")}"
+}
+
+/// Validates a ULID and extracts its embedded 48-bit millisecond timestamp.
+pub fn dev_ulid_inspect(raw: str) -> DevOut {
+    let t = raw.trim()
+    if t.len() != 26 { return DevOut { ok: false, text: "Invalid ULID: expected 26 Crockford Base32 characters.", copy: "" } }
+    let ms: u64 = 0
+    for i in 0..26u64 {
+        let .Some(d) = crockford_val(t.byte(i)) else {
+            return DevOut { ok: false, text: "Invalid ULID: illegal character at position ${i + 1}.", copy: "" }
+        }
+        if i == 0 && d > 7 { return DevOut { ok: false, text: "Invalid ULID: timestamp overflow (first char must be 0–7).", copy: "" } }
+        if i < 10 { ms = ms * 32 + d }
+    }
+    let secs = (ms / 1000).to_i64()
+    let out = "ULID:    $t\nTime:    ${iso_utc_from_unix(secs)} (${ms % 1000} ms)\nUnix ms: $ms"
+    DevOut { ok: true, text: out, copy: iso_utc_from_unix(secs) }
+}
+
+/// Generates an unbiased password or passphrase from OS CSPRNG bytes (`DEV-13`).
+pub fn password_from_bytes(length_in: u64, mode: str, raw: [u8]) -> DevOut {
+    let m = lower(mode.trim())
+    if m == "passphrase" || m == "words" {
+        let count = std.num.clamp<u64>(length_in, PHRASE_LEAST, PHRASE_MOST)
+        if raw.len() < count * 2 { return DevOut { ok: false, text: "Not enough random bytes to build a passphrase.", copy: "" } }
+        let all = phrase_words()
+        // Two bytes for each, of which the list needs eleven bits, so every word is as likely as the others.
+        let phrase = std.text.join([all[(raw[i * 2].to_u64() * 256 + raw[i * 2 + 1].to_u64()) % PHRASE_WORDS].clone() for i in 0..count], "-")
+        let bits = count * PHRASE_BITS
+        return DevOut {
+            ok: true
+            text: "$phrase\n\nMode: passphrase ($count words, ~$bits bits entropy). Fewer than $PHRASE_LEAST words could be guessed\nGenerated from OS secure random. Copying it keeps it out of clipboard histories."
+            copy: phrase, secret: true
+        }
+    }
+    let len = if length_in < 8 { 8 } else if length_in > 128 { 128 } else { length_in }
+    let alpha = if m == "alnum" { PW_ALNUM } else { PW_STRONG }
+    let n = alpha.len()
+    let limit = (256 / n) * n
+    let out = ""
+    let cursor: u64 = 0
+    while out.len() < len && cursor < raw.len() {
+        let b = raw[cursor].to_u64()
+        cursor += 1
+        if b < limit {
+            let idx = b % n
+            out.push(alpha[idx..idx + 1])
+        }
+    }
+    if out.len() < len { return DevOut { ok: false, text: "Not enough random bytes to build password.", copy: "" } }
+    let bits = std.f64.round(len.to_f64() * (std.f64.ln(n.to_f64()) / std.f64.ln(2.0))).to_u64()
+    DevOut {
+        ok: true
+        text: "$out\n\nLength: $len chars · Alphabet: $n · Entropy: ~$bits bits\nGenerated from OS secure random. Copying it keeps it out of clipboard histories."
+        copy: out, secret: true
+    }
+}
+
+fn crockford_val(b: u8) -> Option<u64> {
+    let c = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+    if c == 'O' { return .Some(0) }
+    if c == 'I' || c == 'L' { return .Some(1) }
+    for i in 0..CROCKFORD.len() { if CROCKFORD.byte(i) == c { return .Some(i) } }
+    .None
+}
+
+fn parse_hex_u64(s: str) -> Option<u64> {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let .Some(d) = hex_digit(s.byte(i)) else { return .None }
+        v = v * 16 + d
+    }
+    .Some(v)
+}

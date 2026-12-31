@@ -1,0 +1,331 @@
+/// The JSON-RPC 2.0 line protocol between Vein and an interactive extension.
+namespace vein
+
+/// Safety ceilings for what an extension may send back.
+pub const EXT_ITEMS_MAX: u64 = 500
+pub const EXT_ACTIONS_MAX: u64 = 32
+pub const EXT_MARKDOWN_MAX: u64 = 102400
+pub const EXT_LINE_MAX: u64 = 2097152
+pub const EXT_STR_MAX: u64 = 4096
+pub const EXT_TARGET_MAX: u64 = 65536
+pub const EXT_STACK_MAX: u64 = 16
+
+/// One action an extension offers on an item or detail view.
+@derive(Eq, std.Json) pub struct ExtAction {
+    title: str = ""
+    @std.Json(rename: "do") kind: str = ""
+    target: str = ""
+    icon: str = ""
+}
+
+/// One row in an extension's list view.
+@derive(Eq, std.Json) pub struct ExtItem {
+    id: str = ""
+    title: str = ""
+    subtitle: str = ""
+    icon: str = ""
+    accessory: str = ""
+    markdown: str = ""
+    actions: Vec<ExtAction> = []
+}
+
+/// One input field in an extension Form view (`EXT-16`).
+@derive(Eq, std.Json) pub struct ExtField {
+    name: str = ""
+    title: str = ""
+    @std.Json(rename: "type") kind: str = "text"
+    value: str = ""
+    placeholder: str = ""
+    required: bool = false
+    options: Vec<Choice> = []
+}
+
+/// A screen an extension can ask Vein to draw (`EXT-13` List, `EXT-14` Grid, `EXT-15` Detail, `EXT-16` Form).
+@derive(Eq) pub enum ExtView {
+    List { title: str, placeholder: str, empty: str, live: bool, items: Vec<ExtItem> }
+    Grid { title: str, placeholder: str, empty: str, columns: u64, live: bool, items: Vec<ExtItem> }
+    Detail { title: str, markdown: str, actions: Vec<ExtAction> }
+    /// `form` is a name of its own choosing that comes back with what was filled in, because its process may have ended meanwhile.
+    Form { title: str, submit_title: str, fields: Vec<ExtField>, form: str = "" }
+}
+
+/// One key-value entry for extension preferences (`EXT-18`) or local storage (`EXT-19`).
+@derive(Eq, std.Json) pub struct ExtKv { key: str = "", value: str = "" }
+
+/// Optional key-value storage updates returned by an extension (`EXT-19`).
+@derive(Eq) pub struct ExtStorageOps {
+    set: Vec<ExtKv> = []
+    del: Vec<str> = []
+}
+
+@derive(Copy, std.Json) struct RpcId { id: u64 = 0 }
+
+/// Whether a line is the answer to this request. One that cannot be read counts, so that somebody hears of it.
+pub fn answers_request(line: str, req: u64) -> bool {
+    let head: Option<RpcId> = try std.json.decode<RpcId>(line)
+    match head { .Some(h) => h.id == req || h.id == 0, .None => true }
+}
+
+@derive(std.Json) struct RpcAsked { command: str = "" }
+@derive(std.Json) struct RpcHead { method: str = "", params: RpcAsked = RpcAsked {} }
+
+/// What a request of Vein asks for, and of which command.
+pub fn request_head(line: str) -> (str, str) {
+    let head: Option<RpcHead> = try std.json.decode<RpcHead>(line)
+    match head { .Some(h) => (h.method.clone(), h.params.command.clone()), .None => ("", "") }
+}
+
+/// A decoded reply from an extension.
+@derive(Eq) pub enum ExtReply {
+    ShowView { id: u64, view: ExtView, storage: ExtStorageOps = ExtStorageOps {} }
+    ActionDone { id: u64, message: str, close: bool, refresh: bool, storage: ExtStorageOps = ExtStorageOps {} }
+    Error { id: u64, message: str }
+}
+
+@derive(std.Json) struct RpcError { code: i64 = 0, message: str = "" }
+
+@derive(std.Json) struct RpcResult {
+    view: str = ""
+    title: str = ""
+    placeholder: str = ""
+    empty: str = ""
+    columns: u64 = 3
+    live: bool = false
+    items: Vec<ExtItem> = []
+    markdown: str = ""
+    actions: Vec<ExtAction> = []
+    submit_title: str = ""
+    fields: Vec<ExtField> = []
+    form: str = ""
+    storage_set: Vec<ExtKv> = []
+    storage_del: Vec<str> = []
+    message: str = ""
+    close: bool = false
+    refresh: bool = false
+}
+
+@derive(std.Json) struct RpcEnvelope {
+    jsonrpc: str = ""
+    id: u64 = 0
+    result: Option<RpcResult> = .None
+    error: Option<RpcError> = .None
+}
+
+/// Builds a JSON-RPC `open` request line, optionally embedding saved preferences & local storage (`EXT-18`, `EXT-19`).
+pub fn encode_open(id: u64, command: str, prefs: Vec<ExtKv> = [], storage: Vec<ExtKv> = [], tokens: Vec<ExtKv> = [], method: str = "open") -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        w.field_u64("id", id)
+        w.field_str("method", method)
+        w.field_object("params") { mut w =>
+            w.field_str("command", command)
+            if !prefs.is_empty() {
+                w.field_object("prefs") { mut w => for kv in prefs { w.field_str(kv.key, kv.value) } }
+            }
+            if !storage.is_empty() {
+                w.field_object("storage") { mut w => for kv in storage { w.field_str(kv.key, kv.value) } }
+            }
+            if !tokens.is_empty() {
+                w.field_object("tokens") { mut w => for kv in tokens { w.field_str(kv.key, kv.value) } }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Builds a JSON-RPC `query` request line for live search views.
+pub fn encode_query(id: u64, command: str, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        w.field_u64("id", id)
+        w.field_str("method", "query")
+        w.field_object("params") { mut w =>
+            w.field_str("command", command)
+            w.field_str("text", text)
+        }
+    }
+    w.finish()
+}
+
+/// Parameters for a JSON-RPC `action` request.
+@derive(Eq) pub struct ActionCall { command: str, item_id: str, action: str, target: str }
+
+/// Builds a JSON-RPC `action` request line for `run` and `push` actions.
+pub fn encode_action(id: u64, call: ActionCall) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        w.field_u64("id", id)
+        w.field_str("method", "action")
+        w.field_object("params") { mut w =>
+            w.field_str("command", call.command)
+            w.field_str("id", call.item_id)
+            w.field_str("action", call.action)
+            w.field_str("target", call.target)
+        }
+    }
+    w.finish()
+}
+
+/// Builds a JSON-RPC `submit` request line for Form views (`EXT-16`).
+pub fn encode_submit(id: u64, command: str, form: str, values: Vec<ExtKv>) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        w.field_u64("id", id)
+        w.field_str("method", "submit")
+        w.field_object("params") { mut w =>
+            w.field_str("command", command)
+            if !form.is_empty() { w.field_str("form", form) }
+            w.field_object("values") { mut w =>
+                for kv in values { w.field_str(kv.key, kv.value) }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Builds a JSON-RPC `close` notification (no id).
+pub fn encode_close(command: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        w.field_str("method", "close")
+        w.field_object("params") { mut w => w.field_str("command", command) }
+    }
+    w.finish()
+}
+
+/// Parses one JSON-RPC response line into a bounded, validated reply.
+pub fn parse_reply(line: str) -> ExtReply {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .Error { id: 0, message: "Extension returned an empty reply." } }
+    let decoded: Option<RpcEnvelope> = try std.json.decode<RpcEnvelope>(trimmed)
+    let .Some(env) = decoded else { return .Error { id: 0, message: "Extension sent a reply Vein could not read." } }
+    if env.error is .Some(err) {
+        let msg = err.message.trim()
+        return .Error { id: env.id, message: if msg.is_empty() { "Extension reported an error." } else { cap_str(msg, EXT_STR_MAX) } }
+    }
+    let .Some(res) = env.result else { return .Error { id: env.id, message: "Extension reply had no result." } }
+    let storage = ExtStorageOps { set: res.storage_set.clone(), del: res.storage_del.clone() }
+    match res.view.trim() {
+        "list" => .ShowView {
+            id: env.id, storage
+            view: .List {
+                title: cap_str(res.title.trim(), EXT_STR_MAX), placeholder: cap_str(res.placeholder.trim(), 256)
+                empty: cap_str(res.empty.trim(), EXT_STR_MAX), live: res.live, items: clean_items(res.items)
+            }
+        }
+        "grid" => .ShowView {
+            id: env.id, storage
+            view: .Grid {
+                title: cap_str(res.title.trim(), EXT_STR_MAX), placeholder: cap_str(res.placeholder.trim(), 256), empty: cap_str(res.empty.trim(), EXT_STR_MAX)
+                columns: std.num.clamp<u64>(if res.columns == 0 { 3 } else { res.columns }, 2, 4)
+                live: res.live, items: clean_items(res.items)
+            }
+        }
+        "detail" => .ShowView {
+            id: env.id, storage
+            view: .Detail { title: cap_str(res.title.trim(), EXT_STR_MAX), markdown: cap_markdown(res.markdown), actions: clean_actions(res.actions) }
+        }
+        "form" => .ShowView {
+            id: env.id, storage
+            view: .Form {
+                title: cap_str(res.title.trim(), EXT_STR_MAX)
+                submit_title: if res.submit_title.trim().is_empty() { "Submit" } else { cap_str(res.submit_title.trim(), 48) }
+                fields: clean_fields(res.fields), form: cap_str(res.form, EXT_STR_MAX)
+            }
+        }
+        "" => .ActionDone { id: env.id, message: cap_str(res.message.trim(), EXT_STR_MAX), close: res.close, refresh: res.refresh, storage }
+        other => .Error { id: env.id, message: "Unsupported extension view: ${cap_str(other, 64)}" }
+    }
+}
+
+const EXT_OPTIONS_MAX: u64 = 200
+
+fn clean_options(options: Vec<Choice>) -> Vec<Choice> {
+    [Choice { title: cap_str(options[i].title, 256), value: cap_str(options[i].value, EXT_STR_MAX) } for i in 0..std.num.min<u64>(options.len(), EXT_OPTIONS_MAX)]
+}
+
+fn clean_fields(fields: Vec<ExtField>) -> Vec<ExtField> {
+    let out: Vec<ExtField> = []
+    for f in fields {
+        if out.len() >= 12 { break }
+        let name = cap_str(f.name.trim(), 64)
+        let title = cap_str(f.title.trim(), 128)
+        if name.is_empty() { continue }
+        let kind = f.kind.trim()
+        // Never draw cleartext password fields (`EXT-03` security rule).
+        if kind == "password" { continue }
+        out.push(ExtField {
+            name: name.clone(), title: if title.is_empty() { name } else { title }
+            kind: if kind == "dropdown" { "dropdown" } else { "text" }
+            // It comes back when the form is sent, so a part of it would take the place of the whole.
+            value: cap_str(f.value, EXT_TARGET_MAX), placeholder: cap_str(f.placeholder.trim(), 256)
+            required: f.required, options: clean_options(f.options)
+        })
+    }
+    out
+}
+
+/// Whether `kind` is one of the built-in action verbs.
+pub fn valid_action_kind(kind: str) -> bool {
+    kind == "open" || kind == "reveal" || kind == "copy" || kind == "paste" || kind == "run" || kind == "push"
+}
+
+/// The symbol shown beside an extension action in the action menu.
+pub fn action_symbol(a: ExtAction) -> str {
+    if !a.icon.is_empty() && a.icon.byte(0) < 128 && !a.icon.contains("/") { return a.icon.clone() }
+    match a.kind {
+        "open" => "arrow.up.forward.app.fill"
+        "reveal" => "folder.fill"
+        "copy" => "doc.on.doc.fill"
+        "paste" => "doc.on.clipboard.fill"
+        "push" => "chevron.right.circle.fill"
+        _ => "bolt.fill"
+    }
+}
+
+fn clean_actions(actions: Vec<ExtAction>) -> Vec<ExtAction> {
+    let out: Vec<ExtAction> = []
+    for a in actions {
+        if out.len() >= EXT_ACTIONS_MAX { break }
+        let title = cap_str(a.title.trim(), EXT_STR_MAX)
+        let kind = a.kind.trim()
+        if title.is_empty() || !valid_action_kind(kind) { continue }
+        out.push(ExtAction { title, kind, target: cap_str(a.target, EXT_TARGET_MAX), icon: cap_str(a.icon.trim(), 128) })
+    }
+    out
+}
+
+fn clean_items(items: Vec<ExtItem>) -> Vec<ExtItem> {
+    let out: Vec<ExtItem> = []
+    for item in items {
+        if out.len() >= EXT_ITEMS_MAX { break }
+        let title = cap_str(item.title.trim(), EXT_STR_MAX)
+        if title.is_empty() { continue }
+        out.push(ExtItem {
+            id: if item.id.is_empty() { "${out.len()}" } else { cap_str(item.id, EXT_STR_MAX) }
+            title
+            subtitle: cap_str(item.subtitle.trim(), EXT_STR_MAX)
+            icon: cap_str(item.icon.trim(), 128)
+            accessory: cap_str(item.accessory.trim(), 256)
+            markdown: cap_markdown(item.markdown)
+            actions: clean_actions(item.actions)
+        })
+    }
+    out
+}
+
+fn cap_str(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    text[0..text.floor_char_boundary(max)].clone()
+}
+
+fn cap_markdown(text: str) -> str {
+    if text.len() <= EXT_MARKDOWN_MAX { return text.clone() }
+    let cut = text.floor_char_boundary(EXT_MARKDOWN_MAX)
+    "${text[0..cut]}\n\n… truncated."
+}

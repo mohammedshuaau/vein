@@ -1,0 +1,223 @@
+/// IO worker helpers for polish: AES-256-GCM vault key, file preview (`LAUNCH-13`),
+/// open-with-app (`LINK-11`), settings/full backup export & import (`LOOK-14`, `SAFE-15`), and Delete Everything (`SAFE-16`).
+namespace vein
+
+const FILE_PREVIEW_MAX: u64 = 16_384
+
+/// Background worker dispatcher for `PolishEffect`.
+fn handle_polish_work(
+    home: str, path_list: str, env_vars: Vec<(str, str)>, move work: PolishEffect,
+) -> Answer needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, Native } {
+    match move work {
+        .LoadCalcHistory => {
+            let unopened = Unopened {}
+            let list = load_vault<Vec<CalcEntry>>(home, "calc-history.json", mut unopened) ?? []
+            .CalcHistoryLoaded { list, unopened }
+        }
+        .OpenWithApp { target, app } => .OpenedWith { app: app.clone(), ok: open_with_app_job(home, path_list, env_vars, target, app) }
+        .FetchFavicon { name, url } => fetch_site_icon(home, path_list, env_vars, name, url)
+        .PreviewFile { run, path } => preview_file_job(run, path)
+        .ImportSettings { path } => {
+            let full = expand(home, path.trim())
+            if !is_safe_export_path(full) { return .SettingsImported { prefs: .None } }
+            let there: Option<std.sys.Stat> = try std.sys.Fs.lstat(full)
+            if there is .Some(st) && st.len > DATA_FILE_MAX { return .SettingsImported { prefs: .None, large: true } }
+            // A whole backup can be large, although only its settings are used.
+            let raw_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(full, DATA_FILE_MAX)
+            let .Some(b) = raw_opt else { return .SettingsImported { prefs: .None } }
+            let txt: Option<str> = try b.to_str()
+            .SettingsImported { prefs: match txt { .Some(t) => read_settings_file(t), .None => .None } }
+        }
+        .EnsureVaultKey => .VaultKeyReady { ok: vault_key_bytes(true) is .Some(_) }
+        .CheckAuth => .AuthChecked { ok: Native.authenticate(std.bytes.of_str("change what Vein protects")) == 1 }
+        .QuerySourceExts { turn, query, exts, dark } => query_source_exts_job(home, path_list, env_vars, turn, query, exts, dark)
+        .LoadExtPrefs { name } => .ExtPrefsLoaded { name: name.clone(), values: read_ext_prefs(home, name) }
+        .ReadExtDevLogs { dev_on } => .ExtDevLogsLoaded { dev_on, tail: read_ext_logs_tail(home) }
+        _ => .PolishExportDone { ok: false, path: "", what: "" }
+    }
+}
+
+/// Opens `target` with a specific chosen application (`LINK-11`), zero shell.
+fn open_with_app_job(home: str, path_list: str, env_vars: Vec<(str, str)>, target: str, app: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !is_safe_open_app(app) || !is_safe_link_target(target) { return false }
+    let full = if target.contains("://") || target.starts_with("mailto:") { target.clone() } else { expand(home, target) }
+    let (prog, argv) = open_with_app_command(full, app.trim())
+    let paths = tool_path(home, path_list)
+    // The app must not start in a folder where a file could stand in for it.
+    start_briefly(prog, argv, home, paths, env_vars, ["HOME=$home", "VEIN_OPEN_APP=${app.trim()}", "VEIN_OPEN_TARGET=$full"])
+}
+
+/// Reads safe `lstat` details and bounded UTF-8 text or image preview for `LAUNCH-13` (`Cmd-Y` on files).
+fn preview_file_job(run: u64, path: str) -> Answer needs { std.sys.Fs, Native } {
+    if !is_safe_export_path(path) {
+        return .FilePreviewReady { run, title: "File Preview", out: DevOut { ok: false, text: "Vein cannot preview this file, because its path has signs in it that no path should have.", copy: "" } }
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    let .Ok(st) = st_res else {
+        return .FilePreviewReady { run, title: path_name(path), out: DevOut { ok: false, text: "File not found:\n$path", copy: path.clone() } }
+    }
+    let title = path_name(path)
+    let low = lower(title)
+    if st.kind == .File && (low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".webp") || low.ends_with(".gif")) {
+        let side: u32 = 340
+        let rgba: Vec<u8> = [0u8 for _ in 0..(side.to_u64() * side.to_u64() * 4)]
+        let packed = picture_pixels(path, side, mut rgba.view_of_mut())
+        let w = packed >> 32
+        let h = packed & 0xFFFFFFFF
+        if w > 0 && h > 0 { return .FilePictureReady { run, title, w, h, rgba, path: path.clone() } }
+    }
+    let kind_lbl = match st.kind { .File => "File", .Dir => "Folder", .Symlink => "Symbolic Link", _ => "Other" }
+    let lines: Vec<str> = [
+        "$title ($kind_lbl)", ""
+        "Path:     $path"
+        "Size:     ${format_bytes(st.len)}"
+    ]
+    if st.kind == .File && st.len > 0 {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(path, FILE_PREVIEW_MAX)) is .Ok(b) {
+            if (try b.to_str()) is .Ok(txt) && !txt.contains("\0") {
+                lines.push("")
+                lines.push("Preview:")
+                lines.push(shorten(txt, 2400))
+            }
+        }
+    }
+    .FilePreviewReady { run, title, out: DevOut { ok: true, text: std.text.join(lines, "\n"), copy: path.clone() } }
+}
+
+/// Encrypts what is already in the clipboard history. Answers how many files could not be done.
+fn encrypt_clips(home: str) -> u64 needs { std.sys.Fs, std.sys.Random, Native } {
+    let cdir = clips_dir(home)
+    let failed: u64 = 0
+    let ring = KeyRing {}
+    defer ring.wipe()
+    // Makes the key when there is none yet. Without one nothing is tried file by file, or each would ask again.
+    ring.asked = true; ring.key = vault_key_bytes(true) ?? []
+    let entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(cdir) { .Ok(list) => list, .Err(_) => return 0 }
+    for e in entries {
+        if !e.name.ends_with(".json") && !e.name.ends_with(".txt") { continue }
+        let p = "$cdir/${e.name}"
+        let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(p, CLIP_FILE_MAX)
+        let .Some(b) = raw else { if std.sys.Fs.exists(p) ?? true { failed += 1 }; continue }
+        if !is_vault_blob(b.view_of()) && !(ring.ready() && write_sealed_file(p, "clip:${e.name}", b.view_of(), ring.key.view_of())) { failed += 1 }
+    }
+    failed
+}
+
+/// Deletes all local Vein data files & OS keychain secrets (`SAFE-16`), requiring OS auth when `require_auth == true`.
+fn delete_all_vein_data(room: MediaRoom, require_auth: bool, provider_ids: Vec<str>) -> Answer needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    if require_auth && Native.authenticate(std.bytes.of_str("Authenticate to delete all Vein data")) != 1 {
+        return .EverythingDeleted { ok: false, reason: "Authentication cancelled — nothing was deleted" }
+    }
+    let left: Vec<str> = []
+    let home = room.home.clone()
+    // The file for the other computers goes first, while the password of the server is still known.
+    let sharing = load<SyncSetup>("${data_folder(home)}/sync.json") ?? SyncSetup {}
+    if sharing.on && !stop_sharing(room, sharing).is_empty() { left.push("this computer's file in the shared folder") }
+    // Which machines have a secret is only known from this file, so it is read before it goes.
+    let unopened = Unopened {}
+    let book = load_vault<RemoteBook>(home, "remote.json", mut unopened) ?? RemoteBook {}
+    if !unopened.locked.is_empty() { left.push("saved passwords of other machines, which are in the keychain under app.vein.launcher") }
+    for m in book.machines { if !m.secret.is_empty() && Native.secret_del(std.bytes.of_str(machine_account(m.name))) != 1 { left.push("the ${m.secret} of ${m.name}") } }
+    for h in known_git_hosts(home) { if Native.secret_del(std.bytes.of_str(git_account(h.host))) != 1 { left.push("the Git token for ${h.host}") } }
+    for account in end_sign_ins(home, "") { left.push("the sign-in of $account") }
+    if Native.secret_del(std.bytes.of_str(SIGNING_ACCOUNT)) != 1 { left.push("your signing key") }
+    let base = data_folder(home)
+    if base.is_empty() { return .EverythingDeleted { ok: false, reason: "Could not locate Vein data folder" } }
+    clear_vein_files(base, mut left)
+    // The one of an earlier version is still there when it could only be copied.
+    if is_folder(old_data_folder(home)) { clear_vein_files(old_data_folder(home), mut left) }
+    for (account, what) in [(SYNC_KEY_ACCOUNT, "the sync key"), (SYNC_PASSWORD_ACCOUNT, "the password of the sync server")] { if Native.secret_del(std.bytes.of_str(account)) != 1 { left.push(what.clone()) } }
+    if Native.secret_del(std.bytes.of_str(VAULT_KEY_ACCOUNT)) != 1 { left.push("the encryption key") }
+    let ids: Vec<str> = [p.id.clone() for p in ai_provider_presets()]
+    for id in provider_ids { if !ids.contains(id) { ids.push(id.clone()) } }
+    for id in ids { if !ai_keychain_delete(id) { left.push("the key of $id") } }
+    // Something that was being written on another thread can have ended meanwhile.
+    clear_vein_files(base, mut left)
+    .EverythingDeleted { ok: true, reason: if left.is_empty() { "" } else { "Deleted, except ${std.text.join(left, ", ")}" } }
+}
+
+fn note_left(mut left: Vec<str>, what: str) { if !left.contains(what) { left.push(what.clone()) } }
+
+/// Removes every file Vein keeps. `left` learns what could not go.
+fn clear_vein_files(base: str, mut left: Vec<str>) needs { std.sys.Fs, Native } {
+    for f in [
+        "settings.json", "settings-before-import.json", "uses.json", "links.json", "snippets.json", "rates.json", "calc-history.json", "workspaces.json", "shots.json", "remote.json"
+        EXT_SOURCES, SKIN_SOURCES, INDEXES_FILE, GIT_HOSTS, SIGN_INS
+        "sync.json", "sync-book.json", CLIPS_BOOK, "teams.json"
+        "notes.json", "focus.json", "calendar.json", "contacts.json", "day.json", "app-use.json"
+        "find-index.zst", "find-embeddings.zst", "find-words.zst"
+        "ai-chats.json", "ai-profile.json", "ai-memory.json", "ai-commands.json", "ai-usage.json", "ai-approvals.json", "ai-mcp.json"
+    ] {
+        let p = "$base/$f"
+        if std.sys.Fs.exists(p) ?? false { if (try std.sys.Fs.remove(p)) is .Err { note_left(mut left, f) } }
+    }
+    // Copies of files that could not be read, and pieces of saves that were cut short.
+    if (try std.sys.Fs.list(base)) is .Ok(entries) {
+        for e in entries {
+            // Hidden folders in which something was being made, also of a Vein that ended in the middle.
+            if e.kind == .Dir && e.name.starts_with(".vein-work-") { clear_work("$base/${e.name}"); if std.sys.Fs.exists("$base/${e.name}") ?? false { note_left(mut left, e.name) } }
+            if e.kind == .Dir || (!e.name.contains(".broken") && !e.name.contains(".tmp.") && !e.name.contains(".blood-tmp-")) { continue }
+            if (try std.sys.Fs.remove("$base/${e.name}")) is .Err { note_left(mut left, e.name) }
+        }
+    }
+    for sub in ["clips", "icons", "ai-images", "tmp", "extension-data", "extensions-logs", "script-data", "teams"] {
+        remove_dir_safe("$base/$sub")
+        if std.sys.Fs.exists("$base/$sub") ?? false { note_left(mut left, sub) }
+    }
+}
+
+/// Main-thread effect handler for `PolishEffect` (keeps `src/app/effects.blood` concise).
+fn carry_polish(home: str, work: PolishEffect, jobs: std.sync.Channel<Job>, mut r: ui.app.Runner<Win, Msg>, mut s: State)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.WindowHost, Native } {
+    match work {
+        .SaveCalcHistory => s.keep_file("calc-history.json", std.json.encode(s.calc_history))
+        .OpenSettingsFile => {
+            let p = "${data_folder(home)}/settings.json"
+            if !(std.sys.Fs.exists(p) ?? false) { let _ = save(home, "settings.json", s.prefs) }
+            s.effects.push(.Edit { target: p })
+        }
+        .EncryptClips => s.keep(.EncryptClips)
+        .DeleteEverything { require_auth, provider_ids } => s.keep(.DeleteEverything { require_auth, provider_ids: provider_ids.clone() })
+        .CheckExport { path, bundle } => {
+            let (there, free): (Msg, Msg) = (.Polish { msg: .ExportExists { path: path.clone(), bundle, exists: true } }, .Polish { msg: .ExportExists { path: path.clone(), bundle, exists: false } })
+            let _ = jobs.send(.Trip { trip: .Look { path: path.clone(), there, free } })
+        }
+        .ExportSettings { path } => {
+            let _ = jobs.send(.Trip { trip: export_trip(path, std.json.encode_pretty(s.prefs.for_export()), "settings") })
+        }
+        .ExportAll { path } => {
+            let missing = [f.clone() for f in s.locked if for x in EXPORTED_FILES { if x == f { break true } } else { false }]
+            if !missing.is_empty() {
+                tell(mut r, mut s, .Noted { note: Note { text: "Nothing exported: ${std.text.join(missing, ", ")} cannot be opened. Allow the keychain and reopen Vein", ok: false } })
+                return
+            }
+            let b = VeinExportBundle {
+                prefs: s.prefs.for_export(), links: s.links.clone(), snippets: s.snippets.clone()
+                notes: s.tools.notes.clone(), events: s.tools.events.clone(), contacts: s.tools.contacts.clone(), calc_history: s.calc_history.clone(), workspaces: s.spaces.list.clone(), machines: s.remote.book.clone()
+                day: s.day.book.clone(), app_use: s.day.use.clone(), ai_chats: s.ai.chats.clone(), ai_profile: s.ai.profile.clone(), ai_memories: s.ai.memories.clone(), ai_commands: s.ai.commands.clone()
+            }
+            let _ = jobs.send(.Trip { trip: export_trip(path, std.json.encode_pretty(b), "all Vein data") })
+        }
+        .UseClipTransformed { clip, mode, paste } => {
+            let turn = s.clip_use
+            s.keep(.ReadTexts { clips: [clip.clone()], then: if mode == "md" { .Markdown { paste } } else { .Json { paste } }, turn, asked: std.sys.Clock.now() })
+        }
+        .CopyQueuedClips { clips } => { let turn = s.clip_use; s.keep(.ReadTexts { clips: clips.clone(), then: .Queue, turn, asked: std.sys.Clock.now() }) }
+        .LoadClipForEdit { clip } => s.keep(.ReadTexts { clips: [clip.clone()], then: .Edit })
+        .SaveExtPrefs { name, values } => {
+            let title = match s.ext_manifest(name) { .Some(x) => x.title, .None => name.clone() }
+            match write_ext_prefs(home, name, values) {
+                .Ok(_) => say_aside(Note { text: "Saved preferences for $title" }, mut r, mut s)
+                .Err(why) => say_trouble("The preferences for $title could not be saved. $why", mut r, mut s)
+            }
+        }
+        .SaveExtStorage { name, ops } => if !apply_ext_storage_ops(home, name, ops) { say_trouble("What ${shorten(name, 30)} wanted to keep could not be saved", mut r, mut s) }
+        .LoadSiteIcons => load_site_icons(home, mut r, mut s)
+        _ => { let _ = jobs.send(.Polish { work: work.clone() }) }
+    }
+}
+
+fn export_trip(path: str, text: str, what: str) -> Trip {
+    let done: Msg = .Polish { msg: .ExportDone { ok: true, path: path.clone(), what: what.clone() } }
+    .Write { path: path.clone(), text: text.clone(), done, failed: .Polish { msg: .ExportDone { ok: false, path: path.clone(), what: what.clone() } } }
+}

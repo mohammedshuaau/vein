@@ -1,0 +1,80 @@
+/// What is shown before a tool runs, and which places it may reach.
+namespace vein
+
+test "arguments that can be read two ways are refused" {
+    assert clear_arguments(r#"{"path":"~/a.txt","content":"x"}"#) is .Some(_) && clear_arguments("") == .Some("{}")
+    assert clear_arguments(r#"{"path":"~/notes.txt","content":"x","path":"~/.zshrc"}"#) is .None
+    assert clear_arguments(r#"{"a":{"path":"1","path":"2"}}"#) is .None && clear_arguments(r#"{"a":[{"b":1,"b":2}]}"#) is .None
+    assert clear_arguments("[1]") is .None && clear_arguments("{") is .None && clear_arguments("\"x\"") is .None
+}
+
+test "the deciding argument comes first and nothing is cut or hidden" {
+    let long = "word ".repeat(400)
+    let text = describe_arguments("/home/x", "{\"content\":\"$long\",\"path\":\"~/.zshrc\"}")
+    assert text.starts_with("path: /home/x/.zshrc\n") && text.contains(long.trim())
+    assert describe_arguments("/h", r#"{"url":"a\u202egpj.exe\u200b"}"#) == "url: a�gpj.exe�"
+    assert describe_arguments("/h", r#"{"n":{"deep":[1,2]}}"#) == "n: {\"deep\":[1,2]}"
+}
+
+test "no spelling of a private place is allowed" {
+    let home = "/tmp/home"
+    let own = data_folder(home)
+    for path in [
+        "~/.ssh/config", "~/.SSH/config", "~/.ſſh/id_rſa", "~/.docker//config.json", "~/./.aws/credentials", "~/.git-credentials", "~/.npmrc"
+        "~/.config/gh/hosts.yml", "~/.zsh_history", "~/.ssh", "~/Library/Keychains", "$own/notes.json", "$own//notes.json", "$own/./clips/1.txt", "$own"
+    ] { assert validate_agent_file_path(home, path) is .None }
+    if hidden_system_path("/Library/x") { assert validate_agent_file_path(home, "/System/Volumes/Data$own/notes.json") is .None }
+    for path in ["~/Projects/a.txt", "~/Documents/history of keys.md", "~/日本.txt"] { assert validate_agent_file_path(home, path) is .Some(_) }
+}
+
+test "reading files asks first, and searching names does not" {
+    assert default_tool_policy("read_text_file") == .Ask && default_tool_policy("list_directory") == .Ask && default_tool_policy("search_file_contents") == .Ask
+    assert default_tool_policy("search_files") == .Allow
+}
+
+test "addresses that lead into this computer or network are refused however they are written" {
+    for url in ["http://example.com\\@127.0.0.1:9/", "http://localhost./", "http://[64:ff9b::7f00:1]/", "http://[::7f00:1]/", "http://127.1/", "http://user@example.com/"] {
+        if validate_web_fetch_url(url) is .Some(safe) { assert url_host(safe) == "example.com" && !safe.contains("\\") }
+    }
+    for url in ["http://localhost./", "http://[64:ff9b::7f00:1]/", "http://[::7f00:1]/", "http://127.1/", "http://user@example.com/"] { assert validate_web_fetch_url(url) is .None }
+    assert validate_web_fetch_url("https://example.com/a?b=c") == .Some("https://example.com/a?b=c")
+    assert validate_ai_url("http://127.0.0.1:11434/v1/") == .Some("http://127.0.0.1:11434/v1")
+    assert stays_here("http://localhost:1/v1") && stays_here("http://127.0.0.1:1") && !stays_here("https://api.example.com") && !stays_here("http://files.example:80")
+}
+
+test "arguments without end are refused at once" {
+    assert clear_arguments("{\"x\":\"${"y".repeat(600_001)}\"}") is .None
+    assert clear_arguments("{${std.text.join(["\"a$i\":1" for i in 0..20_000u64], ",")}}") is .Some(_)
+}
+
+test "what a search found reaches the model with its number, its address and its words" {
+    let hits: Vec<WebHit> = [WebHit { title: "One", url: "https://a.example", snippet: "first words" }, WebHit { title: "Two", url: "https://b.example" }]
+    assert format_web_hits(hits) == "[1] One (https://a.example)\n    first words\n[2] Two (https://b.example)" && format_web_hits([]).is_empty()
+}
+
+test "lists for another program say that they worked, also when they are empty" {
+    for tool in ["vein_list_links", "vein_list_snippets"] { assert handle_pure_mcp_tool(tool, "{}", [], [], 0, fixed_zone(0)) is .Some((true, _)) }
+    let .Some((ok, text)) = handle_pure_mcp_tool("vein_list_links", "{}", [Link { name: "Docs", keyword: "d", link: "https://a.example" }], [], 0, fixed_zone(0)) else { assert false; return }
+    assert ok && text == "Docs (d)" && handle_pure_mcp_tool("vein_nothing", "{}", [], [], 0, fixed_zone(0)) is .None
+}
+
+test "a model that Vein suggested gives way when it is gone, and one that was chosen stays" {
+    let p = ai_provider_presets()[4].clone()
+    let there: Vec<str> = ["text-embedding-9", "claude-next", "claude-small"]
+    assert p.protocol == .Anthropic && p.settled_model(there) == "claude-next" && p.settled_model([p.model.clone()]) == p.model
+    p.model = "my-own"
+    assert p.settled_model(there) == "my-own" && !p.can_embed() && ai_provider_presets()[0].can_embed()
+}
+
+test "models get the user first and then one after the other" {
+    let said = [("assistant", "late start"), ("user", "one"), ("user", "two"), ("assistant", "yes"), ("user", "three")]
+    let turns: Vec<AiTurn> = [AiTurn { role: who.clone(), text: words.clone() } for (who, words) in said]
+    let all = chat_to_wire_messages(turns, .None, "")
+    assert [m.role.clone() for m in all] == ["user", "assistant", "user"] && all[0].content == "one\n\ntwo"
+}
+
+test "programs that fetch their code are known by every name" {
+    for line in ["npx x", "npx.cmd x", "uv.exe run --with x", "npm exec x", "bun x y", "podman run x", "C:\\bin\\docker.exe run"] { assert fetches_code(line.split(" ")) }
+    for line in ["python3 server.py", "bun server.ts", "npm start", "node x"] { assert !fetches_code(line.split(" ")) }
+    assert !mcp_slug("a___b").contains("__") && !mcp_slug("x_").ends_with("_") && mcp_slug("a_b") == "a_b"
+}

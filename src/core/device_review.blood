@@ -1,0 +1,165 @@
+/// Session-only subscriptions share registration, cancellation, recipe validation and explicit review.
+namespace vein
+
+@derive(Copy, Eq) enum DeviceSource { Network, Battery, Webhook }
+struct DeviceReview { id: u32, source: DeviceSource, name: str, digest: str, phase: WatchPhase, threshold: Option<u64> = .None }
+
+// Higher bits are already reserved for file and app events.
+const DEVICE_EVENT: u32 = 0x20000000
+const DEVICE_FAILED: u32 = 0x10000000
+const DEVICE_ID_LIMIT: u32 = DEVICE_FAILED - 1
+
+fn DeviceSource.label(source: DeviceSource) -> str {
+    match source { .Network => "Network", .Battery => "Battery", .Webhook => "Webhook" }
+}
+
+fn DeviceSource.key(source: DeviceSource) -> str {
+    match source { .Network => "network", .Battery => "battery", .Webhook => "webhook" }
+}
+
+fn DeviceSource.heading(source: DeviceSource) -> str {
+    match source { .Network => "Watch Next Network Change", .Battery => "Watch Battery Level", .Webhook => "Watch Local Webhook" }
+}
+
+fn State.device_item(s: State, source: DeviceSource) -> Item {
+    for watch in s.automations.devices {
+        if watch.source != source { continue }
+        let title = if watch.phase == .Due { "Dismiss ${source.label()} Review" } else { "Stop Watching ${source.label()}" }
+        return recipe_item(title, watch.name, LineLook { key: "stop-${source.key()}", symbol: "stop.circle" })
+    }
+    recipe_item(source.heading(), "One review this session", LineLook { key: source.key(), symbol: "bolt.fill" })
+}
+
+fn State.choose_device(mut s: State, source: DeviceSource, mut cmds: ui.Cmds<Msg>) {
+    if s.automations.list.is_empty() || (source == .Battery && !s.automations.battery_available) { return }
+    for watch in s.automations.devices { if watch.source == source { return } }
+    let options = [Choice { title: recipe.name.clone(), value: recipe.digest() } for recipe in s.automations.list]
+    let fields: Vec<Argument> = [choices("Automation", options)]
+    let values: Vec<str> = [options[0].value.clone()]
+    if source == .Battery {
+        fields.push(Argument { placeholder: "Review at or below this percentage (1–100)" })
+        values.push("")
+    }
+    if source == .Webhook {
+        fields.push(Argument { placeholder: "Sender fingerprint (SHA-256) · Local port 49183" })
+        values.push("")
+    }
+    s.show_form(.WatchDevice { source }, source.heading(), fields, values, mut cmds)
+}
+
+fn State.submit_device(mut s: State, source: DeviceSource, mut cmds: ui.Cmds<Msg>) {
+    for watch in s.automations.devices { if watch.source == source { return } }
+    let fingerprint = ""
+    if source == .Webhook {
+        fingerprint = s.values[1].trim()
+        if !valid_fingerprint(fingerprint) { s.recipe_error("Enter the sender’s 64 hexadecimal fingerprint characters."); return }
+    }
+    let threshold: Option<u64> = .None
+    if source == .Battery {
+        if !s.automations.battery_available { s.recipe_error("Battery unavailable. Reopen Automations."); return }
+        let value = std.num.parse_u64(s.values[1].trim()) ?? 0
+        if value < 1 || value > 100 { s.recipe_error("Enter a whole percentage from 1 to 100."); return }
+        threshold = .Some(value)
+    }
+    for recipe in s.automations.list.clone() {
+        if recipe.digest() != s.values[0] { continue }
+        s.automations.device_id = s.automations.device_id % DEVICE_ID_LIMIT + 1
+        let id = s.automations.device_id
+        s.automations.devices.push(DeviceReview { id, source, threshold, name: recipe.name.clone(), digest: s.values[0].clone(), phase: .Starting })
+        s.effects.push(.DeviceWatch { source, id, fingerprint })
+        s.settle("Starting ${source.label()} watch")
+        s.focus_recipes(mut cmds)
+        return
+    }
+    s.recipe_error("Automation changed. Reopen the form and choose again.")
+}
+
+fn State.cancel_device(mut s: State, source: DeviceSource) {
+    for watch in s.automations.devices {
+        if watch.source == source && watch.phase != .Due { s.effects.push(.DeviceWatch { source, id: 0, fingerprint: "" }) }
+    }
+    s.automations.devices.retain({ watch => watch.source != source })
+}
+
+fn State.stop_device(mut s: State, source: DeviceSource, mut cmds: ui.Cmds<Msg>) {
+    s.cancel_device(source)
+    s.settle("${source.label()} review cleared")
+    s.focus_recipes(mut cmds)
+}
+
+fn State.validate_devices(mut s: State) {
+    for watch in s.automations.devices.clone() {
+        let valid = for recipe in s.automations.list {
+            if watch.name == recipe.name && watch.digest == recipe.digest() { break true }
+        } else { false }
+        if !valid {
+            s.cancel_device(watch.source)
+            s.recipe_error("Watch stopped. Check the automation and try again.")
+        }
+    }
+}
+
+fn State.update_device(mut s: State, id: u32, ready: Option<bool>) {
+    for i in 0..s.automations.devices.len() {
+        let watch = s.automations.devices[i].clone()
+        if watch.id != id || watch.phase == .Due { continue }
+        if ready is .Some(ok) {
+            if ok && watch.phase != .Starting { return }
+            if ok {
+                s.automations.devices[i].phase = .Listening
+                if watch.source == .Battery { s.effects.push(.BatterySample { id }) }
+                if s.place == .Automations && s.page == .List { s.note = .Some(Note { text: "${watch.source.label()} watch active this session" }) }
+            } else {
+                s.cancel_device(watch.source)
+                let problem = Note { text: "${watch.source.label()} watch unavailable. Try again later.", ok: false }
+                if s.shown && s.place == .Automations && s.page == .List { s.note = .Some(problem) } else { s.hud = .Some(problem) }
+            }
+        } else {
+            s.automations.devices[i].phase = .Due
+            s.effects.push(.DeviceWatch { source: watch.source, id: 0, fingerprint: "" })
+            s.hud = .Some(Note { text: "Open Automations for review" })
+            if s.place == .Automations && s.page == .List { s.note = .None }
+        }
+        s.reindex()
+        if s.place == .Automations && s.page == .List { s.refresh() }
+        return
+    }
+}
+
+fn State.has_battery_watch(s: State) -> bool {
+    for watch in s.automations.devices { if watch.source == .Battery { return true } }
+    false
+}
+
+fn State.device_changed(mut s: State, id: u32) {
+    if id >= DEVICE_FAILED { s.update_device(id & DEVICE_ID_LIMIT, .Some(false)); return }
+    for watch in s.automations.devices {
+        if watch.id == id && watch.source == .Battery {
+            if watch.phase == .Listening { s.effects.push(.BatterySample { id }) }
+            return
+        }
+    }
+    s.update_device(id, .None)
+}
+
+fn State.battery_reading(mut s: State, id: u32, level: i32) {
+    for watch in s.automations.devices.clone() {
+        if watch.id != id || watch.phase != .Listening || watch.source != .Battery { continue }
+        if level < 0 || level > 100 {
+            s.automations.battery_available = false
+            s.cancel_device(.Battery)
+            let problem = Note { text: "Battery unavailable. Watch stopped.", ok: false }
+            if s.shown && s.place == .Automations && s.page == .List { s.note = .Some(problem) } else { s.hud = .Some(problem) }
+            s.reindex()
+            if s.place == .Automations && s.page == .List { s.refresh() }
+        } else if watch.threshold is .Some(limit) && level.to_u64() <= limit { s.update_device(id, .None) }
+        return
+    }
+}
+
+fn valid_fingerprint(value: str) -> bool {
+    let bytes = std.bytes.of_str(value)
+    if bytes.len() != 64 { return false }
+    for byte in bytes { if hex_digit(byte) is .None { return false } }
+    true
+}

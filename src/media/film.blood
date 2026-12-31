@@ -1,0 +1,181 @@
+/// Video and sound through ffmpeg: what to ask it for, and how to read what it says.
+namespace vein
+
+/// What a video or a recording is, as far as the tools need to know.
+@derive(Copy, Eq) pub struct FilmFacts { length: u64 = 0, video: bool = false, sound: bool = false }
+
+@derive(Eq) pub enum FilmWork {
+    /// `end` is where to stop, in thousandths of a second. Without `exact` nothing is encoded again.
+    Trim { from: u64, end: Option<u64>, exact: bool }
+    Shrink { level: str }
+    Convert { to: str }
+    Sound { to: str }
+    /// `level` is in LUFS, without its minus sign.
+    Even { level: u64 }
+}
+
+/// Only files, and only kinds that hold video or sound. Some kinds are lists of other files and addresses, which nobody here asked for.
+const FILM_KINDS: str = "mov,matroska,webm,avi,mpeg,mpegts,mpegvideo,asf,flv,mp3,wav,w64,flac,ogg,aac,aiff,caf"
+
+/// Arguments without spaces in them, written as one line.
+fn flags(line: str) -> Vec<str> { [w.clone() for w in line.split(" ")] }
+
+fn all_of(parts: Vec<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in parts { for w in p { out.push(w.clone()) } }
+    out
+}
+
+fn film_input(from: str) -> Vec<str> { ["-protocol_whitelist", "file", "-format_whitelist", FILM_KINDS, "-i", "file:$from"] }
+
+/// Asks only what the file is. ffmpeg then complains that there is nothing to do, which is fine.
+pub fn film_question(from: str) -> Vec<str> { all_of([flags("-hide_banner -nostdin"), film_input(from)]) }
+
+pub fn read_film(said: str) -> FilmFacts {
+    let out = FilmFacts {}
+    for line in said.lines() {
+        let t = line.trim()
+        if t.starts_with("Duration: ") && out.length == 0 { let parts = t[10..t.len()].clone().split(","); out.length = read_time(parts[0]) ?? 0 }
+        if t.starts_with("Stream #") {
+            // The cover of an album counts as a video for ffmpeg.
+            if t.contains(": Video: ") && !t.contains("(attached pic)") { out.video = true }
+            if t.contains(": Audio: ") { out.sound = true }
+        }
+    }
+    out
+}
+
+/// The best way to write H.264 that this copy has.
+pub fn pick_encoder(list: str) -> str {
+    for name in ["libx264", "h264_videotoolbox", "h264_mf", "libopenh264"] { if list.contains(" $name ") { return name.clone() } }
+    "mpeg4"
+}
+
+fn film_picture(end: str, crf: u64, encoder: str) -> Vec<str> {
+    if end == "webm" { return flags("-c:v libvpx-vp9 -crf ${crf + 9} -b:v 0 -row-mt 1 -pix_fmt yuv420p") }
+    let how = match encoder {
+        "libx264" => "-crf $crf -preset medium"
+        "h264_videotoolbox" => "-q:v ${100 - crf * 2}"
+        "mpeg4" => "-q:v ${crf / 5}"
+        _ => if crf > 28 { "-b:v 1200k" } else if crf > 22 { "-b:v 3000k" } else { "-b:v 8000k" }
+    }
+    flags("-c:v $encoder $how -pix_fmt yuv420p")
+}
+
+fn film_sound(end: str) -> Vec<str> {
+    flags(match end {
+        "webm" | "opus" => "-c:a libopus -b:a 128k"
+        "mp3" => "-c:a libmp3lame -q:a 2"
+        "wav" => "-c:a pcm_s16le"
+        "flac" => "-c:a flac"
+        _ => "-c:a aac -b:a 192k"
+    })
+}
+
+/// Endings that can be written. Others become MP4 or M4A.
+pub fn film_end(now: str, video: bool) -> str {
+    let good: Vec<str> = if video { ["mp4", "mov", "m4v", "mkv", "webm"] } else { ["mp3", "m4a", "wav", "flac", "opus"] }
+    if good.contains(now) { now.clone() } else if video { "mp4" } else { "m4a" }
+}
+
+pub fn FilmWork.end(w: FilmWork, now: str, f: FilmFacts) -> str {
+    match w {
+        // Copied as it is, it has to stay in the same kind of file.
+        .Trim { exact, .. } => if exact { film_end(now, f.video) } else { now.clone() }
+        .Shrink { .. } => if now == "webm" || now == "mkv" { now.clone() } else { "mp4" }
+        .Convert { to } | .Sound { to } => to.clone()
+        .Even { .. } => film_end(now, f.video)
+    }
+}
+
+/// How long the result will be, for the percentage.
+pub fn FilmWork.length(w: FilmWork, f: FilmFacts) -> u64 {
+    let .Trim { from, end, .. } = w else { return f.length }
+    let last = end ?? f.length
+    if last > from { last - from } else { 0 }
+}
+
+/// Everything after the name of the program. `even` is what the first round of loudness found.
+pub fn film_command(w: FilmWork, f: FilmFacts, at: FileMove, encoder: str, even: str) -> Vec<str> {
+    let (from, to) = (at.from.clone(), at.to.clone())
+    let end = file_end(to)
+    let head = flags("-hide_banner -nostdin -nostats -loglevel error -progress pipe:1 -n")
+    let into: Vec<str> = if is_one_of(end, ["mp4", "mov", "m4v", "m4a"]) { ["-movflags", "+faststart", "file:$to"] } else { ["file:$to"] }
+    let both = flags("-map 0:V:0? -map 0:a?")
+    let even_sides = flags("-vf scale=trunc(iw/2)*2:trunc(ih/2)*2")
+    let input = film_input(from)
+    match w {
+        .Trim { from: start, end: stop, exact } => {
+            let long = match stop { .Some(t) => flags("-t ${seconds_text(t - start)}"), .None => [] }
+            let how = if !exact { flags("-map 0 -dn -ignore_unknown -c copy -avoid_negative_ts make_zero") }
+                else if f.video { all_of([both, even_sides, film_picture(end, 20, encoder), film_sound(end)]) }
+                else { all_of([flags("-map 0:a:0"), film_sound(end)]) }
+            all_of([head, flags("-ss ${seconds_text(start)}"), input, long, how, into])
+        }
+        .Shrink { level } => {
+            let (crf, side): (u64, u64) = match level { "small" => (30, 720), "best" => (23, 2160), _ => (27, 1080) }
+            // The shorter side is limited, so that upright videos are treated the same.
+            let fit = "scale='if(gt(iw,ih),-2,trunc(min($side,iw)/2)*2)':'if(gt(iw,ih),trunc(min($side,ih)/2)*2,-2)'"
+            let sound = flags(if end == "webm" { "-c:a libopus -b:a 96k" } else { "-c:a aac -b:a 128k" })
+            all_of([head, input, both, ["-vf", fit], film_picture(end, crf, encoder), sound, into])
+        }
+        .Convert { to: kind } => {
+            let how = if is_one_of(kind, ["mp3", "m4a", "wav", "flac", "opus"]) { flags("-map 0:a:0 -vn") } else { all_of([both, even_sides, film_picture(end, 20, encoder)]) }
+            all_of([head, input, how, film_sound(end), into])
+        }
+        .Sound { .. } => all_of([head, input, flags("-map 0:a:0 -vn"), film_sound(end), into])
+        .Even { .. } => {
+            let how = if f.video { all_of([both, flags("-c:v copy")]) } else { flags("-map 0:a:0") }
+            all_of([head, input, how, flags("-af $even -ar 48000"), film_sound(end), into])
+        }
+    }
+}
+
+fn even_target(level: u64) -> str { "loudnorm=I=-$level:TP=-1.5:LRA=11" }
+
+/// The first round only listens.
+pub fn listen_command(level: u64, from: str) -> Vec<str> {
+    all_of([flags("-hide_banner -nostdin -nostats"), film_input(from), flags("-map 0:a:0 -af ${even_target(level)}:print_format=json -f null -")])
+}
+
+/// Turns what the first round heard into the filter for the second. Silence has no loudness.
+pub fn read_loudness(level: u64, said: str) -> Option<str> {
+    let found: Vec<str> = []
+    for key in ["input_i", "input_tp", "input_lra", "input_thresh", "target_offset"] {
+        let mark = "\"$key\" : \""
+        let at: Option<u64> = try said.find(mark)
+        let .Some(i) = at else { return .None }
+        let parts = said[i + mark.len()..said.len()].clone().split("\"")
+        let value = parts[0].clone()
+        let n: Option<f64> = try std.num.parse_f64(value)
+        let .Some(x) = n else { return .None }
+        if !(x > -99.0 && x < 99.0) { return .None }
+        found.push(value)
+    }
+    .Some("${even_target(level)}:measured_I=${found[0]}:measured_TP=${found[1]}:measured_LRA=${found[2]}:measured_thresh=${found[3]}:offset=${found[4]}:linear=true")
+}
+
+/// How far it is, from the last line that says so: 0 to 99. Only the end is certain to be the end.
+pub fn film_progress(said: str, length: u64) -> Option<u64> {
+    if length == 0 { return .None }
+    let last: Option<u64> = .None
+    for line in said.lines() {
+        if line.starts_with("out_time_us=") {
+            let n: Option<u64> = try std.num.parse_u64(line[12..line.len()].trim())
+            if n is .Some(us) { last = .Some(us / 1000) }
+        }
+    }
+    let .Some(ms) = last else { return .None }
+    .Some(std.num.min<u64>(99, ms / std.num.max<u64>(1, length / 100)))
+}
+
+/// What went wrong, from the last lines ffmpeg wrote.
+pub fn film_problem(said: str) -> str {
+    let low = lower(said)
+    if low.contains("no space left") { return "The disk is full" }
+    if low.contains("unknown encoder") { return "This copy of ffmpeg cannot write that kind of file" }
+    if low.contains("not on whitelist") || low.contains("invalid data found") || low.contains("moov atom not found") { return "It could not be read as video or sound" }
+    if low.contains("permission denied") || low.contains("operation not permitted") { return "Vein may not read it" }
+    let line = last_line(said)
+    if line.is_empty() { "ffmpeg could not finish it" } else { "ffmpeg stopped: ${shorten(visible(line), 140)}" }
+}

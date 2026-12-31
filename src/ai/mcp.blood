@@ -1,0 +1,319 @@
+/// Pure Model Context Protocol (MCP) JSON-RPC 2.0 builders & parsers for Client (`AI-27`) and Server (`AI-28`).
+namespace vein
+
+/// Configured external stdio MCP server (`AI-27`).
+@derive(Eq, std.Json) pub struct McpServer {
+    name: str = ""
+    run: Vec<str> = []
+    folder: str = ""
+    enabled: bool = true
+    digest: str = ""
+}
+
+/// Content-pinned trust key for an external MCP server (`AI-27`), matching Vein's extension trust model.
+pub fn mcp_trust_key(srv: McpServer) -> str {
+    "${srv.name}|${srv.folder}|${std.json.encode(srv.run)}|${srv.digest}"
+}
+
+/// Whether this program fetches what it runs, so that no fingerprint can cover it.
+pub fn fetches_code(run: Vec<str>) -> bool {
+    if run.is_empty() { return false }
+    let name = lower(path_name(run[0].replace("\\", "/")))
+    for end in [".exe", ".cmd", ".bat", ".ps1"] { if name.ends_with(end) { name = name[0..name.len() - end.len()].clone() } }
+    if for p in ["npx", "uvx", "pipx", "bunx", "pnpx", "docker", "podman"] { if name == p { break true } } else { false } { return true }
+    // Programs that also do other things tell it with a word.
+    let words: Vec<str> = match name { "npm" => ["exec", "x"], "bun" => ["x"], "pnpm" | "yarn" => ["dlx"], "uv" => ["tool", "run"], "deno" => ["run"], _ => [] }
+    for i in 1..run.len() { if words.contains(run[i]) { return true } }
+    false
+}
+
+/// How a server is called in the names of its tools. When letters were lost on the way, a mark keeps it apart from others.
+pub fn mcp_slug(name: str) -> str {
+    let slug = slugify_provider_id(name)
+    // Two of them stand between the server and its tool.
+    while slug.contains("__") { slug = slug.replace("__", "_") }
+    while slug.starts_with("_") { slug = slug[1..slug.len()].clone() }
+    while slug.ends_with("_") { slug = slug[0..slug.len() - 1].clone() }
+    if slug == name { slug } else { "${slug[0..std.num.min<u64>(slug.len(), 20)]}-${sha256_hex(std.bytes.of_str(name))[0..6]}" }
+}
+
+/// Builds an MCP JSON-RPC 2.0 `initialize` request line (`AI-27`).
+pub fn mcp_init_request(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.field_str("method", "initialize")
+    w.key("params"); w.begin_object()
+    w.field_str("protocolVersion", "2024-11-05")
+    w.key("capabilities"); w.begin_object(); w.end_object()
+    w.key("clientInfo"); w.begin_object()
+    w.field_str("name", "vein"); w.field_str("version", vein_version())
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds the MCP `notifications/initialized` line.
+pub fn mcp_initialized_note() -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+}
+
+/// Builds an MCP `tools/list` request line (`AI-27`).
+pub fn mcp_list_tools_request(id: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/list\",\"params\":{}}"
+}
+
+/// Builds an MCP `tools/call` request line (`AI-27`).
+pub fn mcp_call_tool_request(id: u64, tool_name: str, args_json: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.field_str("method", "tools/call")
+    w.key("params"); w.begin_object()
+    w.field_str("name", tool_name)
+    let ok = try w.field_raw("arguments", if args_json.trim().is_empty() { "{}" } else { args_json })
+    if ok is .Err { w.key("arguments"); w.begin_object(); w.end_object() }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Parses an MCP `tools/list` JSON-RPC response, validating `id == expected_id`, and namespaces tool names as `mcp_<server>__<tool>`.
+pub fn parse_mcp_tools_reply(server_name: str, expected_id: u64, line: str) -> Vec<AiToolDef> {
+    let out: Vec<AiToolDef> = []
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(line)
+    let .Ok(root) = parsed else { return out }
+    let got_id = match root.get_view("id") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+    if got_id != expected_id { return out }
+    let prefix = "mcp_${mcp_slug(server_name)}__"
+    if root.get_view("result") is .Some(res) && res.get_view("tools") is .Some(arr) {
+        for i in 0..std.num.min<u64>(arr.len(), 32) {
+            if arr.at_view(i) is .Some(t) {
+                let raw_name = match t.get_view("name") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let desc = match t.get_view("description") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let schema = match t.get_view("inputSchema") { .Some(v) => v.encode(), .None => "{\"type\":\"object\",\"properties\":{}}" }
+                // Providers refuse a whole request for one name that is too long or has other signs.
+                if valid_tool_name("$prefix$raw_name") {
+                    out.push(AiToolDef { name: "$prefix$raw_name", description: desc, schema_json: schema })
+                }
+            }
+        }
+    }
+    out
+}
+
+fn valid_tool_name(name: str) -> bool {
+    if name.ends_with("__") || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+/// Whether a line is the answer with this number.
+pub fn is_mcp_answer(line: str, id: u64) -> bool {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(line)
+    let .Ok(root) = parsed else { return false }
+    match root.get_view("id") { .Some(v) => v.as_u64() == .Some(id), .None => false }
+}
+
+/// Whether an answer holds a result, or else what the server said.
+pub fn mcp_result(line: str) -> Result<bool, str> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(line)
+    let .Ok(root) = parsed else { return .Err("its answer could not be read") }
+    if root.get_view("result") is .Some(r) && !(r is .Null) { return .Ok(true) }
+    let why = if root.get_view("error") is .Some(e) && e.get_view("message") is .Some(m) { m.as_str() ?? "" } else { "" }
+    .Err(if why.is_empty() { "its answer has no result" } else { shorten(visible(why), 200) })
+}
+
+/// The words of a command, where quotation marks keep spaces together. Nothing when one of them has no end.
+pub fn split_command(raw: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let (word, began, mark): (str, bool, str) = ("", false, "")
+    for c in raw.trim().chars() {
+        let g = std.text.from_scalar(c)
+        if !mark.is_empty() { if g == mark { mark = "" } else { word.push(g) } }
+        else if g == "\"" || g == "'" { mark = g; began = true }
+        else if g == " " || g == "\t" { if began { out.push(word); word = ""; began = false } }
+        else { word.push(g); began = true }
+    }
+    if !mark.is_empty() { return .None }
+    if began { out.push(word) }
+    .Some(out)
+}
+
+/// The same command in one line. What has a space in it stands between quotation marks.
+pub fn command_line(run: Vec<str>) -> str { std.text.join([if w.contains(" ") || w.is_empty() { "\"$w\"" } else { w.clone() } for w in run], " ") }
+
+/// Parses an MCP `tools/call` JSON-RPC response, verifying `id == expected_id`.
+pub fn parse_mcp_call_reply(expected_id: u64, line: str) -> (bool, str) {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(line)
+    let .Ok(root) = parsed else { return (false, "Invalid MCP JSON response.") }
+    let got_id = match root.get_view("id") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+    if got_id != expected_id { return (false, "Mismatched MCP response id.") }
+    if root.get_view("error") is .Some(e) && !(e is .Null) {
+        let msg = match e.get_view("message") { .Some(v) => v.as_str() ?? "MCP error", .None => "MCP error" }
+        return (false, msg)
+    }
+    let parts: Vec<str> = []
+    if root.get_view("result") is .Some(res) && res.get_view("content") is .Some(arr) {
+        for i in 0..std.num.min<u64>(arr.len(), 32) {
+            if arr.at_view(i) is .Some(c) && c.get_view("text") is .Some(tv) {
+                parts.push(tv.as_str() ?? "")
+            }
+        }
+    }
+    (true, std.text.join(parts, "\n"))
+}
+
+/// Safe read-only tools exposed when Vein runs as an MCP server (`vein --mcp`, `AI-28`).
+pub fn vein_mcp_server_tools() -> Vec<AiToolDef> {
+    [
+        AiToolDef {
+            name: "vein_calculate", description: "Evaluate a math expression, unit conversion, base conversion, or colour conversion in Vein."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"expression\":{\"type\":\"string\"}},\"required\":[\"expression\"]}"
+        }
+        AiToolDef {
+            name: "vein_dev_tool", description: "Run an offline Vein Developer Toolkit transformation (json_format, json_minify, base64_encode, base64_decode, hashes, cron, regex, sql_format)."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\"},\"input\":{\"type\":\"string\"},\"extra\":{\"type\":\"string\"}},\"required\":[\"tool\",\"input\"]}"
+        }
+        AiToolDef {
+            name: "vein_search_files", description: "Search Vein's opt-in local file index (when enabled by the user)."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}"
+        }
+        AiToolDef {
+            name: "vein_list_links", description: "List saved Vein Quicklink names and keywords (read-only)."
+            schema_json: "{\"type\":\"object\",\"properties\":{}}"
+        }
+        AiToolDef {
+            name: "vein_list_snippets", description: "List saved Vein Snippet names and keywords (read-only)."
+            schema_json: "{\"type\":\"object\",\"properties\":{}}"
+        }
+    ]
+}
+
+/// Parsed incoming JSON-RPC request for `vein --mcp` (`AI-28`).
+@derive(Eq) pub struct McpServerReq {
+    id_raw: str = ""
+    has_id: bool = false
+    method: str = ""
+    tool_name: str = ""
+    args_json: str = "{}"
+    bad: bool = false
+}
+
+/// Parses one JSON-RPC line arriving on `vein --mcp` stdin.
+pub fn parse_mcp_server_req(line: str) -> McpServerReq {
+    if line.len() > 262_144 { return McpServerReq { bad: true } }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(line)
+    let .Ok(root) = parsed else { return McpServerReq { bad: true } }
+    let out = McpServerReq {}
+    if root.get_view("id") is .Some(iv) {
+        out.has_id = true
+        out.id_raw = iv.encode()
+    }
+    out.method = match root.get_view("method") { .Some(m) => m.as_str() ?? "", .None => "" }
+    if root.get_view("params") is .Some(p) {
+        out.tool_name = match p.get_view("name") { .Some(n) => n.as_str() ?? "", .None => "" }
+        out.args_json = match p.get_view("arguments") { .Some(a) => a.encode(), .None => "{}" }
+    }
+    out
+}
+
+/// Builds a JSON-RPC 2.0 success response line for `vein --mcp` (`AI-28`).
+pub fn mcp_server_ok(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}"
+}
+
+/// Builds a JSON-RPC 2.0 error response line for `vein --mcp` (`AI-28`).
+pub fn mcp_server_err(id_raw: str, code: i64, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    if !id_raw.is_empty() {
+        if (try w.field_raw("id", id_raw)) is .Err { w.field_null("id") }
+    } else { w.field_null("id") }
+    w.key("error"); w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds the MCP `initialize` result JSON for `vein --mcp`.
+pub fn mcp_server_init_result() -> str {
+    "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":\"${vein_version()}\"}}"
+}
+
+/// Builds the MCP `tools/list` result JSON for `vein --mcp`.
+pub fn mcp_server_tools_result() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tools"); w.begin_array()
+    for t in vein_mcp_server_tools() {
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.field_str("description", t.description)
+        if (try w.field_raw("inputSchema", t.schema_json)) is .Err { w.key("inputSchema"); w.begin_object(); w.end_object() }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Wraps a tool result string in an MCP `tools/call` result envelope.
+pub fn mcp_server_tool_text(text: str, is_error: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("content"); w.begin_array()
+    w.begin_object(); w.field_str("type", "text"); w.field_str("text", text); w.end_object()
+    w.end_array()
+    if is_error { w.field_bool("isError", true) }
+    w.end_object()
+    w.finish()
+}
+
+/// Handles pure `vein --mcp` tool calls (`vein_calculate`, `vein_dev_tool`, `vein_list_links`, `vein_list_snippets`).
+pub fn handle_pure_mcp_tool(tool_name: str, args_json: str, links: Vec<Link>, snippets: Vec<Snippet>, now_s: u64, zone: LocalZone) -> Option<(bool, str)> {
+    match tool_name {
+        "vein_calculate" => {
+            let expr = json_arg_str(args_json, "expression")
+            if convert(expr, now_s, zone.ahead(now_s.to_i64()), default_rates()) is .Some(c) { return .Some((true, "${c.title} (${c.detail})")) }
+            if calculate(expr) is .Some(x) { return .Some((true, show_number(x))) }
+            .Some((false, "Could not evaluate expression: $expr"))
+        }
+        "vein_dev_tool" => {
+            let which = lower(json_arg_str(args_json, "tool"))
+            let inp = json_arg_str(args_json, "input")
+            let extra = json_arg_str(args_json, "extra")
+            let dt: Option<DevTool> = match which {
+                "json_format" => .Some(.JsonFormat), "json_minify" => .Some(.JsonMinify), "json_check" => .Some(.JsonCheck)
+                "base64_encode" => .Some(.Base64Encode), "base64_decode" => .Some(.Base64Decode)
+                "hashes" => .Some(.Hashes), "cron" => .Some(.CronExplain), "sql_format" => .Some(.SqlFormat)
+                "regex" => .Some(.RegexTest), "url_inspect" => .Some(.UrlInspect)
+                _ => .None
+            }
+            let .Some(tool) = dt else { return .Some((false, "Unknown offline dev tool: $which")) }
+            let vals: Vec<str> = if extra.is_empty() { [inp] } else { [inp, extra, ""] }
+            match run_pure_dev_tool(tool, vals, now_s, zone) {
+                .Some(out) => .Some((out.ok, out.text))
+                .None => .Some((false, "Tool requires interactive host."))
+            }
+        }
+        "vein_list_links" => {
+            let lines = ["${l.name}${if l.keyword.is_empty() { "" } else { " (${l.keyword})" }}" for l in links]
+            .Some((true, if lines.is_empty() { "No quicklinks saved." } else { std.text.join(lines, "\n") }))
+        }
+        "vein_list_snippets" => {
+            let lines = ["${sn.name}${if sn.keyword.is_empty() { "" } else { " (${sn.keyword})" }}" for sn in snippets]
+            .Some((true, if lines.is_empty() { "No snippets saved." } else { std.text.join(lines, "\n") }))
+        }
+        _ => .None
+    }
+}

@@ -1,0 +1,171 @@
+/// The clipboard between computers, in the launcher (`CLIP-27`): when it is looked at, what is taken in, and what a deletion means elsewhere.
+namespace vein
+
+/// Something copied is wanted on the other computer soon, so this is shorter than for the rest. In milliseconds.
+const CLIPS_CHANGE_WAIT: i64 = 3_000
+/// Seconds between looks that begin by themselves.
+const CLIPS_GAP: u64 = 5
+const CLIPS_GAP_SERVER: u64 = 30
+
+/// How many copies are taken in before the window gets its turn.
+const CLIPS_AT_ONCE: u64 = 8
+
+/// Where the sharing of copies stands. `run` is the look on its way, or 0.
+pub struct ClipShare {
+    /// The history was read from disk. Before that, it only looks empty.
+    ready: bool = false
+    run: u64 = 0
+    runs: u64 = 0
+    /// Something changed during a look.
+    again: bool = false
+    tried: u64 = 0
+    waiting: bool = false
+    gen: u64 = 0
+    trouble: str = ""
+    /// What came and is not taken in yet.
+    left: Vec<CameClip> = []
+}
+
+/// A copy of another computer, ready to be an entry here. `full` is all of a long text. A picture is already in its place.
+pub struct CameClip { clip: Clip, full: str = "" }
+
+/// Whether the user chose that copies travel. They do as soon as the history is on.
+fn State.clips_chosen(s: State) -> bool { s.sync.setup.on && s.sync.setup.sealed && s.sync.setup.kinds.contains(CLIPS_KIND) }
+
+/// Whether copies travel between this computer and others.
+pub fn State.shares_clips(s: State) -> bool { s.clips_chosen() && s.prefs.clipboard }
+
+/// `read` is false when only this computer has something new, so that a copy here does not fetch everything from the others.
+fn State.start_clips(mut s: State, read: bool) {
+    // While copies are not kept, none are taken from elsewhere either. They wait.
+    if !s.shares_clips() || !s.sync.clips.ready || s.now == 0 || s.clips_paused() || s.deleting { return }
+    if s.sync.clips.run != 0 { s.sync.clips.again = true; return }
+    s.sync.clips.runs += 1
+    s.sync.clips.run = s.sync.clips.runs
+    s.sync.clips.again = false
+    if read { s.sync.clips.tried = s.now }
+    let keep = s.prefs.clip_days * DAY
+    let oldest = if keep > 0 && s.now > keep { (s.now - keep) * 1000 } else { 0 }
+    let have: Vec<str> = if read { [clip_mark(h.clip) for h in s.clips if h.clip.kind == "image"] } else { [] }
+    s.effects.push(.Sync { work: .LookAtClips { run: s.sync.clips.run, setup: s.sync.setup.clone(), oldest, read, have } })
+}
+
+/// Whether the others were read long enough ago.
+fn State.clips_are_due(s: State) -> bool {
+    let gap = if s.sync.setup.kind == "server" { CLIPS_GAP_SERVER } else { CLIPS_GAP }
+    s.sync.clips.tried == 0 || s.now < s.sync.clips.tried || s.now - s.sync.clips.tried >= gap
+}
+
+/// Opening Vein is the moment when something from another computer may be wanted.
+fn State.clips_with_clock(mut s: State) { if s.clips_are_due() { s.start_clips(true) } }
+
+/// What this computer can tell the others has changed. The app side starts the wait.
+fn State.clip_news(mut s: State) { if s.shares_clips() { s.effects.push(.Sync { work: .ClipNews }) } }
+
+fn State.clips_changed(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !s.shares_clips() || s.sync.clips.waiting { return }
+    s.sync.clips.waiting = true
+    s.sync.clips.gen += 1
+    cmds.after(std.time.millis(CLIPS_CHANGE_WAIT), .Sync { msg: .ClipsDue { gen: s.sync.clips.gen } })
+}
+
+/// Takes in what the others copied, and lets go of what was deleted there. What is not taken now comes again with the next look.
+fn State.clips_met(mut s: State, run: u64, came: Vec<CameClip>, gone: Vec<GoneClip>, mut cmds: ui.Cmds<Msg>) {
+    if run == 0 || run != s.sync.clips.run || !s.shares_clips() || s.clips_paused() || s.deleting {
+        for x in came { s.refuse_clip(x.clip) }
+        if run == s.sync.clips.run { s.sync.clips.run = 0 }
+        return
+    }
+    if !gone.is_empty() {
+        // Pinned means that it stays here until it is deleted here.
+        let ids = [h.clip.id for h in s.clips if !h.clip.pinned && is_gone(gone, h.clip)]
+        for id in ids { s.drop_clip(id) }
+        if !ids.is_empty() { s.fetch_now(); s.show_new_clips() }
+    }
+    s.sync.clips.left = [CameClip { clip: x.clip.clone(), full: x.full.clone() } for x in came]
+    s.take_more_clips(run, mut cmds)
+}
+
+/// A few at a time, because each is a file, and somebody may be typing.
+fn State.take_more_clips(mut s: State, run: u64, mut cmds: ui.Cmds<Msg>) {
+    if run != s.sync.clips.run || run == 0 { return }
+    let all = std.mem.take(mut s.sync.clips.left)
+    if !all.is_empty() {
+        let now = std.num.min<u64>(all.len(), CLIPS_AT_ONCE)
+        for i in 0..now { s.take_clip_in(all[i]) }
+        s.sync.clips.left = all[now..all.len()].to_vec()
+        s.effects.push(.LoadThumbs)
+        s.show_new_clips()
+        if !s.sync.clips.left.is_empty() { cmds.after(std.time.millis(20), .Sync { msg: .ClipsMore { run } }); return }
+        s.tidy_clips()
+        s.learn_clips()
+    }
+    s.effects.push(.Sync { work: .KeepClips { run, mine: clips_to_offer(s.clips, s.prefs.clip_ignored), encrypt: s.prefs.encrypt_storage } })
+}
+
+fn State.show_new_clips(mut s: State) { if s.place == .Clipboard && s.page == .List { s.refresh_monitor() } }
+
+fn State.has_clip(s: State, id: u64) -> bool { for h in s.clips { if h.clip.id == id { break true } } else { false } }
+
+/// A picture was put in its place before anyone could say no.
+fn State.refuse_clip(mut s: State, c: Clip) { if c.kind == "image" && !s.has_clip(c.id) { s.effects.push(.DropClip { id: c.id }) } }
+
+fn State.take_clip_in(mut s: State, x: CameClip) {
+    let c = x.clip.clone()
+    if !s.keeps_copies_from(c.app_id, "") { s.refuse_clip(c); return }
+    let replaces: u64 = 0
+    if c.kind == "image" {
+        // A computer that begins anew offers what is here already.
+        let mark = clip_mark(c)
+        let known = for h in s.clips { if h.clip.kind == "image" && clip_mark(h.clip) == mark { break true } } else { false }
+        if known { s.refuse_clip(c); return }
+    } else {
+        while s.has_clip(c.id) { c.id += 1 }
+        let newer = for h in s.clips { if same_content(h.clip, c) && copied_at(h.clip) >= copied_at(c) { break true } } else { false }
+        if newer { return }
+        replaces = s.replace_same(mut c)
+    }
+    s.effects.push(.SaveClip { clip: c.clone(), full_text: if c.long { x.full.clone() } else { "" }, replaces })
+    s.place_clip(c)
+}
+
+fn State.clips_kept(mut s: State, run: u64, why: str) {
+    if run == 0 || run != s.sync.clips.run { return }
+    s.sync.clips.run = 0
+    s.sync.clips.trouble = why.clone()
+    s.renew_sync()
+    if s.sync.clips.again { s.start_clips(false) }
+}
+
+/// Not everything that came could be saved. The next start reads what is on the disk and fetches the rest anew, so until then nothing more is taken in.
+fn State.clips_lost(mut s: State, run: u64) {
+    if run == 0 || run != s.sync.clips.run { return }
+    s.sync.clips.ready = false
+    s.clips_kept(run, "Not everything could be saved. Vein fetches it again when it is reopened")
+}
+
+/// The user deleted this entry, so it goes on the other computers too.
+fn State.delete_clip(mut s: State, c: Clip) {
+    let everywhere = s.shares_clips() && (!c.from.is_empty() || (can_travel(c) && !holds_secret(c)))
+    if everywhere { s.effects.push(.Sync { work: .TellGone { gone: [gone_clip(c)], encrypt: s.prefs.encrypt_storage } }) }
+    s.drop_clip(c.id)
+    s.fetch_now()
+    s.settle(if everywhere { "Deleted. It goes on your other computers too, unless it is pinned there" } else { "Deleted" })
+}
+
+/// Copies stop travelling, so what the others could still read from here goes.
+fn State.withdraw_clips(mut s: State) {
+    for x in std.mem.take(mut s.sync.clips.left) { s.refuse_clip(x.clip) }
+    s.sync.clips.run = 0
+    s.sync.clips.again = false
+    s.sync.clips.waiting = false
+    s.sync.clips.gen += 1
+    s.sync.clips.trouble = ""
+    if s.clips_chosen() { s.effects.push(.Sync { work: .WithdrawClips { setup: s.sync.setup.clone() } }) }
+}
+
+/// What clearing the history leaves. It is too much to delete everywhere with one key.
+pub fn State.clear_words(s: State) -> str { "Pinned entries stay${if s.shares_clips() { ", and so does what your other computers have" } else { "" }}. This cannot be undone." }
+
+/// Where copies go, said wherever Vein says that it keeps them.
+pub fn State.clips_stay_words(s: State) -> str { if s.clips_chosen() { "Shared with your computers, encrypted. Skips password managers" } else { "Stays on this computer. Skips password managers" } }

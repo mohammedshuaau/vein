@@ -1,0 +1,273 @@
+/// Hardened cross-platform OS Keychain wrappers and HTTP/HTTPS client for Vein AI (`AI-01`..`AI-40`).
+/// API keys are NEVER placed in command-line `argv` — they pass via ephemeral `0600` curl `-K` config files zeroed & unlinked on exit.
+namespace vein
+
+const AI_HTTP_MAX_BYTES: u64 = 2_097_152
+const AI_IMG_MAX_BYTES: u64 = 8_388_608
+const AI_WEB_MAX_BYTES: u64 = 262_144
+
+/// Reads a provider's API key from the OS keychain (empty when absent).
+fn ai_keychain_read(provider_id: str) -> str needs { Native } {
+    let acct = std.bytes.of_str(ai_keychain_account(provider_id))
+    let buf: Vec<u8> = [0u8 for _ in 0..8192]
+    defer wipe_key_vec(mut buf)
+    let got = Native.secret_get(acct, mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { return "" }
+    let out: Option<str> = try std.text.from_utf8_slice(buf.view_of()[0..got])
+    out ?? ""
+}
+
+fn ai_keychain_save(provider_id: str, key: str) -> bool needs { Native } {
+    if !is_valid_api_key(key) { return false }
+    Native.secret_set(std.bytes.of_str(ai_keychain_account(provider_id)), std.bytes.of_str(key.trim())) == 1
+}
+
+fn ai_keychain_delete(provider_id: str) -> bool needs { Native } {
+    Native.secret_del(std.bytes.of_str(ai_keychain_account(provider_id))) == 1
+}
+
+/// Reads plain-text clipboard directly for secure Keychain import (never logs or stores in `State`).
+fn ai_read_clipboard_secret() -> str needs { Native } {
+    let buf: Vec<u8> = [0u8 for _ in 0..8192]
+    defer wipe_key_vec(mut buf)
+    let got = Native.clip_read_secret(mut buf.view_of_mut())
+    if got == 0 || got > buf.len() { return "" }
+    let out: Option<str> = try std.text.from_utf8_slice(buf.view_of()[0..got])
+    out ?? ""
+}
+
+/// Ephemeral `0600` curl config file helper: creates with `O_EXCL`, writes headers, and wipes + deletes cleanly.
+fn write_ephemeral_curl_cfg(home: str, cfg_text: str) -> Option<str> needs { std.sys.Fs } {
+    if cfg_text.is_empty() { return .None }
+    let dir = "${data_folder(home)}/tmp"
+    if !ensure_private_dir(dir) { return .None }
+    let (pid, nonce) = std.sys.Fs.temp_seed("ai-hdr")
+    let path = "$dir/hdr-$pid-$nonce.cfg"
+    let os = std.path.OsPath.from_str(path)
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(os, .CreateNew, ONLY_OWNER_FILE)
+    let .Ok(fd) = move fd_res else { return .None }
+    let ok = (try std.sys.Fs.write_all(fd, std.bytes.of_str(cfg_text))) is .Ok
+    std.sys.Fs.close_quiet(move fd)
+    if !ok { if (try std.sys.Fs.remove(path)) is .Err { return .None }; return .None }
+    .Some(path)
+}
+
+fn wipe_ephemeral_file(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let os = std.path.OsPath.from_str(path)
+    if (try std.sys.Fs.open_os(os, .WriteOnlyNoFollow)) is .Ok(fd) {
+        let zeros: [u8; 256] = [0u8; 256]
+        if (try std.sys.Fs.write_all(fd, zeros)) is .Ok {
+            if (try std.sys.Fs.truncate(fd, 0)) is .Err {}
+        }
+        std.sys.Fs.close_quiet(move fd)
+    }
+    if (try std.sys.Fs.remove(path)) is .Err {}
+}
+
+/// Request parameters for `ai_http_call`.
+struct AiHttpReq {
+    method: str = "GET"
+    url: str = ""
+    body: str = ""
+    auth_cfg: str = ""
+    max_bytes: u64 = AI_HTTP_MAX_BYTES
+    https_only: bool = false
+    /// For the whole request.
+    seconds: u64 = 28
+    /// The body is a form instead of JSON.
+    form: bool = false
+    /// Optional `host:port:ip` passed to `curl --resolve` to eliminate DNS-rebinding TOCTOU.
+    resolve_pin: str = ""
+    /// Adds a last line with the number of the answer and the address it points on to.
+    tells: bool = false
+}
+
+/// How long the other side may take to take the call at all. A computer that is off answers nothing.
+const CONNECT_SECONDS: u64 = 15
+
+/// Performs a cross-platform HTTP(S) request via `curl` (`spawn_io`, `own_group`, zero shell, zero `argv` secrets).
+priv fn ai_http_call(home: str, path_list: str, env_vars: Vec<(str, str)>, req: AiHttpReq) -> Option<std.bytes.Bytes>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } { ai_http_until(home, path_list, env_vars, req, { _ => false }) }
+
+/// How curl says that a page is larger than it may be, and that the time was over.
+const CURL_TOO_LARGE: u8 = 63
+const CURL_TOO_SLOW: u8 = 28
+
+/// The same, and `given_up` is asked several times a second. Ends too when Vein quits.
+priv fn ai_http_until(home: str, path_list: str, env_vars: Vec<(str, str)>, req: AiHttpReq, given_up: |u64| -> bool) -> Option<std.bytes.Bytes>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let (got, ended) = ai_http_ended(home, path_list, env_vars, req, given_up)
+    // What was cut off in the middle looks like an answer and is none.
+    if ended == 0 { got } else { .None }
+}
+
+/// The number and the address after an answer that was asked to tell them, taken off its end.
+fn told_answer(got: std.bytes.Bytes) -> (std.bytes.Bytes, u64, str) {
+    let all = got.view_of()
+    let cut = all.len()
+    while cut > 0 && all[cut - 1] != 10 { cut -= 1 }
+    let told = std.text.from_utf8_lossy(all[cut..all.len()]).split(" ")
+    let code: Option<u64> = try std.num.parse_u64(told[0])
+    let page = std.bytes.Bytes.new()
+    for b in all[0..if cut > 0 { cut - 1 } else { 0 }] { page.push_byte(b) }
+    (page, code ?? 0, if told.len() > 1 { told[1].clone() } else { "" })
+}
+
+/// Data that is only of use when it is what was asked for: the page of an error, or one that asks for patience, counts as no answer.
+priv fn ai_http_data(home: str, path_list: str, env_vars: Vec<(str, str)>, req: AiHttpReq) -> Option<std.bytes.Bytes>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let .Some(got) = ai_http_call(home, path_list, env_vars, AiHttpReq { tells: true, ..req.clone() }) else { return .None }
+    let (page, status, _) = told_answer(got)
+    if status == 200 { .Some(page) } else { .None }
+}
+
+/// With the number that curl ended with, which says why there is nothing, or less than all.
+priv fn ai_http_ended(home: str, path_list: str, env_vars: Vec<(str, str)>, req: AiHttpReq, given_up: |u64| -> bool) -> (Option<std.bytes.Bytes>, u8)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let .Some(cfg_path) = ai_header_file(home, req) else { return (.None, 1) }
+    defer wipe_ephemeral_file(cfg_path)
+    let started = ai_http_begin(home, path_list, env_vars, req, cfg_path)
+    let .Some(child) = move started else { return (.None, 1) }
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + (req.seconds + 2) * 1_000_000_000
+    let ok = true
+    loop {
+        if buf.len() > req.max_bytes { child.abort(); return (.None, CURL_TOO_LARGE) }
+        let now = std.sys.Clock.now()
+        if now >= deadline || stopped() || given_up(buf.len()) { ok = false; break }
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, 200_000_000)
+        match got {
+            .Ok(0) => break
+            .Ok(_) => {}
+            .Err(e) => if e.kind != .TimedOut { ok = false; break }
+        }
+    }
+    let ended: Result<Option<std.sys.Exit>, std.sys.IoError> = if ok { try child.wait_within(1_000_000_000) } else { .Ok(.None) }
+    child.abort()
+    let code: u8 = match ended { .Ok(.Some(.Code { code })) => code, _ => 1 }
+    if !ok || buf.is_empty() { return (.None, code) }
+    (.Some(buf), code)
+}
+
+priv fn ai_http_text(home: str, path_list: str, env_vars: Vec<(str, str)>, req: AiHttpReq) -> Option<str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let .Some(buf) = ai_http_call(home, path_list, env_vars, req) else { return .None }
+    let s: Option<str> = try buf.to_str()
+    s
+}
+
+/// A whole question can be the search, with a page of an error in it. No search engine uses more than this, in bytes.
+const SEARCH_TEXT_MAX: u64 = 400
+
+/// The start of a long text, up to a whole word where one ends nearby. Some scripts have no spaces, and there it ends at a letter.
+fn search_words(text: str) -> str {
+    let q = text.trim()
+    if q.len() <= SEARCH_TEXT_MAX { return q }
+    let start = cap_str(q, SEARCH_TEXT_MAX)
+    let cut: u64 = 0
+    for i in 0..start.len() { if start.byte(i) == ' ' || start.byte(i) == '\n' { cut = i } }
+    if cut + 60 < start.len() { start } else { start[0..cut].trim() }
+}
+
+/// On-demand web search (`AI-10`): DuckDuckGo HTML over strict HTTPS, pure Blood parser. Says why there is nothing.
+fn ai_run_web_search(home: str, path_list: str, env_vars: Vec<(str, str)>, query: str) -> Result<Vec<WebHit>, str>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let q = search_words(query)
+    if q.is_empty() { return .Err("There was nothing to search the web for.") }
+    let url = "https://html.duckduckgo.com/html/?q=${escape(q)}"
+    let req = AiHttpReq { method: "GET", url, max_bytes: AI_WEB_MAX_BYTES, https_only: true }
+    let .Some(buf) = ai_http_data(home, path_list, env_vars, req) else { return .Err("The web search could not be reached, or does not answer now.") }
+    let html_opt: Option<str> = try buf.to_str()
+    let .Some(html) = html_opt else { return .Err("The web search answered with something that cannot be read.") }
+    let hits = parse_ddg_html(html, 5)
+    if hits.is_empty() { .Err("The web search found nothing for “${shorten(q, 60)}”.") } else { .Ok(hits) }
+}
+
+/// Fetches a public `http://`/`https://` web page (`AI-18`, `AI-33`), rejecting DNS-resolved private IPs, and extracts readable text. Says why it could not.
+fn ai_fetch_page_text(home: str, path_list: str, env_vars: Vec<(str, str)>, url: str) -> Result<str, str>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, Native } {
+    let page = ai_fetch_public(home, path_list, env_vars, url, AI_WEB_MAX_BYTES)?
+    // A letter that is no UTF-8 costs only itself.
+    let text = html_to_plain_text(std.text.from_utf8_lossy(page.view_of()), 24_000)
+    if text.is_empty() { .Err("There are no words on that page.") } else { .Ok(text) }
+}
+
+/// A page that sends on more often than this goes in circles.
+const SENT_ON_MAX: u64 = 5
+
+/// Gets something from a public address only. The name is looked up once, every answer is checked, and the request goes to
+/// the address that was checked, so a name cannot point elsewhere a moment later. The same is done for each address that it is sent on to.
+fn ai_fetch_public(home: str, path_list: str, env_vars: Vec<(str, str)>, url: str, max_bytes: u64) -> Result<std.bytes.Bytes, str>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, Native } {
+    let next = url.clone()
+    for _ in 0..SENT_ON_MAX {
+        let .Some(safe) = validate_web_fetch_url(next) else { return .Err("Only public web addresses can be opened.") }
+        let host = url_host(safe)
+        let .Some(pin) = public_pin(safe) else { return .Err("$host was not found, or is not a public site.") }
+        let req = AiHttpReq { method: "GET", url: safe, max_bytes, https_only: false, resolve_pin: pin, tells: true }
+        let (answer, ended) = ai_http_ended(home, path_list, env_vars, req, { _ => false })
+        if ended == CURL_TOO_LARGE { return .Err("The page is larger than ${format_bytes(max_bytes)}, which is the most that is read.") }
+        if ended == CURL_TOO_SLOW { return .Err("$host took too long to answer.") }
+        let .Some(got) = answer else { return .Err("$host did not answer.") }
+        if ended != 0 { return .Err("$host could not be reached, or stopped in the middle.") }
+        let (page, status, sent_to) = told_answer(got)
+        if status >= 300 && status < 400 && !sent_to.is_empty() { next = sent_to; continue }
+        if status < 200 || status >= 300 { return .Err("$host answered with the number $status instead of a page.") }
+        return .Ok(page)
+    }
+    .Err("The page sends on and on.")
+}
+
+/// `host:port:address` for a public host, or nothing.
+fn public_pin(url: str) -> Option<str> needs { std.sys.Dns } {
+    let parsed: Option<std.url.Url> = try std.url.parse(url)
+    let .Some(u) = parsed else { return .None }
+    let .Ok(addrs) = try std.sys.Dns.resolve(u.host) else { return .None }
+    if addrs.is_empty() { return .None }
+    for addr in addrs { if is_private_or_special_host(addr) { return .None } }
+    let port: u16 = u.port ?? if u.scheme == "https" { 443 } else { 80 }
+    let ip = if addrs[0].contains(":") { "[${addrs[0]}]" } else { addrs[0].clone() }
+    .Some("${u.host}:$port:$ip")
+}
+
+fn ai_header_file(home: str, req: AiHttpReq) -> Option<str> needs { std.sys.Fs } {
+    if req.auth_cfg.is_empty() { .Some("") } else { write_ephemeral_curl_cfg(home, req.auth_cfg) }
+}
+
+fn ai_http_begin(home: str, path_list: str, env_vars: Vec<(str, str)>, req: AiHttpReq, cfg_path: str) -> Option<std.sys.IoChild>
+    needs { std.sys.Fs, std.sys.Process } {
+    let .Some(safe_url) = validate_request_url(req.url) else { return .None }
+    if req.https_only && !lower(safe_url).starts_with("https://") { return .None }
+    let paths = tool_path(home, path_list)
+    let cmd = std.sys.command(resolve_program("curl", paths))
+    let proto_arg = if req.https_only { "=https" } else { "=http,https" }
+    cmd.args = [
+        "-q", "--globoff", "--no-buffer", "--silent", "--show-error", "--connect-timeout", "$CONNECT_SECONDS", "--max-time", "${req.seconds}", "--max-filesize", "${req.max_bytes}"
+        "--proto", proto_arg.clone(), "--proto-redir", proto_arg
+        "-X", req.method.clone()
+    ]
+    if req.tells { cmd.args.push("--write-out"); cmd.args.push("\\n%{http_code} %{redirect_url}") }
+    if !req.resolve_pin.is_empty() && !has_control_chars(req.resolve_pin) {
+        cmd.args.push("--resolve"); cmd.args.push(req.resolve_pin.clone())
+    }
+    if !cfg_path.is_empty() { cmd.args.push("-K"); cmd.args.push(cfg_path.clone()) }
+    if !req.body.is_empty() {
+        cmd.args.push("-H"); cmd.args.push(if req.form { "Content-Type: application/x-www-form-urlencoded" } else { "Content-Type: application/json" })
+        cmd.args.push("--data-binary"); cmd.args.push("@-")
+    }
+    cmd.args.push("--")
+    cmd.args.push(safe_url)
+    cmd.env = .Some(safe_child_env(paths, env_vars, ["HOME=$home"]))
+    let opts = std.sys.SpawnOptions {
+        stdin: if req.body.is_empty() { .Null } else { .Pipe }, stdout: .Capture, stderr: .Null
+        own_group: true, reset_sigpipe: false, detached: false
+    }
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let .Ok(child) = move started else { return .None }
+    if !req.body.is_empty() {
+        if (try child.write_all(std.bytes.of_str(req.body))) is .Err { child.abort(); return .None }
+        child.close_stdin()
+    }
+    .Some(move child)
+}

@@ -1,0 +1,208 @@
+/// Manifests, JSON-RPC messages and Markdown rendering for interactive extensions.
+namespace vein
+
+test "a valid manifest parses its commands, icon and permissions" {
+    let raw = """
+    {
+      "name": "github",
+      "title": "GitHub",
+      "version": "1.0.0",
+      "protocol": 1,
+      "icon": "🐙",
+      "run": ["python3", "main.py"],
+      "commands": [{ "name": "search", "title": "Search repositories", "keywords": ["git", "repo"] }],
+      "permissions": ["network:api.github.com", "clipboard:write", "clipboard:write"]
+    }
+    """
+    let m = parse_manifest("/ext/github", raw)
+    assert m is .Some(_)
+    let .Some(ext) = m else { return }
+    assert ext.name == "github" && ext.title == "GitHub" && ext.folder == "/ext/github"
+    assert ext.commands.len() == 1 && ext.commands[0].name == "search"
+    assert ext.permissions == ["network:api.github.com", "clipboard:write"]
+    let item = ext_item(ext, ext.commands[0])
+    assert item.kind == .Extension && item.target == "ext:github/search" && item.emoji == "🐙"
+    assert parse_ext_target(item.target) == .Some(("github", "search"))
+}
+
+test "manifests with wrong protocol, missing run, no commands or unsafe names are refused" {
+    assert parse_manifest("/e", r#"{"name":"a","protocol":2,"run":["python3"],"commands":[{"name":"c"}]}"#) is .None
+    assert parse_manifest("/e", r#"{"name":"a","protocol":1,"run":[],"commands":[{"name":"c"}]}"#) is .None
+    assert parse_manifest("/e", r#"{"name":"a","protocol":1,"run":["python3"],"commands":[]}"#) is .None
+    assert parse_manifest("/e", r#"{"name":"../evil","protocol":1,"run":["python3"],"commands":[{"name":"c"}]}"#) is .None
+    assert parse_manifest("/e", "not json") is .None
+}
+
+test "permission descriptions are plain and trust keys change when a permission is added" {
+    assert describe_permission("network:api.github.com") == "Connect to api.github.com"
+    assert describe_permission("clipboard:write") == "Copy to your clipboard"
+    assert describe_permission("files:~/Notes") == "Read and write files in ~/Notes"
+    assert describe_permission("run") == "Run programs on this computer"
+    let a = ExtManifest { name: "notes", permissions: ["clipboard:write", "network:example.com"] }
+    let b = ExtManifest { name: "notes", permissions: ["network:example.com", "clipboard:write"] }
+    let c = ExtManifest { name: "notes", permissions: ["clipboard:write", "network:example.com", "run"] }
+    assert trust_key(a) == trust_key(b)
+    assert trust_key(a) != trust_key(c)
+}
+
+test "JSON-RPC requests encode safely with escaping" {
+    let open = encode_open(1, "search")
+    assert open.contains("\"method\":\"open\"") && open.contains("\"id\":1") && open.contains("\"command\":\"search\"")
+    let query = encode_query(2, "search", "a \"quoted\" line\nnext")
+    assert query.contains("\"method\":\"query\"") && query.contains("\\\"quoted\\\"") && !query.contains("\n")
+    let act = encode_action(3, ActionCall { command: "search", item_id: "item-1", action: "Star", target: "repo:1" })
+    assert act.contains("\"method\":\"action\"") && act.contains("\"target\":\"repo:1\"")
+    let close = encode_close("search")
+    assert close.contains("\"method\":\"close\"") && !close.contains("\"id\"")
+}
+
+test "list, detail, action outcome and error replies decode cleanly" {
+    let list_json = """
+{"jsonrpc":"2.0","id":1,"result":{"view":"list","title":"Repos","placeholder":"Filter","live":true,
+"items":[{"id":"1","title":"blood","subtitle":"Language","icon":"🩸","accessory":"★ 1k",
+"actions":[{"title":"Open","do":"open","target":"https://blood-lang.org"},{"title":"Bad","do":"explode","target":"x"}]}]}}
+"""
+    let r = parse_reply(list_json)
+    assert r is .ShowView { .. }
+    if r is .ShowView { id, view } {
+        assert id == 1
+        assert view is .List { .. }
+        if view is .List { title, live, items, .. } {
+            assert title == "Repos" && live && items.len() == 1
+            assert items[0].actions.len() == 1 && items[0].actions[0].kind == "open"
+        }
+    }
+    let detail_json = r##"{"jsonrpc":"2.0","id":2,"result":{"view":"detail","title":"Blood","markdown":"# Hello","actions":[{"title":"Copy","do":"copy","target":"hi"}]}}"##
+    assert parse_reply(detail_json) is .ShowView { id: 2, view: .Detail { .. } }
+    let done_json = r#"{"jsonrpc":"2.0","id":3,"result":{"message":"Saved","close":true,"refresh":false}}"#
+    assert parse_reply(done_json) == .ActionDone { id: 3, message: "Saved", close: true, refresh: false }
+    let err_json = r#"{"jsonrpc":"2.0","id":4,"error":{"code":-1,"message":"Rate limited"}}"#
+    assert parse_reply(err_json) == .Error { id: 4, message: "Rate limited" }
+    assert parse_reply("broken") is .Error { id: 0, .. }
+    assert parse_reply("") is .Error { id: 0, .. }
+}
+
+test "markdown renders headings, lists, quotes, code blocks, rules and inline links" {
+    let md = "# Title\n\nSome **bold** and `code` with [Blood](https://blood-lang.org).\n\n- First item\n1. Second item\n\n> A quote\n\n---\n\n```blood\nlet x = 1\n```"
+    let lines = parse_markdown(md, 60)
+    assert lines[0] == MdLine { kind: .H1, text: "Title" }
+    let saw_body = false
+    let saw_bullet = false
+    let saw_quote = false
+    let saw_rule = false
+    let saw_code = false
+    for l in lines {
+        if l.kind == .Body && l.text.contains("Some bold and code with Blood.") { saw_body = true }
+        if l.kind == .Bullet && l.text.starts_with("• First") { saw_bullet = true }
+        if l.kind == .Quote && l.text == "A quote" { saw_quote = true }
+        if l.kind == .Rule { saw_rule = true }
+        if l.kind == .Code && l.text == "let x = 1" { saw_code = true }
+    }
+    assert saw_body && saw_bullet && saw_quote && saw_rule && saw_code
+    assert parse_markdown("", 60).is_empty()
+}
+
+test "extension names reject Windows device names and unsafe characters, and trust keys include folder, run and digest" {
+    for bad in ["CON", "nul.txt", "COM1", "foo:bar", "a*b", "trail.", "bad\nname"] {
+        assert parse_manifest("/e", "{\"name\":\"$bad\",\"protocol\":1,\"run\":[\"python3\"],\"commands\":[{\"name\":\"c\"}]}") is .None
+    }
+    assert !valid_safe_name("space ")
+    let base = ExtManifest { name: "notes", folder: "/ext/a", run: ["python3", "main.py"], permissions: ["clipboard:write"], digest: "aaa" }
+    assert trust_key(base) != trust_key(ExtManifest { folder: "/ext/b", ..base.clone() })
+    assert trust_key(base) != trust_key(ExtManifest { run: ["sh", "-c", "id"], ..base.clone() })
+    assert trust_key(base) != trust_key(ExtManifest { digest: "bbb", ..base })
+    // High-risk permissions always sort ahead of benign/custom ones for the consent prompt.
+    let sorted = sorted_permissions_for_display(["custom:a", "notify", "network:example.com", "files:*", "run", "clipboard:read"])
+    assert sorted[0] == "run" && sorted[1] == "files:*" && sorted[2] == "clipboard:read"
+}
+
+test "host-mediated extension actions enforce declared permissions and block dangerous URL schemes" {
+    let bare = ExtManifest { name: "bare", title: "Bare", permissions: [] }
+    assert ext_allows_action(bare, ExtAction { title: "Copy", kind: "copy", target: "hi" }) is .Err(_)
+    assert ext_allows_action(bare, ExtAction { title: "Paste", kind: "paste", target: "hi" }) is .Err(_)
+    assert ext_allows_action(bare, ExtAction { title: "Reveal", kind: "reveal", target: "/tmp" }) is .Err(_)
+    assert ext_allows_action(bare, ExtAction { title: "Open", kind: "open", target: "/Applications/Terminal.app" }) is .Err(_)
+    assert ext_allows_action(bare, ExtAction { title: "Web", kind: "open", target: "https://blood-lang.org" }) is .Ok(_)
+    for bad_uri in ["file:///etc/passwd", "smb://evil.example/share", "ssh://host", "shortcuts://run-shortcut?name=x", "javascript:alert(1)", "\\\\evil\\share"] {
+        assert ext_allows_action(bare, ExtAction { title: "Bad", kind: "open", target: bad_uri.clone() }) is .Err(_)
+    }
+    let with_clip = ExtManifest { permissions: ["clipboard:write"], ..bare.clone() }
+    assert ext_allows_action(with_clip, ExtAction { title: "Copy", kind: "copy", target: "hi" }) is .Ok(_)
+    let with_files = ExtManifest { permissions: ["files:~"], ..bare }
+    assert ext_allows_action(with_files, ExtAction { title: "Reveal", kind: "reveal", target: "~/Notes" }) is .Ok(_)
+    assert ext_allows_action(with_files, ExtAction { title: "Open", kind: "open", target: "~/Notes" }) is .Ok(_)
+    assert ext_allows_action(with_files, ExtAction { title: "UNC", kind: "reveal", target: "\\\\evil\\share" }) is .Err(_)
+}
+
+test "markdown inline link stripping stays linear on adversarial bracket floods and action lists are capped" {
+    let brackets = ""
+    for _ in 0..40000u64 { brackets.push("[") }
+    assert strip_inline(brackets).len() == 40000
+    let many: Vec<ExtAction> = []
+    for i in 0..60u64 { many.push(ExtAction { title: "Act $i", kind: "run", target: "x" }) }
+    assert clean_actions(many).len() == EXT_ACTIONS_MAX
+}
+
+test "EXT-14..25 & EXT-36..43 grids, forms, storage caps, deep links, install security, MCP bridge, stats & dev logs" {
+    let g_json = r##"{"jsonrpc":"2.0","id":1,"result":{"view":"grid","title":"Icons","columns":9,"items":[{"id":"1","title":"Star"}],"storage_set":[{"key":"last","value":"1"}]}}"##
+    match parse_reply(g_json) {
+        .ShowView { view: .Grid { columns, items, .. }, storage, .. } => assert columns == 4 && items.len() == 1 && storage.set.len() == 1
+        _ => assert false
+    }
+    let f_json = r##"{"jsonrpc":"2.0","id":2,"result":{"view":"form","title":"New","fields":[{"name":"title","title":"Title","required":true},{"name":"secret","type":"password"}]}}"##
+    match parse_reply(f_json) {
+        .ShowView { view: .Form { fields, .. }, .. } => assert fields.len() == 1 && fields[0].name == "title"
+        _ => assert false
+    }
+    let sent = encode_submit(3, "create", "issue:4", [ExtKv { key: "title", value: "Hi" }])
+    assert request_head(sent) == ("submit", "create") && sent.contains("\"form\":\"issue:4\"") && !encode_submit(3, "create", "", []).contains("\"form\"")
+    // Words that somebody typed never pass for the request itself.
+    assert request_head(encode_query(4, "go", "\"method\":\"open\",\"command\":\"other\"")) == ("query", "go")
+    assert read_ext_result(ext_result_target("a", "x\ty")) == .Some(("a", "x\ty")) && read_ext_result("ext:a/b") is .None
+    let kv1 = merge_ext_storage([], ExtStorageOps { set: [ExtKv { key: "a", value: "1" }, ExtKv { key: "b", value: "2" }] })
+    let kv2 = merge_ext_storage(kv1, ExtStorageOps { set: [ExtKv { key: "a", value: "9" }], del: ["b"] })
+    assert kv2.len() == 1 && kv2[0] == ExtKv { key: "a", value: "9" }
+    assert parse_deep_link("vein://open/dev") == .Some(.OpenPlace { key: "dev" })
+    assert parse_deep_link("vein://search/hello%20world") == .Some(.Search { query: "hello world" })
+    assert parse_deep_link("vein://ext/my-ext/list") == .Some(.RunExt { ext: "my-ext", cmd: "list" })
+    assert parse_deep_link("vein://settings") == .Some(.Settings)
+    for bad_dl in ["http://evil.com", "vein://ext/../etc/passwd", "vein://open/a%00b", "vein://unknown/x"] {
+        assert parse_deep_link(bad_dl) is .None
+    }
+    let ext = ExtManifest { name: "demo", title: "Demo", protocol: 1, run: ["python3", "main.py"], commands: [ExtCommand { name: "go", title: "Go" }], folder: "/e/demo", mcp: true, digest: "d1" }
+    let s = State.new(Prefs {}, [])
+    s.extensions = [ext.clone()]
+    let cmds = ui.Cmds.new<Msg>()
+    assert s.apply_deep_link("vein://ext/demo/go", mut cmds)
+    assert s.page == .Ask && s.ask_ext is .Some(_)
+    let bridged = ext_mcp_servers([ext])
+    assert bridged.len() == 1 && bridged[0].name == "ext-demo" && bridged[0].digest == "d1"
+    assert validate_install_source("https://github.com/org/vein-demo.git") is .Ok(.GitHttps { .. })
+    assert validate_install_source("/tmp/my-ext") is .Ok(.Folder { .. })
+    for bad_src in ["http://example.com/a.git", "file:///etc/passwd", "ext::sh -c id", "-u=evil", "https://127.0.0.1/a.git", "\\\\server\\share", "../escape"] {
+        assert validate_install_source(bad_src) is .Err(_)
+    }
+    let stats: Vec<ExtStat> = []
+    record_ext_stat(mut stats, "demo", 14, 512, 0)
+    record_ext_stat(mut stats, "demo", 26, 256, 50_000_000)
+    assert stats.len() == 1 && stats[0].calls == 2 && stats[0].max_ms == 26
+    assert format_ext_stats(stats).contains("avg 20 ms") && format_ext_stats(stats).contains("memory ${format_bytes(50_000_000)}")
+    let logs: Vec<ExtLogEntry> = []
+    push_ext_log(mut logs, ExtLogEntry { ext: "demo", dir: "←", ms: 14, bytes: 512, summary: "ok" })
+    assert format_ext_dev_report(true, stats, logs, "").contains("Developer Mode: ON")
+    let fb_script = parse_script("/s/fb.sh", "#!/bin/sh\n# @vein.title Lookup\n# @vein.fallback true\n# @vein.argument1 {\"type\":\"text\",\"placeholder\":\"q\"}\necho $1\n")
+    assert fb_script is .Some(sc) && sc.fallback && sc.arguments.len() == 1
+    // Script alias + shortcut (`EXT-09`).
+    let sc_obj = Script { path: "/s/hello.sh", title: "Say Hi" }
+    let s2 = State.new(Prefs { aliases: [Alias { target: "/s/hello.sh", word: "hi" }], shortcuts: [Shortcut { target: "/s/hello.sh", key: 4, cmd: true, opt: true }] }, [])
+    s2.scripts = [sc_obj]; s2.reindex()
+    let c2 = ui.Cmds.new<Msg>()
+    update(mut s2, .Typed { text: "hi" }, mut c2)
+    assert !s2.results.is_empty() && s2.results[0].target == "/s/hello.sh"
+}
+
+test "a long text in a field of a form is not cut" {
+    let long = "x".repeat(32_768)
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"view\":\"form\",\"title\":\"T\",\"fields\":[{\"name\":\"body\",\"title\":\"Body\",\"type\":\"text\",\"value\":\"$long\"}]}}"
+    assert parse_reply(line) is .ShowView { view: .Form { fields, .. }, .. } && fields[0].value.len() == 32_768
+}

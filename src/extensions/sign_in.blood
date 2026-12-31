@@ -1,0 +1,114 @@
+/// Signing in to other services (`EXT-22`) with a short code that the user types on the service's own page (OAuth 2.0 device flow, RFC 8628).
+/// Vein never sees a password and opens no port. The tokens are only in the keychain.
+namespace vein
+
+/// A service in `sign_in` of `vein.json`.
+@derive(Eq, std.Json) pub struct ExtService {
+    name: str = "", title: str = ""
+    code_url: str = "", token_url: str = "", client_id: str = ""
+    /// Some services give one to every program. It is no secret when it stands in an extension.
+    client_secret: str = ""
+    scopes: Vec<str> = []
+}
+
+/// What the service said when asked for a code.
+@derive(Eq, std.Json) pub struct DeviceCode {
+    device_code: str = "", user_code: str = "", verification_uri: str = "", verification_url: str = "", expires_in: u64 = 900, interval: u64 = 5, error: str = ""
+}
+
+/// Tokens as the keychain keeps them. `place` ties them to the service they came from.
+@derive(Eq, std.Json) pub struct ExtTokens { access: str = "", refresh: str = "", expires: u64 = 0, place: str = "" }
+
+@derive(std.Json) struct TokenReply { access_token: str = "", refresh_token: str = "", expires_in: u64 = 0, error: str = "", error_description: str = "" }
+
+@derive(Eq) pub enum TokenAnswer { Wait, Slower, Done { tokens: ExtTokens }, Failed { why: str } }
+
+const SERVICES_MAX: u64 = 4
+const TOKEN_MAX: u64 = 4096
+/// A code that is asked for longer than this is forgotten.
+const CODE_MOST: u64 = 1800
+const CODE_ASK_LEAST: u64 = 5
+
+/// Only services whose addresses are encrypted, public and among the declared `network:` permissions.
+pub fn tidy_services(list: Vec<ExtService>, permissions: Vec<str>) -> Vec<ExtService> {
+    let out: Vec<ExtService> = []
+    for x in list {
+        let known = for o in out { if o.name == x.name { break true } } else { false }
+        if known || out.len() >= SERVICES_MAX || !valid_safe_name(x.name) || x.scopes.len() > 32 { continue }
+        if !service_url(x.code_url, permissions) || !service_url(x.token_url, permissions) { continue }
+        if x.client_id.is_empty() || x.client_id.len() > 300 || x.client_secret.len() > 300 || has_control_chars("${x.client_id}${x.client_secret}${std.text.join(x.scopes, "")}") { continue }
+        out.push(ExtService { title: one_line(shorten(if x.title.trim().is_empty() { x.name } else { x.title.trim() }, 60)), ..x.clone() })
+    }
+    out
+}
+
+fn service_url(url: str, permissions: Vec<str>) -> bool {
+    if !lower(url).starts_with("https://") || url.len() > 500 || has_control_chars(url) || url.contains(" ") { return false }
+    let named = for p in permissions { if p.starts_with("network:") { break true } } else { false }
+    let host = url_host(url)
+    named && !host.is_empty() && !is_private_or_special_host(host) && ext_allows_network_url(permissions, url)
+}
+
+/// Tokens belong to one extension, one service, and the program that the service knows.
+pub fn token_place(x: ExtService) -> str { "${x.token_url}|${x.client_id}" }
+
+pub fn token_account(ext: str, service: str) -> str { "vein.ext.$ext/$service" }
+
+fn form_body(pairs: Vec<(str, str)>) -> str { std.text.join(["${p.0}=${escape(p.1)}" for p in pairs if !p.1.is_empty()], "&") }
+
+pub fn code_request(x: ExtService) -> str { form_body([("client_id", x.client_id.clone()), ("scope", std.text.join(x.scopes, " "))]) }
+
+pub fn token_request(x: ExtService, device_code: str) -> str {
+    form_body([("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("device_code", device_code.clone()), ("client_id", x.client_id.clone()), ("client_secret", x.client_secret.clone())])
+}
+
+pub fn refresh_request(x: ExtService, refresh: str) -> str {
+    form_body([("grant_type", "refresh_token"), ("refresh_token", refresh.clone()), ("client_id", x.client_id.clone()), ("client_secret", x.client_secret.clone())])
+}
+
+/// The code and the page for it. Both are shown, so both have to be plain.
+pub fn read_code(text: str) -> Result<DeviceCode, str> {
+    let raw: Option<DeviceCode> = try std.json.decode<DeviceCode>(text)
+    let .Some(c) = raw else { return .Err("The service gave an answer that cannot be read") }
+    if !c.error.is_empty() { return .Err("The service refused: ${one_line(shorten(c.error, 100))}") }
+    // Google calls it by another name than the standard.
+    let page = if c.verification_uri.is_empty() { c.verification_url.clone() } else { c.verification_uri.clone() }
+    let fine = !c.device_code.is_empty() && c.device_code.len() <= TOKEN_MAX && !c.user_code.is_empty() && c.user_code.len() <= 40 && one_line(c.user_code) == c.user_code
+    if !fine || !lower(page).starts_with("https://") || page.len() > 300 || one_line(page) != page || page.contains(" ") || page.contains("@") { return .Err("The service gave an answer that cannot be used") }
+    .Ok(DeviceCode { verification_uri: page, interval: std.num.clamp<u64>(c.interval, CODE_ASK_LEAST, 60), expires_in: std.num.clamp<u64>(c.expires_in, 30, CODE_MOST), ..c })
+}
+
+/// What a service said, and the number it said it with.
+@derive(Eq) pub struct ServiceSaid { text: str, code: u64 }
+
+/// Whether the service only has trouble of its own, or too much to do. Such an answer says nothing about an account, whatever words are in it.
+pub fn ServiceSaid.passes(r: ServiceSaid) -> bool { r.code >= 500 || r.code == 429 || r.code == 408 }
+
+/// The number stands alone on the last line, before the address it points on to.
+pub fn read_service(all: str) -> ServiceSaid {
+    let lines = all.split("\n")
+    ServiceSaid { text: std.text.join([lines[i].clone() for i in 0..lines.len() - 1], "\n"), code: amount(lines[lines.len() - 1].split(" ")[0]) ?? 0 }
+}
+
+/// Whether an answer to a renewal means that the account is closed. Services have names of their own for that, so those are known that pass by themselves.
+pub fn ends_account(text: str) -> bool {
+    let raw: Option<TokenReply> = try std.json.decode<TokenReply>(text)
+    match raw { .Some(r) => !is_one_of(r.error, ["", "temporarily_unavailable", "server_error", "slow_down", "authorization_pending"]), .None => false }
+}
+
+pub fn read_tokens(text: str, x: ExtService, now: u64, old_refresh: str) -> TokenAnswer {
+    let raw: Option<TokenReply> = try std.json.decode<TokenReply>(text)
+    // A page about a passing problem is no answer.
+    let .Some(r) = raw else { return .Wait }
+    match r.error {
+        "" => {}
+        "authorization_pending" => return .Wait
+        "slow_down" => return .Slower
+        "access_denied" => return .Failed { why: "It was refused on the service's page" }
+        "expired_token" => return .Failed { why: "The code is too old now. Sign in again" }
+        other => return .Failed { why: "The service refused: ${one_line(shorten(if r.error_description.is_empty() { other } else { r.error_description }, 120))}" }
+    }
+    if r.access_token.is_empty() || r.access_token.len() > TOKEN_MAX || r.refresh_token.len() > TOKEN_MAX || has_control_chars(r.access_token) { return .Failed { why: "The service gave no token that can be used" } }
+    let expires = if r.expires_in == 0 { 0 } else { now + std.num.min<u64>(r.expires_in, 315_360_000) }
+    .Done { tokens: ExtTokens { access: r.access_token, refresh: if r.refresh_token.is_empty() { old_refresh.clone() } else { r.refresh_token }, expires, place: token_place(x) } }
+}

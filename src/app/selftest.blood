@@ -1,0 +1,221 @@
+/// `vein --selftest` drives the real panel without ever taking the keyboard; `--selftest-settings`
+/// tests recording shortcuts, in the panel and in the settings window. It takes the keyboard for about 15 seconds. The key presses stay
+/// inside this process.
+namespace vein
+
+/// The tests run one step each tick, in milliseconds. The part that takes the keyboard starts at its own step.
+const TEST_TICK: i64 = 100
+const SETTINGS_STEP: u64 = 150
+const EXT_STEP: u64 = 270
+const SKINS_STEP: u64 = 520
+const DEV_STEP: u64 = 700
+const FIND_STEP: u64 = 830
+const AI_STEP: u64 = 960
+const TOOLS_STEP: u64 = 1100
+const POLISH_STEP: u64 = 1200
+const LAST_STEP: u64 = 2840
+
+/// Copies bundled example extensions into the isolated self-test home folder.
+fn seed_ext_test(home: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let dst = "${extensions_dir(home)}/blood-reference"
+    if (try std.sys.Fs.make_dir_all(dst)) is .Err { std.sys.Stdio.eprintln("vein: could not seed extension test"); return }
+    for name in ["vein.json", "main.py"] {
+        if (try std.sys.Fs.read("examples/extensions/blood-reference/$name")) is .Ok(bytes) {
+            if (try std.sys.Fs.write("$dst/$name", bytes)) is .Err { std.sys.Stdio.eprintln("vein: could not copy $name") }
+        }
+    }
+    let api_dst = "${extensions_dir(home)}/api-playground"
+    if (try std.sys.Fs.make_dir_all(api_dst)) is .Err { return }
+    for name in ["vein.json", "main.py", "http_client.py", "store.py", "vein_ext.py"] {
+        if (try std.sys.Fs.read("examples/extensions/api-playground/$name")) is .Ok(bytes) {
+            if (try std.sys.Fs.write("$api_dst/$name", bytes)) is .Err { std.sys.Stdio.eprintln("vein: could not copy api-playground/$name") }
+        }
+    }
+}
+
+/// How long a step may wait for a program that is still answering, in nanoseconds. Turns of the loop say nothing about time, because a
+/// spinner makes many of them.
+const TEST_PATIENCE: u64 = 12_000_000_000
+
+/// A step lasts at least this long, however often the loop turns. Otherwise real work has less time where frames come faster.
+const TEST_STEP: u64 = 45_000_000
+
+/// Whether an answer from outside is on its way. The next step then waits, so a slow computer does not fail a check.
+fn still_working(s: State) -> bool {
+    if syncs_now(s) || shelf_works(s) { return true }
+    if s.remote.asking != 0 || s.remote.doing is .Some(_) || s.remote.copying is .Some(_) || !s.remote.checking.is_empty() || !s.remote.opening.is_empty() { return true }
+    if s.query.starts_with("meaning:") && s.files.is_empty() { return true }
+    if s.pictures.busy || s.clip_reading != 0 || s.page == .Busy || s.spaces.working || s.media.working is .Some(_) { return true }
+    if (s.shots.taking is .Some(_) && !s.shots.rolling) || !s.shots.learning.is_empty() { return true }
+    if s.ai.semantic.building || s.ai.chat_busy || (s.watches_monitor() && (s.monitor_wait() == FIRST_WAIT || s.output == OLD_PAGE)) { return true }
+    match s.ext.clone() { .Some(sess) => sess.loading || sess.busy != .Idle, .None => false }
+}
+
+fn check(name: str, ok: bool) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} $name")
+    ok
+}
+
+/// Runs one step per call; returns 0 while all is well, or 9 at the first failure.
+fn self_test(home: str, mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, ui.WindowHost, Native } {
+    step += 1
+    if step >= PICTURES_STEP { return self_test_pictures(home, mut step, mut r, mut s) }
+    if step >= SHELF_STEP { return self_test_shelf(home, mut step, mut r, mut s) }
+    if step >= SYNC_STEP { return self_test_sync(home, mut step, mut r, mut s) }
+    if step >= REMOTE_STEP { return self_test_remote(home, mut step, mut r, mut s) }
+    if step >= APPS_STEP { return self_test_apps(home, mut step, mut r, mut s) }
+    if step >= SHOTS_STEP { return self_test_shots(home, mut step, mut r, mut s) }
+    if step >= MEDIA_STEP { return self_test_media(home, mut step, mut r, mut s) }
+    if step >= MONITOR_STEP { return self_test_monitor(home, mut step, mut r, mut s) }
+    if step >= SPACES_STEP { return self_test_spaces(home, mut step, mut r, mut s) }
+    if step >= REVIEW_STEP { return self_test_reviews(mut step, mut r, mut s) }
+    if step >= POLISH_STEP { return self_test_polish(home, mut step, mut r, mut s) }
+    if step >= TOOLS_STEP { return self_test_tools(mut step, mut r, mut s) }
+    if step >= AI_STEP { return self_test_ai(mut step, mut r, mut s) }
+    if step >= FIND_STEP { return self_test_find(mut step, mut r, mut s) }
+    if step >= DEV_STEP { return self_test_dev(mut step, mut r, mut s) }
+    if step >= SKINS_STEP { return self_test_skins(mut step, mut r, mut s) }
+    let ok = true
+    match step {
+        // The panel is hidden here, as it is when the real shortcut arrives.
+        12 => r.with_window(.Panel) { mut w => ok = check("shortcut event sent to panel", (!supports_global_keys() || s.key_problem.is_empty()) && w.post_event(ui.engine.EV_HOTKEY, 0, 1, 0)) }
+        20 => ok = check("shortcut opens the hidden panel", s.shown)
+        21 => { test_key(mut r, 's', 0); test_key(mut r, 'a', 0); test_key(mut r, 'f', 0) }
+        28 => ok = check("typing finds Saffron", s.query == "saf" && !s.results.is_empty() && s.results[0].title == "Saffron")
+        29 => ok = check("the panel grew to fit", s.open() && s.panel_h() > s.skin.head)
+        30 => test_key(mut r, 63233, 0)
+        34 => ok = check("the down arrow moves the selection", s.sel == 1)
+        35 => test_key(mut r, 27, 0)
+        39 => ok = check("Escape clears", s.query == "" && s.shown)
+        40 => test_key(mut r, 27, 0)
+        44 => ok = check("Escape again closes", !s.shown)
+        // A shortcut of the user's own, on a key that hardly any keyboard has.
+        46 => {
+            // Without such keys there is nothing to open the form with.
+            if !supports_global_keys() { tell(mut r, mut s, .Summon); step = 70; return 0 }
+            s.prefs.shortcuts = [Shortcut { target: "link:GitHub", key: test_position(1), cmd: true, ctrl: true, opt: true }]
+            s.effects.push(.BindKey)
+        }
+        50 => r.with_window(.Panel) { mut w => ok = check("own shortcut accepted, event sent", s.prefs.shortcuts.len() == 1 && w.post_event(ui.engine.EV_HOTKEY, 0, SHORTCUT_ID.to_i32(), 0)) }
+        58 => ok = check("own shortcut opens what must be asked", s.shown && s.page == .Arguments && s.heading == "GitHub")
+        59 => { test_key(mut r, 'b', 0); test_key(mut r, 'l', 0) }
+        61 => {
+            ok = check("typing goes into the form", s.values == ["bl"])
+            tell(mut r, mut s, .Focused { on: true })
+            tell(mut r, mut s, .Focused { on: false })
+        }
+        63 => r.with_window(.Panel) { mut w => ok = check("reopen the interrupted form by shortcut", !s.shown && w.post_event(ui.engine.EV_HOTKEY, 0, 1, 0)) }
+        66 => { ok = check("form survives focus loss", s.shown && s.page == .Arguments && s.values == ["bl"]); test_key(mut r, 'o', 0) }
+        69 => { ok = check("typing resumes in the same field", s.values == ["blo"]); test_key(mut r, 27, 0) }
+        71 => tell(mut r, mut s, .Typed { text: "7-2" })
+        75 => test_key(mut r, 'k', 1)
+        79 => { ok = check("calculator actions open", s.can_run_action()); tell(mut r, mut s, .MenuTyped { text: "zzz" }) }
+        82 => test_key(mut r, 13, 0)
+        87 => { ok = check("empty menu ignores Return", s.page == .Actions && !s.can_run_action()); test_key(mut r, 27, 0) }
+        92 => { ok = check("Escape restores the calculation", s.page == .List && s.query == "7-2"); test_key(mut r, 27, 0) }
+        96 => { test_key(mut r, 'e', 0); test_key(mut r, 'x', 0); test_key(mut r, 't', 0); test_key(mut r, ':', 0) }
+        102 => { ok = check("typing ext: opens Extensions place with empty query", s.place == .Extensions && s.query.is_empty()); test_key(mut r, 'i', 0); test_key(mut r, 'n', 0); test_key(mut r, 's', 0) }
+        107 => { ok = check("typing after ext: filters inside Extensions", s.place == .Extensions && s.query == "ins"); test_key(mut r, 27, 0) }
+        111 => { ok = check("Escape clears query inside Extensions", s.place == .Extensions && s.query.is_empty()); test_key(mut r, 127, 0) }
+        115 => { ok = check("Backspace on empty Place returns to Home", s.place == .Home && s.query.is_empty()); tell(mut r, mut s, .Typed { text: "dev: json" }) }
+        119 => { ok = check("pasted dev: json enters Dev Tools with json filtering", s.place == .Dev && s.query == "json" && !s.results.is_empty()); test_key(mut r, 27, 0) }
+        123 => test_key(mut r, 27, 0)
+        127 => { ok = check("Escape returns to Home from Dev Tools", s.place == .Home && s.query.is_empty()); tell(mut r, mut s, .Typed { text: "file:///tmp" }) }
+        130 => { ok = check("file:///tmp URL stays at Home", s.place == .Home && s.query == "file:///tmp"); tell(mut r, mut s, .Typed { text: "12:30" }) }
+        133 => { ok = check("clock time 12:30 stays at Home", s.place == .Home && s.query == "12:30"); tell(mut r, mut s, .Typed { text: "clip:" }) }
+        136 => { ok = check("clip: opens Clipboard place", s.place == .Clipboard && s.query.is_empty()); tell(mut r, mut s, .Typed { text: "ext:" }) }
+        139 => { ok = check("ext: inside Clipboard does not jump away", s.place == .Clipboard && s.query == "ext:"); tell(mut r, mut s, .Typed { text: "" }) }
+        142 => { test_key(mut r, 127, 0) }
+        146 => { ok = check("Backspace leaves Clipboard back to Home", s.place == .Home && s.query.is_empty()); step = LAST_STEP + 1 }
+        // Here the panel has the keyboard, so the real recorder is tested: first with keys that are taken.
+        151 => { s.prefs.icon_keys_given = true; s.prefs.shortcuts = [Shortcut { target: "link:GitHub", key: test_position(1), cmd: true, ctrl: true }]; s.effects.push(.BindKey); tell(mut r, mut s, .Summon) }
+        158 => { ok = check("the panel takes the keyboard", s.shown && s.focused); tell(mut r, mut s, .Typed { text: "saffron" }) }
+        160 => tell(mut r, mut s, .Quick { deed: .SetKeys })
+        165 => test_record(1, 9)
+        172 => ok = check("taken keys: the page stays and says why", s.page == .Keys && s.key_problem.contains("GitHub already uses"))
+        185 => test_record(2, 9)
+        192 => ok = check("other keys are accepted", s.page == .List && s.prefs.shortcuts.len() == 2 && !s.keys_of("sample:browser").is_empty())
+        193 => test_key(mut r, 27, 0)
+        197 => ok = check("the keyboard is back in the search field", s.query.is_empty() && s.shown)
+        198 => tell(mut r, mut s, .Hide)
+        211 => tell(mut r, mut s, .OpenSettings)
+        216 => ok = check("settings open", r.is_open(.Settings))
+        217 => tell(mut r, mut s, .StartRecording)
+        220 => test_record('k', 12)
+        226 => ok = check("a new shortcut is recorded", s.prefs.key == test_position('k') && s.prefs.ctrl && s.prefs.opt && !s.prefs.shift && !s.recording && s.key_problem.is_empty())
+        227 => tell(mut r, mut s, .StartRecording)
+        230 => test_record('q', 1)
+        236 => ok = check("even Command-Q can be recorded", s.prefs.key == test_position('q') && s.prefs.cmd && !s.recording)
+        237 => tell(mut r, mut s, .StartRecording)
+        240 => test_record(27, 0)
+        246 => ok = check("Escape keeps the old shortcut", s.prefs.key == test_position('q') && !s.recording && s.settings)
+        247 => tell(mut r, mut s, .Customize { change: .IconKeys })
+        250 => test_record('j', 12)
+        255 => {
+            ok = check("the icon gets keys of its own, and Vein keeps its", s.icon_keys() is .Some(k) && k.key == test_position('j') && !s.recording && s.prefs.key == test_position('q'))
+            tell(mut r, mut s, .Customize { change: .IconKeys })
+        }
+        258 => test_record(27, 0)
+        262 => ok = check("Escape keeps those too", s.icon_keys() is .Some(k) && k.key == test_position('j') && !s.recording && s.settings)
+        263 => test_key(mut r, 27, 0)
+        268 => { ok = check("settings close", !r.is_open(.Settings)); step = LAST_STEP + 1 }
+        // Real panel interactive extension walkthrough via More -> Extensions + ext: -> API Playground (never takes the keyboard).
+        271 => tell(mut r, mut s, .Summon)
+        275 => { ok = check("panel opens for extension test", s.shown); test_key(mut r, more_key(s), 1) }
+        279 => { ok = check("its number opens More place", s.place == .More && !s.results.is_empty()); tell(mut r, mut s, .Typed { text: "ext" }) }
+        281 => test_key(mut r, 13, 0)
+        285 => { ok = check("More opens Extensions place", s.place == .Extensions && s.results.len() >= 2); tell(mut r, mut s, .Typed { text: "blood" }) }
+        288 => { ok = check("filtering finds Blood Reference", !s.results.is_empty() && s.results[0].title == "Blood Reference"); test_key(mut r, 13, 0) }
+        291 => { ok = check("Return opens first-run permission prompt", s.page == .Ask && s.ask_ext is .Some(_)); test_key(mut r, 13, 0) }
+        303 => { ok = check("approving starts real extension and loads 5 topics", s.page == .Ext && s.ext_items().len() == 5) }
+        305 => { test_key(mut r, 'e', 0); test_key(mut r, 'f', 0); test_key(mut r, 'f', 0) }
+        339 => {
+            let items = s.ext_items()
+            ok = check("live typing filters via JSON-RPC query", items.len() == 1 && items[0].id == "effects")
+            test_key(mut r, 13, 0)
+        }
+        349 => { ok = check("Return pushes Markdown detail view", s.page == .Ext && s.ext_top_view() is .Some(.Detail { .. })); test_key(mut r, 'c', 1) }
+        354 => { ok = check("Cmd-C copies detail Markdown", s.note == .Some(Note { text: "Copied" })); test_key(mut r, 27, 0) }
+        359 => { ok = check("Escape pops detail back to list", s.page == .Ext && s.ext_top_view() is .Some(.List { .. })); test_key(mut r, 27, 0) }
+        393 => { ok = check("Escape clears query and restores all 5 topics", s.ext_items().len() == 5); test_key(mut r, 'k', 1) }
+        398 => { ok = check("Cmd-K opens extension action menu", s.page == .Actions && s.menu.len() == 4); test_key(mut r, 'b', 0); test_key(mut r, 'o', 0); test_key(mut r, 'o', 0); test_key(mut r, 'k', 0) }
+        405 => { ok = check("typing filters extension actions to Bookmark Topic", s.menu.len() == 1 && s.menu[0].title == "Bookmark Topic"); test_key(mut r, 13, 0) }
+        419 => {
+            let starred = !s.ext_items().is_empty() && s.ext_items()[0].accessory.contains("★")
+            ok = check("running Bookmark action refreshes list with star", s.page == .Ext && starred)
+            test_key(mut r, 27, 0)
+        }
+        424 => { ok = check("Escape exits Blood Reference back to list", s.page == .List && s.ext is .None); tell(mut r, mut s, .Go { place: .Home }) }
+        427 => { tell(mut r, mut s, .Typed { text: "ext: api playground" }) }
+        431 => { ok = check("ext: api playground jumps into Extensions and finds API Playground", s.place == .Extensions && !s.results.is_empty() && s.results[0].title == "API Playground"); test_key(mut r, 13, 0) }
+        435 => { ok = check("API Playground shows first-run permission consent", s.page == .Ask && s.ask_ext is .Some(_)); test_key(mut r, 13, 0) }
+        449 => {
+            let has_kv = std.sys.Fs.exists("${data_folder(home)}/extension-data/api-playground/kv.json") ?? false
+            ok = check("API Playground starts live, loads 6 rows and writes kv.json", s.page == .Ext && s.ext_items().len() == 6 && has_kv)
+            tell(mut r, mut s, .Ext { msg: .Typed { text: "github" } })
+        }
+        483 => {
+            let items = s.ext_items()
+            ok = check("API Playground live query filters to GitHub template", items.len() == 1 && items[0].id == "github-repo")
+            test_key(mut r, 13, 0)
+        }
+        491 => { ok = check("Return on {owner}/{repo} opens params Form view", s.page == .Ext && s.ext_top_view() is .Some(.Form { .. })); test_key(mut r, 27, 0) }
+        495 => { ok = check("Escape pops params Form back to list", s.page == .Ext && s.ext_top_view() is .Some(.List { .. })); tell(mut r, mut s, .Polish { msg: .DeepLink { url: "vein://ext/api-playground/new" } }) }
+        498 => { ok = check("a link to an allowed extension still asks", s.page == .Ask && s.from_link); tell(mut r, mut s, .Run) }
+        504 => {
+            ok = check("vein://ext/api-playground/new opens 5-field Form view", s.page == .Ext && s.ext_top_view() is .Some(.Form { .. }))
+            tell(mut r, mut s, .Ext { msg: .FormValue { at: 0, text: "QA / Health" } })
+            tell(mut r, mut s, .Ext { msg: .FormValue { at: 2, text: "https://example.com/health" } })
+            test_key(mut r, 13, 0)
+        }
+        512 => {
+            let saved_disk = std.sys.Fs.exists("${data_folder(home)}/extension-data/api-playground/endpoints.json") ?? false
+            let saved_in_list = for it in s.ext_items() { if it.title.contains("[QA] Health") { break true } } else { false }
+            ok = check("submitting Form saves endpoint to disk and updates list", s.page == .Ext && saved_disk && saved_in_list)
+            test_key(mut r, 27, 0)
+        }
+        517 => { ok = check("Escape exits API Playground cleanly", s.page == .List && s.ext is .None); tell(mut r, mut s, .Hide); step = LAST_STEP + 1 }
+        _ => {}
+    }
+    if ok { 0 } else { 9 }
+}

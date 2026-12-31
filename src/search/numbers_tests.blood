@@ -1,0 +1,56 @@
+/// Sums, letters and placeholders where a small slip gives an answer that looks right.
+namespace vein
+
+test "a comma that cannot stand between thousands is no thousands" {
+    for text in ["0,125 * 8", "1234,567 * 2", "0,500 + 1", "12,34 + 1"] { assert calculate(text) is .None }
+    assert calculate("1,234 * 2") == .Some(2468.0) && calculate("12,345,678 + 1") == .Some(12_345_679.0)
+}
+
+test "remainders of large numbers, tiny leftovers and hexadecimal numbers are right" {
+    assert calculate("2^64 % 10") == .Some(6.0) && calculate("10^17 % 7") == .Some(5.0) && calculate("-7 % 3") == .Some(-1.0)
+    assert calculate("0.1 + 0.2 - 0.3") == .Some(0.0) && calculate("sin(pi)") == .Some(0.0) && calculate("cos(pi/2)") == .Some(0.0)
+    assert calculate("0x10 + 1") == .Some(17.0) && calculate("0xFF * 2") == .Some(510.0) && calculate("0 x 10") == .Some(0.0)
+    // What is really small stays.
+    assert calculate("1/3 - 0.333333333333") != .Some(0.0) && calculate("0.00000001 * 0.00000001") != .Some(0.0)
+}
+
+test "two large whole numbers that are close are not the same" {
+    assert calculate("1234567890123456 - 1234567890123455") == .Some(1.0) && calculate("0.1 + 0.2 - 0.3") == .Some(0.0)
+    assert !is_suffix_search("3 *.5") && is_suffix_search("*.zip")
+}
+
+test "a letter and its mark are the same as one letter, in Greek, Cyrillic and Arabic too" {
+    for (apart, one) in [("Ε\u{301}γγραφα", "έγγραφα"), ("ϊ", "ι\u{308}"), ("г\u{301}", "ѓ"), ("ا\u{653}", "آ"), ("و\u{654}", "ؤ"), ("e\u{301}", "é"), ("n\u{303}", "Ñ")] {
+        assert folded(apart) == folded(one)
+    }
+}
+
+test "what is asked and what is filled in are the same placeholders" {
+    let ctx = ExpandCtx { values: ["Ann"] }
+    for (template, want) in [("{\"name\": \"{argument name=\"Who\"}\"}", "{\"name\": \"Ann\"}"), ("fn a() { return {argument}; }", "fn a() { return Ann; }"), ("{query | uppercase}", "ANN"), ("{ argument }", "Ann")] {
+        assert template_labels(template).len() == 1
+        assert expand_template(template, ctx).text == want
+    }
+    assert expand_template("{ a: 1 } {unknown} {", ctx).text == "{ a: 1 } {unknown} {" && template_labels("{ a: 1 }").is_empty()
+    assert expand_template("{clipboard | uppercase} {clipboard | capitalize}", ExpandCtx { clipboard: "éa ñb" }).text == "ÉA ÑB Éa Ñb"
+    assert names_clipboard("https://a.example/{ clipboard | trim }") && !names_clipboard("https://a.example/clipboard")
+}
+
+test "a value cannot change where a mail goes" {
+    let ctx = ExpandCtx { values: ["x&bcc=someone@evil.example"] }
+    assert !fill_link("mailto:a@b.example?subject={argument}", ctx).contains("&bcc")
+    assert fill_link("~/Notes/{argument}", ExpandCtx { values: ["../../etc/a b"] }) == "~/Notes/etc/a b"
+}
+
+test "the caret goes back over whole signs" {
+    let made = expand_template("Hi {cursor} 👍🏽", ExpandCtx {})
+    assert trailing_chars(made.text, made.cursor) == 2
+    assert trailing_chars("a".repeat(900), .Some(0)) == 0
+}
+
+test "February 29 without a year is the next one there is" {
+    let today = CivilDate { year: 2026, month: 12, day: 31 }
+    for (text, past, want) in [("feb 29", false, "2028-02-29"), ("feb 29", true, "2024-02-29"), ("feb 30", false, "")] {
+        assert(match parse_date_expr(text, today, past) { .Some(d) => format_iso_date(d), .None => "" } == want)
+    }
+}

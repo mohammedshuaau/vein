@@ -1,0 +1,33 @@
+/// Snippets and the shared placeholder expansion engine.
+namespace vein
+
+test "placeholders expand dates, offsets, times, days, clipboard filters, uuid, cursor and arguments" {
+    // 2026-12-26 15:05:00 UTC -> 2026-12-26 3:05 PM UTC (Saturday)
+    let base_days = days_from_civil(2026, 12, 26)
+    let now_s = (base_days * 86400 + 15 * 3600 + 5 * 60).to_u64()
+    let ctx = ExpandCtx { now_s, tz_offset_s: 0, clipboard: "  Hello World  ", uuid_seed: 42, values: ["Alice"] }
+    assert expand_template("{date}", ctx).text == "2026-12-26"
+    assert expand_template("{date offset=\"+5d\"}", ctx).text == "2026-12-31"
+    assert expand_template("{date offset=\"-1w\"}", ctx).text == "2026-12-19"
+    assert expand_template("{time}", ctx).text == "3:05 PM"
+    assert expand_template("{day}", ctx).text == "Saturday"
+    assert expand_template("{clipboard | trim | uppercase}", ctx).text == "HELLO WORLD"
+    assert expand_template("{clipboard | trim | slug}", ctx).text == "hello-world"
+    assert expand_template("Hi {argument name=\"Who\"}!", ctx).text == "Hi Alice!"
+    let u = expand_template("{uuid}", ctx).text
+    assert u.len() == 36 && u.byte(14) == '4'
+    let cur = expand_template("Hello {cursor}world", ctx)
+    assert cur.text == "Hello world" && cur.cursor == .Some(6) && trailing_chars(cur.text, cur.cursor) == 5
+    let uni = expand_template("Hi {cursor}🌍!", ctx)
+    assert trailing_chars(uni.text, uni.cursor) == 2
+    assert trailing_chars("plain", .None) == 0
+}
+
+test "snippets JSON import and export preserve existing names safely" {
+    let raw = r##"[{"name":"Sig","keyword":";sig","text":"Best, Vein"},{"name":"Today's Date","text":"hijack"},{"name":"","text":"skip"}]"##
+    let parsed = parse_snippets_json(raw) ?? []
+    assert parsed.len() == 2
+    let (merged, added) = merge_snippets(starter_snippets(), parsed)
+    assert added == 1 && merged.len() == starter_snippets().len() + 1
+    assert merged[0].text == "{date}"
+}

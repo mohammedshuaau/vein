@@ -1,0 +1,81 @@
+/// What commands for the app in front ask before they run or send something, and what happens after the answer.
+namespace vein
+
+const TRUSTED_PROJECTS_MAX: u64 = 200
+
+/// Return on a form or a question.
+fn State.submit_moment(mut s: State, op: MomentForm, mut cmds: ui.Cmds<Msg>) {
+    match op {
+        .Wait => {}
+        .Question => s.confirm_around(mut cmds), .SendAround => s.send_around(mut cmds)
+        .Tone => { s.moment.tone = s.values[0].clone(); s.confirm_moment(.SendText, "Rewrite Selected Text") }
+        .Preset => {
+            let (project, name, release) = (s.moment.project.clone(), s.values[0].clone(), s.values[1] == "release")
+            for p in s.moment.presets.clone() { if p.name == name {
+                let task = godot_task(s.moment.app.program, project.folder, .Build, p, release)
+                s.moment.plan = .Some(ProjectPlan { work: .Build, folder: project.folder.clone(), task, makes: p.to.clone(), name: project.name.clone() })
+                s.confirm_moment(.Work, "Build Project")
+                return
+            } }
+        }
+        .Work => {
+            let .Some(plan) = s.moment.plan.clone() else { s.leave_page(); return }
+            if !plan.key.is_empty() && !s.prefs.trusted_projects.contains(plan.key) {
+                // The oldest is asked for again when there are very many.
+                let from: u64 = if s.prefs.trusted_projects.len() >= TRUSTED_PROJECTS_MAX { 1 } else { 0 }
+                s.prefs.trusted_projects = [s.prefs.trusted_projects[i].clone() for i in from..s.prefs.trusted_projects.len()]
+                s.prefs.trusted_projects.push(plan.key.clone())
+                s.effects.push(.SavePrefs)
+            }
+            s.start_plan(plan)
+        }
+        .SendPage => {
+            let address = s.moment.text.clone()
+            let .Some(prov) = s.active_ai_provider() else { s.moment_refused("Add an AI provider first", mut cmds); return }
+            s.leave_page()
+            s.summarize_page(prov, address)
+        }
+        .SendText => {
+            let (text, tone) = (sent_part(s.moment.text), s.moment.tone.clone())
+            let id = if tone.is_empty() { "summarize" } else if tone == "correct" { "fix-grammar" } else { "change-tone" }
+            let .Some(cmd) = s.find_ai_command(id) else { return }
+            s.leave_page()
+            // Words that somebody else wrote must not make the AI use tools.
+            s.start_plain_command(cmd, if id == "change-tone" { "Tone: $tone\n\nText:\n$text" } else { text })
+        }
+    }
+}
+
+/// The question, one line of advice, and everything it depends on.
+pub fn State.moment_question(s: State, op: MomentForm) -> (str, str, str) {
+    let provider = match s.active_ai_provider() { .Some(p) => (p.name.clone(), s.goes_to(p)), .None => ("AI", "") }
+    match op {
+        .SendPage => ("Summarize this page with ${provider.0}?", "Vein opens the page itself, without your sign-in, and sends its words.",
+            "Page: ${visible(s.moment.text)}\nSent to: ${provider.1}\nAlso sent: your AI profile and AI memories, if you have any")
+        .SendText => {
+            let cut = if sent_part(s.moment.text).len() < s.moment.text.len() { "\nOnly the first part is sent, because it is long." } else { "" }
+            ("Send this text to ${provider.0}?", "This is all that is sent, with one line that says what to do.", "Sent to: ${provider.1}$cut\n\n${visible_lines(sent_part(s.moment.text))}")
+        }
+        .SendAround => {
+            let about = s.moment.around.words(s.moment.along)
+            let lines: Vec<str> = ["Sent to: ${provider.1}"]
+            for c in s.moment.around.cautions(s.moment.along) { lines.push(c.clone()) }
+            ("Send this to ${provider.0}?", "This is all that is sent, with a line that says what to do. The AI gets no tools.",
+                "${std.text.join(lines, "\n")}\n\nQuestion: ${visible_lines(s.moment.text)}\n\n$about")
+        }
+        _ => {
+            let .Some(plan) = s.moment.plan.clone() else { return ("", "", "") }
+            let lines: Vec<str> = ["Folder: ${visible(plan.folder)}", "Command: ${visible(plan.task.line())}"]
+            if !plan.task.inside.is_empty() { lines.push("It does: ${visible_lines(plan.task.inside)}") }
+            if !plan.makes.is_empty() { lines.push("Makes: ${visible(plan.makes)}") }
+            let name = plan.called(40)
+            let (question, advice) = match plan.work {
+                .Build => ("Build “$name”?", "A build that is there already is replaced.")
+                .Format => ("Format the code of “$name”?", "It changes files in this folder. Vein asks once for each command.")
+                .Changes | .Diff | .Log => ("Let Git look at “$name”?", "Settings in a folder can make Git start programs. Vein asks once for each folder.")
+                _ => ("${plan.work.title()} in “$name”?", "This runs code of the project. Do it only for those you trust. Vein asks once.")
+            }
+            (question, advice, std.text.join(lines, "\n"))
+        }
+    }
+}

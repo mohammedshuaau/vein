@@ -1,0 +1,21 @@
+/// Facts about each system that shared code relies on, whichever system this runs on.
+namespace vein
+
+test "folders for apps are those that the desktop names, once each" {
+    let list = linux_app_folders("/h/u", "/h/u/data", "/usr/share/:/opt/x:relative:/usr/local/share")
+    assert list[0] == "/h/u/data/applications" && list.contains("/opt/x/applications") && list.contains("/var/lib/snapd/desktop/applications") && !list.contains("relative/applications")
+    assert [1u64 for f in list if f == "/usr/share/applications"].len() == 1
+}
+
+test "files that start a program are known by their ending" {
+    for name in ["a.msp", "a.PY", "a.pyw", "a.jnlp", "a.website", "a.exe. ", "a.command"] { assert runs_when_opened(name) }
+    for name in ["a.txt", "a.pdf", "python", "a.pyc.txt"] { assert !runs_when_opened(name) }
+}
+
+test "places of mail, browsers and passwords are closed to AI on every system" {
+    for path in ["c:/users/a/appdata/local/microsoft/outlook/a.ost", "c:/users/a/appdata/local/packages/x/y", "c:/users/a/appdata/roaming/opera software/opera stable/login data",
+        "c:/users/a/appdata/local/vivaldi/user data/x", "c:/users/a/appdata/roaming/bitwarden/data.json", "c:/users/a/appdata/local/1password/data/x", "/users/a/library/application support/vivaldi/x"
+        "/users/a/library/application support/com.operasoftware.opera/x", "/users/a/library/application support/arc/user data/x", "/home/a/.config/vivaldi/default/x"] {
+        assert(for x in private_places() { if path.contains(x) { break true } } else { false })
+    }
+}

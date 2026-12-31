@@ -1,0 +1,112 @@
+/// Temporary interruptions keep the current panel in memory. Completing an action uses the normal reset policy.
+namespace vein
+
+fn State.pause_panel(mut s: State) {
+    if !s.shown { if !s.paused_panel { s.hide() }; return }
+    if !s.prefs.resume_panel { s.hide(); s.go(.Home); return }
+    if s.page == .Actions { s.close_menu() }
+    // A new visit must never restore a confirmation, a shortcut recorder or a running command.
+    let ready_extension = s.page == .Ext && s.ext is .Some(session) && !session.loading && session.busy == .Idle && !session.stack.is_empty()
+    if ready_extension { s.ext_req += 1 }
+    else if s.ext is .Some(_) { s.ext_exit() }
+    else if s.page == .Ask || s.page == .Busy || s.page == .Keys || s.purpose is .Moment { .. } { s.leave_page() }
+    s.paused_panel = true
+    s.conceal_panel()
+}
+
+/// The panel stands on the screen.
+fn State.panel_shown(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.shown = true
+    s.focused = false
+    s.resume_panel(mut cmds)
+    s.schedule_inline(mut cmds)
+    s.schedule_focus_tick(mut cmds)
+    s.ask_readings()
+    if s.place == .Manager { s.look_at_apps(); s.measure_next() }
+    s.tell_broken_again()
+    if s.pending.clone() is .Some(target) {
+        s.pending = .None
+        // The panel has to be drawn once before a form in it can take the keyboard.
+        cmds.after(std.time.millis(40), .Begin { target })
+    }
+    if !s.held_link.is_empty() { cmds.after(std.time.millis(40), .Polish { msg: .DeepLink { url: s.held_link.clone() } }); s.held_link = "" }
+}
+
+/// While Vein stays open beside other apps, another one can have come to the front.
+fn State.panel_focused(mut s: State) {
+    s.focused = s.shown
+    if s.prefs.keep_open && s.page == .List { s.effects.push(.Moment { work: .Front { again: true } }) }
+}
+
+fn State.prepare_panel(mut s: State) {
+    // Someone who opens Vein during a recording most likely wants to end it.
+    if s.records() && s.pending is .None && (!s.paused_panel || (s.page == .List && s.query.is_empty())) { s.paused_panel = false; s.go(.Shots); return }
+    if s.paused_panel && s.pending is .None { return }
+    s.paused_panel = false
+    s.ext_exit()
+    // A question belongs to the visit in which it was asked.
+    if s.page == .Ask || s.page == .Busy || s.page == .Keys { s.leave_page() }
+    // How long ago that was is known once the clock was read, which happens before anything shows.
+    if s.prefs.reset_delay_s > 0 && s.last_hide_at > 0 { s.may_keep = true } else { s.go(.Home) }
+}
+
+/// The clock was read: right after closing, for the time, and right before opening, for what is kept.
+fn State.tend_visit(mut s: State) {
+    if !s.shown && s.just_hidden { s.just_hidden = false; s.last_hide_at = s.now }
+    if s.may_keep {
+        s.may_keep = false
+        if s.now > s.last_hide_at + s.prefs.reset_delay_s { s.go(.Home) }
+    }
+}
+
+fn State.resume_panel(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let returning = s.paused_panel
+    s.paused_panel = false
+    if !returning { cmds.focus(field_id()); return }
+    if s.page == .List && !s.query.is_empty() && s.browses() && parse_semantic_query(s.query.trim()) is .None {
+        if is_path(s.query) { s.effects.push(.ListFolder { query: s.query.clone(), turn: s.turn }) }
+        else if s.prefs.files && s.query.trim().len() >= 2 { s.run_paused_file_search(s.turn) }
+    }
+    // Words that were typed right before leaving were not searched for any more.
+    if s.page == .Ext && s.ext_top_is_stale() { s.ext_refresh_top() }
+    s.focus_panel(mut cmds)
+    // When the window was hidden, native fields may not exist until the first redraw.
+    cmds.after(std.time.millis(40), .ResumeFocus { turn: s.turn })
+}
+
+fn State.focus_panel(s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.can_follow_up() { cmds.focus(follow_up_id()); return }
+    if s.page == .List { cmds.focus(field_id()) }
+    if s.page == .Arguments && s.value_at < s.fields.len() && s.fields[s.value_at].kind != "dropdown" {
+        cmds.focus(value_id(s.value_at))
+    }
+    if s.page != .Ext { return }
+    let .Some(session) = s.ext.clone() else { return }
+    if session.stack.is_empty() { return }
+    let frame = session.stack[session.stack.len() - 1].clone()
+    match frame.view {
+        .Form { fields, .. } => {
+            let at = frame.form_at
+            if at < fields.len() && fields[at].kind != "dropdown" { cmds.focus(panel_id().child("ext_form").index(at).child("ef$at")) }
+        }
+        .List { .. } | .Grid { .. } => cmds.focus(ext_field_id())
+        .Detail { .. } => {}
+    }
+}
+
+/// Everything that is asked for when Vein opens. It shows once its place is known.
+fn State.summon(mut s: State) {
+    s.clip_use += 1
+    s.prepare_panel()
+    s.revert_skin_preview()
+    s.themes_ran = []
+    s.effects.push(.ReadClock)
+    s.effects.push(.CanPaste { ask: 0 })
+    if s.prefs.panel_pos_rule != "remember" { s.panel_dx = 0.0; s.panel_dy = 0.0 }
+    // Nothing is read from the disk before the panel stands.
+    s.effects.push(.Moment { work: .Front {} }); s.effects.push(.Place); s.effects.push(.ReadSkins); s.effects.push(.ReadLinks); s.effects.push(.ReadSnippets)
+    s.effects.push(.ScanApps); s.effects.push(.ScanScripts); s.effects.push(.Ext { work: .Scan })
+    if s.prefs.find_index {
+        s.effects.push(.Find { work: .RefreshIfStale { roots: s.prefs.find_roots.clone(), excludes: s.prefs.find_excludes.clone(), gitignore: s.prefs.find_gitignore, now_s: s.now } })
+    }
+}

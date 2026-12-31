@@ -1,0 +1,61 @@
+/// Calculator & conversion answer history (`CALC-07` — completes `CALC` 17/17).
+namespace vein
+
+pub const CALC_HISTORY_MAX: u64 = 100
+
+/// One saved calculator or conversion result persisted in `calc-history.json` (`0600`).
+@derive(Eq, std.Json) pub struct CalcEntry {
+    expr: str = ""
+    answer: str = ""
+    /// What was copied, where that is not the answer as it is shown.
+    copy: str = ""
+    at: u64 = 0
+}
+
+/// Records a copied calculator answer at the front of history, deduplicating immediate repeats and capping at `CALC_HISTORY_MAX`.
+pub fn record_calc_history(mut list: Vec<CalcEntry>, expr: str, answer: str, now_s: u64, copy: str = "") {
+    let e = expr.trim()
+    let a = answer.trim()
+    if a.is_empty() { return }
+    if !list.is_empty() && list[0].answer == a && list[0].expr == e {
+        list[0].at = now_s
+        return
+    }
+    let next: Vec<CalcEntry> = [CalcEntry { expr: e, answer: a, at: now_s, copy: copy.clone() }]
+    for old in list {
+        if next.len() >= CALC_HISTORY_MAX { break }
+        next.push(old.clone())
+    }
+    list = next
+}
+
+/// Rates count for a day. Without an answer Vein tries again after a while, and not at every key.
+fn State.rates_are_old(s: State) -> bool {
+    let today = format_iso_date(civil_from_days((s.now / 86_400).to_i64()))
+    if s.rates.live && s.rates.coins_live && s.rates.date == today && s.rates.coins_date == today { return false }
+    match s.rates_asked { .Some(at) => s.now >= at + 300, .None => true }
+}
+
+const CALC_HISTORY_SIGN: str = "clock.arrow.circlepath"
+/// Marks its lines. Converted times have the same picture.
+const CALC_HISTORY_WORDS: str = "calc history"
+
+/// What was calculated. A line of the history says after it how long ago that was.
+fn calc_sum(item: Item) -> str {
+    if !item.words.starts_with(CALC_HISTORY_WORDS) { return item.detail.clone() }
+    let parts = item.detail.split(" · ")
+    std.text.join([parts[i].clone() for i in 0..parts.len() - 1], " · ")
+}
+
+/// Converts calculator history entries into browsable `Item`s inside `Place.Calculator`.
+pub fn calc_history_items(list: Vec<CalcEntry>, now_s: u64) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for c in list {
+        let sub = if c.expr.is_empty() { ago(now_s, c.at) } else { "${c.expr} · ${ago(now_s, c.at)}" }
+        out.push(Item {
+            kind: .Calc, title: c.answer.clone(), detail: sub, target: if c.copy.is_empty() { c.answer.replace(",", "") } else { c.copy.clone() }
+            symbol: CALC_HISTORY_SIGN, words: "$CALC_HISTORY_WORDS ${c.expr} ${c.answer}"
+        })
+    }
+    out
+}

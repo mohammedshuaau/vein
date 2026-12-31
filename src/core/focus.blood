@@ -1,0 +1,68 @@
+/// Focus Mode session lifecycle and cross-platform event-driven OS app hiding (`TOOLS-02`).
+namespace vein
+
+/// Enforces Focus Session app blocking (`TOOLS-02`) before launching an app; returns `true` when blocked.
+pub fn State.check_focus_app_block(mut s: State, title: str) -> bool {
+    if focus_blocked_app(s.tools.focus, s.tools.focus_cfg, s.now, title) is .Some(app) {
+        s.tools.focus_cfg.blocked_hits += 1
+        s.effects.push(.Tools { work: .SaveFocus })
+        s.note = .Some(Note { text: "Blocked $app during Focus (${focus_remaining_label(s.tools.focus, s.now)})", ok: false })
+        return true
+    }
+    false
+}
+
+fn State.start_focus_session(mut s: State, goal: str, mins: u64, mut cmds: ui.Cmds<Msg>) {
+    s.tools.focus_cfg.default_minutes = mins
+    s.tools.focus_cfg.blocked_hits = 0
+    s.tools.focus = FocusSession { active: true, goal: goal.clone(), started_at: s.now, ends_at: s.now + mins * 60, duration_min: mins }
+    s.tools.focus_gen += 1
+    s.effects.push(.Tools { work: .SaveFocus })
+    s.effects.push(.Tools { work: .SetFocusApps { apps: s.tools.focus_cfg.blocked_apps.clone() } })
+    let ac = s.tools.focus_cfg.blocked_apps.len()
+    s.note = .Some(Note { text: focus_began(mins, ac) })
+    s.wait_for_focus(mut cmds)
+    s.schedule_focus_tick(mut cmds)
+}
+
+fn State.sync_active_focus_rules(mut s: State) {
+    if !s.tools.focus.active { return }
+    s.effects.push(.Tools { work: .SetFocusApps { apps: s.tools.focus_cfg.blocked_apps.clone() } })
+}
+
+/// Schedules a 1-second live countdown tick ONLY while the panel is visible AND Focus Mode is active (0.00 s hidden CPU).
+fn State.schedule_focus_tick(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !s.shown || !s.tools.focus.active { return }
+    s.tools.focus_ui_gen += 1
+    cmds.after(std.time.millis(1_000), .Tools { msg: .FocusUiTick { gen: s.tools.focus_ui_gen } })
+}
+
+fn State.stop_focus_session(mut s: State, completed: bool) {
+    if !s.tools.focus.active { return }
+    let mins = s.tools.focus.duration_min
+    let hits = s.tools.focus_cfg.blocked_hits
+    s.tools.focus = FocusSession {}
+    s.tools.focus_gen += 1
+    s.tools.focus_ui_gen += 1
+    s.effects.push(.Tools { work: .SetFocusApps { apps: [] } })
+    if completed {
+        s.tools.focus_cfg.sessions_completed += 1
+        s.tools.focus_cfg.total_minutes += mins
+        s.effects.push(.Tools { work: .SaveFocus })
+        s.hud = .Some(Note { text: "Focus session complete ($mins min)" })
+    } else {
+        s.settle(if hits > 0 { "Focus stopped. Apps were kept away ${if hits == 1 { "once" } else { "$hits times" }}" } else { "Focus session stopped" })
+    }
+    s.reindex(); s.refresh()
+}
+
+fn focus_began(mins: u64, apps: u64) -> str {
+    if hides_apps() { "Focus on (${mins}m) — hiding $apps blocked apps · Click again to stop" } else { "Focus on (${mins}m). Vein opens none of $apps apps, but cannot hide them on this desktop" }
+}
+
+/// Sleeps until the session ends. After an hour it looks at the clock again, because a computer that slept meanwhile did not count.
+fn State.wait_for_focus(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.tools.focus.ends_at == 0 { return }
+    let left = std.num.max<u64>(s.tools.focus.ends_at, s.now + 1) - s.now
+    cmds.after(std.time.millis((std.num.min<u64>(left, 3600) * 1000).to_i64()), .Tools { msg: .FocusTick { gen: s.tools.focus_gen } })
+}

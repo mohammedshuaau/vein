@@ -1,0 +1,254 @@
+/// Pure polish handlers (`PolishForm`, `PolishEffect`, `PolishMsg` live in `src/core/polish_types.blood`).
+namespace vein
+
+/// Handles all personalization, search, privacy, and calculator commands (`Polish`). Returns `true` if handled.
+fn State.begin_polish(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) -> bool {
+    match target {
+        "pol:calc-clear" => { s.ask_about(.Polish { op: .ClearCalcHistory }, "Clear Calculator History?"); true }
+        "pol:light-dark-skins" => {
+            let choices: Vec<Choice> = [Choice { title: "Same as default skin", value: "" }]
+            for sk in s.skins { choices.push(Choice { title: sk.name.clone(), value: sk.name.clone() }) }
+            s.show_form(.Polish { op: .LightDarkSkins }, "Separate Light & Dark Skins", [
+                Argument { placeholder: "Dark mode skin", kind: "dropdown", data: choices.clone(), optional: true }
+                Argument { placeholder: "Light mode skin", kind: "dropdown", data: choices, optional: true }
+            ], [s.prefs.skin_dark.clone(), s.prefs.skin_light.clone()], mut cmds)
+            true
+        }
+        "pol:ui-scale" => {
+            s.show_form(.Polish { op: .UiScale }, "Interface Size", [
+                Argument {
+                    placeholder: "Size", kind: "dropdown"
+                    data: [Choice { title: "Compact (90%)", value: "compact" }, Choice { title: "Default (100%)", value: "default" }, Choice { title: "Large (112%)", value: "large" }]
+                }
+            ], [s.prefs.ui_scale.clone()], mut cmds)
+            true
+        }
+        "pol:search-icon" => {
+            let fields: Vec<Argument> = [Argument { placeholder: "Search icon: an emoji or the name of a symbol. Empty shows the magnifying glass", optional: true }]
+            let values: Vec<str> = [s.prefs.search_icon.clone()]
+            if !icon_place().is_empty() {
+                fields.push(Argument { placeholder: "Vein's own icon: an emoji or the name of a symbol. Empty shows the usual one", optional: true })
+                values.push(s.prefs.menu_icon.clone())
+            }
+            s.show_form(.Polish { op: .SearchIcon }, "Custom Icons", move fields, move values, mut cmds)
+            true
+        }
+        "pol:search-tuning" => {
+            s.show_form(.Polish { op: .SearchTuning }, "Search Sensitivity & Ranking", [
+                Argument {
+                    placeholder: "Search sensitivity", kind: "dropdown"
+                    data: [
+                        Choice { title: "Strict (exact / prefix only)", value: "0" }
+                        Choice { title: "Balanced (typos & multi-word)", value: "1" }
+                        Choice { title: "Loose (letters in order are enough)", value: "2" }
+                    ]
+                }
+                Argument {
+                    placeholder: "Ranking mode", kind: "dropdown"
+                    data: [
+                        Choice { title: "Most used first", value: "frecency" }
+                        Choice { title: "Exact match first", value: "exact" }
+                        Choice { title: "Alphabetical", value: "alpha" }
+                    ]
+                }
+                Argument {
+                    placeholder: "Keyboard navigation", kind: "dropdown"
+                    data: [
+                        Choice { title: "Default arrows + Ctrl-N/P", value: "default" }
+                        Choice { title: "Emacs (Ctrl-N/P/A/E)", value: "emacs" }
+                        Choice { title: "Vim (${letter_mods_name()}-J/K/H/L)", value: "vim" }
+                    ]
+                }
+            ], ["${s.prefs.search_sensitivity}", s.prefs.rank_mode.clone(), s.prefs.key_mode.clone()], mut cmds)
+            true
+        }
+        "pol:panel-behaviour" => {
+            s.show_form(.Polish { op: .PanelBehaviour }, "Panel Position, Screen & Reset Delay", [
+                Argument {
+                    placeholder: "Screen to open on", kind: "dropdown"
+                    data: [Choice { title: "Screen with mouse pointer", value: "pointer" }, Choice { title: "Primary display", value: "primary" }]
+                }
+                Argument {
+                    placeholder: "Position rule", kind: "dropdown"
+                    data: [
+                        Choice { title: "Remember where I dragged it", value: "remember" }
+                        Choice { title: "Always centre", value: "centre" }
+                        Choice { title: "Upper fifth (top)", value: "top" }
+                        Choice { title: "Lower third (bottom)", value: "bottom" }
+                    ]
+                }
+                Argument {
+                    placeholder: "Keep search after running a command", kind: "dropdown"
+                    data: [
+                        Choice { title: "Reset immediately (0 s)", value: "0" }
+                        Choice { title: "30 seconds", value: "30" }
+                        Choice { title: "2 minutes", value: "120" }
+                        Choice { title: "5 minutes", value: "300" }
+                    ]
+                }
+            ], [s.prefs.screen_mode.clone(), s.prefs.panel_pos_rule.clone(), "${s.prefs.reset_delay_s}"], mut cmds)
+            true
+        }
+        "pol:open-settings-file" => { s.effects.push(.Polish { work: .OpenSettingsFile }); s.hide(); true }
+        "pol:export-settings" => {
+            s.show_form(.Polish { op: .ExportSettings }, "Export All Settings", [
+                Argument { placeholder: "JSON file path (never includes API keys)" }
+            ], ["~/Desktop/vein-settings.json"], mut cmds)
+            true
+        }
+        "pol:import-settings" => {
+            s.show_form(.Polish { op: .ImportSettings }, "Import All Settings", [
+                Argument { placeholder: "Path to exported vein-settings.json" }
+            ], ["~/Desktop/vein-settings.json"], mut cmds)
+            true
+        }
+        "pol:unhide" => {
+            if s.prefs.hidden_targets.is_empty() { s.settle("No commands are currently hidden"); return true }
+            let opts: Vec<Choice> = [Choice { title: "Unhide all (${s.prefs.hidden_targets.len()})", value: "__all__" }]
+            for t in s.prefs.hidden_targets { opts.push(Choice { title: match s.item_at(t) { .Some(it) => it.title.clone(), .None => t.clone() }, value: t.clone() }) }
+            s.show_form(.Polish { op: .UnhideCommand }, "Unhide Hidden Commands", [
+                Argument { placeholder: "Command to show again", kind: "dropdown", data: opts }
+            ], ["__all__"], mut cmds)
+            true
+        }
+        "pol:encrypt-storage" => {
+            if !s.prefs.encrypt_storage {
+                s.effects.push(.Polish { work: .EnsureVaultKey })
+                s.note = .Some(Note { text: "Switching encryption on. The key goes into the system's keychain…" })
+            } else {
+                s.prefs.encrypt_storage = false
+                s.effects.push(.SavePrefs)
+                s.settle("Storage encryption disabled (existing encrypted files remain readable)")
+            }
+            true
+        }
+        "pol:require-auth" => {
+            // Both ways: turning it on shows that it works here, and turning it off must not be possible for someone else.
+            if s.auth_asked { return true }
+            s.auth_asked = true
+            s.note = .Some(Note { text: "Confirm that it is you" })
+            s.effects.push(.Polish { work: .CheckAuth })
+            true
+        }
+        "pol:private-clip" => {
+            s.show_form(.Polish { op: .PrivateClip }, "Private Clipboard Mode", [
+                Argument {
+                    placeholder: "Mode", kind: "dropdown"
+                    data: [
+                        Choice { title: "Pause recording for 15 minutes", value: "900" }
+                        Choice { title: "Pause recording for 1 hour", value: "3600" }
+                        Choice { title: "Pause until I resume it", value: "forever" }
+                        Choice { title: "Resume normal clipboard history", value: "0" }
+                    ]
+                }
+            ], ["900"], mut cmds)
+            true
+        }
+        "pol:export-all" => {
+            s.show_form(.Polish { op: .ExportAll }, "Export Everything (Backup Bundle)", [
+                Argument { placeholder: "Where to save it. It holds what you made in Vein and your AI chats and profile, but no scripts, extensions, automations, skins, copies or keys" }
+            ], ["~/Desktop/vein-backup.json"], mut cmds)
+            true
+        }
+        "pol:delete-all" => {
+            s.ask_about(.Polish { op: .DeleteEverything }, "Delete Everything")
+            true
+        }
+        "pol:clip-sensitive-ttl" => {
+            s.show_form(.Polish { op: .ClipSensitiveTtl }, "Sensitive Clipboard Auto-Clear", [
+                Argument {
+                    placeholder: "Delete copies of cards, accounts, mail addresses and numbers after", kind: "dropdown"
+                    data: [
+                        Choice { title: "5 minutes", value: "5" }
+                        Choice { title: "15 minutes (default)", value: "15" }
+                        Choice { title: "1 hour", value: "60" }
+                        Choice { title: "Keep normal retention", value: "0" }
+                    ]
+                }
+            ], ["${s.prefs.clip_sensitive_mins}"], mut cmds)
+            true
+        }
+        _ => s.begin_win_snip_polish(target, mut cmds)
+    }
+}
+
+fn State.submit_polish_form(mut s: State, op: PolishForm, mut cmds: ui.Cmds<Msg>) -> bool {
+    match op {
+        .LightDarkSkins => { s.prefs.skin_dark = s.values[0].trim(); s.prefs.skin_light = s.values[1].trim(); s.wear(); s.effects.push(.SavePrefs); s.settle("Updated light/dark skins"); true }
+        .UiScale => {
+            let v = s.values[0].trim()
+            s.prefs.ui_scale = if v == "compact" || v == "large" { v } else { "default" }
+            s.wear(); s.effects.push(.SavePrefs); s.settle("Interface size set to ${s.prefs.ui_scale}"); true
+        }
+        .SearchIcon => {
+            let v = s.values[0].trim()
+            let mv = if s.values.len() > 1 { s.values[1].trim() } else { s.prefs.menu_icon.clone() }
+            if v.len() > 40 || has_control_chars(v) || mv.len() > 40 || has_control_chars(mv) {
+                s.note = .Some(Note { text: "Use one emoji or the name of a symbol, up to 40 letters", ok: false }); return true
+            }
+            s.prefs.search_icon = v; s.prefs.menu_icon = mv.clone(); s.effects.push(.SavePrefs)
+            s.effects.push(.ShowIcon); s.settle("Icons changed"); true
+        }
+        .SearchTuning => {
+            let sens: Option<u64> = try std.num.parse_u64(s.values[0].trim())
+            s.prefs.search_sensitivity = std.num.min<u64>(sens ?? 1, 2)
+            let rm = s.values[1].trim()
+            s.prefs.rank_mode = if rm == "exact" || rm == "alpha" { rm } else { "frecency" }
+            let km = s.values[2].trim()
+            s.prefs.key_mode = if km == "emacs" || km == "vim" { km } else { "default" }
+            s.effects.push(.SavePrefs)
+            s.settle("Saved search sensitivity, ranking & key set")
+            true
+        }
+        .PanelBehaviour => {
+            let sm = s.values[0].trim()
+            s.prefs.screen_mode = if sm == "primary" { "primary" } else { "pointer" }
+            let pr = s.values[1].trim()
+            s.prefs.panel_pos_rule = if pr == "centre" || pr == "top" || pr == "bottom" { pr } else { "remember" }
+            let rd: Option<u64> = try std.num.parse_u64(s.values[2].trim())
+            s.prefs.reset_delay_s = std.num.min<u64>(rd ?? 0, 3600)
+            s.effects.push(.SavePrefs)
+            s.settle("Saved panel display & position rules")
+            true
+        }
+        .PrivateClip => {
+            let v = s.values[0].trim()
+            if v == "0" { s.clip_paused_until = 0; s.clip_pause_pending_s = 0; s.settle("Clipboard history resumed") }
+            else if v == "forever" { s.clip_paused_until = CLIPS_PAUSED_FOREVER; s.clip_pause_pending_s = 0; s.settle("Private clipboard mode on (paused until resumed)") }
+            else {
+                let secs: Option<u64> = try std.num.parse_u64(v)
+                let add = secs ?? 900
+                if s.now > 0 { s.clip_paused_until = s.now + add; s.clip_pause_pending_s = 0 }
+                else { s.clip_paused_until = 0; s.clip_pause_pending_s = add }
+                s.settle("Private clipboard mode on for ${add / 60} min")
+            }
+            true
+        }
+        .ExportSettings => { let p = s.values[0].trim(); s.leave_page(); s.effects.push(.Polish { work: .CheckExport { path: p, bundle: false } }); true }
+        .ImportSettings => { let p = s.values[0].trim(); s.leave_page(); s.effects.push(.Polish { work: .ImportSettings { path: p } }); true }
+        .ExportAll => { let p = s.values[0].trim(); s.leave_page(); s.effects.push(.Polish { work: .CheckExport { path: p, bundle: true } }); true }
+        .UnhideCommand => {
+            let v = s.values[0].trim()
+            if v == "__all__" { s.prefs.hidden_targets = [] } else { s.prefs.hidden_targets.retain({ t => t != v }) }
+            s.effects.push(.SavePrefs)
+            s.settle("Command visibility updated")
+            true
+        }
+        .EditClip { id: _, paste } => {
+            let text = s.values[0].clone()
+            s.leave_page()
+            if paste { s.effects.push(.PasteText { text }) } else { s.effects.push(.CopyText { text }) }
+            s.hide()
+            true
+        }
+        .TagClip { id } => { let col = s.values[0].clone(); let tg = s.values[1].clone(); s.save_clip_tags(id, col, tg); true }
+        .ClipSensitiveTtl => {
+            let mins: Option<u64> = try std.num.parse_u64(s.values[0].trim())
+            s.prefs.clip_sensitive_mins = std.num.min<u64>(mins ?? 15, 1440)
+            s.effects.push(.SavePrefs)
+            s.settle(if s.prefs.clip_sensitive_mins == 0 { "Sensitive clipboard auto-clear disabled" } else { "Sensitive clips auto-clear after ${s.prefs.clip_sensitive_mins} min" })
+            true
+        }
+        _ => s.submit_win_snip_form(op, mut cmds)
+    }
+}

@@ -1,0 +1,86 @@
+/// Exercise the actual launcher, worker and event queue without changing the machine's network or power.
+namespace vein
+
+const REVIEW_STEP: u64 = 1350
+
+fn seed_review_test(home: str) -> bool needs { std.sys.Fs } {
+    create_recipe(home, Recipe { name: "Review sample", steps: [RecipeStep { script: "Sample action" }] })
+}
+
+fn self_test_reviews(mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Stdio, ui.WindowHost, Native } {
+    let source: DeviceSource = .Network
+    let ok = true
+    match step - REVIEW_STEP {
+        1 => tell(mut r, mut s, .Summon)
+        5 => tell(mut r, mut s, .Go { place: .Automations })
+        10 => {
+            ok = check("review fixture loaded", s.automations.list.len() == 1)
+            tell(mut r, mut s, .Begin { target: "auto:${source.key()}" })
+        }
+        13 => {
+            ok = check("watch form selects a workflow", s.page == .Arguments && s.purpose == .WatchDevice { source })
+            test_key(mut r, 13, 0)
+        }
+        20 => {
+            ok = check("worker registered the device watch", s.automations.devices.len() == 1 && s.automations.devices[0].phase == .Listening)
+            tell(mut r, mut s, .Hide)
+        }
+        24 => Native.post(DEVICE_EVENT | s.automations.device_id)
+        28 => {
+            ok = check("event marks one review without showing the panel", !s.shown && s.automations.devices.len() == 1 && s.automations.devices[0].phase == .Due)
+            tell(mut r, mut s, .Summon)
+            tell(mut r, mut s, .Go { place: .Automations })
+        }
+        33 => {
+            ok = check("reloading preserves the due marker", !s.results.is_empty() && s.results[0].title.starts_with("Review due"))
+            // The fixture has no executable. Never approve it.
+            tell(mut r, mut s, .Scripts { found: [Script { title: "Sample action", path: "fixture", hash: "fixture" }] })
+            test_key(mut r, 13, 0)
+        }
+        37 => {
+            ok = check("review waits for approval", s.page == .Ask && s.automations.running is .None && s.automations.devices.is_empty())
+            test_key(mut r, 27, 0)
+        }
+        41 => {
+            ok = check("cancelling keeps history empty", s.page == .List && s.automations.history.is_empty())
+            tell(mut r, mut s, .Begin { target: "auto:${source.key()}" })
+        }
+        45 => test_key(mut r, 13, 0)
+        51 => {
+            ok = check("a second registration is independent", s.automations.devices.len() == 1 && s.automations.device_id > 1)
+            tell(mut r, mut s, .Begin { target: "auto:stop-${source.key()}" })
+        }
+        54 => Native.post(DEVICE_EVENT | s.automations.device_id)
+        60 => {
+            ok = check("late notification after stop has no effect", s.automations.devices.is_empty() && s.automations.history.is_empty() && !s.results.is_empty() && !s.results[0].title.starts_with("Review due"))
+            tell(mut r, mut s, .Begin { target: "auto:battery" })
+            if !s.automations.battery_available {
+                ok = check("missing battery leaves the form closed", s.page == .List) && ok
+                step = REVIEW_STEP + 80
+            }
+        }
+        63 => {
+            ok = check("battery threshold form opened", s.page == .Arguments && s.purpose == .WatchDevice { source: .Battery })
+            tell(mut r, mut s, .Value { at: 1, text: "100" })
+            tell(mut r, mut s, .Run)
+        }
+        75 => {
+            ok = check("initial sample triggers review", s.automations.devices.len() == 1 && s.automations.devices[0].phase == .Due)
+            tell(mut r, mut s, .Begin { target: "auto:stop-battery" })
+        }
+        80 => {
+            ok = check("dismissal runs nothing", s.automations.devices.is_empty() && s.automations.history.is_empty())
+        }
+        81 => tell(mut r, mut s, .Begin { target: "auto:webhook" })
+        84 => {
+            ok = check("webhook opens with no stored sender", s.page == .Arguments && s.values.len() == 2 && s.values[1].is_empty())
+            tell(mut r, mut s, .Run)
+        }
+        88 => {
+            ok = check("empty sender cannot arm a webhook", s.page == .Arguments && s.automations.devices.is_empty() && s.note is .Some(n) && !n.ok)
+            step = LAST_STEP + 1
+        }
+        _ => {}
+    }
+    if ok { 0 } else { 9 }
+}

@@ -1,0 +1,87 @@
+/// Projects on a real disk and real programs, for the app in front. Everything happens in a folder of its own.
+namespace vein
+
+/// A project in a folder that exists, whatever is above it.
+fn lay(path: str, text: str) needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.make_dir_all(folder_of(path))) is .Ok
+    let _ = (try std.sys.Fs.write(path, std.bytes.of_str(text))) is .Ok
+}
+
+fn planned(msg: MomentMsg) -> Option<ProjectPlan> { match msg { .Planned { plan, .. } => .Some(plan.clone()), _ => .None } }
+
+fn trouble_of(msg: MomentMsg) -> str { match msg { .Trouble { why, .. } => why.clone(), _ => "" } }
+
+test "the project of a file is the nearest folder that begins one, and never the home folder" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-moment")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let room = room_in(home)
+        lay("$home/.git/HEAD", "x")
+        lay("$home/loose/a.txt", "x")
+        lay("$home/Projects/orchid/.git/HEAD", "x")
+        lay("$home/Projects/orchid/part/package.json", "{\"scripts\":{\"test\":\"vitest\"}}")
+        lay("$home/Projects/orchid/part/src/a.ts", "x")
+        let .Some(plan) = planned(plan_project(room, 1, MomentRead { doc: "$home/Projects/orchid/part/src/a.ts" }, .Test)) else { assert false; return }
+        assert plan.folder == "$home/Projects/orchid/part" && plan.task.program == "npm"
+        assert trouble_of(plan_project(room, 1, MomentRead { doc: "$home/loose/a.txt" }, .Changes)).contains("cannot tell")
+        assert trouble_of(plan_project(room, 1, MomentRead { doc: "$home/Projects/orchid/x.txt" }, .Test)).contains("names no command")
+    }
+}
+
+test "a title finds its project by name, unless two have it" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-moment")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let room = room_in(home)
+        lay("$home/Projects/orchid/.git/HEAD", "x")
+        for i in 0..30u64 { lay("$home/Projects/other$i/.git/HEAD", "x") }
+        let seen = MomentRead { title: "a.py - orchid - Editor" }
+        let .Some(plan) = planned(plan_project(room, 1, seen, .Changes)) else { assert false; return }
+        assert plan.folder == "$home/Projects/orchid" || plan.folder == "$home/projects/orchid"
+        lay("$home/code/deep/orchid/.git/HEAD", "x")
+        assert trouble_of(plan_project(room, 1, seen, .Changes)).contains("cannot tell")
+    }
+}
+
+test "a command that the project changed after the yes is not run" {
+    provide { std.sys.Host, Native } {
+        if !has_modes() { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-moment")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let room = room_in(home)
+        let cut = std.sync.Mutex.new<Vec<u64>>([])
+        defer { let _ = std.sync.Mutex.into_inner(move cut) }
+        lay("$home/p/Makefile", "test:\n\t@echo fine\n")
+        let .Some(plan) = plan_in(room, "$home/p", .Test) else { assert false; return }
+        let ran = run_plan(room, 1, plan, cut)
+        assert ran.ok && ran.text == "fine"
+        lay("$home/p/Makefile", "test:\n\t@echo other\n")
+        let refused = run_plan(room, 1, plan, cut)
+        assert !refused.ok && refused.text.contains("changed its command")
+    }
+}
+
+test "a program ends when it ends, also when it leaves another one running" {
+    provide { std.sys.Host, Native } {
+        if !has_modes() { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-moment")?
+        defer { let _ = try dir.close() }
+        let room = room_in(dir.path())
+        let from = std.sys.Clock.now()
+        let end = run_here(room, HereRun { program: "/bin/sh", args: ["-c", "sleep 20 & echo built; exit 3"], folder: dir.path() }, { _ => false })
+        assert end.code == 3 && end.text.contains("built") && std.sys.Clock.now() - from < 8_000_000_000
+        let slow = run_here(room, HereRun { program: "/bin/sh", args: ["-c", "sleep 20"], folder: dir.path(), patience_ns: 300_000_000 }, { _ => false })
+        assert !slow.ok && slow.why.contains("too long")
+        let left = run_here(room, HereRun { program: "/bin/sh", args: ["-c", "echo some; sleep 20"], folder: dir.path() }, { said => said > 0 })
+        assert left.why == "Stopped" && left.text.contains("some")
+        assert run_here(room, HereRun { program: "vein-no-such-program", args: [], folder: dir.path() }, { _ => false }).why.contains("was not found")
+    }
+}
+
+test "a very long answer keeps its end" {
+    let text = std.text.join(["line $i" for i in 0..PLAN_LINES + 5], "\n")
+    assert last_lines(text, true).starts_with("… 5 lines before this are left out\nline 5\n") && last_lines(text, false) == text && last_lines("a", true) == "a"
+}

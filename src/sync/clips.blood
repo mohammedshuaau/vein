@@ -1,0 +1,193 @@
+/// The clipboard between computers (`CLIP-27`). Each computer writes one file with what was copied on it last and what the user deleted there, and one
+/// for each picture. The others take every copy once. From then on it is theirs, and only a deletion follows it.
+namespace vein
+
+/// The kind under What Is Synced. It has files of its own, because a copy is made far more often than a note.
+pub const CLIPS_KIND: str = "clip"
+/// Also mixed into the encryption, with the name of the file, so that no other file can be put in the place of one of these.
+const CLIPS_FORMAT: str = "vein-clips-v1"
+const CLIPS_END: str = ".clips"
+const PICTURE_END: str = ".clip"
+/// How many copies a computer offers to the others, and how much text in all.
+const SHARED_CLIPS: u64 = 100
+const SHARED_TEXT: u64 = 102_400
+const SHARED_TEXT_ALL: u64 = 2_097_152
+pub const SHARED_PICTURES: u64 = 10
+pub const SHARED_PICTURE_MAX: u64 = 5_242_880
+const DELETIONS_KEPT: u64 = 500
+/// How many copies of another computer are remembered, so that one that comes back into its file is not taken twice.
+const SEEN_KEPT: u64 = 500
+/// A picture that does not open this often is given up.
+const PICTURE_TRIES: u64 = 5
+
+/// One copy on its way. `id` is the moment it was made, in milliseconds. `text` is all of it.
+@derive(Eq, std.Json) pub struct SharedClip { id: u64 = 0, kind: str = "", text: str = "", app: str = "", app_id: str = "", w: u64 = 0, h: u64 = 0 }
+
+/// Something the user deleted: a fingerprint, one more of all of a long text, its size, and the moment it was copied. A later copy of the same is a new one.
+@derive(Eq, std.Json) pub struct GoneClip { mark: str = "", whole: str = "", size: u64 = 0, at: u64 = 0 }
+
+/// `count` only grows, so an old file that somebody puts back is noticed.
+@derive(Eq, std.Json) pub struct ClipsFile { format: str = "", device: str = "", name: str = "", count: u64 = 0, clips: Vec<SharedClip> = [], gone: Vec<GoneClip> = [] }
+
+/// What is known of another computer: the copies that came, the newest first, and what its file said was deleted.
+@derive(Eq, std.Json) pub struct ClipsSeen { device: str = "", count: u64 = 0, ids: Vec<u64> = [], gone: Vec<GoneClip> = [] }
+
+/// What this computer remembers, in `sync-clips.json`. `said` is a fingerprint of what it told the others last, `sent` are its pictures that arrived whole,
+/// and `failed` holds a picture of another computer once for each time it did not open.
+@derive(Eq, std.Json) pub struct ClipsBook { count: u64 = 0, said: str = "", sent: Vec<str> = [], failed: Vec<str> = [], gone: Vec<GoneClip> = [], others: Vec<ClipsSeen> = [] }
+
+/// A copy from another computer, before it is one of this computer's.
+@derive(Eq) pub struct Arriving { device: str, name: str, shared: SharedClip }
+
+pub struct ClipsNews { came: Vec<Arriving>, gone: Vec<GoneClip>, book: ClipsBook }
+
+pub fn clips_file_name(device: str) -> str { "$device$CLIPS_END" }
+
+pub fn clip_picture_name(device: str, id: u64) -> str { "$device-$id$PICTURE_END" }
+
+/// What the encryption of a file is tied to.
+pub fn clips_seal(file: str) -> str { "$CLIPS_FORMAT $file" }
+
+/// Only exact names. A second version made by a confused folder holds nothing that the first does not say better.
+pub fn is_clips_file(name: str) -> bool { name.len() == 16 + CLIPS_END.len() && name.ends_with(CLIPS_END) && name.is_char_boundary(16) && valid_device(name[0..16].clone()) }
+
+pub fn is_clip_picture(name: str) -> bool {
+    if name.len() < 18 + PICTURE_END.len() || name.len() > 40 || !name.ends_with(PICTURE_END) || !name.is_char_boundary(17) || !name.is_char_boundary(name.len() - PICTURE_END.len()) { return false }
+    name.byte(16) == '-' && valid_device(name[0..16].clone()) && all_digits(name[17..name.len() - PICTURE_END.len()].clone())
+}
+
+/// When something was copied, in milliseconds, on whichever computer that was. Using it again does not change this.
+pub fn copied_at(c: Clip) -> u64 { if c.born > 0 { c.born } else { c.id } }
+
+/// The same on every computer that has this copy. Two pictures are only the same when they are one copy.
+pub fn clip_mark(c: Clip) -> str { if c.kind == "image" { "image-${copied_at(c)}-${c.width}-${c.height}" } else { mark_of("${c.kind}\n${c.text}") } }
+
+pub fn gone_clip(c: Clip) -> GoneClip { GoneClip { mark: clip_mark(c), whole: c.whole.clone(), size: c.size, at: copied_at(c) } }
+
+/// Whether a deletion means this entry. The cheap questions come first, because a history can be long.
+pub fn is_gone(gone: Vec<GoneClip>, c: Clip) -> bool {
+    let mark = ""
+    for g in gone {
+        if g.at < copied_at(c) || g.size != c.size || (g.whole != c.whole && !g.whole.is_empty() && !c.whole.is_empty()) { continue }
+        if mark.is_empty() { mark = clip_mark(c) }
+        if g.mark == mark { return true }
+    }
+    false
+}
+
+/// Whether an entry can be meant for the others. Files are only paths here, and what is marked as personal stays.
+fn can_travel(c: Clip) -> bool { c.from.is_empty() && c.kind != "files" && c.sensitive.is_empty() && c.size <= SHARED_TEXT }
+
+/// The look at the words themselves, which takes longer. An entry of an older version can have no mark.
+fn holds_secret(c: Clip) -> bool { c.kind != "image" && (looks_sensitive(c.text) || !spot_sensitive_label(c.text).is_empty()) }
+
+/// What of an offer may leave this computer, the newest first. For the sync thread.
+pub fn clips_to_share(offer: Vec<Clip>) -> Vec<Clip> {
+    let out = [c.clone() for c in offer if !holds_secret(c)]
+    out.sort_by { a, b => copied_at(b).cmp(copied_at(a)) }
+    out
+}
+
+/// The newest entries of this computer, before their words are looked at. `clips` has the last used first, and is read only as far as needed. `ignored` are the apps
+/// whose copies are not kept: something from before that can still be pinned.
+pub fn clips_to_offer(clips: Vec<Held>, ignored: Vec<str>) -> Vec<Clip> {
+    let left_out = [lower(id) for id in ignored]
+    let out: Vec<Clip> = []
+    let (room, pictures) = (SHARED_TEXT_ALL, SHARED_PICTURES)
+    for h in clips {
+        if out.len() >= SHARED_CLIPS { break }
+        if !can_travel(h.clip) || left_out.contains(lower(h.clip.app_id)) { continue }
+        let c = h.clip.clone()
+        if c.kind == "image" { if pictures == 0 { continue }; pictures -= 1 } else { if c.size > room { break }; room -= c.size }
+        out.push(c)
+    }
+    out
+}
+
+/// A fingerprint of what the others will read, without reading long texts for it.
+pub fn clips_said(name: str, clips: Vec<Clip>, gone: Vec<GoneClip>) -> str {
+    mark_of("$name\n${std.text.join(["${copied_at(c)} ${c.size} ${clip_mark(c)}" for c in clips], "\n")}\n${std.json.encode(gone)}")
+}
+
+pub fn clips_file_text(f: ClipsFile) -> str { std.json.encode(ClipsFile { format: CLIPS_FORMAT, ..f.clone() }) }
+
+/// Checks what another computer wrote. `device` comes from the name of the file.
+pub fn read_clips_file(text: str, device: str) -> Option<ClipsFile> {
+    let raw: Option<ClipsFile> = try std.json.decode<ClipsFile>(text)
+    let .Some(f) = raw else { return .None }
+    if f.format != CLIPS_FORMAT || f.device != device || f.count == 0 || f.count >= CHANGES_MAX || f.clips.len() > SHARED_CLIPS || f.gone.len() > DELETIONS_KEPT { return .None }
+    f.name = one_line(shorten(f.name.trim(), 40))
+    f.clips.retain({ c => good_shared(c) })
+    f.gone.retain({ g => g.mark.len() <= 80 && g.at < TIME_MAX * 1000 })
+    .Some(f)
+}
+
+fn good_shared(c: SharedClip) -> bool {
+    if c.id == 0 || c.id >= TIME_MAX * 1000 || c.app.len() > 200 || c.app_id.len() > 400 || has_control_chars(c.app) || has_control_chars(c.app_id) { return false }
+    if c.kind == "image" { return c.text.is_empty() && c.w > 0 && c.h > 0 && c.w <= 65_535 && c.h <= 65_535 }
+    // The rules of this computer count too. Another version of Vein may know fewer secrets.
+    !c.text.trim().is_empty() && c.text.len() <= SHARED_TEXT && !looks_sensitive(c.text) && spot_sensitive_label(c.text).is_empty()
+}
+
+/// A text as an entry: only its start is kept in the list.
+pub fn text_clip(text: str) -> Clip {
+    let long = text.len() > CLIP_TEXT
+    Clip { kind: clip_kind(text), size: text.len(), long, whole: if long { mark_of(text) } else { "" }, text: if long { text[0..std.text.floor_char_boundary(text, CLIP_TEXT)].clone() } else { text.clone() } }
+}
+
+/// The entry that a copy from elsewhere becomes here. A clock that runs ahead must not keep it on top for ever.
+pub fn Arriving.as_clip(a: Arriving, id: u64, now_ms: u64) -> Clip {
+    let x = a.shared.clone()
+    let c = if x.kind == "image" { Clip { kind: "image", width: x.w, height: x.h } } else { text_clip(x.text) }
+    Clip { id, app: x.app, app_id: x.app_id, at: std.num.min<u64>(x.id, now_ms) / 1000, born: x.id, from: if a.name.is_empty() { "another computer" } else { a.name.clone() }, ..c }
+}
+
+/// What is new for this computer in the files of the others. `oldest` is where its own history begins, in milliseconds.
+pub fn news_of_clips(book: ClipsBook, files: Vec<ClipsFile>, oldest: u64) -> ClipsNews {
+    let (came, fresh, next): (Vec<Arriving>, Vec<GoneClip>, ClipsBook) = ([], [], book.clone())
+    let valid = [f.clone() for f in files if f.count >= seen_of(book, f.device).count]
+    let gone = book.gone.clone()
+    for f in valid { for g in f.gone { gone.push(g.clone()) } }
+    for f in valid {
+        let seen = seen_of(book, f.device)
+        for g in f.gone { if !seen.gone.contains(g) { fresh.push(g.clone()) } }
+        for x in f.clips {
+            if seen.ids.contains(x.id) || x.id < oldest { continue }
+            let a = Arriving { device: f.device.clone(), name: f.name.clone(), shared: x.clone() }
+            if !is_gone(gone, a.as_clip(x.id, x.id)) { came.push(a) }
+        }
+        next.others.retain({ o => o.device != f.device })
+        let ids: Vec<u64> = [x.id for x in f.clips]
+        for id in seen.ids { if ids.len() < SEEN_KEPT && !ids.contains(id) { ids.push(id) } }
+        next.others.push(ClipsSeen { device: f.device.clone(), count: f.count, ids, gone: f.gone.clone() })
+    }
+    // Whoever was not heard of for longest is forgotten first.
+    let many = next.others.len()
+    if many > SYNC_COMPUTERS_MAX { next.others = next.others[many - SYNC_COMPUTERS_MAX..many].to_vec() }
+    ClipsNews { came, gone: fresh, book: next }
+}
+
+fn seen_of(book: ClipsBook, device: str) -> ClipsSeen {
+    for o in book.others { if o.device == device { return o.clone() } }
+    ClipsSeen { device: device.clone() }
+}
+
+/// A picture that is still on its way is looked for again.
+pub fn ClipsBook.not_yet(mut b: ClipsBook, a: Arriving) { for i in 0..b.others.len() { if b.others[i].device == a.device { b.others[i].ids.retain({ id => id != a.shared.id }) } } }
+
+/// A picture did not open. True while it is worth another look.
+pub fn ClipsBook.try_again(mut b: ClipsBook, file: str) -> bool {
+    b.failed.push(file.clone())
+    if b.failed.len() > 100 { b.failed = b.failed[b.failed.len() - 100..b.failed.len()].to_vec() }
+    let n: u64 = 0
+    for f in b.failed { if f == file { n += 1 } }
+    n < PICTURE_TRIES
+}
+
+pub fn ClipsBook.add_gone(mut b: ClipsBook, list: Vec<GoneClip>) {
+    for g in list { if !b.gone.contains(g) { b.gone.push(g.clone()) } }
+    if b.gone.len() > DELETIONS_KEPT { b.gone = b.gone[b.gone.len() - DELETIONS_KEPT..b.gone.len()].to_vec() }
+}
+
+/// The next number of this computer's file. The clock helps when the book was lost.
+pub fn next_count(book: ClipsBook, now: u64) -> u64 { std.num.min<u64>(std.num.max<u64>(book.count + 1, now), CHANGES_MAX - 1) }

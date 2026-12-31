@@ -1,0 +1,37 @@
+/// The pages of macOS System Settings.
+namespace vein
+
+struct MacPage { title: str, id: str, symbol: str, words: str }
+
+fn mac_page(move p: MacPage) -> Item {
+    Item { kind: .Pane, title: p.title, detail: "", target: "x-apple.systempreferences:${p.id}", symbol: p.symbol, words: p.words }
+}
+
+fn mac_settings_pages() -> Vec<Item> {
+    [
+        mac_page(.{ title: "Wi-Fi", id: "com.apple.wifi-settings-extension", symbol: "wifi", words: "internet wireless network" }),
+        mac_page(.{ title: "Bluetooth", id: "com.apple.BluetoothSettings", symbol: "wave.3.right", words: "headphones devices pair" }),
+        mac_page(.{ title: "Network", id: "com.apple.Network-Settings.extension", symbol: "network", words: "ethernet dns ip vpn" }),
+        mac_page(.{ title: "Notifications", id: "com.apple.Notifications-Settings.extension", symbol: "bell.badge.fill", words: "alerts banners" }),
+        mac_page(.{ title: "Sound", id: "com.apple.Sound-Settings.extension", symbol: "speaker.wave.3.fill", words: "volume audio output input microphone" }),
+        mac_page(.{ title: "Focus", id: "com.apple.Focus-Settings.extension", symbol: "moon.fill", words: "do not disturb" }),
+        mac_page(.{ title: "Appearance", id: "com.apple.Appearance-Settings.extension", symbol: "circle.lefthalf.filled", words: "dark mode light theme accent" }),
+        mac_page(.{ title: "Accessibility", id: "com.apple.Accessibility-Settings.extension", symbol: "accessibility", words: "zoom voiceover contrast motion" }),
+        mac_page(.{ title: "Desktop & Dock", id: "com.apple.Desktop-Settings.extension", symbol: "dock.rectangle", words: "stage manager hot corners windows" }),
+        mac_page(.{ title: "Displays", id: "com.apple.Displays-Settings.extension", symbol: "display", words: "monitor screen resolution brightness night shift" }),
+        mac_page(.{ title: "Wallpaper", id: "com.apple.Wallpaper-Settings.extension", symbol: "photo.fill", words: "background picture desktop" }),
+        mac_page(.{ title: "Battery", id: "com.apple.Battery-Settings.extension", symbol: "battery.100", words: "power energy low power mode" }),
+        mac_page(.{ title: "Lock Screen", id: "com.apple.Lock-Screen-Settings.extension", symbol: "lock.fill", words: "screen saver sleep password" }),
+        mac_page(.{ title: "Touch ID & Password", id: "com.apple.Touch-ID-Settings.extension", symbol: "touchid", words: "fingerprint login" }),
+        mac_page(.{ title: "Privacy & Security", id: "com.apple.settings.PrivacySecurity.extension", symbol: "hand.raised.fill", words: "permissions filevault camera location" }),
+        mac_page(.{ title: "Keyboard", id: "com.apple.Keyboard-Settings.extension", symbol: "keyboard.fill", words: "shortcuts input source language typing" }),
+        mac_page(.{ title: "Trackpad", id: "com.apple.Trackpad-Settings.extension", symbol: "rectangle.and.hand.point.up.left.fill", words: "gestures scroll click" }),
+        mac_page(.{ title: "Mouse", id: "com.apple.Mouse-Settings.extension", symbol: "computermouse.fill", words: "scroll pointer" }),
+        mac_page(.{ title: "Printers & Scanners", id: "com.apple.Print-Scan-Settings.extension", symbol: "printer.fill", words: "print" }),
+        mac_page(.{ title: "Users & Groups", id: "com.apple.Users-Groups-Settings.extension", symbol: "person.2.fill", words: "account login" }),
+        mac_page(.{ title: "Login Items", id: "com.apple.LoginItems-Settings.extension", symbol: "list.bullet.rectangle.fill", words: "startup open at login background extensions" }),
+        mac_page(.{ title: "Software Update", id: "com.apple.Software-Update-Settings.extension", symbol: "arrow.triangle.2.circlepath", words: "upgrade macos version" }),
+        mac_page(.{ title: "Storage", id: "com.apple.settings.Storage", symbol: "internaldrive.fill", words: "disk space free" }),
+        mac_page(.{ title: "Date & Time", id: "com.apple.Date-Time-Settings.extension", symbol: "clock.fill", words: "timezone clock" }),
+    ]
+}

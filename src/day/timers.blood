@@ -1,0 +1,128 @@
+/// Stopwatch, pomodoro and the time spent on projects. They count from moments, so nothing runs while they do.
+namespace vein
+
+pub fn Stopwatch.total(w: Stopwatch, now: u64) -> u64 { w.kept + if w.from > 0 && now > w.from { now - w.from } else { 0 } }
+
+pub fn Stopwatch.turn(mut w: Stopwatch, now: u64) {
+    if w.from > 0 { w.kept = w.total(now); w.from = 0 } else { w.from = now }
+}
+
+/// Keeps the time so far as a lap. False when it holds no more.
+pub fn Stopwatch.lap(mut w: Stopwatch, now: u64) -> bool {
+    if w.from == 0 || w.laps.len() >= LAPS_MAX { return false }
+    w.laps.push(w.total(now))
+    true
+}
+
+pub fn Stopwatch.page(w: Stopwatch, now: u64) -> str {
+    let lines: Vec<str> = ["Total  ${clock_span(w.total(now))}"]
+    let before: u64 = 0
+    for i in 0..w.laps.len() {
+        lines.push("Lap ${i + 1}  ${clock_span(w.laps[i] - std.num.min<u64>(before, w.laps[i]))}  at ${clock_span(w.laps[i])}")
+        before = w.laps[i]
+    }
+    std.text.join(lines, "\n")
+}
+
+const ROUNDS_TO_LONG_REST: u64 = 4
+/// After a longer sleep nobody is sitting there for a break.
+const POMODORO_LATE: u64 = 300
+
+pub fn Pomodoro.start(mut p: Pomodoro, minutes: u64, now: u64, today: u64) {
+    if p.day != today { p.rounds = 0; p.day = today }
+    p.phase = "work"
+    p.ends = now + minutes * 60
+}
+
+pub fn Pomodoro.stop(mut p: Pomodoro) { p.phase = ""; p.ends = 0 }
+
+/// Goes on when a phase has ended, and says what happened. Work never begins by itself.
+pub fn Pomodoro.advance(mut p: Pomodoro, prefs: DayPrefs, now: u64, today: u64) -> str {
+    if p.phase.is_empty() || now < p.ends { return "" }
+    let late = now - p.ends > POMODORO_LATE
+    if p.phase == "rest" { p.stop(); return if late { "" } else { "The break is over" } }
+    if p.day != today { p.rounds = 0; p.day = today }
+    p.rounds += 1
+    if late { p.stop(); return "" }
+    let minutes = if p.rounds % ROUNDS_TO_LONG_REST == 0 { prefs.long_rest } else { prefs.rest }
+    p.phase = "rest"
+    p.ends = now + minutes * 60
+    "Time for a break of ${how_many(minutes, "minute", "minutes")}"
+}
+
+/// How much of a stretch lies between two moments.
+fn Stretch.inside(s: Stretch, from: u64, to: u64, now: u64) -> u64 {
+    let end = std.num.min<u64>(if s.to == 0 { now } else { s.to }, to)
+    let start = std.num.max<u64>(s.from, from)
+    if end > start { end - start } else { 0 }
+}
+
+pub fn DayBook.running(b: DayBook) -> Option<Stretch> {
+    for s in b.stretches { if s.to == 0 { return .Some(s.clone()) } }
+    .None
+}
+
+/// Ends what runs, then starts `project`. Two never run at once, because nobody works on two.
+/// False when there is no room, because the oldest time may still be needed for a bill.
+pub fn DayBook.track(mut b: DayBook, project: u64, note: str, now: u64) -> bool {
+    if b.stretches.len() >= STRETCHES_MAX { return false }
+    b.stop_tracking(now)
+    b.stretches.push(Stretch { project, from: now, note: day_text(note) })
+    true
+}
+
+pub fn DayBook.stop_tracking(mut b: DayBook, now: u64) {
+    for s in mut b.stretches { if s.to == 0 { s.to = std.num.max<u64>(now, s.from) } }
+}
+
+pub fn DayBook.spent(b: DayBook, project: u64, from: u64, to: u64, now: u64) -> u64 {
+    let sum: u64 = 0
+    for s in b.stretches { if s.project == project { sum += s.inside(from, to, now) } }
+    sum
+}
+
+/// The first moment of a day on the user's clock, in UTC.
+pub fn LocalZone.day_start(z: LocalZone, day: u64) -> u64 { let at = z.moment((day * 86_400).to_i64()); if at < 0 { 0 } else { at.to_u64() } }
+
+/// The Monday of the week.
+pub fn week_start(day: u64) -> u64 { day - std.num.min<u64>(day, (weekday(day) + 6) % 7) }
+
+/// Time per project and day of this week.
+pub fn DayBook.time_page(b: DayBook, now: u64, zone: LocalZone) -> str {
+    let today = local_seconds(now, zone.ahead(now.to_i64())) / 86_400
+    let first = week_start(today)
+    let (from, to) = (zone.day_start(first), zone.day_start(first + 7))
+    let lines: Vec<str> = ["This week, since ${on_day(first, today)}", ""]
+    let all: u64 = 0
+    for p in b.projects {
+        let spent = b.spent(p.id, from, to, now)
+        if spent == 0 { continue }
+        all += spent
+        lines.push("${p.name}  ${span_words(spent)}${if p.goal > 0 { " of ${p.goal} h" } else { "" }}")
+        for d in first..today + 1 {
+            let part = b.spent(p.id, zone.day_start(d), zone.day_start(d + 1), now)
+            if part > 0 { lines.push("    ${weekday_name(d.to_i64())}  ${span_words(part)}") }
+        }
+    }
+    lines.push(if all == 0 { "Nothing yet. Start a project to count its time." } else { "" })
+    if all > 0 { lines.push("Together  ${span_words(all)}") }
+    std.text.join(lines, "\n")
+}
+
+/// One field of a CSV file. A text that a spreadsheet would run as a formula gets a mark in front of it.
+pub fn csv_field(text: str) -> str {
+    let risky = !text.is_empty() && (match text.byte(0) { '=' | '+' | '-' | '@' | 9 | 13 => true, _ => false })
+    let safe = if risky { "'$text" } else { text.clone() }
+    if safe.contains(",") || safe.contains("\"") || safe.contains("\n") || safe.contains("\r") { "\"${safe.replace("\"", "\"\"")}\"" } else { safe }
+}
+
+pub fn DayBook.time_csv(b: DayBook, now: u64, zone: LocalZone) -> str {
+    let lines: Vec<str> = ["project,day,from,to,minutes,note"]
+    for s in b.stretches {
+        let name = for p in b.projects { if p.id == s.project { break p.name.clone() } } else { "" }
+        let end = if s.to == 0 { now } else { s.to }
+        let (from, to) = (local_seconds(s.from, zone.ahead(s.from.to_i64())), local_seconds(end, zone.ahead(end.to_i64())))
+        lines.push("${csv_field(name)},${iso_day(from / 86_400)},${minute_words(from % 86_400 / 60)},${minute_words(to % 86_400 / 60)},${(std.num.max<u64>(end, s.from) - s.from + 30) / 60},${csv_field(s.note)}")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}

@@ -1,0 +1,18 @@
+/// Local filename filter results for Home and Files.
+namespace vein
+
+/// Avoid launching a web fallback or unrelated command while waiting for local matches.
+fn State.show_suffix_results(mut s: State, query: str) -> bool {
+    if !s.browses() || !s.prefs.files { return false }
+    if !is_suffix_search(query) { return false }
+    if !s.prefs.find_index {
+        s.section("Files", [Item {
+            kind: .Command, title: "Open Search Settings", target: "find-settings", symbol: "gearshape.fill"
+            detail: "File type filters need Fast File Index · Off"
+        }])
+    } else {
+        let files = s.files.clone()
+        s.section("Files", files)
+    }
+    true
+}

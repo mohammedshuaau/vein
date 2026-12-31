@@ -1,0 +1,283 @@
+/// What the dashboard does: Return on a line, its actions, answers from the app side, and what typing adds.
+namespace vein
+
+/// Typing finds what is there and offers to add what was typed.
+fn State.search_day(mut s: State, query: str) {
+    let q = lower(query)
+    let packed = q.replace(" ", "")
+    s.section("Found", s.day_found(q))
+    let offers = s.day_offers(query)
+    let known = [i.clone() for i in s.day_commands() if fits_level(q, packed, lower(i.title), 0) || fits_words(q, i.words)]
+    // Whoever writes a moment or a sum means to add something. Otherwise what is there comes first.
+    if offers.len() > 1 { s.section("Add", offers) }
+    s.section("Open", known)
+    if offers.len() == 1 { s.section("Add", offers) }
+}
+
+const FOUND_MAX: u64 = 30
+
+/// Looks at the texts first and makes lines only of what fits, because there can be thousands.
+fn State.day_found(s: State, q: str) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let word = folded(q)
+    let needle = std.bytes.of_str(word)
+    for r in s.day.book.reminders { if holds_word(std.bytes.of_str(r.text), needle) { out.push(s.reminder_item(r)) } }
+    for done in [false, true] { for t in s.day.book.tasks { if (t.done > 0) == done && out.len() < FOUND_MAX && holds_word(std.bytes.of_str(t.text), needle) { out.push(s.task_item(t)) } } }
+    for h in s.day.book.habits { if holds_word(std.bytes.of_str(h.name), needle) { out.push(s.habit_item(h)) } }
+    for d in s.day.book.dates { if holds_word(std.bytes.of_str(d.name), needle) { out.push(s.date_item(d)) } }
+    for n in s.day.book.stickies { if holds_word(std.bytes.of_str(n.text), needle) { out.push(sticky_item(n)) } }
+    let spent = s.week_spent()
+    for p in s.day.book.projects { if out.len() < FOUND_MAX && holds_word(std.bytes.of_str(p.name), needle) { out.push(s.project_item(p, spent)) } }
+    for e in s.day.book.expenses { if out.len() < FOUND_MAX && holds_word(std.bytes.of_str(e.what), needle) { out.push(s.expense_item(e)) } }
+    [out[i].clone() for i in 0..std.num.min<u64>(out.len(), FOUND_MAX)]
+}
+
+fn State.day_offers(s: State, query: str) -> Vec<Item> {
+    let (out, today): (Vec<Item>, u64) = ([], s.today())
+    let text = day_text(query)
+    if read_expense(query) is .Some(e) {
+        out.push(day_item("Write down ${money_words(e.cents, s.prefs.day.tidy().currency)} for ${e.what}",
+            if e.tag.is_empty() { "Add #food or another word for its kind" } else { "Kind: ${e.tag}" }, DayLook { target: "add:expense", symbol: "banknote.fill" }))
+    }
+    let timed = read_timed(query, s.now, s.zone())
+    if timed is .Some(t) && s.reminder_from(t) is .Some(r) {
+        out.push(day_item("Remind me: ${r.text}", "${on_day(r.day, today)}, ${minute_words(r.minute)}", DayLook { target: "add:reminder", symbol: "bell.badge.fill" }))
+    }
+    let (words, day): (str, u64) = (text.clone(), 0)
+    if timed is .Some(t) && t.minute is .None { words = t.words.clone(); day = t.day }
+    let task = day_item("Add task: $words", if day > 0 { on_day(day, today) } else { "To do" }, DayLook { target: "add:task", symbol: "plus.circle.fill" })
+    match s.day.view {
+        .Habits => out.push(day_item("Add habit: $text", "Every day", DayLook { target: "add:habit", symbol: "flame.fill" }))
+        .Time => out.push(day_item("Add project: $text", "Its time can then be counted", DayLook { target: "add:project", symbol: "timer" }))
+        .Stickies => out.push(day_item("Add sticky note: $text", "Stays on the screen", DayLook { target: "add:sticky", symbol: "note.text" }))
+        .Dates => if timed is .Some(t) { out.push(day_item("Count down to ${t.words}", on_day(t.day, today), DayLook { target: "add:date", symbol: "hourglass" })) }
+        _ => out.push(task)
+    }
+    out
+}
+
+fn day_add_of(key: str) -> DayAdd { match key { "reminder" => .Reminder, "expense" => .Expense, "habit" => .Habit, "project" => .Project, "sticky" => .Sticky, "date" => .Date, _ => .Task } }
+
+/// Nothing for a moment that has passed, such as this morning.
+fn State.reminder_from(s: State, t: Timed) -> Option<Reminder> {
+    let r = Reminder { text: t.words.clone(), day: t.day, minute: t.minute ?? MORNING }
+    if r.at() <= local_seconds(s.now, s.tz_offset) { .None } else { .Some(r) }
+}
+
+/// Adds what is typed, as the chosen offer says.
+fn State.add_typed(mut s: State, kind: DayAdd) {
+    let query = s.query.clone()
+    let timed = read_timed(query, s.now, s.zone())
+    let said = match kind {
+        .Expense => match read_expense(query) { .Some(e) => s.keep_expense(Expense { day: s.today(), ..e }), .None => return }
+        .Reminder => { let .Some(t) = timed else { return }; let .Some(r) = s.reminder_from(t) else { return }; s.keep_reminder(r) }
+        .Date => match timed { .Some(t) => s.keep_date(BigDay { name: t.words, day: t.day }), .None => return }
+        .Habit => s.keep_habit(Habit { name: day_text(query) })
+        .Project => s.keep_project(Project { name: day_text(query) })
+        .Sticky => s.keep_sticky(Sticky { text: day_text(query) })
+        .Task => match timed { .Some(t) => if t.minute is .None { s.keep_task(DayTask { text: t.words, day: t.day }) } else { s.keep_task(DayTask { text: day_text(query) }) },
+            .None => s.keep_task(DayTask { text: day_text(query) }) }
+    }
+    match said {
+        .Ok(text) => { s.query = ""; s.turn += 1; s.top(); s.renew_day(); s.choose_made(); s.note = .Some(Note { text }) }
+        .Err(why) => s.note = .Some(Note { text: why, ok: false })
+    }
+}
+
+fn day_view_of(key: str) -> DayView {
+    match key { "tasks" => .Tasks, "reminders" => .Reminders, "habits" => .Habits, "time" => .Time, "dates" => .Dates, "expenses" => .Expenses, "apps" => .Apps, "stickies" => .Stickies, _ => .Overview }
+}
+
+fn State.show_day(mut s: State, view: DayView, mut cmds: ui.Cmds<Msg>) {
+    if s.place != .Day { s.go(.Day) }
+    s.day.view = view
+    s.clear()
+    s.focus_list(mut cmds)
+}
+
+fn State.at_moment(mut s: State, moment: DayMoment) { s.effects.push(.Day { work: .At { moment } }) }
+
+fn State.begin_day(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) {
+    if day_thing(target) is .Some((kind, id)) {
+        match kind {
+            "task" => s.at_moment(.Tick { id })
+            "reminder" => if (for r in s.day.book.reminders { if r.id == id { break r.due } } else { false }) { s.at_moment(.Finish { id }) } else { s.ask_day(.Reminder { id }, mut cmds) }
+            "habit" => s.turn_habit(id, s.today())
+            "project" => if s.day.book.running() is .Some(r) && r.project == id { s.at_moment(.StopTrack) } else { s.at_moment(.Track { project: id }) }
+            "date" => s.ask_day(.Date { id }, mut cmds)
+            "expense" => s.ask_day(.Expense { id }, mut cmds)
+            "sticky" => s.turn_sticky(id)
+            _ => {}
+        }
+        return
+    }
+    if target.starts_with("day:view:") { s.show_day(day_view_of(target[9..target.len()].clone()), mut cmds); return }
+    if target.starts_with("day:add:") { s.at_moment(.Add { kind: day_add_of(target[8..target.len()].clone()) }); cmds.focus(field_id()); return }
+    if target.starts_with("day:app:") { for i in s.results.clone() { if i.target == target { s.put_on_clipboard("${i.title}: ${i.detail}", "Time") } }; return }
+    if target.starts_with("day:edit:") { if amount(target[9..target.len()].clone()) is .Some(id) { s.ask_day(.Sticky { id }, mut cmds) }; return }
+    match target {
+        "day:home" => s.show_day(.Overview, mut cmds)
+        "day:pomodoro" => s.at_moment(if s.day.book.pomodoro.phase.is_empty() { .Work } else { .StopWork })
+        "day:watch" => s.at_moment(.Watch)
+        "day:untrack" => s.at_moment(.StopTrack)
+        "day:new:task" => s.ask_day(.Task { id: 0 }, mut cmds)
+        "day:new:reminder" => s.ask_day(.Reminder { id: 0 }, mut cmds)
+        "day:new:habit" => s.ask_day(.Habit { id: 0 }, mut cmds)
+        "day:new:date" => s.ask_day(.Date { id: 0 }, mut cmds)
+        "day:new:project" => s.ask_day(.Project { id: 0 }, mut cmds)
+        "day:new:expense" => s.ask_day(.Expense { id: 0 }, mut cmds)
+        "day:new:sticky" => s.ask_day(.Sticky { id: 0 }, mut cmds)
+        "day:settings" => s.ask_day(.Times, mut cmds)
+        "day:menu" => s.ask_day(.Menu, mut cmds)
+        "day:clear" => s.ask_about(.Day { op: .ClearDone }, "Clear done tasks?")
+        "day:export:time" => s.ask_day(.Export { money: false }, mut cmds)
+        "day:export:money" => s.ask_day(.Export { money: true }, mut cmds)
+        "day:report:time" => { let text = s.day.book.time_page(s.now, s.zone()); s.show_dev_output("Time This Week", DevOut { ok: true, text: text.clone(), copy: text }) }
+        "day:report:money" => s.show_month(.Expenses, month_first(s.today(), 0))
+        "day:calendar" => s.show_month(.Overview, month_first(s.today(), 0))
+        "day:use:on" => { s.prefs.day.app_use = true; s.effects.push(.SavePrefs); s.effects.push(.Day { work: .WatchFront { on: true } }); s.settle("Counting from now on") }
+        "day:use:off" => { s.prefs.day.app_use = false; s.effects.push(.SavePrefs); s.effects.push(.Day { work: .CloseUse }); s.watch_front(); s.settle("App use is off") }
+        "day:use:delete" => s.ask_about(.Day { op: .DeleteUse }, "Delete app use?")
+        _ => {}
+    }
+}
+
+/// After everything was deleted.
+fn State.forget_day(mut s: State) {
+    if !s.day.menu.is_empty() { s.effects.push(.Day { work: .MenuText { text: "" } }) }
+    s.effects.push(.Day { work: .WatchFront { on: false } })
+    s.day = Day {}
+}
+
+/// A page about one month. Left and Right go to the one before and after.
+fn State.show_month(mut s: State, about: DayView, first: u64) {
+    let text = if about == .Expenses { s.day.book.money_page(first, s.prefs.day.tidy().currency) } else { month_page(first, s.today(), s.month_marks(first)) }
+    s.show_dev_output(if about == .Expenses { "Expenses" } else { "Month Calendar" }, DevOut { ok: true, text: text.clone(), copy: text })
+    s.day.month = .Some(first)
+}
+
+fn State.step_month(mut s: State, by: i64) {
+    let .Some(first) = s.day.month else { return }
+    s.show_month(if s.heading == "Expenses" { .Expenses } else { .Overview }, month_first(first, by))
+}
+
+fn State.month_marks(s: State, first: u64) -> Vec<(u64, str)> {
+    let end = month_first(first, 1)
+    let out: Vec<(u64, str)> = []
+    for e in s.tools.events {
+        if read_day(e.date, first) is .Some(day) && day >= first && day < end {
+            let minute = parse_hm_minutes(e.start_hm)
+            out.push((day * 1440 + (minute ?? 0), if minute is .None { e.title.clone() } else { "${format_hm_12h(e.start_hm)} ${e.title}" }))
+        }
+    }
+    for r in s.day.book.reminders { if r.day >= first && r.day < end { out.push((r.day * 1440 + r.minute, "${minute_words(r.minute)} ${r.text}")) } }
+    for t in s.day.book.tasks { if t.done == 0 && t.day >= first && t.day < end { out.push((t.day * 1440, "To do: ${t.text}")) } }
+    for d in s.day.book.dates { let left = d.left(first); if left >= 0 && first + left.to_u64() < end { out.push(((first + left.to_u64()) * 1440, d.name.clone())) } }
+    out
+}
+
+fn State.turn_habit(mut s: State, id: u64, day: u64) {
+    let said = ""
+    for h in mut s.day.book.habits { if h.id == id { said = if h.turn(day) { "${h.name}: ${how_many(h.streak(day), "day", "days")} in a row" } else { "${h.name} is open again" } } }
+    s.save_day()
+    s.renew_day()
+    s.say(said, true)
+}
+
+fn State.turn_sticky(mut s: State, id: u64) {
+    for n in mut s.day.book.stickies { if n.id == id { n.open = !n.open } }
+    s.day.placed.retain({ p => p != id })
+    s.save_day()
+    s.renew_day()
+}
+
+/// The app side has read the clock.
+fn State.do_moment(mut s: State, moment: DayMoment, now: u64, offset: i64, mut cmds: ui.Cmds<Msg>) {
+    s.now = now
+    s.tz_offset = offset
+    let (local, today) = (local_seconds(now, offset), s.today())
+    let said = match moment {
+        .Watch => { s.day.book.watch.turn(now); if s.day.book.watch.from > 0 { "The stopwatch runs" } else { "Stopped at ${clock_span(s.day.book.watch.kept)}" } }
+        .Lap => if s.day.book.watch.lap(now) { "Lap ${s.day.book.watch.laps.len()}" } else { "No lap was kept" }
+        .Work => { s.day.book.pomodoro.start(s.prefs.day.tidy().work, now, today); "${s.prefs.day.tidy().work} minutes of work" }
+        .StopWork => { s.day.book.pomodoro.stop(); "Stopped" }
+        .Track { project } => { let name = s.project_name(project); if name.is_empty() { return }; if s.day.book.track(project, "", now) { "Counting time for $name" } else { s.say(TIME_FULL, false); return } }
+        .StopTrack => match s.day.book.running() { .Some(r) => { s.day.book.stop_tracking(now); "${s.project_name(r.project)}: ${span_words(now - std.num.min<u64>(r.from, now))}" }, .None => return }
+        .Tick { id } => {
+            let text = "Open again"
+            for t in mut s.day.book.tasks { if t.id == id { t.done = if t.done == 0 { now } else { 0 }; if t.done > 0 { text = "Done. Return opens it again" } } }
+            text
+        }
+        .Finish { id } => { s.finish_reminder(id, local); "Done" }
+        .Snooze { id } => {
+            let text = for r in s.day.book.reminders { if r.id == id { break r.text.clone() } } else { return }
+            s.finish_reminder(id, local)
+            if s.day.book.reminders.len() >= REMINDERS_MAX { "Done. There is no room for another reminder in ten minutes" } else {
+            let at = (local + SNOOZE_S + 59) / 60
+            let again = s.day.book.next_id()
+            s.day.book.reminders.push(Reminder { id: again, text, day: at / 1440, minute: at % 1440 })
+            "Again at ${minute_words(at % 1440)}"
+            }
+        }
+        .Add { kind } => { s.add_typed(kind); return }
+        .Submit => { if s.purpose.clone() is .Day { op } && (s.page == .Arguments || s.page == .Ask) { s.answer_day(op, mut cmds) }; return }
+    }
+    s.save_day()
+    // A deadline or the menu bar can have changed.
+    s.effects.push(.ReadScheduleClock)
+    s.renew_day()
+    s.say(said, true)
+}
+
+const SNOOZE_S: u64 = 600
+
+/// One that repeats waits for its next day. The others are gone.
+fn State.finish_reminder(mut s: State, id: u64, local: u64) {
+    for r in mut s.day.book.reminders { if r.id == id && !r.repeat.is_empty() { r.day = r.next_day(local); r.due = false } }
+    s.day.book.reminders.retain({ r => r.id != id || !r.repeat.is_empty() })
+}
+
+fn State.update_day(mut s: State, move msg: DayMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Loaded { book, use } => {
+            // What could not be used is kept beside the file, so the file itself can be put in order.
+            s.day.book = tidy_day_book(book)
+            if s.day.book != book { s.save_day() }
+            s.day.use = tidy_app_days(use)
+            s.renew_day()
+            s.effects.push(.ReadScheduleClock)
+            if s.prefs.day.app_use || !s.prefs.auto_quit_apps.is_empty() { s.watch_front() }
+        }
+        .Now { moment, now, offset } => s.do_moment(moment, now, offset, mut cmds)
+        .Front { name, label, now, offset } => { s.note_app_use(if label.is_empty() { name } else { "$name\t$label" }, now); s.count_front(if s.prefs.day.app_use { name } else { "" }, now, offset) }
+        .NoFront => if s.prefs.day.app_use { s.prefs.day.app_use = false; s.effects.push(.SavePrefs); s.say("This computer does not say which app is in front", false); s.renew_day() }
+        // The form is still there, so that another name can be written.
+        .Exported { path, why } => {
+            let waits = s.shown && s.page == .Arguments && s.purpose is .Day { op: .Export { .. } }
+            if waits && why.is_empty() { s.after_day_form("Saved $path", mut cmds) }
+            else if waits { s.day_field_wrong(0, why, mut cmds) }
+            else { s.say(if why.is_empty() { "Saved $path" } else { why }, why.is_empty()) }
+        }
+        .Drag { id, dx, dy } => for n in mut s.day.book.stickies { if n.id == id {
+            n.x = near(n.x + dx.round().to_i64()); n.y = near(n.y + dy.round().to_i64())
+            s.effects.push(.Day { work: .PlaceSticky { id, x: n.x, y: n.y } })
+        } }
+        .Stands { id, x, y } => for n in mut s.day.book.stickies { if n.id == id { n.x = near(x); n.y = near(y) } }
+        .Dropped => s.save_day()
+        .Placed { id } => if !s.day.placed.contains(id) { s.day.placed.push(id) }
+        .CloseSticky { id } => { for n in mut s.day.book.stickies { if n.id == id { n.open = false } }; s.day.placed.retain({ p => p != id }); s.save_day(); s.renew_day() }
+        .EditSticky { id } => {
+            if s.page != .List {
+                let said = Note { text: "Finish or leave what is open in Vein first", ok: false }
+                if s.shown { s.note = .Some(said) } else { s.hud = .Some(said) }
+                return
+            }
+            // The message came from the window of the note, which cannot give the keyboard to the launcher.
+            if s.shown { s.effects.push(.Day { work: .EditSticky { id } }); return }
+            s.paused_panel = false
+            s.go(.Day); s.pending = .Some("day:edit:$id"); s.effects.push(.Place)
+        }
+        .CountUse => s.effects.push(.Day { work: .CountUse })
+        .Second => s.effects.push(.ReadClock)
+    }
+}

@@ -1,0 +1,331 @@
+/// Clipboard history: what is kept, for how long, and what never is.
+namespace vein
+
+fn copied(id: u64, text: str) -> Clip { Clip { id, at: id, text: text.clone(), kind: clip_kind(text), size: text.len(), app: "Safari", app_id: "com.apple.Safari" } }
+
+fn keeping() -> State {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .FlipClipboard)
+    s
+}
+
+test "kinds of text" {
+    assert clip_kind("https://example.com/a") == "link" && clip_kind("see https://example.com") == "text"
+    assert clip_kind("#ff4d5e") == "colour" && clip_kind(" #abc ") == "colour" && clip_kind("#hello!") == "text"
+    assert full_hex("#abc") == "#aabbcc"
+}
+
+test "nothing is kept until it is turned on" {
+    let s = sample()
+    send(mut s, .Copied { clip: copied(1, "secret") })
+    assert s.clips.is_empty() && !s.prefs.clipboard
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Clipboard })
+    // The place offers to turn it on, and Return does.
+    assert s.results.len() == 1 && s.results[0].target == "clip-on"
+    send(mut s, .Run)
+    assert s.prefs.clipboard && s.effects.contains(.WatchClips { on: true }) && s.effects.contains(.SavePrefs)
+    send(mut s, .Copied { clip: copied(2, "hello") })
+    assert s.clips.len() == 1 && s.results[0].title == "hello"
+}
+
+test "copies from password apps, and blank ones, are never kept" {
+    let s = keeping()
+    for app in private_apps() { send(mut s, .Copied { clip: Clip { app_id: app.clone(), ..copied(1, "hunter2") } }) }
+    send(mut s, .Copied { clip: copied(2, "  \n ") })
+    assert s.clips.is_empty()
+    for e in s.effects { assert !(e is .SaveClip { .. }) }
+}
+
+test "the same thing again moves up and keeps its pin" {
+    let s = keeping()
+    send(mut s, .Copied { clip: copied(1, "one") })
+    send(mut s, .Copied { clip: copied(2, "two") })
+    send(mut s, .Go { place: .Clipboard })
+    send(mut s, .Move { by: 1 })
+    send(mut s, .Quick { deed: .Pin })
+    send(mut s, .Copied { clip: copied(3, "one") })
+    assert s.clips.len() == 2 && s.clips[0].clip.id == 3 && s.clips[0].clip.pinned && s.clips[0].clip.times == 2
+    // Its files go when the new ones are there.
+    assert(for e in s.effects { if e is .SaveClip { clip, replaces, .. } && clip.id == 3 && replaces == 1 { break true } } else { false })
+}
+
+test "old entries go, pinned ones stay" {
+    let s = keeping()
+    send(mut s, .Copied { clip: Clip { pinned: true, ..copied(10, "keep") } })
+    send(mut s, .Copied { clip: copied(20, "old") })
+    send(mut s, .Clock { now: 31 * 86400 })
+    assert s.clips.len() == 1 && s.clips[0].clip.text == "keep" && s.effects.contains(.DropClip { id: 20 })
+    send(mut s, .KeepClips { days: 0 })
+    send(mut s, .Copied { clip: copied(40 * 86400, "new") })
+    send(mut s, .Clock { now: 4000 * 86400 })
+    assert s.clips.len() == 2
+}
+
+test "history has no artificial cap when retention allows it" {
+    let s = keeping()
+    send(mut s, .KeepClips { days: 0 })
+    for i in 1..=1010u64 { send(mut s, .Copied { clip: copied(i, "n$i") }) }
+    assert s.clips.len() == 1010 && s.clips[0].clip.text == "n1010"
+}
+
+test "searching finds text, app and kind, only in its own place" {
+    let s = keeping()
+    send(mut s, .Copied { clip: copied(1, "Invoice for Ali\nsecond line") })
+    send(mut s, .Copied { clip: copied(2, "https://example.com") })
+    send(mut s, .Go { place: .Clipboard })
+    send(mut s, .Typed { text: "SECOND" })
+    assert s.results.len() == 1 && s.results[0].title == "Invoice for Ali"
+    send(mut s, .Typed { text: "link" })
+    assert s.results.len() == 1 && s.results[0].title == "https://example.com"
+    send(mut s, .Go { place: .Home })
+    send(mut s, .Typed { text: "invoice" })
+    for r in s.results { assert r.kind != .Clip }
+}
+
+test "Return copies, and pastes only when macOS allows it" {
+    let s = keeping()
+    let c = copied(1, "hello")
+    send(mut s, .Copied { clip: c.clone() })
+    send(mut s, .Go { place: .Clipboard })
+    send(mut s, .Run)
+    assert s.effects.contains(.UseClip { clip: c.clone(), paste: false }) && !s.shown
+    s.can_paste = true
+    s.effects = []
+    send(mut s, .Shown)
+    send(mut s, .Run)
+    assert s.effects.contains(.UseClip { clip: c.clone(), paste: true })
+    s.effects = []
+    send(mut s, .Shown)
+    send(mut s, .RunAlt)
+    assert s.effects.contains(.UseClip { clip: c, paste: false })
+}
+
+test "never keeping an app's copies also removes what it left" {
+    let s = keeping()
+    send(mut s, .Copied { clip: copied(1, "a") })
+    send(mut s, .Copied { clip: Clip { app_id: "com.apple.Notes", app: "Notes", ..copied(2, "b") } })
+    send(mut s, .Go { place: .Clipboard })
+    send(mut s, .Quick { deed: .IgnoreApp })
+    assert s.clips.len() == 1 && s.clips[0].clip.text == "a" && s.prefs.clip_ignored.contains("com.apple.Notes")
+    send(mut s, .Copied { clip: Clip { app_id: "com.apple.Notes", ..copied(3, "c") } })
+    assert s.clips.len() == 1
+}
+
+test "clearing asks first and leaves pinned entries" {
+    let s = keeping()
+    send(mut s, .Copied { clip: Clip { pinned: true, ..copied(1, "pin") } })
+    send(mut s, .Copied { clip: copied(2, "loose") })
+    send(mut s, .Typed { text: "clear clipboard" })
+    send(mut s, .Run)
+    assert s.page == .Ask && s.clips.len() == 2
+    send(mut s, .Run)
+    assert s.page == .List && s.clips.len() == 1 && s.clips[0].clip.pinned
+}
+
+test "a preview shows all of a long text, and only the one asked for" {
+    let s = keeping()
+    send(mut s, .Copied { clip: Clip { long: true, ..copied(1, "start") } })
+    send(mut s, .Go { place: .Clipboard })
+    send(mut s, .Quick { deed: .Preview })
+    assert s.page == .List && s.effects.contains(.LoadClip { id: 1 })
+    send(mut s, .ClipText { id: 9, text: "wrong" })
+    assert s.page == .List
+    send(mut s, .ClipText { id: 1, text: "start\nand end" })
+    assert s.page == .Output && s.lines.len() == 2
+}
+
+test "saved entries come back newest first, beside what was copied meanwhile" {
+    let s = keeping()
+    send(mut s, .Copied { clip: copied(50, "now") })
+    send(mut s, .Clips { found: [copied(10, "a"), copied(50, "now"), Clip { at: 30, ..copied(31, "c") }, Clip { at: 30, ..copied(32, "d") }] })
+    assert [h.clip.id for h in s.clips] == [50, 32, 31, 10]
+}
+
+test "titles and times read well" {
+    assert clip_title(Clip { kind: "files", text: "/a/b.txt\n/a/c.txt" }) == "b.txt and 1 more"
+    assert clip_title(copied(1, "\n\n  first\nsecond")) == "first"
+    assert ago(1000, 990) == "just now" && ago(1000, 400) == "10 min ago" && ago(90000, 3600) == "yesterday" && ago(5, 90) == "just now"
+}
+
+test "files on disk: written, read back, and gone together" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.SystemStdio, Native } {
+        assert ready_clips("/u/me")
+        let c = Clip { long: true, ..copied(7, "start") }
+        save_clip("/u/me", c)
+        std.sys.write_text("${clips_dir("/u/me")}/7.txt", "start and the rest")?
+        assert read_clips("/u/me") == [c.clone()] && whole_clip("/u/me", c) == .Some("start and the rest")
+        drop_clip_files("/u/me", 7)
+        assert std.sys.Fs.list(clips_dir("/u/me"))?.is_empty()
+    }
+}
+
+test "long titles are cut between characters, not inside them" {
+    assert shorten("abcdef", 6) == "abcdef" && shorten("abcdefg", 6) == "abcde…"
+    assert shorten("އަހަރެންގެ ނަން", 4).contains("…")
+}
+
+test "one-time codes, API tokens, private keys and generated passwords are skipped" {
+    assert looks_sensitive("482910") && looks_sensitive("482 910") && looks_sensitive("482-910") && looks_sensitive("1234-5678")
+    assert looks_sensitive("ghp_1234567890abcdef1234567890") && looks_sensitive("sk-proj-1234567890abcdef")
+    assert looks_sensitive("AKIAIOSFODNN7EXAMPLE") && looks_sensitive("Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig")
+    let pem_head = "-----BEGIN "
+    let pem_tail = "PRIVATE KEY-----"
+    assert looks_sensitive("${pem_head}RSA ${pem_tail}\nabc\n-----END RSA ${pem_tail}")
+    assert looks_sensitive("K9#mP2!xQ7@v")
+    assert !looks_sensitive("hello world") && !looks_sensitive("2026") && !looks_sensitive("https://example.com/a?b=1")
+    assert !looks_sensitive("/u/me/Projects/Vein") && !looks_sensitive("user@example.com")
+    let s = keeping()
+    send(mut s, .Copied { clip: copied(1, "482910") })
+    send(mut s, .Copied { clip: copied(2, "sk-proj-1234567890abcdef") })
+    send(mut s, .Copied { clip: copied(3, "K9#mP2!xQ7@v") })
+    send(mut s, .Copied { clip: copied(4, "hello world") })
+    assert s.clips.len() == 1 && s.clips[0].clip.text == "hello world"
+}
+
+test "long secrets, credential URLs, and copies right after leaving an ignored app are never saved" {
+    // Plain 8-digit OTP, Authorization headers, GitLab/npm/PyPI/HF tokens, credential URLs and secret query params.
+    assert looks_sensitive("12345678")
+    assert looks_sensitive("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig")
+    assert looks_sensitive("Basic dXNlcjpzZWNyZXQ=")
+    assert looks_sensitive("glpat-1234567890abcdef1234")
+    assert looks_sensitive("npm_1234567890abcdef123456")
+    assert looks_sensitive("pypi-AgEIcHlwaS5vcmcC1234567890")
+    assert looks_sensitive("hf_1234567890abcdef1234567890")
+    assert looks_sensitive("https://alice:hunter2@example.com/app")
+    assert looks_sensitive("https://api.example.com/v1?api_key=abc1234567890")
+    assert looks_sensitive("https://api.example.com/v1?x=1&access_token=tok12345")
+    assert looks_sensitive("K9/mP2!xQ7@v")
+    let s = keeping()
+    // Sensitive marker appearing past the 4 KB preview cutoff still rejects the full clip without SaveClip.
+    let pad = ""
+    for _ in 0..4200u64 { pad.push("a") }
+    let pem_head = "-----BEGIN "
+    let pem_tail = "PRIVATE KEY-----"
+    let big_secret = "$pad\n${pem_head}RSA ${pem_tail}\nsecret\n"
+    let big_clip = Clip { id: 90, at: 90, kind: "text", text: pad[0..4096].clone(), long: true, size: big_secret.len(), app: "Terminal", app_id: "com.apple.Terminal" }
+    send(mut s, .Copied { clip: big_clip, full_text: big_secret })
+    // Link with embedded secret is also rejected.
+    send(mut s, .Copied { clip: copied(91, "https://user:pass@example.com/path") })
+    // Copy attributed to Safari right after Cmd-Tab from 1Password is rejected via prev_app_id.
+    send(mut s, .Copied { clip: copied(92, "copied-fast"), prev_app_id: private_apps()[0].clone() })
+    assert s.clips.is_empty()
+    for e in s.effects { assert !(e is .SaveClip { .. }) }
+}
+
+test "CLIP-15 collections & tags, CLIP-17/26 sensitive PII auto-expiry, and SAFE-12 private pause" {
+    assert luhn_valid("4111111111111111")
+    assert !luhn_valid("4111111111111112")
+    assert spot_sensitive_label("4111-1111-1111-1111") == "Credit Card"
+    assert spot_sensitive_label("DE89 3704 0044 0532 0130 00") == "IBAN"
+    assert spot_sensitive_label("123-45-6789") == "SSN"
+    assert spot_sensitive_label("alice@example.com") == "Email"
+    assert spot_sensitive_label("+1 (555) 234-5678") == "Phone"
+    assert spot_sensitive_label("just a normal sentence") == ""
+    let s = keeping()
+    s.now = 10_000
+    s.prefs.clip_sensitive_mins = 10
+    // Private clipboard pause blocks capture completely (`SAFE-12`).
+    s.clip_paused_until = 10_900
+    send(mut s, .Copied { clip: Clip { id: 1, at: 10_000, kind: "text", text: "paused secret" } })
+    assert s.clips.is_empty()
+    s.clip_paused_until = 0
+    // Soft-sensitive PII is tagged & gets expires_at = at + 600s.
+    send(mut s, .Copied { clip: Clip { id: 2, at: 10_000, kind: "text", text: "alice@example.com" } })
+    send(mut s, .Copied { clip: Clip { id: 3, at: 10_000, kind: "text", text: "hello world" } })
+    assert s.clips.len() == 2
+    assert s.clips[1].clip.sensitive == "Email" && s.clips[1].clip.expires_at == 10_600
+    // Tagging & collections make entries searchable by `#tag` and collection name (`CLIP-15`).
+    s.save_clip_tags(3, "Work", "#API, docs, API")
+    assert s.clips[0].clip.collection == "Work" && s.clips[0].clip.tags == ["api", "docs"]
+    send(mut s, .Go { place: .Clipboard })
+    send(mut s, .Typed { text: "#api" })
+    assert s.results.len() == 1 && s.results[0].title == "hello world"
+    // Advancing clock past 10 min expires the sensitive email clip while keeping normal clip.
+    s.now = 10_601
+    s.tidy_clips()
+    assert s.clips.len() == 1 && s.clips[0].clip.id == 3
+}
+
+test "CLIP-20..24 paste queue, copy-all queue, Markdown & JSON transforms" {
+    let md_link = clip_as_markdown(Clip { kind: "link", text: "https://example.com/docs" }, "")
+    assert md_link == "[example.com](https://example.com/docs)"
+    let md_code = clip_as_markdown(Clip { kind: "text", text: "fn main() {\n  println(\"hi\")\n}" }, "")
+    assert md_code.starts_with("```\n") && md_code.ends_with("\n```")
+    let js_pretty = clip_as_json(Clip { kind: "text", text: "{\"a\":1,\"b\":true}" }, "")
+    assert js_pretty.contains("\n") && js_pretty.contains("\"a\": 1")
+    let js_str = clip_as_json(Clip { kind: "text", text: "hello \"world\"" }, "")
+    assert js_str == "\"hello \\\"world\\\"\""
+    let s = keeping()
+    s.can_paste = true
+    send(mut s, .Copied { clip: copied(10, "first") })
+    send(mut s, .Copied { clip: copied(11, "second") })
+    send(mut s, .Copied { clip: copied(12, "third") })
+    s.toggle_queue_clip(10)
+    s.toggle_queue_clip(11)
+    assert s.clip_queue == [10, 11]
+    s.effects = []
+    s.paste_next_queued()
+    assert s.clip_queue == [11]
+    let pasted_first = false
+    for e in s.effects { if e is .UseClip { clip, paste } && clip.id == 10 && paste { pasted_first = true } }
+    assert pasted_first
+    s.effects = []
+    s.copy_all_queued()
+    // It is emptied by the answer, once they were really copied.
+    assert s.clip_queue == [11]
+    let copied_q = false
+    for e in s.effects { if e is .Polish { work: .CopyQueuedClips { clips } } && clips.len() == 1 && clips[0].id == 11 { copied_q = true } }
+    assert copied_q
+}
+
+test "a refused image leaves no files, and a paused history refuses it" {
+    let s = State.new(Prefs { clipboard: true, clip_ignored: ["com.Example.Vault"] }, [])
+    s.now = 1000
+    s.effects = []
+    s.add_clip(Clip { id: 5, at: 1001, kind: "image", width: 9, height: 9, app_id: "com.example.vault" }, "", "")
+    assert s.clips.is_empty() && s.effects == [Effect.DropClip { id: 5 }]
+    s.clip_paused_until = 2000
+    assert !s.keeps_copies_from("com.example.other", "")
+    s.clip_paused_until = CLIPS_PAUSED_FOREVER
+    assert !s.keeps_copies_from("com.example.other", "")
+    s.clip_paused_until = 0
+    assert s.keeps_copies_from("com.example.other", "") && !s.keeps_copies_from("com.example.other", "COM.EXAMPLE.VAULT")
+}
+
+test "a key inside a longer text is not kept" {
+    assert looks_sensitive("DB_HOST=x\nOPENAI_API_KEY=sk-proj-abcdefghijklmnop1234567890")
+    assert looks_sensitive("export GITHUB_TOKEN=\"ghp_1234567890abcdef1234567890\"\nls")
+    assert looks_sensitive("curl -H 'x-api-key: sk-ant-api03-abcdefghijkl' https://example.com")
+    assert !looks_sensitive("npm_config_cache_directory_2 = here") && !looks_sensitive("The sk-learn package needs Python 3.12 and numpy")
+    assert !looks_sensitive("日本語 sk-日本語日本語日本語 text")
+}
+
+test "a sensitive entry has a time to go, and a pinned one does not" {
+    let s = State.new(Prefs { clipboard: true, clip_sensitive_mins: 15 }, [])
+    s.now = 1000
+    s.add_clip(Clip { id: 1, at: 1000, kind: "text", text: "nadia@example.org" }, "", "")
+    assert s.clip_expiry() == .Some(900)
+    s.now = 1900
+    assert s.clip_expiry() == .Some(1)
+    s.tidy_clips()
+    assert s.clips.is_empty() && s.clip_expiry() is .None
+}
+
+test "a desktop that shows its clipboard to no program is not offered the history" {
+    let s = sample()
+    send(mut s, .Shown)
+    assert s.tiles().contains(.Clipboard) && s.item_at("clip-on") is .Some
+    send(mut s, .PasteAllowed { yes: false, access: CLIPS_NOT_HERE })
+    // Neither as a tile, nor under More, nor as a command, nor by its prefix.
+    assert !s.tiles().contains(.Clipboard) && !s.ordered_places().contains(.Clipboard)
+    assert s.item_at("clip-on") is .None && s.item_at("place:clipboard") is .None && s.item_at("pol:private-clip") is .None
+    send(mut s, .Typed { text: "clip:" })
+    assert s.place == .Home && s.query == "clip:"
+    // The choice of tiles is kept for the day that it works.
+    assert s.prefs.home_tiles.contains("clipboard")
+    send(mut s, .Typed { text: "" })
+    send(mut s, .PasteAllowed { yes: false, access: 2 })
+    assert s.tiles().contains(.Clipboard) && s.item_at("clip-on") is .Some
+}

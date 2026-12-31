@@ -1,0 +1,13 @@
+/// Synthetic filenames only. These tests never open the paths.
+namespace vein
+
+fn file_review_example() -> str {
+    if std.os.target() is .Windows { "C:/example.txt" } else { "/example.txt" }
+}
+
+test "watch paths use the local filesystem syntax and reject network shares" {
+    assert local_watch_path(file_review_example())
+    assert !local_watch_path("//host/share/file") && !local_watch_path("relative")
+    if std.os.target() is .Windows { assert !local_watch_path("C:/example.txt:stream") && !local_watch_path("/relative") }
+    else { assert !local_watch_path("C:/example.txt") }
+}

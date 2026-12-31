@@ -1,0 +1,79 @@
+/// Drawing on a picture, away from the loop: opening it, painting the marks for the window, saving and copying.
+namespace vein
+
+/// Every pixel, or fewer when its longer side is more than `side`. Also gives the size of the picture itself.
+fn open_pixels(path: str, side: u64) -> Result<(Pixels, u64, u64), str> needs { std.sys.Fs, Native } {
+    let own = shot_of(MediaFile { path: path.clone() }, 0)
+    let (w, h) = (own.w, own.h)
+    if w == 0 || h == 0 { return .Err("It could not be opened as a picture") }
+    if w > 8192 || h > 8192 || w * h > SHOT_PIXELS_MAX { return .Err("It is too large to draw on") }
+    let most = std.num.min<u64>(side, if w > h { w } else { h })
+    // A side can be rounded up.
+    let rgba = Vec.filled<u8>(if most < 2048 { most * most * 4 } else { (w + 2) * (h + 2) * 4 }, 0)
+    let packed = picture_pixels(path, most.to_u32(), mut rgba.view_of_mut())
+    let p = Pixels { w: packed >> 32, h: packed & 0xFFFFFFFF, rgba }
+    if p.w == 0 || p.h == 0 { .Err("It could not be opened as a picture") } else { .Ok((p, w, h)) }
+}
+
+fn draw_work(room: MediaRoom, work: DrawEffect, mut easel: Easel, answers: std.sync.Channel<Answer>) -> Option<Answer> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    match work {
+        .Close => { easel = Easel {}; .None }
+        .Paint { run, path, marks } => {
+            if easel.path != path {
+                match open_pixels(path, DRAW_SIDE) { .Ok((p, w, h)) => easel = Easel { path: path.clone(), w, h, small: p }, .Err(why) => return .Some(trouble(run, why, false)) }
+            }
+            let p = Pixels { w: easel.small.w, h: easel.small.h, rgba: easel.small.rgba.clone() }
+            p.paint(marks, p.w.to_f32() / easel.w.to_f32())
+            .Some(.ShotPixels { run, w: p.w, h: p.h, rgba: p.rgba, full_w: easel.w, full_h: easel.h, count: marks.len() })
+        }
+        .Save { run, path, marks, end } => .Some(match save_drawing(room, path, marks, end, answers) { .Ok(made) => .Shots { msg: .Draw { msg: .Saved { run, made } } }, .Err(why) => trouble(run, why, true) })
+        .Copy { run, path, marks } => .Some(.Shots { msg: .Draw { msg: .Copied { run, ok: copy_drawing(room, path, marks) } } })
+    }
+}
+
+fn trouble(run: u64, why: str, saving: bool) -> Answer { .Shots { msg: .Draw { msg: .Trouble { run, why: why.clone(), saving } } } }
+
+/// All of its pixels with the marks, as a PNG in `to`.
+fn write_drawing(path: str, marks: Vec<Mark>, to: str) -> Option<str> needs { std.sys.Fs, Native } {
+    let (p, w, _) = match open_pixels(path, 8192) { .Ok(all) => all, .Err(why) => return .Some(why) }
+    p.paint(marks, p.w.to_f32() / w.to_f32())
+    let .Some(png) = png_of(p) else { return .Some("It is too large to save") }
+    if write_private_atomic(to, png.view_of()) is .Err { .Some("The new file could not be written") } else { .None }
+}
+
+fn save_drawing(room: MediaRoom, path: str, marks: Vec<Mark>, end: str, answers: std.sync.Channel<Answer>) -> Result<Shot, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let .Some(f) = look_at(room, path) else { return .Err("The picture is gone") }
+    let folder = folder_of(f.path)
+    let work = match work_folder(folder) { .Ok(dir) => dir, .Err(why) => return .Err(why) }
+    defer clear_work(work)
+    let raw = inside(work, "drawing.png")
+    if write_drawing(f.path, marks, raw) is .Some(why) { return .Err(why) }
+    let made: Vec<MediaFile> = []
+    if land(as_kind(room, work, raw, end, answers), NewName { folder, stem: file_stem(f.path), word: "drawn" }, mut made) is .Some(why) { return .Err(why) }
+    .Ok(shot_of(made[0], (std.sys.Clock.wall().ns / SECOND).to_u64()))
+}
+
+fn copy_drawing(room: MediaRoom, path: str, marks: Vec<Mark>) -> bool needs { std.sys.Fs, Native } {
+    if marks.is_empty() { return Native.clip_put_image(std.bytes.of_str(path)) == 1 }
+    let .Ok(work) = own_work_folder(room) else { return false }
+    defer clear_work(work)
+    let to = inside(work, "drawing.png")
+    write_drawing(path, marks, to) is .None && Native.clip_put_image(std.bytes.of_str(to)) == 1
+}
+
+/// Shows a painted picture in the drawing window. When that is not open yet, it is asked for again.
+fn show_drawing(run: u64, p: Pixels, full: (u64, u64), count: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    let .Some(d) = s.shots.drawing else { return }
+    if d.run != run || p.w == 0 { return }
+    let (path, marks) = (d.path.clone(), d.marks.clone())
+    let old = if d.image is .Some(_) { d.image } else { d.stale }
+    // A mark in it was taken back meanwhile.
+    if count > marks.len() { tell(mut r, mut s, .Shots { msg: .Draw { msg: .Skipped { run } } }); return }
+    if !r.is_open(.Draw) { s.effects.push(.Shots { work: .Draw { work: .Paint { run, path, marks } } }); return }
+    let image = ui.ImageId.none()
+    r.with_window(.Draw) { mut w =>
+        if old is .Some(o) { w.release_image(o) }
+        image = w.upload_image(p.rgba.view_of()[0..p.w * p.h * 4], p.w, p.h)
+    }
+    if !image.is_none() { tell(mut r, mut s, .Shots { msg: .Draw { msg: .Painted { run, image, w: full.0.to_f32(), h: full.1.to_f32(), count } } }) }
+}

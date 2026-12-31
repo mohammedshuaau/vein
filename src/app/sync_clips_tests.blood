@@ -1,0 +1,195 @@
+/// Two computers whose clipboards meet in a folder on this disk: texts, pictures, deletions, and files that are damaged or late.
+namespace vein
+
+struct ClipPc { room: MediaRoom, setup: SyncSetup, clips: Vec<Clip>, trouble: str = "" }
+
+fn clip_key_for_tests() -> Vec<u8> { [9u8 for _ in 0..32u64] }
+
+fn clip_pc(home: str, place: str, device: str, name: str) -> ClipPc {
+    ClipPc { room: sync_room(home), setup: SyncSetup { sealed: true, kinds: [CLIPS_KIND], ..plain_setup(place, device, name) }, clips: [] }
+}
+
+fn copies(mut p: ClipPc, id: u64, text: str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
+    let c = Clip { id, at: id / 1000, ..text_clip(text) }
+    assert save_clip(p.room.home, c, if c.long { text } else { "" }) == .Saved
+    p.clips.push(c)
+}
+
+/// One look with everything saved in between, as the loop does it. Answers with how many copies came.
+fn look_of(mut p: ClipPc) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, Native } {
+    let held: Option<ClipsHeld> = .None
+    let n: u64 = 0
+    p.trouble = ""
+    match look_at_clips(p.room, ClipsAsk { run: 1, setup: p.setup.clone(), oldest: 0, key: .Some(clip_key_for_tests()) }, mut held) {
+        .ClipsMet { came, gone, .. } => {
+            p.clips.retain({ c => !is_gone(gone, c) })
+            for x in came { assert save_clip(p.room.home, x.clip, x.full) == .Saved; p.clips.push(x.clip.clone()); n += 1 }
+        }
+        .ClipsKept { why, .. } => { p.trouble = why; return 0 }
+        _ => return 0
+    }
+    let .Some(h) = move held else { return n }
+    if keep_clips(p.room, h, .Some(clip_key_for_tests()), ClipsOwn { mine: clips_to_offer([hold(c.clone()) for c in p.clips], []), encrypt: false }) is .ClipsKept { why, .. } { p.trouble = why }
+    n
+}
+
+/// A small picture made here: 3 by 2 pixels.
+fn small_png() -> Vec<u8> { png_of(Pixels { w: 3, h: 2, rgba: [200u8 for _ in 0..24u64] }) ?? [] }
+
+test "a text copied on one computer is in the history of the other, once, and nobody else can read it" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-clips")?
+        defer { let _ = try dir.close() }
+        let place = "${dir.path()}/s"
+        assert ensure_private_dir(place)
+        let (a, b) = (clip_pc("${dir.path()}/a", place, DEV_A, "Desk"), clip_pc("${dir.path()}/b", place, DEV_B, "Attic"))
+        let long = "a long line of orchids\n".repeat(400)
+        copies(mut a, 1_000_000, "hello orchid")
+        copies(mut a, 1_001_000, long)
+        assert look_of(mut a) == 0 && a.trouble.is_empty() && look_of(mut b) == 2 && look_of(mut b) == 0 && look_of(mut a) == 0
+        assert b.clips[0].from == "Desk" && b.clips[1].from == "Desk"
+        assert (for c in b.clips { if whole_clip(b.room.home, c) == .Some(long.clone()) { break true } } else { false })
+        assert listed_in("$place/$SYNC_FOLDER") == ["$DEV_A.clips", "$DEV_B.clips"]
+        let raw = std.sys.Fs.read("$place/$SYNC_FOLDER/$DEV_A.clips")?
+        assert is_vault_blob(raw.view_of()) && !std.text.from_utf8_lossy(raw.view_of()).contains("orchid")
+        // Without news nothing is written.
+        assert look_of(mut a) == 0 && std.sys.Fs.read("$place/$SYNC_FOLDER/$DEV_A.clips")? == raw
+    }
+}
+
+test "a deletion goes to the other computer, also when it was told between two looks" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-clips")?
+        defer { let _ = try dir.close() }
+        let place = "${dir.path()}/s"
+        assert ensure_private_dir(place)
+        let (a, b) = (clip_pc("${dir.path()}/a", place, DEV_A, "Desk"), clip_pc("${dir.path()}/b", place, DEV_B, "Attic"))
+        copies(mut a, 1_000_000, "one")
+        copies(mut a, 1_001_000, "two")
+        assert look_of(mut a) == 0 && look_of(mut b) == 2
+        let gone = for c in b.clips { if c.text == "one" { break c.clone() } } else { Clip {} }
+        tell_gone(b.room.home, [gone_clip(gone)], false)
+        b.clips.retain({ c => c.text != "one" })
+        assert look_of(mut b) == 0 && look_of(mut a) == 0
+        assert [c.text.clone() for c in a.clips] == ["two"] && [c.text.clone() for c in b.clips] == ["two"]
+        // A third computer that comes later does not get it either.
+        let c = clip_pc("${dir.path()}/c", place, DEV_C, "Studio")
+        assert look_of(mut c) == 1 && c.clips[0].text == "two"
+    }
+}
+
+test "a picture comes with its small one, waits while it is on its way, and leaves the folder when it is gone" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-clips")?
+        defer { let _ = try dir.close() }
+        let place = "${dir.path()}/s"
+        assert ensure_private_dir(place)
+        let (a, b) = (clip_pc("${dir.path()}/a", place, DEV_A, "Desk"), clip_pc("${dir.path()}/b", place, DEV_B, "Attic"))
+        assert ready_clips(a.room.home) && write_private_atomic("${clips_dir(a.room.home)}/1000000.png", small_png().view_of()) is .Ok
+        a.clips = [Clip { id: 1_000_000, at: 1_000, kind: "image", width: 3, height: 2 }]
+        assert look_of(mut a) == 0 && a.trouble.is_empty()
+        let shared = "$place/$SYNC_FOLDER"
+        let file = "$shared/$DEV_A-1000000.clip"
+        std.sys.Fs.rename(file, "${dir.path()}/late")?
+        assert look_of(mut b) == 0 && b.clips.is_empty()
+        std.sys.Fs.rename("${dir.path()}/late", file)?
+        assert look_of(mut b) == 1 && b.clips[0].kind == "image" && b.clips[0].width == 3 && b.clips[0].from == "Desk"
+        let id = b.clips[0].id
+        assert std.sys.Fs.read("${clips_dir(b.room.home)}/$id.png")?.view_of() == small_png().view_of()
+        assert std.sys.Fs.read("${clips_dir(b.room.home)}/$id.thumb")?.len() == THUMB_BYTES
+        a.clips = []
+        assert look_of(mut a) == 0 && listed_in(shared) == ["$DEV_A.clips", "$DEV_B.clips"]
+    }
+}
+
+test "a picture whose file was damaged on the way is written again, and one that never opens is given up" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-clips")?
+        defer { let _ = try dir.close() }
+        let place = "${dir.path()}/s"
+        assert ensure_private_dir(place)
+        let (a, b) = (clip_pc("${dir.path()}/a", place, DEV_A, "Desk"), clip_pc("${dir.path()}/b", place, DEV_B, "Attic"))
+        assert ready_clips(a.room.home) && write_private_atomic("${clips_dir(a.room.home)}/1000000.png", small_png().view_of()) is .Ok
+        a.clips = [Clip { id: 1_000_000, at: 1_000, kind: "image", width: 3, height: 2 }]
+        // A part that an upload left behind before this computer knew that it was done.
+        let file = "$place/$SYNC_FOLDER/$DEV_A-1000000.clip"
+        assert ensure_private_dir("$place/$SYNC_FOLDER")
+        std.sys.Fs.write(file, std.bytes.of_str("part"))?
+        assert look_of(mut a) == 0 && std.sys.Fs.read(file)?.len() > 50
+        std.sys.Fs.write(file, std.bytes.of_str("part"))?
+        for i in 0..5u64 { let _ = i; assert look_of(mut b) == 0 }
+        let book = match clips_book(b.room.home) { .Ok(x) => x, .Err(_) => ClipsBook {} }
+        assert book.failed.len() == 5 && book.others[0].ids == [1_000_000]
+        assert look_of(mut b) == 0 && (match clips_book(b.room.home) { .Ok(x) => x.failed.len(), .Err(_) => 0 }) == 5
+    }
+}
+
+test "a round takes back copies that stayed behind, and names a computer of which only copies are left" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-clips")?
+        defer { let _ = try dir.close() }
+        let place = "${dir.path()}/s"
+        let shared = "$place/$SYNC_FOLDER"
+        assert ensure_private_dir(shared)
+        for n in ["$DEV_A.clips", "$DEV_A-5.clip", "$DEV_B.clips"] { std.sys.Fs.write("$shared/$n", std.bytes.of_str("x"))? }
+        let a = pc("${dir.path()}/a", place, DEV_A, "Desk")
+        let held: Option<SyncHeld> = .None
+        let msg = one_round(a.room, SyncAsk { run: 1, setup: a.setup.clone(), goods: a.goods.clone(), losses: .Ask, encrypt: false, clips: false }, mut held)
+        if msg is .Met { others, .. } { assert others.len() == 1 && others[0].device == DEV_B } else { assert false }
+        let _ = move held
+        assert listed_in(shared) == ["$DEV_B.clips"]
+    }
+}
+
+test "something that is no picture is not kept, and damaged or swapped files are left out" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-clips")?
+        defer { let _ = try dir.close() }
+        let place = "${dir.path()}/s"
+        assert ensure_private_dir(place)
+        let (a, b) = (clip_pc("${dir.path()}/a", place, DEV_A, "Desk"), clip_pc("${dir.path()}/b", place, DEV_B, "Attic"))
+        assert ready_clips(b.room.home) && place_picture(b.room.home, 5, std.bytes.of_str("no picture at all, but long enough to be one")) is .NoPicture
+        assert listed_in(clips_dir(b.room.home)).is_empty()
+        copies(mut a, 1_000_000, "one")
+        assert look_of(mut a) == 0
+        let shared = "$place/$SYNC_FOLDER"
+        let raw = std.sys.Fs.read("$shared/$DEV_A.clips")?
+        // Put in the place of another computer's file, it does not open.
+        std.sys.Fs.rename("$shared/$DEV_A.clips", "$shared/$DEV_C.clips")?
+        assert look_of(mut b) == 0 && b.trouble.is_empty()
+        std.sys.Fs.write("$shared/$DEV_A.clips", raw.view_of()[0..raw.len() - 3].to_vec())?
+        assert look_of(mut b) == 0
+        std.sys.Fs.write("$shared/$DEV_A.clips", raw.view_of().to_vec())?
+        assert look_of(mut b) == 1
+    }
+}
+
+test "taking copies back removes only this computer's, and the other keeps what it has" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-clips")?
+        defer { let _ = try dir.close() }
+        let place = "${dir.path()}/s"
+        assert ensure_private_dir(place)
+        let (a, b) = (clip_pc("${dir.path()}/a", place, DEV_A, "Desk"), clip_pc("${dir.path()}/b", place, DEV_B, "Attic"))
+        copies(mut a, 1_000_000, "one")
+        assert look_of(mut a) == 0 && look_of(mut b) == 1
+        std.sys.Fs.write("$place/$SYNC_FOLDER/$DEV_A.vault", std.bytes.of_str("everything else"))?
+        assert withdraw_clips(a.room, a.setup) is .Ok(_)
+        assert listed_in("$place/$SYNC_FOLDER") == ["$DEV_A.vault", "$DEV_B.clips"] && look_of(mut b) == 0 && b.clips.len() == 1
+    }
+}
+
+test "a folder that is gone is said, and nothing is remembered as told" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-clips")?
+        defer { let _ = try dir.close() }
+        let a = clip_pc("${dir.path()}/a", "${dir.path()}/s", DEV_A, "Desk")
+        copies(mut a, 1_000_000, "one")
+        assert look_of(mut a) == 0 && a.trouble.contains("is not there")
+        assert ensure_private_dir("${dir.path()}/s")
+        assert look_of(mut a) == 0 && a.trouble.is_empty() && listed_in("${dir.path()}/s/$SYNC_FOLDER") == ["$DEV_A.clips"]
+        // A file that somebody removed is written again.
+        std.sys.Fs.remove("${dir.path()}/s/$SYNC_FOLDER/$DEV_A.clips")?
+        assert look_of(mut a) == 0 && listed_in("${dir.path()}/s/$SYNC_FOLDER") == ["$DEV_A.clips"]
+    }
+}

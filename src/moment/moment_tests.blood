@@ -1,0 +1,135 @@
+/// The app in front, projects, Godot's files and shell histories, without any of them on the computer.
+namespace vein
+
+fn front(id: str) -> FrontApp { FrontApp { name: "App", id: id.clone(), at: 7 } }
+
+test "what an app told is read, and lines that make no sense are left out" {
+    let first = "app\tFinder\tcom.example\t/A b.app\t/A b.app/run\t695\ntitle\tone\\ttwo\ndoc\t/a/b.txt"
+    let r = read_moment("$first\nfolder\t/a\nfile\t/a/x\\ny\nfile\trelative\nnonsense\ntab\t1\tHello\ntab\t0\tWorld\ntext\tline one\\nline \\\\n two")
+    assert r.app == FrontApp { name: "Finder", id: "com.example", path: "/A b.app", program: "/A b.app/run", at: 695 }
+    assert r.title == "one\ttwo" && r.doc == "/a/b.txt" && r.folder == "/a" && r.files == ["/a/x\ny"] && !r.denied
+    assert r.tabs == [Tab { at: 0, title: "Hello", on: true }, Tab { at: 1, title: "World" }]
+    assert r.text == "line one\nline \\n two"
+}
+
+test "an empty answer, a refusal and half a line are no app" {
+    assert read_moment("") == MomentRead {}
+    assert read_moment("denied").denied
+    assert read_moment("app\tOnly a name").app == FrontApp {}
+    assert unescape_line("ends with \\") == "ends with \\" && unescape_line("é\\té") == "é\té" && unescape_line("\\q") == "\\q"
+}
+
+test "an app belongs to its family whatever its letters look like, and an unknown one to none" {
+    assert family_of(front("COM.Microsoft.VSCode")) == .Editor && family_of(front("firefox")) == .Browser && family_of(front("cmd.exe")) == .Terminal
+    assert family_of(front("Godot_v4.7-stable_win64.exe")) == .Godot && family_of(front("org.godotengine.godot")) == .Godot && family_of(front("explorer.exe")) == .Files
+    assert family_of(front("com.example.other")) == .Other && family_of(front("")) == .Other
+}
+
+test "an extension suits an app by name, identifier or kind, and never by a part of a name" {
+    let app = FrontApp { name: "Firefox", id: "firefox.exe", at: 3 }
+    assert suits(["firefox"], app) && suits(["Firefox.exe"], app) && suits(["other", " kind:browser "], app)
+    assert !suits(["fire"], app) && !suits([], app) && !suits([""], app) && !suits(["kind:editor"], app)
+    assert !suits(["firefox"], FrontApp {}) && !suits([""], FrontApp { name: "", id: "", at: 1 }) && !suits(["kind:"], front("unknown"))
+}
+
+test "a window's title comes apart at every kind of dash" {
+    assert title_parts("a.py — proj — Visual Studio Code") == ["a.py", "proj", "Visual Studio Code"]
+    assert title_parts("● main.tscn - Orchid - Godot Engine") == ["main.tscn", "Orchid", "Godot Engine"]
+    assert title_parts("(*) a – b | b") == ["a", "b"] && title_parts("*x") == ["x"] && title_parts("") == [] && title_parts("*") == []
+    assert title_parts("well-known") == ["well-known"]
+}
+
+fn words(name: str, text: str) -> Map<str, str> { let m: Map<str, str> = Map.new(); m.insert(name.clone(), text.clone()); m }
+
+test "a project's own words decide how it is tested" {
+    let node = words("package.json", "{\"name\":\"x\",\"scripts\":{\"pretest\":\"tsc\",\"test\":\"vitest run\",\"fmt\":\"prettier -w .\"}}")
+    assert project_task(.Test, ["package.json", "pnpm-lock.yaml"], node) == .Some(ProjectTask { program: "pnpm", args: ["run", "test"], inside: "pretest: tsc\ntest: vitest run" })
+    assert project_task(.Format, ["package.json"], node) == .Some(ProjectTask { program: "npm", args: ["run", "fmt"], inside: "fmt: prettier -w ." })
+    assert project_task(.Test, ["package.json"], words("package.json", "{\"scripts\":{\"test\":\"echo \\\"Error: no test specified\\\" && exit 1\"}}")) is .None
+    assert project_task(.Test, ["package.json"], words("package.json", "not json")) is .None
+    assert project_task(.Test, ["Cargo.toml"], Map.new()) == .Some(ProjectTask { program: "cargo", args: ["test"] })
+    assert project_task(.Format, ["go.mod"], Map.new()) == .Some(ProjectTask { program: "go", args: ["fmt", "./..."] })
+    assert project_task(.Format, ["package.blood"], Map.new()) is .None && project_task(.Test, ["notes.txt"], Map.new()) is .None && project_task(.Test, [], Map.new()) is .None
+}
+
+test "a makefile offers only the goals it has, with all that runs for them" {
+    let text = "TEST := 1\nall: x\n\tcc x.c\ntest: all\n\t./x --check\n\n\techo ok\nclean:\n\trm x\n"
+    let .Some(t) = project_task(.Test, ["Makefile"], words("Makefile", text)) else { assert false; return }
+    assert t.args == ["-f", "Makefile", "test"] && t.inside == "test: all\n./x --check\necho ok"
+    assert project_task(.Format, ["Makefile"], words("Makefile", text)) is .None
+    // What the goal needs can change without the goal.
+    let .Some(other) = project_task(.Test, ["Makefile"], words("Makefile", text.replace("cc x.c", "rm -rf x"))) else { assert false; return }
+    assert project_key("/p", .Test, t) != project_key("/p", .Test, other)
+}
+
+test "a part of what is selected is never taken for all of it" {
+    let r = read_moment("count\t3\nfile\t/a/x")
+    assert r.problem(1) == .Some("2 of 3 selected things could not be read, so nothing was done") && r.problem(3) is .None
+    assert read_moment("count\t1500").problem(1000) is .Some(_) && read_moment("trouble\tslow").problem(0) is .Some(_) && read_moment("trouble\ttabs").problem(0) is .Some(_)
+}
+
+test "names lose their invisible marks, and titles of tabs keep them" {
+    let r = read_moment("app\t\u{200E}Chat\tcom.chat\t/x\t/x\t5\ntab\t0\tمی\u{200C}خواهم")
+    assert r.app.name == "Chat" && r.tabs[0].title.contains("\u{200C}")
+}
+
+test "commands with a secret in them are left out in all their forms" {
+    for c in ["git clone https://me:word@host/x", "docker login -u me -p word", "curl --user me:word x", "curl -ume:word x",
+        "MYSQL_PWD=word mysqldump db", "redis-cli -a word", "/usr/bin/mysqldump -pword db", "echo word | sudo -S ls"] {
+        assert read_history(c, .Plain).is_empty()
+    }
+    for c in ["git clone https://host/x", "docker ps -a", "curl https://x.example", "mkdir -p a/b", "git@host:x/y", "ssh me@host"] { assert read_history(c, .Plain) == [c.clone()] }
+}
+
+test "a yes counts for one folder and one command, and ends when the project changes it" {
+    let a = ProjectTask { program: "npm", args: ["run", "test"], inside: "vitest" }
+    assert project_key("/p", .Test, a) == project_key("/p", .Test, a) && project_key("/p", .Test, a) != project_key("/q", .Test, a)
+    assert project_key("/p", .Test, a) != project_key("/p", .Test, ProjectTask { inside: "rm -rf x", ..a })
+    assert project_key("/p", .Diff, git_task(.Diff)) == project_key("/p", .Log, git_task(.Log))
+}
+
+test "Git only looks" {
+    for w in [ProjectWork.Changes, .Diff, .Log] {
+        let t = git_task(w)
+        assert t.program == "git" && t.args.contains("--no-optional-locks") && t.args.contains("core.fsmonitor=false")
+    }
+    assert git_task(.Diff).args.contains("--no-ext-diff") && git_task(.Diff).args.contains("--no-textconv")
+    assert ProjectTask { program: "/x/godot", args: ["--path", "/a b", ""] }.line() == "godot --path “/a b” “”"
+}
+
+test "Godot's list, names and presets are read" {
+    assert godot_folders("[/a/one]\n\nfavorite=true\n[/a/two]\n[/a/one]\n[relative]\n[]\n[") == ["/a/one", "/a/two"]
+    assert godot_name("config_version=5\n[application]\nconfig/name=\"My \\\"Big\\\" Game\"\n") == "My \"Big\" Game" && godot_name("") == ""
+    let text = "[preset.0]\n\nname=\"Mac\"\nplatform=\"macOS\"\nexport_path=\"../out/g.zip\"\n\n[preset.0.options]\nname=\"wrong\"\n\n[preset.1]\nname=\"Web\"\nexport_path=\"\"\n"
+    assert godot_presets(text) == [GodotPreset { name: "Mac", platform: "macOS", to: "../out/g.zip" }, GodotPreset { name: "Web" }] && godot_presets("") == []
+}
+
+test "Godot's window names the project, unless two have the same name" {
+    let list: Vec<GodotProject> = [GodotProject { name: "Orchid", folder: "/a" }, GodotProject { name: "Fern", folder: "/b" }, GodotProject { name: "Fern", folder: "/c" }, GodotProject { name: "", folder: "/d" }]
+    assert godot_in_front("main.tscn - Orchid - Godot Engine", list) == .Some(list[0].clone())
+    assert godot_in_front("x - Fern - Godot Engine", list) is .None && godot_in_front("Godot Engine - Project Manager", list) is .None && godot_in_front("", list) is .None
+    assert godot_task("g", "/a", .Debug, GodotPreset {}, false).args.contains("--ignore-error-breaks")
+    assert godot_task("g", "/a", .Build, GodotPreset { name: "Mac" }, true).args == ["--headless", "--path", "/a", "--export-release", "Mac"]
+}
+
+test "a history lists the newest first, each once, and no secrets" {
+    let zsh = ": 1700000000:0;ls -la\n: 1700000001:0;git status\n: 1700000002:0;ls -la\n: 1700000003:0;export API_KEY=abc\n: 1700000004:0;echo one\\\ntwo\n"
+    assert read_history(zsh, .Zsh) == ["echo one\ntwo", "ls -la", "git status"]
+    assert read_history("#1700000000\nmake\ncurl -u me:word https://x.example\nmysql -pword\nsudo x --password y\n\n  \n", .Plain) == ["make"]
+    assert read_history("- cmd: echo a\\nb\n  when: 1700000000\n- cmd: ls\n", .Fish) == ["ls", "echo a\nb"]
+    assert read_history("", .Zsh) == [] && read_history(": not a time;x", .Zsh) == [": not a time;x"]
+}
+
+test "a very long history and a very long command stay bounded" {
+    let text = std.text.join(["cmd $i" for i in 0..5000u64], "\n")
+    assert read_history(text, .Plain).len() == HISTORY_MAX && read_history(text, .Plain)[0] == "cmd 4999"
+    let long = ""
+    for _ in 0..TYPED_MAX + 1 { long.push("x") }
+    assert read_history(long, .Plain).is_empty()
+    let raw: Vec<u8> = [97, 0x83, 0x83 ^ 32, 98, 0x83]
+    assert unmask_zsh(raw.view_of()) == [97, 0x83, 98, 0x83]
+}
+
+test "a command of fish keeps the signs that were typed" {
+    assert read_history("- cmd: printf 'a\\\\n'\n  when: 1\n- cmd: one\\ntwo\n", .Fish) == ["one\ntwo", "printf 'a\\n'"]
+}

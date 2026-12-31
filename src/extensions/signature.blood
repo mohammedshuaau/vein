@@ -1,0 +1,55 @@
+/// Signed extensions (`EXT-39`). `vein.sig` lies beside `vein.json` and says who vouches for exactly these files. Vein knows no authority: it remembers the
+/// key an extension came with, and takes updates only from the same one.
+namespace vein
+
+/// Stands for a key when the signature does not fit the files any more.
+pub const SIGNER_BROKEN: str = "broken"
+pub const SIGNATURE_FILE: str = "vein.sig"
+
+@derive(Eq, std.Json) pub struct SignatureFile { key: str = "", signature: str = "" }
+
+/// What is signed. The name and the version are in the files as well, and stand here so that a signature never fits anything else.
+fn signed_words(name: str, version: str, digest: str) -> Vec<u8> { [b for b in std.bytes.of_str("vein-extension-v1\n$name\n$version\n$digest")] }
+
+/// The public key when the signature holds. Nothing to check is an empty key, and everything else a reason.
+pub fn check_signature(text: Option<str>, name: str, version: str, digest: str) -> Result<str, str> {
+    let .Some(t) = text else { return .Ok("") }
+    let broken = "Its signature does not fit its files, so they were changed after it was signed."
+    let raw: Option<SignatureFile> = try std.json.decode<SignatureFile>(t)
+    let .Some(f) = raw else { return .Err(broken) }
+    if !is_hex_of(f.key, 64) || !is_hex_of(f.signature, 128) { return .Err(broken) }
+    if std.crypto.ed25519_verify(key_of(f.key), signed_words(name, version, digest), bytes_of_hex(f.signature)) != .Valid { return .Err(broken) }
+    .Ok(lower(f.key))
+}
+
+/// The text of `vein.sig` for these files.
+pub fn sign_extension(seed: [u8; 32], name: str, version: str, digest: str) -> str {
+    let key = std.crypto.ed25519_public(seed)
+    std.json.encode_pretty(SignatureFile { key: hex_text(key), signature: hex_text(std.crypto.ed25519_sign(seed, signed_words(name, version, digest)).view_of()) })
+}
+
+fn bytes_of_hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let low = lower(text)
+    for i in 0..low.len() / 2 { out.push(hex_value(low.byte(i * 2)) * 16 + hex_value(low.byte(i * 2 + 1))) }
+    out
+}
+
+fn hex_value(b: u8) -> u8 { if b >= 'a' { b - 87 } else { b - 48 } }
+
+fn key_of(hex: str) -> [u8; 32] {
+    let key: [u8; 32] = [0u8; 32]
+    let bytes = bytes_of_hex(hex)
+    for i in 0..32u64 { if i < bytes.len() { key[i] = bytes[i] } }
+    key
+}
+
+/// Whether an update may take the place of what is here. Losing the signature counts like another one.
+pub fn same_signer(before: str, now: str) -> str {
+    if before.is_empty() || before == now { return "" }
+    if now.is_empty() { return "The version you have is signed, and this one is not." }
+    "It is signed with another key (${short_key(now)}) than the version you have (${short_key(before)})."
+}
+
+/// Enough of a key for people to compare.
+pub fn short_key(key: str) -> str { if key.len() < 16 || !is_hex_of(key, key.len()) { cap_str(key, 20) } else { "${key[0..4]} ${key[4..8]} ${key[8..12]} ${key[12..16]}" } }

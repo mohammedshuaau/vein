@@ -1,0 +1,162 @@
+/// The window for drawing on a picture.
+namespace vein
+
+pub const DRAW_W: f32 = 1040.0
+pub const DRAW_H: f32 = 740.0
+const DRAW_BAR: f32 = 56.0
+const DRAW_FOOT: f32 = 44.0
+
+pub fn draw_drawing_window(s: State, p: Pal, mut v: ui.View<Msg>) {
+    let .Some(d) = s.shots.drawing else { return }
+    let back = v.style(ui.Style { bg: .Some(if p.dark { ink(0x16161a, 1.0) } else { ink(0xf1f1f4, 1.0) }) })
+    let room = v.vp()
+    v.col("draw", ui.Box { w: .Fill, h: .Fill, style: back }) { mut v =>
+        draw_tools(d, p, mut v)
+        draw_easel(d, room.w - 40.0, room.h - s.title_bar_h() - DRAW_BAR - DRAW_FOOT - 24.0, p, mut v)
+        draw_draw_foot(d, p, mut v)
+    }
+    for i in 0..MARK_TOOLS.len() { v.key(.Char { ch: '1' + i.to_u32() }, ui.Mods {}, to_drawing(.Tool { tool: MARK_TOOLS[i] })) }
+    v.key(.Char { ch: 'c' }, ui.Mods {}, to_drawing(.Ink { ink: next_ink(d.ink) }))
+    v.key(.Char { ch: 't' }, ui.Mods {}, to_drawing(.Size { size: d.size % 3 + 1 }))
+    v.key(.Char { ch: 'n' }, ui.Mods {}, to_drawing(.Add))
+    for (key, x, y) in [(ui.KeyIn.Left, -1.0f32, 0.0f32), (ui.KeyIn.Right, 1.0, 0.0), (ui.KeyIn.Up, 0.0, -1.0), (ui.KeyIn.Down, 0.0, 1.0)] {
+        v.key(key, ui.Mods {}, to_drawing(.Nudge { dx: x, dy: y, end: false }))
+        v.key(key, ui.Mods { shift: true }, to_drawing(.Nudge { dx: x, dy: y, end: true }))
+    }
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, to_drawing(.Undo))
+    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, to_drawing(.Copy))
+    v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, to_drawing(.Save))
+    v.key(.Enter, ui.Mods {}, to_drawing(.Save))
+    v.key(.Escape, ui.Mods {}, to_drawing(.Escape))
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, to_drawing(.Escape))
+}
+
+fn to_drawing(move msg: DrawMsg) -> Msg { .Shots { msg: .Draw { msg: move msg } } }
+
+fn next_ink(now: u32) -> u32 { for i in 0..MARK_INKS.len() { if MARK_INKS[i] == now { return MARK_INKS[(i + 1) % MARK_INKS.len()] } }; MARK_INKS[0] }
+
+fn draw_tools(d: Drawing, p: Pal, mut v: ui.View<Msg>) {
+    let on = v.style(ui.Style { bg: .Some(p.accent), radius: 8.0, corners: .Squircle })
+    let off = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.pick), radius: 8.0, corners: .Squircle })
+    v.row("tools", ui.Box { w: .Fill, h: .Fixed(DRAW_BAR), align: .Center, justify: .Center, gap: 4.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        for i in 0..MARK_TOOLS.len() {
+            let t = MARK_TOOLS[i]
+            let (title, symbol) = t.sign()
+            let mine = d.tool == t
+            let tint = if mine { p.on_accent() } else { p.text }
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: if mine { on } else { off } }) { mut v =>
+                v.on_click(to_drawing(.Tool { tool: t }))
+                if mine { v.describe(ui.SELECTED, "") }
+                draw_symbol(mut v, "s", symbol, 16.0, 13.5, 1, tint)
+                v.text("t", title, v.style(type_of(12.5, ui.FACE_MEDIUM, tint)))
+            }
+        }
+        v.spacer("gap", .Fixed(10.0), .Fixed(1.0))
+        for i in 0..MARK_INKS.len() {
+            let c = MARK_INKS[i]
+            let ring = v.style(ui.Style { bg: .Some(ui.Color.clear()), corners: .Circle, border_w: 2.0, border: .Some(if d.ink == c { p.accent } else { ui.Color.clear() }) })
+            let dot = v.style(ui.Style { bg: .Some(ink(c, 1.0)), corners: .Circle, border_w: 1.0, border: .Some(p.rim) })
+            v.row_at("ink", i, ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: ring }) { mut v =>
+                v.on_click(to_drawing(.Ink { ink: c }))
+                if d.ink == c { v.describe(ui.SELECTED, "") }
+                say(mut v, "n", ink_name(c))
+                v.rect("dot", ui.Box { w: .Fixed(17.0), h: .Fixed(17.0), style: dot })
+            }
+        }
+        v.spacer("gap2", .Fixed(10.0), .Fixed(1.0))
+        let chosen = v.style(ui.Style { bg: .Some(p.pick), radius: 8.0, corners: .Squircle })
+        for i in 1..4u64 {
+            v.row_at("size", i, ui.Box { w: .Fixed(30.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: if d.size == i { chosen } else { off } }) { mut v =>
+                v.on_click(to_drawing(.Size { size: i }))
+                if d.size == i { v.describe(ui.SELECTED, "") }
+                say(mut v, "n", width_name(i))
+                v.rect("line", ui.Box { w: .Fixed(16.0), h: .Fixed(i.to_f32() * 2.0), style: v.style(ui.Style { bg: .Some(p.text), corners: .Capsule }) })
+            }
+        }
+    }
+}
+
+/// The picture as large as it fits, but not larger than it is on a sharp screen, with the marks that are not in it yet.
+fn draw_easel(d: Drawing, wide: f32, high: f32, p: Pal, mut v: ui.View<Msg>) {
+    v.col("easel", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let .Some(image) = d.image else {
+            if d.note is .None { wait_mark(true, "i", 24.0, p, mut v) }
+            return
+        }
+        let fit = std.num.min<f32>(1.0, std.num.min<f32>(std.num.max<f32>(wide, 40.0) / d.w, std.num.max<f32>(high, 40.0) / d.h))
+        let size = ui.Size { w: d.w * fit, h: d.h * fit }
+        let edge = v.style(ui.Style { clip_children: true, border_w: 1.0, border: .Some(p.line) })
+        v.stack("picture", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: edge }) { mut v =>
+            v.text_box("n", "Picture. Press N for a mark in the middle, and move it with the arrow keys", .Fill, .Fill, unseen(mut v))
+            v.rect("grip", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                let step: DragStep = match ev.kind { .Start => .Start, .Move => .Move, .End => .End, .Cancel => .Cancel }
+                if ev.rect.w <= 0.0 || ev.rect.h <= 0.0 { return .None }
+                .Some(to_drawing(.Drag { step, x: (ev.x - ev.rect.x) / ev.rect.w, y: (ev.y - ev.rect.y) / ev.rect.h }))
+            })
+            v.decorative()
+            v.image("image", size, image)
+            for i in d.painted..d.marks.len() { draw_mark(d.marks[i], i, fit, size, mut v) }
+            if d.live is .Some(m) { draw_mark(m, MARKS_MAX, fit, size, mut v) }
+        }
+    }
+}
+
+/// A sketch of a mark while the pointer moves. What stays is painted into the picture itself.
+fn draw_mark(m: Mark, at: u64, fit: f32, size: ui.Size, mut v: ui.View<Msg>) {
+    if m.spots.len() < 2 { return }
+    let s = [ui.canvas.Pt.new(o.x * fit, o.y * fit) for o in m.spots]
+    let faint = m.tool == .Marker || m.tool == .Blur
+    let line = ui.canvas.StrokeStyle { width: std.num.max<f32>(1.0, m.wide * fit), ink: ink(m.ink, if faint { 0.45 } else { 1.0 }) }
+    let (a, b) = (s[0], s[s.len() - 1])
+    v.canvas("mark$at", size) { mut c, _ =>
+        match m.tool {
+            .Pen | .Marker => {
+                // One canvas holds 256 lines, so a long one is drawn with fewer.
+                let step = s.len() / 250 + 1
+                let i: u64 = 0
+                while i + 1 < s.len() { let j = std.num.min<u64>(i + step, s.len() - 1); c.line(s[i], s[j], line); i = j }
+            }
+            .Line => c.line(a, b, line)
+            .Arrow => {
+                let (l, r) = arrow_head(m.spots[0], m.spots[1], m.wide)
+                c.line(a, b, line)
+                c.line(b, ui.canvas.Pt.new(l.x * fit, l.y * fit), line)
+                c.line(b, ui.canvas.Pt.new(r.x * fit, r.y * fit), line)
+            }
+            .Box | .Blur | .Cover => {
+                let (tr, bl) = (ui.canvas.Pt.new(b.x, a.y), ui.canvas.Pt.new(a.x, b.y))
+                if m.tool == .Box { c.line(a, tr, line); c.line(tr, b, line); c.line(b, bl, line); c.line(bl, a, line) }
+                else {
+                    let fill = if m.tool == .Blur { ink(0x8e8e99, 0.75) } else { ink(m.ink, 1.0) }
+                    c.tri_solid(a, tr, b, fill, 0)
+                    c.tri_solid(a, b, bl, fill, 0)
+                }
+            }
+        }
+    }
+}
+
+fn draw_draw_foot(d: Drawing, p: Pal, mut v: ui.View<Msg>) {
+    v.row("foot", ui.Box { w: .Fill, h: .Fixed(DRAW_FOOT), align: .Center, gap: 6.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        if d.note is .Some(n) {
+            draw_symbol(mut v, "m", if n.ok { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }, 20.0, 15.0, 1, if n.ok { p.good() } else { p.accent })
+            v.text_box("n", n.text, .Fill, .Fixed(18.0), v.style(type_of(13.0, ui.FACE_MEDIUM, p.text)))
+        } else {
+            let tip = if d.tool == .Blur { "Blur makes large squares. For passwords, Cover is safer" } else { "Drag on the picture, or press N and use the arrow keys" }
+            v.text_box("tip", tip, .Fill, .Fixed(18.0), v.style(type_of(12.5, ui.FACE_REGULAR, p.soft)))
+        }
+        draw_button("undo", "Undo", [held(.Main), "Z"], false, to_drawing(.Undo), p, mut v)
+        draw_button("copy", "Copy", [held(.Main), "C"], false, to_drawing(.Copy), p, mut v)
+        draw_button("save", "Save a Copy", ["↩"], true, to_drawing(.Save), p, mut v)
+    }
+}
+
+fn draw_button(key: str, label: str, keys: Vec<str>, main: bool, move msg: Msg, p: Pal, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), radius: 8.0, corners: .Squircle })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+        v.on_click(move msg)
+        v.text("t", label, v.style(type_of(12.5, if main { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if main { p.text } else { p.soft })))
+        caps(mut v, "k", "", keys, 5.0, p)
+    }
+}

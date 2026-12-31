@@ -1,0 +1,126 @@
+/// SIMD byte-scanning, ASCII lowercasing, and 64-bit char + trigram Bloom masks for `FindIndex`.
+namespace vein
+
+/// SIMD-accelerated ASCII lowercasing (16 bytes per vector op via `std.simd.u8x16.to_ascii_lower`).
+pub fn push_lower_simd(src: [u8], mut dst: Vec<u8>) {
+    let n = src.len()
+    let i: u64 = 0
+    while i + 16 <= n {
+        let v = std.simd.u8x16.load(src, i)
+        let lo = std.simd.u8x16.to_ascii_lower(v)
+        let arr = std.simd.u8x16.to_array(lo)
+        for b in arr { dst.push(b) }
+        i += 16
+    }
+    while i < n {
+        let b = src[i]
+        dst.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+        i += 1
+    }
+}
+
+/// Computes a 64-bit character presence mask and a 64-bit trigram Bloom signature in one linear pass.
+pub fn compute_masks(lo: [u8]) -> (u64, u64) {
+    let cm: u64 = 0
+    let tm: u64 = 0
+    let n = lo.len()
+    for i in 0..n {
+        cm |= char_bit(lo[i])
+        if i + 2 < n {
+            let h = trigram_hash(lo[i], lo[i + 1], lo[i + 2])
+            tm |= 1u64 << (h & 63)
+        }
+    }
+    (cm, tm)
+}
+
+fn char_bit(b: u8) -> u64 {
+    if b >= 'a' && b <= 'z' { 1u64 << (b - 'a').to_u64() }
+    else if b >= '0' && b <= '9' { 1u64 << (26 + (b - '0').to_u64()) }
+    else {
+        let slot: u64 = match b {
+            '.' => 36, '-' => 37, '_' => 38, ' ' => 39, '+' => 40, '#' => 41, '@' => 42, '$' => 43
+            _ => 44 + (b.to_u64() % 20)
+        }
+        1u64 << slot
+    }
+}
+
+fn trigram_hash(a: u8, b: u8, c: u8) -> u64 {
+    let v = (a.to_u64() * 31 + b.to_u64()) * 31 + c.to_u64()
+    (v ^ (v >> 7) ^ (v >> 13)) & 63
+}
+
+/// SIMD-accelerated substring search over already-lowercased ASCII/UTF-8 bytes (16 bytes per step).
+pub fn simd_find_sub(hay: [u8], needle: [u8]) -> Option<u64> {
+    let nlen = needle.len()
+    let hlen = hay.len()
+    if nlen == 0 { return .Some(0) }
+    if nlen > hlen { return .None }
+    let first = needle[0]
+    let last_pos = hlen - nlen
+    let i: u64 = 0
+    while i + 16 <= last_pos + 1 {
+        let chunk = std.simd.u8x16.load(hay, i)
+        let eq = std.simd.u8x16.in_range(chunk, first, first)
+        let bits = std.simd.boolx16.bitmask(eq)
+        if bits != 0 {
+            let m = bits
+            let lane: u64 = 0
+            while m != 0 {
+                if (m & 1) != 0 {
+                    let pos = i + lane
+                    if pos <= last_pos && bytes_eq_at(hay, pos, needle) { return .Some(pos) }
+                }
+                m >>= 1
+                lane += 1
+            }
+        }
+        i += 16
+    }
+    while i <= last_pos {
+        if hay[i] == first && bytes_eq_at(hay, i, needle) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn bytes_eq_at(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    for j in 1..needle.len() { if hay[pos + j] != needle[j] { return false } }
+    true
+}
+
+pub fn matches_any_ext(name_lo: [u8], exts: Vec<Vec<u8>>) -> bool {
+    let n = name_lo.len()
+    for ext in exts {
+        let el = ext.len()
+        if n > el {
+            let off = n - el
+            let hit = for j in 0..el { if name_lo[off + j] != ext[j] { break false } } else { true }
+            if hit { return true }
+        }
+    }
+    false
+}
+
+/// Case-insensitive ASCII substring check without allocating a lowercase copy.
+pub fn ascii_contains_ci(hay: [u8], needle_lo: [u8]) -> bool {
+    let nl = needle_lo.len()
+    let hl = hay.len()
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    let last = hl - nl
+    let f = needle_lo[0]
+    for i in 0..=last {
+        let b0 = hay[i]
+        let l0 = if b0 >= 'A' && b0 <= 'Z' { b0 + 32 } else { b0 }
+        if l0 != f { continue }
+        let ok = for j in 1..nl {
+            let bj = hay[i + j]
+            let lj = if bj >= 'A' && bj <= 'Z' { bj + 32 } else { bj }
+            if lj != needle_lo[j] { break false }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}

@@ -1,0 +1,227 @@
+/// What follows from choosing, typing and answers around extensions: indexes, tokens and signing.
+namespace vein
+
+fn State.begin_shelf(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) {
+    if after(target, "shelf:get:") is .Some(rest) { s.look_at_entry("$INDEX_SOURCE$rest"); return }
+    if target.starts_with(SKIN_LINE) { s.choose_offer(target); return }
+    if after(target, "shelf:index:") is .Some(slug) { if s.index_at(slug) is .Some(x) { s.read_indexes([x.source.clone()]) }; return }
+    if after(target, "shelf:forget:") is .Some(host) { s.ask_about(.Shelf { op: .ForgetToken { host } }, "Git"); return }
+    if after(target, "shelf:back:") is .Some(own) { s.start_ext(own, mut cmds); return }
+    if after(target, "shelf:out:") is .Some(account) { s.ask_about(.Shelf { op: .SignOut { account } }, "Sign Out"); return }
+    match target {
+        "shelf:add" => s.show_form(.Shelf { op: .AddIndex }, "Add an Extension Index", [Argument { placeholder: "Folder, or address of a Git repository" }], [""], mut cmds)
+        "shelf:stop" => { s.shelf.sign = .None; s.renew_shelf(); s.say("The sign-in was ended", true) }
+        "shelf:refresh" => s.read_indexes([x.source.clone() for x in s.shelf.indexes])
+        "shelf:token" => s.show_form(.Shelf { op: .Token }, "Save a Git Token", [Argument { placeholder: "Server, such as github.com. Copy its token now" },
+            Argument { placeholder: "User name there, if it wants one", optional: true }], ["", ""], mut cmds)
+        "shelf:sign" => s.show_form(.Shelf { op: .Sign }, "Sign an Extension", [Argument { placeholder: "Folder of the extension you made" }], [""], mut cmds)
+        _ => {}
+    }
+}
+
+/// Return on a form or a question.
+fn State.submit_shelf(mut s: State, op: ShelfForm, mut cmds: ui.Cmds<Msg>) {
+    let v = s.values.clone()
+    match op {
+        .AddIndex => {
+            let source = v[0].trim()
+            if validate_install_source(source) is .Err(why) { s.media_problem(0, why, mut cmds); return }
+            let known = for x in s.shelf.indexes { if x.source == source { break true } } else { false }
+            if !known && s.shelf.indexes.len() >= INDEXES_MAX { s.media_problem(0, "Vein holds $INDEXES_MAX indexes. Remove one first", mut cmds); return }
+            s.leave_page()
+            s.read_indexes([source])
+        }
+        .Install { source } => {
+            let .Some(plan) = s.shelf.plan.clone() else { s.leave_page(); return }
+            let .Some((slug, _)) = read_index_address(source) else { s.leave_page(); return }
+            // The index can have been read again while the question was open.
+            let same = for e in plan.entries { if entry_in(s.shelf.indexes, index_address(slug, e.name)) != .Some(e.clone()) { break false } } else { true }
+            if !same { s.leave_page(); s.look_at_entry(source); s.say("It changed while you were reading. Review it again", false); return }
+            s.leave_page()
+            s.send_installs([promised_address(slug, e) for e in plan.entries])
+            return
+        }
+        .RemoveIndex { slug } => { s.leave_page(); let gone = match s.index_at(slug) { .Some(x) => x.source, .None => "" }; s.shelf.waiting.retain({ w => w != gone })
+        s.shelf.indexes.retain({ x => x.slug != slug }); s.effects.push(.Shelf { work: .DropIndex { slug: slug.clone() } }); s.renew_shelf(); s.say("Removed", true) }
+        .Token => {
+            let .Some(host) = token_host(v[0]) else { s.media_problem(0, "Write the name of a public server, such as github.com", mut cmds); return }
+            let user = if v[1].trim().is_empty() { "git" } else { v[1].trim() }
+            if !plain_word(user, "") { s.media_problem(1, "That user name cannot be used", mut cmds); return }
+            s.leave_page()
+            s.send_shelf(.KeepToken { host: GitHost { host, user } })
+        }
+        .ForgetToken { host } => { s.leave_page(); s.send_shelf(.ForgetToken { host: host.clone() }) }
+        .Sign => {
+            let folder = v[0].trim()
+            if !(validate_install_source(folder) is .Ok(.Folder { .. })) { s.media_problem(0, "Write the full path of the folder, or start it with ~/", mut cmds); return }
+            if s.shelf.sent > 0 { s.note = .Some(Note { text: "Still working on the last one…" }); return }
+            s.leave_page()
+            s.note = .Some(Note { text: "Signing…" })
+            s.send_shelf(.Sign { folder })
+        }
+        .Skin { source } => { s.answer_offer(source); s.take_up_typing(mut cmds); return }
+        .ReplaceSkin { source } => { s.send_skin(source, true); s.take_up_typing(mut cmds); return }
+        .RemoveSkin { name } => s.send_skin_removal(name)
+        .Background { target } => { s.leave_page(); s.start_background(target) }
+        .SignIn { account } => { s.leave_page(); s.start_sign_in(account) }
+        .Code => { s.open_code_page(); return }
+        .SignOut { account } => { s.leave_page(); s.send_shelf(.SignOut { account: account.clone() }) }
+    }
+    s.focus_list(mut cmds)
+}
+
+fn State.perform_shelf(mut s: State, deed: ShelfDeed, item: Item, mut cmds: ui.Cmds<Msg>) {
+    let index: Option<ExtIndex> = match after(item.target, "shelf:index:") { .Some(slug) => s.index_at(slug), .None => .None }
+    let target = after(item.target, "shelf:back:") ?? item.target
+    match deed {
+        .Refresh => s.begin_shelf(item.target, mut cmds)
+        .RemoveIndex => if index is .Some(x) { s.ask_about(.Shelf { op: .RemoveIndex { slug: x.slug } }, x.name) }
+        .CopyAddress => if index is .Some(x) { s.put_on_clipboard(x.source, "Address") }
+        .RemoveSkin => if parse_skin_target(item.target) is .Some(name) { s.ask_remove_skin(name) }
+        .Background => s.turn_background(target)
+        .SignIn { at } => {
+            let .Some((name, _)) = parse_ext_target(target) else { return }
+            let .Some(ext) = s.ext_manifest(name) else { return }
+            if at >= ext.sign_in.len() { return }
+            let account = "${ext.name}/${ext.sign_in[at].name}"
+            if s.shelf.signed_in.contains(account) { s.ask_about(.Shelf { op: .SignOut { account } }, ext.title) }
+            else if !s.prefs.trusted_extensions.contains(trust_key(ext)) { s.say("Open it once first, so that you can allow it to run", false) }
+            else { s.ask_about(.Shelf { op: .SignIn { account } }, ext.title) }
+        }
+    }
+}
+
+/// The names point into the indexes, so both change together. A list drawn in between would look for lines that are gone.
+fn State.hold_indexes(mut s: State, list: Vec<ExtIndex>) {
+    s.shelf.indexes = list.clone()
+    s.shelf.names = entry_names(list)
+    s.shelf.skin_names = offer_names(list)
+}
+
+fn State.renew_shelf(mut s: State) {
+    s.hold_indexes(s.shelf.indexes.clone())
+    s.reindex()
+    if s.page == .List && s.lists_shelf() { s.refresh_worn() }
+}
+
+/// The cursor back into the search field after an answer, which can come before the field was drawn again.
+fn State.take_up_typing(mut s: State, mut cmds: ui.Cmds<Msg>) { if s.shown && s.page == .List { s.focus_list(mut cmds) } }
+
+/// The two places that show what the indexes hold.
+fn State.lists_shelf(s: State) -> bool { s.place == .Extensions || s.place == .Skins }
+
+/// One after the other, because each can take a while.
+fn State.read_indexes(mut s: State, sources: Vec<str>) {
+    for x in sources { if !s.shelf.waiting.contains(x) { s.shelf.waiting.push(x.clone()) } }
+    if s.shelf.reading == 0 { s.read_next_index() }
+}
+
+fn State.read_next_index(mut s: State) {
+    if s.shelf.waiting.is_empty() { s.shelf.reading = 0; return }
+    let source = s.shelf.waiting[0].clone()
+    s.shelf.waiting = [s.shelf.waiting[i].clone() for i in 1..s.shelf.waiting.len()]
+    s.shelf.runs += 1
+    s.shelf.reading = s.shelf.runs
+    if s.shown { s.note = .Some(Note { text: "Reading the index…" }) }
+    let new = !(for x in s.shelf.indexes { if x.source == source { break true } } else { false })
+    s.shelf.adding = new
+    s.effects.push(.Shelf { work: .ReadIndex { run: s.shelf.reading, source, new } })
+}
+
+fn State.index_read(mut s: State, run: u64, source: str, answer: Result<ExtIndex, str>) {
+    if run != s.shelf.reading { return }
+    match answer {
+        .Ok(x) => {
+            // Removed while it was being read.
+            let known = for old in s.shelf.indexes { if old.source == x.source { break true } } else { false }
+            if known || s.shelf.adding {
+                s.hold_indexes(with_index(s.shelf.indexes, x))
+                // What was typed to find the command would hide what came.
+                if !known && s.lists_shelf() && s.page == .List && !s.query.is_empty() { s.clear() }
+                s.say("${x.name} has ${index_holds(x).replace(" · ", " and ")}${if x.left_out == 0 { "" } else { ". ${x.left_out} with mistakes are left out" }}", true)
+            }
+        }
+        .Err(why) => if s.shown && s.page == .List && s.lists_shelf() { let said = "$source\n\n$why"; s.show_dev_output("The Index Could Not Be Read", DevOut { ok: false, text: said.clone(), copy: said }) }
+            else { s.say("An index could not be read. Refresh it again to see why", false) }
+    }
+    s.read_next_index()
+    s.renew_shelf()
+}
+
+/// Something to install is shown in full first, with what it needs. Something that is here already is updated.
+fn State.look_at_entry(mut s: State, source: str) {
+    let (Option.Some(e), Option.Some((slug, _))) = (entry_in(s.shelf.indexes, source), read_index_address(source)) else { return }
+    if s.ext_manifest(e.name) is .Some(m) { s.send_updates([ExtUpdate { source: source.clone(), ..ext_update_of(m) }]); return }
+    let .Some(index) = s.index_at(slug) else { return }
+    let plan = plan_install(index, e, [m.name.clone() for m in s.extensions])
+    let programs: Vec<str> = []
+    for x in plan.entries { for p in x.needs.programs { if !programs.contains(p) { programs.push(p.clone()) } } }
+    s.shelf.plan = .Some(plan)
+    s.shelf.absent = []
+    s.shelf.runs += 1
+    s.shelf.looking = s.shelf.runs
+    s.ask_about(.Shelf { op: .Install { source: source.clone() } }, e.title)
+    if !programs.is_empty() { s.effects.push(.Shelf { work: .LookFor { run: s.shelf.looking, programs } }) }
+}
+
+/// What an extension needs and does not have here, or nothing.
+fn State.ext_lacks(s: State, ext: ExtManifest) -> str {
+    match needed_extensions(s.extensions, ext.name) { .Ok(_) => "", .Err(what) => "${ext.title} needs $what" }
+}
+
+fn State.update_shelf(mut s: State, move msg: ShelfMsg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .TokenKept { .. } || msg is .TokenForgotten { .. } || msg is .Signed { .. } || msg is .SignedOut { .. } { s.shelf.sent -= std.num.min<u64>(s.shelf.sent, 1) }
+    match move msg {
+        // Something changed while the files were being read, so they are read again.
+        .Loaded { turn, .. } if turn != s.shelf.changes => s.load_shelf()
+        .Loaded { indexes, hosts, signed_in, broken, .. } => { s.tell_broken(broken); s.hold_indexes(indexes); s.shelf.hosts = hosts; s.shelf.signed_in = signed_in; s.renew_shelf() }
+        .IndexRead { run, source, answer } => { s.shelf.changes += 1; s.index_read(run, source, answer); s.take_up_typing(mut cmds) }
+        .LookedFor { run, missing } => if run == s.shelf.looking { s.shelf.absent = missing }
+        .TokenKept { host, why } => if why.is_empty() {
+            s.shelf.changes += 1
+            s.shelf.hosts.retain({ h => h.host != host.host }); s.shelf.hosts.push(host.clone()); s.renew_shelf()
+            s.say("The token for ${host.host} is in the keychain. You can copy something else now", true)
+        } else { s.say(why, false) }
+        .TokenForgotten { host, why } => {
+            if why.is_empty() { s.shelf.changes += 1; s.shelf.hosts.retain({ h => h.host != host }); s.renew_shelf() }
+            s.say(if why.is_empty() { "Forgotten" } else { why }, why.is_empty())
+        }
+        .Signed { answer } => match answer {
+            .Ok((title, key)) => {
+                let said = "$title is signed. The file vein.sig belongs to its files now.\n\nSign it again after every change.\n\nYour key, for an index:\n$key"
+                if s.shown && s.page == .List { s.show_dev_output("Signed", DevOut { ok: true, text: said, copy: key }) } else { s.say("$title is signed", true) }
+            }
+            .Err(why) => s.say(why, false)
+        }
+        .Ran { req, name, target, reply, now, ms, bytes, memory, ended } => {
+            for a in ended { s.sign_in_ended(a) }
+            if req == s.shelf.busy { record_ext_stat(mut s.ext_stats, name, ms, bytes, memory) }
+            s.background_ran(req, name, target, reply, now)
+        }
+        .SignInEnded { account } => s.sign_in_ended(account)
+        .MenuPicked { tag } => s.menu_picked(tag, mut cmds)
+        .SkinDone { run, source, end } => { s.skin_done(run, source, end); s.take_up_typing(mut cmds) }
+        .SkinRemoved { run, name, why } => s.skin_removed(run, name, why)
+        .CodeReady { run, answer } => s.code_ready(run, answer)
+        .PollDue { run } => s.poll_sign_in(run)
+        .Polled { run, state } => { s.shelf.changes += 1; s.sign_in_polled(run, state) }
+        .SignedOut { account, why } => {
+            if why.is_empty() { s.shelf.signed_in.retain({ x => x != account }); s.stop_signed_out(account); s.renew_shelf() }
+            s.say(if why.is_empty() { "Signed out" } else { why }, why.is_empty())
+        }
+    }
+}
+
+/// The process that runs still knows the token, so it ends. The next one hears what is true now.
+fn State.stop_signed_out(mut s: State, account: str) { s.shelf.changes += 1; s.effects.push(.Ext { work: .Stop { name: account.split("/")[0].clone() } }) }
+
+fn State.load_shelf(mut s: State) { s.effects.push(.Shelf { work: .Load { turn: s.shelf.changes } }) }
+
+/// The service no longer accepts what was kept, so the user has to sign in again.
+fn State.sign_in_ended(mut s: State, account: str) {
+    if !s.shelf.signed_in.contains(account) { return }
+    s.shelf.signed_in.retain({ x => x != account })
+    s.stop_signed_out(account)
+    s.renew_shelf()
+    s.say("The sign-in to ${match s.service_at(account) { .Some((_, x)) => x.title, .None => account.clone() }} has ended. Sign in again", false)
+}

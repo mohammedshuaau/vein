@@ -1,0 +1,78 @@
+/// Exercise the public form, clock, reload and approval paths together.
+namespace vein
+
+fn scheduled_sample() -> State {
+    let s = recipe_sample()
+    let commands = ui.Cmds.new<Msg>()
+    s.begin_recipe("auto:schedule", mut commands)
+    send(mut s, .Value { at: 1, text: "25:00" })
+    send(mut s, .Run)
+    assert s.page == .Arguments && s.note is .Some(n) && !n.ok && s.prefs.daily.is_empty()
+    send(mut s, .Value { at: 1, text: "09:00" })
+    send(mut s, .Run)
+    send(mut s, .Clock { now: 8 * 3600 })
+    assert s.prefs.daily.len() == 1 && s.automations.delay == .Some(3600)
+    s.effects = []
+    s
+}
+
+test "a local deadline queues review once and never dispatches while hidden" {
+    let s = scheduled_sample()
+    s.shown = false
+    send(mut s, .Clock { now: 8 * 3600, tz_offset: 3600 })
+    assert s.prefs.daily[0].due && !s.shown && s.page == .List && s.effects == [.SavePrefs]
+    s.effects = []
+    s.hud = .None
+    send(mut s, .Clock { now: 8 * 3600 })
+    send(mut s, .Clock { now: 9 * 3600 })
+    assert s.hud is .None && s.effects.is_empty()
+    s.shown = true
+    send(mut s, .Run)
+    assert s.page == .Ask && !s.prefs.daily[0].due && s.effects == [.SavePrefs]
+    send(mut s, .Escape)
+    send(mut s, .Clock { now: 9 * 3600 })
+    assert !s.prefs.daily[0].due
+}
+
+test "restart and missed days coalesce, settings transfers cannot arm, disabling cancels" {
+    let old = scheduled_sample()
+    let s = recipe_sample()
+    s.prefs = old.prefs.clone()
+    send(mut s, .Clock { now: 5 * 86400 + 10 * 3600 })
+    assert s.prefs.daily[0].due && s.automations.delay == .Some(23 * 3600)
+    assert s.prefs.for_export().daily.is_empty()
+    assert parse_settings_json(std.json.encode(s.prefs)) is .Some(p) && p.daily.is_empty()
+    let commands = ui.Cmds.new<Msg>()
+    s.begin_recipe("auto:unschedule", mut commands)
+    send(mut s, .Run)
+    assert s.prefs.daily.is_empty() && s.automations.delay is .None
+}
+
+test "a different recipe with the same name loses its schedule" {
+    let s = scheduled_sample()
+    let changed = s.automations.list.clone()
+    changed[0].steps[0].inputs = ["replacement"]
+    send(mut s, .Recipes { msg: .Loaded { request: s.automations.request, found: changed, skipped: 0 } })
+    assert s.prefs.daily.is_empty() && s.automations.delay is .None
+}
+
+test "importing settings or resetting data immediately cancels the timer" {
+    let s = scheduled_sample()
+    s.shown = true
+    send(mut s, .Polish { msg: .SettingsImported { prefs: .Some(Prefs {}) } })
+    assert s.page == .Ask && !(s.automations.delay is .None)
+    send(mut s, .Run)
+    assert s.automations.delay is .None
+    let reset = scheduled_sample()
+    send(mut reset, .Polish { msg: .EverythingDeleted { ok: true, reason: "" } })
+    assert reset.automations.delay is .None
+}
+
+test "a due review stays visible before a long workflow name" {
+    let s = scheduled_sample()
+    send(mut s, .ScheduleClock { now: 9 * 3600, offset: 0 })
+    let name = "Prepare the weekly engineering report and share it with the entire project team"
+    s.automations.list[0].name = name.clone()
+    s.prefs.daily[0].name = name.clone()
+    assert s.recipe_items()[0].title.starts_with("Review due")
+}

@@ -1,0 +1,33 @@
+/// Drawing, without a window.
+namespace vein
+
+test "settings survive a save, and every screen draws" {
+    let p = Prefs { files: false, key: 40, look: 2 }
+    assert std.json.decode<Prefs>(std.json.encode(p))? == p
+    let s = sample()
+    let w = ui.Scene.open<Msg>(1024, s.skin.width, s.window_h())
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_panel(s, false, mut v) })
+    for page in [Page.Actions, Page.Ask, Page.Arguments, Page.Keys, Page.Busy, Page.Output, Page.Picture] {
+        s.script = .Some(Script { path: "/s", title: "A", arguments: [Argument {}] })
+        s.values = ["x"]
+        s.fields = [Argument {}]
+        s.lines = ["one", "two"]
+        s.page = page
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_panel(s, false, mut v) })
+    }
+    let w2 = ui.Scene.open<Msg>(1024, SETTINGS_W, SETTINGS_H)
+    let _ = w2.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_settings(s, s.pal(), mut v) })
+}
+
+test "empty Actions cannot advertise or execute a selection" {
+    let s = sample()
+    send(mut s, .Typed { text: "7-2" })
+    send(mut s, .Menu)
+    assert s.page == .Actions && s.can_run_action()
+    send(mut s, .MenuTyped { text: "zzz" })
+    assert !s.can_run_action()
+    let count = s.effects.len()
+    send(mut s, .Run)
+    assert s.page == .Actions && s.effects.len() == count
+}

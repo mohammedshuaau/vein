@@ -1,0 +1,336 @@
+/// Behaviour, from message to state.
+namespace vein
+
+fn app(name: str) -> Item { Item { kind: .App, title: name.clone(), detail: "", target: own_app(name) } }
+
+fn sample() -> State {
+    let s = State.new(Prefs {}, [])
+    s.apps = [app("Mail"), app("Safari"), app("Digital Color Meter"), app("Visual Studio Code"), app("Games")]
+    s.reindex()
+    s.refresh()
+    s
+}
+
+fn send(mut s: State, move m: Msg) { let c = ui.Cmds.new<Msg>(); update(mut s, move m, mut c) }
+
+test "each place can be turned off" {
+    let s = sample()
+    send(mut s, .Typed { text: "2+2" })
+    assert s.results[0].kind == .Calc
+    send(mut s, .Flip { source: .Calculator })
+    send(mut s, .Flip { source: .Web })
+    assert s.results.is_empty()
+    assert s.effects.contains(.SavePrefs)
+    // One system has its settings pages only while the app for them is installed.
+    s.apps.push(app("org.gnome.Settings"))
+    s.reindex()
+    send(mut s, .Typed { text: "wi-fi" })
+    assert s.results[0].kind == .Pane
+    send(mut s, .Flip { source: .Panes })
+    assert s.results.is_empty()
+}
+
+test "opening an app hides the panel and lifts it to the top next time" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "safari" })
+    send(mut s, .Run)
+    assert !s.shown
+    assert s.effects.contains(.Open { target: own_app("Safari") })
+    send(mut s, .Summon)
+    assert s.rows[0].heading == "Recent" && s.results[0].title == "Safari"
+}
+
+test "arrows wrap around, and Escape clears before it closes" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Apps })
+    send(mut s, .Move { by: -1 })
+    assert s.sel == s.results.len() - 1
+    send(mut s, .Move { by: 1 })
+    assert s.sel == 0
+    send(mut s, .Typed { text: "ma" })
+    send(mut s, .Escape)
+    assert s.shown && s.query == "" && s.place == .Apps
+    send(mut s, .Escape)
+    assert s.shown && s.place == .Home
+    send(mut s, .Escape)
+    assert !s.shown
+}
+
+test "the list follows the arrow keys all the way down and back" {
+    let s = sample()
+    for i in 0..30u64 { s.apps.push(app("Extra ${i}")) }
+    s.reindex()
+    s.refresh()
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Apps })
+    for step in 0..s.results.len() * 2 {
+        send(mut s, .Move { by: if step < s.results.len() - 1 { 1 } else { -1 } })
+        let top = s.row_y(s.sel) + LIST_PAD - s.offset
+        assert top >= 0.0 && top + s.skin.row <= s.list_h()
+    }
+    send(mut s, .Jump { last: false })
+    assert s.offset == 0.0
+    send(mut s, .Scroll { by: 100000.0 })
+    assert s.offset == s.content_h() + LIST_PAD * 2.0 - s.list_h()
+}
+
+test "a skin can open as a bar, which grows with what is typed and shrinks back" {
+    let s = sample()
+    s.set_skins([Skin { bar_first: true, ..liquid() }])
+    send(mut s, .Shown)
+    assert s.panel_h() == s.skin.head
+    send(mut s, .Typed { text: "vsc" })
+    assert s.panel_h() > s.skin.head && s.panel_h() < s.window_h()
+    send(mut s, .Escape)
+    assert s.panel_h() == s.skin.head
+}
+
+test "a slow file search cannot answer for a newer query" {
+    let s = sample()
+    send(mut s, .Typed { text: "rep" })
+    let old = s.turn
+    send(mut s, .Typed { text: "report" })
+    send(mut s, .Files { turn: old, found: [Item { kind: .File, title: "old", detail: "", target: "/old" }] })
+    assert s.files.is_empty()
+    send(mut s, .Pause { turn: s.turn })
+    assert s.effects.contains(.FindFiles { query: "report", turn: s.turn })
+}
+
+test "the panel closes when it loses the keyboard, not before it has it" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Focused { on: false })
+    assert s.shown
+    send(mut s, .Focused { on: true })
+    send(mut s, .Focused { on: false })
+    assert !s.shown
+}
+
+test "recording a shortcut saves it, and Escape keeps the old one" {
+    let s = sample()
+    send(mut s, .StartRecording)
+    send(mut s, .Recorded { key: 40, mods: 9 })
+    assert s.prefs.key == 40 && s.prefs.cmd && s.prefs.ctrl && !s.prefs.opt && !s.recording
+    assert s.effects.contains(.BindKey)
+    send(mut s, .StartRecording)
+    send(mut s, .Recorded { key: NO_KEY, mods: 0 })
+    assert s.prefs.key == 40 && !s.recording
+}
+
+fn with_script(k: Script) -> State {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Scripts { found: [k.clone()] })
+    send(mut s, .Go { place: .Scripts })
+    s
+}
+
+fn ran(s: State) -> u64 {
+    let n: u64 = 0
+    for e in s.effects { if e is .RunScript { .. } { n += 1 } }
+    n
+}
+
+test "home shows the tiles, and the arrows reach them" {
+    let s = sample()
+    send(mut s, .Summon)
+    send(mut s, .Shown)
+    // Nothing recent yet, so the tiles come first.
+    assert s.at_home() && s.tile == .Some(0)
+    send(mut s, .Step { by: -1 })
+    assert s.tile == .Some(s.tiles().len() - 1)
+    send(mut s, .Step { by: 1 })
+    send(mut s, .Run)
+    assert s.place == .Apps && s.results.len() == 5 && s.tile is .None
+    // Inside a place, only that kind is found.
+    send(mut s, .Typed { text: "sa" })
+    for r in s.results { assert r.kind == .App }
+    send(mut s, .Typed { text: "" })
+    send(mut s, .Back)
+    assert s.place == .Home && s.tile == .Some(0)
+    send(mut s, .Typed { text: "sa" })
+    assert s.tile is .None
+}
+
+test "a turned off source loses its tile" {
+    let s = sample()
+    let n = s.tiles().len()
+    send(mut s, .Flip { source: .Files })
+    assert s.tiles().len() == n - 1 && !s.tiles().contains(.Files)
+}
+
+test "a new script asks first, then never again" {
+    let s = with_script(Script { path: "/s/a.sh", title: "A" })
+    send(mut s, .Run)
+    assert s.page == .Ask && ran(s) == 0
+    send(mut s, .Escape)
+    assert s.page == .List && ran(s) == 0
+    send(mut s, .Run)
+    send(mut s, .Run)
+    assert s.page == .Busy && ran(s) == 1 && s.effects.contains(.SavePrefs)
+    send(mut s, .Ran { run: s.run, path: "/s/a.sh", text: "one\ntwo\n", ok: true })
+    assert s.page == .List && s.note == .Some(Note { text: "two" })
+    send(mut s, .Run)
+    assert s.page == .Busy && ran(s) == 2
+}
+
+test "arguments: needed ones are needed, choices step, and web text is escaped" {
+    let k = Script { path: "/s/a.sh", title: "A", mode: .Full, arguments: [
+        Argument { placeholder: "Text", encoded: true }, Argument { kind: "dropdown", placeholder: "To", data: [Choice { title: "One", value: "1" }, Choice { title: "Two", value: "2" }] }
+    ] }
+    let s = with_script(k)
+    s.prefs.trusted = ["/s/a.sh"]
+    send(mut s, .Run)
+    assert s.page == .Arguments && s.values == ["", "1"]
+    send(mut s, .Run)
+    assert s.page == .Arguments && s.note is .Some(_) && ran(s) == 0
+    send(mut s, .Value { at: 0, text: "a b" })
+    send(mut s, .Move { by: 1 })
+    send(mut s, .Step { by: -1 })
+    assert s.values == ["a b", "2"]
+    send(mut s, .Run)
+    assert s.effects.contains(.RunScript { run: s.run, script: k, values: ["a%20b", "2"] })
+    send(mut s, .Ran { run: s.run, path: "/s/a.sh", text: "x\ny", ok: true })
+    assert s.page == .Output && s.lines.len() == 2
+}
+
+test "a quiet script, and a late answer, become a message" {
+    let s = with_script(Script { path: "/s/a.sh", title: "A", mode: .Silent })
+    s.prefs.trusted = ["/s/a.sh"]
+    send(mut s, .Run)
+    assert !s.shown
+    send(mut s, .Ran { run: s.run, path: "/s/a.sh", text: "", ok: false })
+    assert s.hud == .Some(Note { text: "A: failed", ok: false })
+    send(mut s, .HudGone)
+    assert s.hud is .None
+}
+
+test "a password is never asked for in the open" {
+    let s = with_script(Script { path: "/s/a.sh", title: "A", arguments: [Argument { kind: "password", placeholder: "Secret" }] })
+    send(mut s, .Run)
+    // Vein first asks whether the script may run, shows no field for it, and leaves its place empty for the system to fill.
+    assert s.page == .Ask && s.fields.is_empty() && s.values.is_empty()
+    send(mut s, .Run)
+    assert s.page != .Arguments && (for e in s.effects { if e is .RunScript { values, .. } { break values == [""] } } else { false })
+}
+
+test "inline scripts run only once trusted, and answer beside their name" {
+    let k = Script { path: "/s/a.sh", title: "Rig", mode: .Inline }
+    let s = with_script(k)
+    assert ran(s) == 0
+    s.prefs.trusted = ["/s/a.sh"]
+    send(mut s, .Scripts { found: [k.clone()] })
+    assert ran(s) == 1
+    send(mut s, .Ran { run: 0, path: "/s/a.sh", text: "36 °C\n", ok: true })
+    assert s.results[0].detail == "36 °C"
+}
+
+test "the action menu opens, filters, acts and gives the list back" {
+    let s = sample()
+    send(mut s, .Shown)
+    // Among apps, so that the chosen result has a path to copy.
+    send(mut s, .Go { place: .Apps })
+    send(mut s, .Typed { text: "a" })
+    send(mut s, .Move { by: 1 })
+    let chosen = s.results[1].title.clone()
+    send(mut s, .Menu)
+    assert s.page == .Actions && s.menu[0].deed == .Main
+    send(mut s, .MenuTyped { text: "copy pa" })
+    assert s.menu.len() == 1 && s.menu[0].deed == .CopyPath
+    send(mut s, .Run)
+    // Copying keeps Vein open, on the same result.
+    assert s.shown && s.page == .List && s.query == "a" && s.sel == 1 && s.results[1].title == chosen
+    assert s.effects.contains(.CopyText { text: s.results[1].target.clone() }) && s.note is .Some(_)
+    send(mut s, .Menu)
+    send(mut s, .Escape)
+    assert s.page == .List && s.query == "a" && s.sel == 1
+}
+
+test "every action a menu shows can be reached with the arrows" {
+    let s = with_script(Script { path: "/s/a.sh", title: "A", actions: [OwnAction { title: "One" }, OwnAction { title: "Two" }, OwnAction { title: "Three" }, OwnAction { title: "Four" }] })
+    s.prefs.trusted = ["/s/a.sh"]
+    s.uses = [Use { target: "/s/a.sh", count: 1, last: 1 }]
+    send(mut s, .Menu)
+    assert s.menu.len() == 15
+    for _ in 0..16u64 {
+        send(mut s, .Move { by: 1 })
+        let y = s.menu_at.to_f32() * ACTION_H + LIST_PAD - s.offset
+        assert y >= 0.0 && y + ACTION_H <= s.list_h()
+    }
+}
+
+test "a script brings its own actions, and they still ask the first time" {
+    let k = Script { path: "/s/a.sh", title: "A", arguments: [Argument { placeholder: "Which" }], actions: [OwnAction { title: "Stop it", values: ["stop"] }] }
+    let s = with_script(k)
+    send(mut s, .Menu)
+    send(mut s, .MenuTyped { text: "stop" })
+    send(mut s, .Run)
+    assert s.page == .Ask && ran(s) == 0
+    send(mut s, .Run)
+    assert s.effects.contains(.RunScript { run: s.run, script: k, values: ["stop"] })
+}
+
+test "forgetting and distrusting undo what was remembered" {
+    let s = with_script(Script { path: "/s/a.sh", title: "A" })
+    s.prefs.trusted = ["/s/a.sh"]
+    s.uses = [Use { target: "/s/a.sh", count: 4, last: 1 }]
+    send(mut s, .Quick { deed: .Forget })
+    send(mut s, .Quick { deed: .Distrust })
+    assert s.uses.is_empty() && s.prefs.trusted.is_empty()
+    send(mut s, .Run)
+    assert s.page == .Ask
+}
+
+test "copy shortcuts work from the list, and do nothing where they make no sense" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "zzzz" })
+    send(mut s, .Quick { deed: .CopyPath })
+    assert s.note == .Some(Note { text: "Address copied" })
+    let n = s.effects.len()
+    send(mut s, .Quick { deed: .CopyName })
+    assert s.effects.len() == n
+}
+
+test "editing a trusted script invalidates trust and inline scripts with needsConfirmation do not auto-run" {
+    let orig = Script { path: "/s/tool.sh", title: "Tool", mode: .Inline, hash: "1111" }
+    let s = with_script(orig)
+    s.prefs.trusted = [script_trust_key(orig)]
+    // Modifying the file on disk changes its hash: inline auto-run is blocked and running asks again.
+    let edited = Script { hash: "2222", ..orig }
+    s.effects.clear()
+    send(mut s, .Scripts { found: [edited.clone()] })
+    assert ran(s) == 0
+    send(mut s, .Run)
+    assert s.page == .Ask && ran(s) == 0
+    // Inline script with confirm=true never auto-runs even when trusted.
+    let risky = Script { path: "/s/confirm.sh", title: "Confirm", mode: .Inline, confirm: true, hash: "3333" }
+    s.prefs.trusted.push(script_trust_key(risky))
+    s.effects.clear()
+    send(mut s, .Scripts { found: [risky] })
+    assert ran(s) == 0
+}
+
+test "hiding the panel cancels queued search work" {
+    let s = sample()
+    send(mut s, .Summon)
+    send(mut s, .Typed { text: "project" })
+    let turn = s.turn
+    send(mut s, .Hide)
+    s.effects = []
+    send(mut s, .Pause { turn })
+    assert s.effects.is_empty()
+}
+
+test "a long form keeps the field in use on screen" {
+    let s = sample()
+    s.shown = true
+    let cmds = ui.Cmds.new<Msg>()
+    s.edit_link(Link { name: "A", link: "https://a.example" }, "", mut cmds)
+    assert s.form_offset() == 0.0
+    s.value_at = s.values.len() - 1
+    let top = s.value_at.to_f32() * 62.0 + 6.0 - s.form_offset()
+    assert top >= 0.0 && top + 54.0 <= s.list_h()
+}

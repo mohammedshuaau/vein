@@ -1,0 +1,194 @@
+/// Scheduled Dark Mode (`SYS-10`) and opt-in Idle App Auto-Quit (`SYS-26`) handlers — zero idle polling.
+namespace vein
+
+fn State.begin_sys_polish(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) -> bool {
+    match target {
+        "pol:dark-schedule" => {
+            s.show_form(.Polish { op: .DarkSchedule }, "Dark Mode Schedule", [
+                Argument { placeholder: "Schedule", kind: "dropdown", data: [Choice { title: "Enabled", value: "on" }, Choice { title: "Disabled", value: "off" }] }
+                Argument { placeholder: "Dark from, such as 7:00 PM" }
+                Argument { placeholder: "Light from, such as 7:00 AM" }
+            ], [if s.prefs.dark_schedule { "on" } else { "off" }, format_hm_12h(s.prefs.dark_start_hm), format_hm_12h(s.prefs.dark_end_hm)], mut cmds)
+            true
+        }
+        "pol:auto-quit" => {
+            s.show_form(.Polish { op: .AutoQuitIdle }, "Auto-Quit Idle Apps (Opt-In)", [
+                Argument { placeholder: "App names (comma-separated; empty disables)", optional: true }
+                Argument { placeholder: "Idle threshold in minutes (5..240)" }
+            ], [std.text.join(s.prefs.auto_quit_apps, ", "), "${s.prefs.auto_quit_mins}"], mut cmds)
+            true
+        }
+        _ => s.begin_ext_polish(target, mut cmds)
+    }
+}
+
+fn State.submit_sys_form(mut s: State, op: PolishForm, mut cmds: ui.Cmds<Msg>) -> bool {
+    match op {
+        .DarkSchedule => {
+            let on = s.values[0].trim() == "on"
+            let start = read_hm(s.values[1]) ?? ""
+            let end = read_hm(s.values[2]) ?? ""
+            if on && (start.is_empty() || end.is_empty() || start == end) {
+                s.note = .Some(Note { text: "Write two different times, such as 7:00 PM and 7:00 AM", ok: false }); return true
+            }
+            s.prefs.dark_schedule = on
+            if !start.is_empty() { s.prefs.dark_start_hm = start }
+            if !end.is_empty() { s.prefs.dark_end_hm = end }
+            s.effects.push(.SavePrefs)
+            if on { s.check_dark_schedule() }
+            s.settle(if on { "Dark from ${format_hm_12h(s.prefs.dark_start_hm)} to ${format_hm_12h(s.prefs.dark_end_hm)}" } else { "Dark mode schedule turned off" })
+            true
+        }
+        .AutoQuitIdle => {
+            let apps: Vec<str> = []
+            for p in s.values[0].split(",") {
+                let t = p.trim()
+                if !t.is_empty() && is_safe_open_app(t) && !apps.contains(t) { apps.push(t) }
+            }
+            let mins: Option<u64> = try std.num.parse_u64(s.values[1].trim())
+            s.prefs.auto_quit_apps = apps
+            s.prefs.auto_quit_mins = std.num.clamp<u64>(mins ?? 30, 5, 240)
+            s.effects.push(.SavePrefs)
+            s.app_seen_at = Map.new()
+            s.watch_front()
+            if !s.prefs.auto_quit_apps.is_empty() { s.effects.push(.Polish { work: .CheckIdleApps }) }
+            s.settle(if s.prefs.auto_quit_apps.is_empty() { "Auto-quit idle apps turned off" }
+                else { "Watching ${s.prefs.auto_quit_apps.len()} apps (${s.prefs.auto_quit_mins} min idle)" })
+            true
+        }
+        _ => s.submit_ext_polish_form(op, mut cmds)
+    }
+}
+
+/// Evaluates `SYS-10` scheduled dark mode on clock updates (zero background polling).
+fn State.check_dark_schedule(mut s: State) {
+    if !s.prefs.dark_schedule || s.now == 0 { return }
+    let .Some(want_dark) = should_be_dark_at(s.now, s.tz_offset, s.prefs.dark_start_hm, s.prefs.dark_end_hm) else { return }
+    if s.dark_asked == .Some(want_dark) { return }
+    s.dark_asked = .Some(want_dark)
+    if want_dark != s.system_dark {
+        s.effects.push(.SystemAction { code: if want_dark { SYS_DARK_ON } else { SYS_DARK_OFF } })
+    }
+}
+
+/// Records active frontmost app and quits any watched app idle longer than `auto_quit_mins` (`SYS-26`).
+fn State.handle_front_app_sample(mut s: State, front: str) {
+    // Nobody can tell which app is in front, so none is known to be idle.
+    if s.prefs.auto_quit_apps.is_empty() || s.now == 0 || front.trim().is_empty() { return }
+    let low = lower(front)
+    for app in s.prefs.auto_quit_apps {
+        let a_low = lower(app)
+        if !low.is_empty() && low.contains(a_low) { s.app_seen_at.insert(a_low, s.now) }
+        else if !(s.app_seen_at.get_cloned(a_low) is .Some(_)) { s.app_seen_at.insert(a_low, s.now) }
+    }
+    let due = idle_apps_to_quit(s.prefs.auto_quit_apps, s.app_seen_at, low, s.now, s.prefs.auto_quit_mins)
+    for name in due {
+        s.app_seen_at.insert(lower(name), s.now)
+        s.effects.push(.Polish { work: .QuitNamedApp { name: name.clone() } })
+    }
+}
+
+/// Another app came to the front. The one before was in use until now.
+fn State.note_app_use(mut s: State, name: str, now: u64) {
+    for app in s.prefs.auto_quit_apps {
+        let low = lower(app)
+        if lower(name).contains(low) || (!s.app_in_front.is_empty() && lower(s.app_in_front).contains(low)) { s.app_seen_at.insert(low, now) }
+    }
+    s.app_in_front = name.clone()
+}
+
+/// The system tells about the app in front while something needs that.
+fn State.watch_front(mut s: State) {
+    s.effects.push(.Day { work: .WatchFront { on: tells_front_app() && (s.prefs.day.app_use || !s.prefs.auto_quit_apps.is_empty()) } })
+}
+
+/// Whether this system can do what a command of the system stands for.
+fn State.can_do(s: State, target: str) -> bool {
+    if target == "pol:auto-quit" { return tells_front_app() }
+    if !places_windows() {
+        if target == "pol:win-switch" { return s.can_paste }
+        for one in ["pol:win-", "winpos:", "winlay:", "winmenu:"] { if target.starts_with(one) { return false } }
+    }
+    match parse_sys_target(target) { .Some(code) => system_can(code) && (!needs_open_desktop(code) || s.can_paste), .None => true }
+}
+
+/// Handles async extension & deep-link polish messages.
+fn State.update_polish_ext(mut s: State, move msg: PolishMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .ExtInstalled { run, ok, detail } => {
+            s.ext_working = false
+            s.effects.push(.Ext { work: .Scan }); s.load_shelf()
+            s.tell_ext_result(run, "Extension not installed", detail, ok, mut cmds)
+        }
+        .SourceExtsReplied { turn, items } => if turn == s.turn && s.place == .Home { s.ext_source_items = items; s.refresh_kept() }
+        .ExtPrefsLoaded { name, values } => {
+            // Whoever went on meanwhile keeps what they opened.
+            if !s.shown || !(s.page == .List || s.purpose == .Polish { op: .ExtPickPrefs }) { return }
+            let .Some(ext) = s.ext_manifest(name) else { return }
+            let fields: Vec<Argument> = []
+            let vals: Vec<str> = []
+            for pr in ext.preferences {
+                fields.push(Argument { placeholder: if pr.placeholder.is_empty() { pr.title.clone() } else { "${pr.title}, such as ${pr.placeholder}" }, optional: !pr.required })
+                let cur = pr.default_val.clone()
+                for kv in values { if kv.key == pr.name { cur = kv.value.clone(); break } }
+                vals.push(cur)
+            }
+            s.show_form(.Polish { op: .ExtEditPrefs { name: ext.name } }, "${ext.title} Preferences", move fields, move vals, mut cmds)
+        }
+        .ExtDevLogsLoaded { dev_on, tail } => {
+            if !s.shown || s.page != .List { return }
+            let report = format_ext_dev_report(dev_on, s.ext_stats, s.ext_logs, tail)
+            s.show_dev_output("Extension Developer Mode", DevOut { ok: true, text: report.clone(), copy: report })
+        }
+        .DeepLink { url } => { let _ = s.apply_deep_link(url, mut cmds); s.take_up_typing(mut cmds) }
+        _ => {}
+    }
+}
+
+/// How long to wait in real seconds until the clock here is `wait` seconds further. When it is put forward or back meanwhile, that is an hour less or more.
+fn State.real_wait(s: State, wait: u64) -> u64 {
+    let z = s.zone()
+    let now = s.now.to_i64()
+    let real = wait.to_i64() - (z.ahead(now + wait.to_i64()) - z.ahead(now))
+    // A time that is left out that night: looked at again each minute until it is over.
+    std.num.max<i64>(real, std.num.min<i64>(wait.to_i64(), 60)).to_u64()
+}
+
+fn State.zone(s: State) -> LocalZone { if s.zone_turns.turns.is_empty() { fixed_zone(s.tz_offset) } else { s.zone_turns.clone() } }
+
+/// Applies wall-clock updates: resolves pending private-clipboard pauses, tidies expired clips,
+/// checks scheduled dark mode (`SYS-10`), and checks opt-in idle app auto-quit (`SYS-26`).
+fn State.handle_clock(mut s: State, now: u64, tz_offset: i64) {
+    s.now = now
+    s.tz_offset = tz_offset
+    s.tend_visit()
+    s.advance_schedules(now, tz_offset)
+    s.advance_spaces(now, tz_offset)
+    if s.clip_pause_pending_s > 0 && now > 0 {
+        s.clip_paused_until = now + s.clip_pause_pending_s
+        s.clip_pause_pending_s = 0
+    }
+    // The end of a pause brings the last copy back.
+    if s.clip_paused_until > 0 && !s.clips_paused() { s.clip_paused_until = 0; s.fetch_now() }
+    // Running clocks move on, and after midnight it is another day.
+    if s.shown && s.place == .Day && s.page == .List { s.redraw_day() }
+    s.tidy_clips()
+    s.check_dark_schedule()
+    if !s.prefs.auto_quit_apps.is_empty() { s.effects.push(.Polish { work: .CheckIdleApps }) }
+}
+
+/// Processes a recorded shortcut in either item-shortcut mode (`Page.Keys`) or Settings hotkey mode.
+fn State.handle_recorded(mut s: State, key: u32, mods: u32, mut cmds: ui.Cmds<Msg>) {
+    if s.page == .Keys { s.keys_recorded(key, mods); cmds.focus(field_id()); return }
+    if s.recording && s.recording_icon { s.icon_recorded(key, mods); return }
+    let next = Shortcut.of("", key, mods)
+    if s.recording && key != NO_KEY && key != NO_KEYS_AT_ALL {
+        if s.keys_taken(next, "") is .Some(owner) {
+            s.other_keys("$owner already uses ${std.text.join(next.names(), " ")}. Press different keys.")
+            return
+        }
+        s.prefs.key = key; s.prefs.cmd = next.cmd; s.prefs.shift = next.shift; s.prefs.opt = next.opt; s.prefs.ctrl = next.ctrl
+        s.effects.push(.SavePrefs)
+    }
+    s.stop_recording()
+}

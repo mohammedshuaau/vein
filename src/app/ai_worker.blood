@@ -1,0 +1,316 @@
+/// Background worker for AI completions, agent loop, image generation, ComfyUI, Keychain, and `FIND-14` semantic search.
+namespace vein
+
+const AI_TOOL_ROUNDS_MAX: u64 = 4
+
+fn key_on_clipboard() -> Result<str, str> needs { Native } {
+    let raw = ai_read_clipboard_secret().trim()
+    if raw.is_empty() { .Err("The clipboard is empty. Copy the key first") } else if !is_valid_api_key(raw) { .Err("What you copied is not a key. It should be one line without spaces") } else { .Ok(raw) }
+}
+
+/// Does one piece of work on a thread of AI (`src/app/minds.blood`). The search by meaning belongs to one of them.
+fn handle_ai_work(
+    home: str,
+    path_list: str,
+    env_vars: Vec<(str, str)>,
+    find_idx: std.sync.Mutex<FindIndex>,
+    mut sem_idx: SemanticIndex,
+    answers: std.sync.Channel<Answer>, stops: std.sync.Mutex<Vec<u64>>,
+    move work: AiEffect,
+) -> Answer needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    match move work {
+        .LoadAll => {
+            let base = data_folder(home)
+            // A crash can leave a request header or a picture of the screen behind.
+            remove_dir_safe("$base/tmp")
+            let unopened = Unopened {}
+            let chats = load_vault<Vec<AiChat>>(home, "ai-chats.json", mut unopened) ?? []
+            let profile = load_vault<AiProfile>(home, "ai-profile.json", mut unopened) ?? AiProfile {}
+            let memories = load_vault<Vec<AiMemory>>(home, "ai-memory.json", mut unopened) ?? []
+            let commands = load_plain<Vec<AiCommand>>(home, "ai-commands.json", mut unopened) ?? []
+            let usage = load_plain<Vec<AiProviderUsage>>(home, "ai-usage.json", mut unopened) ?? []
+            let approvals = load_plain<Vec<ToolApprovalRule>>(home, "ai-approvals.json", mut unopened) ?? []
+            let mcp_servers = load_plain<Vec<McpServer>>(home, "ai-mcp.json", mut unopened) ?? []
+            let (loaded_sem, disk_b) = load_semantic_index(home)
+            sem_idx = loaded_sem
+            .AiLoaded { chats, profile, memories, commands, usage, approvals, mcp_servers, semantic: sem_idx.stats(disk_b), unopened }
+        }
+        .CheckKeys { provider_ids } => {
+            let map: Map<str, bool> = Map.new()
+            for id in provider_ids {
+                let status = Native.secret_status(std.bytes.of_str(ai_keychain_account(id)))
+                if status >= 0 { map.insert(id.clone(), status == 1) }
+            }
+            .AiKeyStatus { has_key: map }
+        }
+        .FetchModels { provider } => {
+            let key = if provider.needs_key { ai_keychain_read(provider.id) } else { "" }
+            let cfg = auth_curl_config(provider.protocol, key)
+            let models = match ai_http_text(home, path_list, env_vars, AiHttpReq { method: "GET", url: models_endpoint(provider), auth_cfg: cfg }) {
+                .Some(raw) => parse_model_list(raw)
+                .None => []
+            }
+            .AiModelsFetched { provider, models }
+        }
+        .Chat { run, chat_id, in_window, provider, system_prompt, turns, attach_path, capture_screen, web_search, web_query, tools, approvals, mcp_servers, scripts, extensions } => {
+            // Something that was asked for and is missing would leave the model to make it up, so nothing is sent then.
+            let place = AiPlace { chat_id: chat_id.clone(), in_window }
+            let att: Option<AiAttachment> = .None
+            if capture_screen {
+                match capture_screen_attachment(home, path_list, env_vars) { .Ok(shot) => att = .Some(shot), .Err(why) => return nothing_sent(run, place, provider, why) }
+            } else if !attach_path.is_empty() {
+                att = load_ai_attachment(home, attach_path)
+                if att is .None { return nothing_sent(run, place, provider, "“${path_name(attach_path)}” could not be attached. It may be missing, private, or too large: 64 KB for text, 4 MB for pictures and PDFs.") }
+            }
+            let web_ctx = if web_search {
+                match ai_run_web_search(home, path_list, env_vars, web_query) { .Ok(hits) => format_web_hits(hits), .Err(why) => return nothing_sent(run, place, provider, why) }
+            } else { "" }
+            if web_search && web_ctx.is_empty() { return nothing_sent(run, place, provider, "The web search gave no results.") }
+            let wire_msgs = chat_to_wire_messages(turns, att, web_ctx)
+            run_ai_agent_loop(home, path_list, env_vars, find_idx, answers, stops, run, chat_id, in_window, provider, system_prompt, mut wire_msgs, tools, approvals, mcp_servers, scripts, extensions)
+        }
+        .RunApprovedTool { run, chat_id, in_window, provider, system_prompt, messages, call, tools, approvals, mcp_servers, scripts, extensions } => {
+            let tool_out = execute_ai_tool(home, path_list, env_vars, find_idx, scripts, extensions, mcp_servers, call, answers, { _ => was_stopped(stops, run) })
+            if can_be_half_done(call) && was_stopped(stops, run) { return agent_stopped(run, chat_id, in_window, provider, AiTokenUsage {}, stopped_words(call, tool_out), answers) }
+            let wire_msgs = messages
+            wire_msgs.push(AiMessage { role: "assistant", content: "Called tool `${call.name}` with ${call.args_json}." })
+            wire_msgs.push(AiMessage { role: "user", content: "Tool `${call.name}` returned:\n$tool_out\n\nNow answer the user clearly." })
+            run_ai_agent_loop(home, path_list, env_vars, find_idx, answers, stops, run, chat_id, in_window, provider, system_prompt, mut wire_msgs, tools, approvals, mcp_servers, scripts, extensions)
+        }
+        .SummarizeUrl { run, provider, system_prompt, url } => {
+            let page_text = match ai_fetch_page_text(home, path_list, env_vars, url) { .Ok(words) => words, .Err(why) => return nothing_sent(run, AiPlace {}, provider, why) }
+            let msgs: Vec<AiMessage> = [AiMessage { role: "user", content: "Summarize this web page ($url):\n\n$page_text" }]
+            run_ai_agent_loop(home, path_list, env_vars, find_idx, answers, stops, run, "", false, provider, system_prompt, mut msgs, [], [], [], [], [])
+        }
+        .GenerateImage { run, provider, prompt, size } => run_ai_generate_image(home, path_list, env_vars, run, provider, prompt, size, stops)
+        .GenerateComfy { run, base_url, checkpoint, prompt, seed } => run_comfy_generate_image(home, path_list, env_vars, run, base_url, checkpoint, prompt, seed, stops)
+        .CodingAgent { run, agent, folder, prompt } => {
+            let (ok, text) = run_coding_agent_cli(home, path_list, env_vars, agent, folder, prompt, { _ => was_stopped(stops, run) })
+            .AiCodingDone { run, ok, text }
+        }
+        .PinMcp { server } => .AiMcpPinned { server: server.name.clone(), digest: mcp_digest(home, path_list, server) }
+        .ProbeMcp { server } => {
+            let (ok, tools, error) = probe_mcp_server(home, path_list, env_vars, server)
+            .AiMcpTools { server: server.name, tools, ok, error }
+        }
+        .BuildSemantic { run, provider } => build_semantic_worker(home, path_list, env_vars, find_idx, mut sem_idx, { _ => was_stopped(stops, run) }, provider)
+        .ForgetSemantic => {
+            sem_idx = SemanticIndex.new()
+            drop_one("${data_folder(home)}/find-embeddings.zst")
+            .AiKeyStatus { has_key: Map.new() }
+        }
+        .SemanticSearch { turn, provider, query } => search_semantic_worker(home, path_list, env_vars, sem_idx, turn, provider, query, answers)
+        _ => .AiKeyStatus { has_key: Map.new() }
+    }
+}
+
+fn nothing_sent(run: u64, at: AiPlace, provider: AiProvider, why: str) -> Answer {
+    .AiReplied { run, chat_id: at.chat_id.clone(), in_window: at.in_window, text: "$why Nothing was sent to ${provider.name}.", usage: AiTokenUsage {}, ok: false, provider: provider.clone() }
+}
+
+/// Asks, runs what the model wants, and asks again until there is an answer. Long, because each turn decides with everything that the ones before left.
+fn run_ai_agent_loop(
+    home: str, path_list: str, env_vars: Vec<(str, str)>, find_idx: std.sync.Mutex<FindIndex>,
+    answers: std.sync.Channel<Answer>, stops: std.sync.Mutex<Vec<u64>>,
+    run: u64, chat_id: str, in_window: bool, provider: AiProvider, system_prompt: str,
+    mut messages: Vec<AiMessage>, tools: Vec<AiToolDef>, approvals: Vec<ToolApprovalRule>,
+    mcp_servers: Vec<McpServer>, scripts: Vec<Script>, extensions: Vec<ExtManifest>,
+) -> Answer needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, Native, std.sys.Stdio } {
+    let key = if provider.needs_key { ai_keychain_read(provider.id) } else { "" }
+    if provider.needs_key && key.is_empty() {
+        return .AiReplied {
+            run, chat_id: chat_id.clone(), in_window, usage: AiTokenUsage {}, ok: false, provider: provider.clone()
+            text: "Could not read the key for ${provider.name}. Check keychain access or save your API key in Settings."
+        }
+    }
+    let auth = auth_curl_config(provider.protocol, key)
+    let total_usage = AiTokenUsage {}
+    let no_tools: Vec<AiToolDef> = []
+    for round in 0..AI_TOOL_ROUNDS_MAX {
+        let reply = if round + 1 == AI_TOOL_ROUNDS_MAX {
+            chat_request(home, path_list, env_vars, provider, auth, system_prompt, messages, no_tools, answers, stops, run, chat_id)
+        } else {
+            chat_request(home, path_list, env_vars, provider, auth, system_prompt, messages, tools, answers, stops, run, chat_id)
+        }
+        total_usage.input_tokens = add_capped(total_usage.input_tokens, reply.usage.input_tokens)
+        total_usage.output_tokens = add_capped(total_usage.output_tokens, reply.usage.output_tokens)
+        if was_stopped(stops, run) { return .AiReplied { run, chat_id: chat_id.clone(), in_window, text: "Stopped", usage: total_usage, ok: false, provider: provider.clone() } }
+        if !reply.error.is_empty() {
+            return .AiReplied { run, chat_id: chat_id.clone(), in_window, text: reply.error, usage: total_usage, ok: false, provider: provider.clone() }
+        }
+        if reply.tool_calls.is_empty() {
+            let text = if reply.cut.is_empty() { reply.text.clone() } else { "${reply.text}\n\n_The answer ends here, because ${reply.cut}._" }
+            return .AiReplied { run, chat_id: chat_id.clone(), in_window, text, usage: total_usage, ok: true, provider: provider.clone() }
+        }
+        // Providers can return unsolicited calls even when the request advertises no tools.
+        if tools.is_empty() || round + 1 == AI_TOOL_ROUNDS_MAX {
+            return .AiReplied {
+                run, chat_id: chat_id.clone(), in_window, usage: total_usage, ok: false, provider: provider.clone()
+                text: "The provider requested a tool. Ask for a text response and try again."
+            }
+        }
+        let call = reply.tool_calls[0].clone()
+        let .Some(args) = clear_arguments(call.args_json) else {
+            messages.push(AiMessage { role: "assistant", content: "Requested ${call.name}." })
+            messages.push(AiMessage { role: "user", content: "The arguments of `${call.name}` could not be read. Send one JSON object that names each argument once." })
+            continue
+        }
+        call.args_json = args
+        let policy = resolve_tool_policy(approvals, call.name)
+        if policy == .Deny {
+            messages.push(AiMessage { role: "assistant", content: "Requested denied tool ${call.name}." })
+            messages.push(AiMessage { role: "user", content: "Tool `${call.name}` is denied by user policy. Continue without it." })
+            continue
+        }
+        let known: Option<AiToolDef> = for t in tools { if t.name == call.name { break .Some(t.clone()) } } else { .None }
+        let wrong = match known {
+            .Some(t) => match missing_argument(t.schema_json, call.args_json) { .Some(name) => "`${call.name}` needs `$name`. Send the whole call again.", .None => "" }
+            .None => "There is no tool called `${call.name}`. Use one that was offered, or answer without it."
+        }
+        if !wrong.is_empty() {
+            messages.push(AiMessage { role: "assistant", content: "Requested ${call.name}." })
+            messages.push(AiMessage { role: "user", content: wrong })
+            continue
+        }
+        if policy == .Ask {
+            return .AiToolNeedsApproval { run, chat_id: chat_id.clone(), in_window, call: call.clone(), summary: approval_details(home, call, scripts), provider: provider.clone()
+                so_far: messages.clone(), system_prompt: system_prompt.clone(), used: total_usage }
+        }
+        if was_stopped(stops, run) { return .AiReplied { run, chat_id: chat_id.clone(), in_window, text: "Stopped", usage: total_usage, ok: false, provider: provider.clone() } }
+        let out = execute_ai_tool(home, path_list, env_vars, find_idx, scripts, extensions, mcp_servers, call, answers, { _ => was_stopped(stops, run) })
+        if can_be_half_done(call) && was_stopped(stops, run) { return agent_stopped(run, chat_id, in_window, provider, total_usage, stopped_words(call, out), answers) }
+        messages.push(AiMessage { role: "assistant", content: "Called tool `${call.name}`." })
+        messages.push(AiMessage { role: "user", content: "Tool `${call.name}` output:\n$out" })
+    }
+    .AiReplied { run, chat_id: chat_id.clone(), in_window, text: "Reached tool call step limit.", usage: total_usage, ok: false, provider: provider.clone() }
+}
+
+/// Whether a program that was ended in the middle can have changed something already, which nobody sees by itself.
+fn can_be_half_done(call: AiToolCall) -> bool { call.name == "coding_agent" || call.name.starts_with("script_") }
+
+fn stopped_words(call: AiToolCall, said: str) -> str { if call.name == "coding_agent" { said.clone() } else { "The script was stopped. It may have changed something already" } }
+
+/// That is told beside the end of the answer.
+fn agent_stopped(run: u64, chat_id: str, in_window: bool, provider: AiProvider, used: AiTokenUsage, said: str, answers: std.sync.Channel<Answer>) -> Answer needs { Native } {
+    if answers.send(.AiReplied { run, chat_id: chat_id.clone(), in_window, text: "Stopped", usage: used, ok: false, provider: provider.clone() }) is .Ok(_) { Native.post(EV_WORK) }
+    .AiCodingDone { run, ok: false, text: said.clone() }
+}
+
+/// What the approval page shows: every argument, where links lead, which script it is, and what would be lost.
+fn approval_details(home: str, call: AiToolCall, scripts: Vec<Script>) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if call.name.starts_with("script_") {
+        for sc in scripts { if script_is_ai_tool(sc) && script_tool_name(sc) == call.name { out.push("Script: ${visible(sc.title)}\nFile: ${visible(sc.path)}") } }
+    }
+    for key in ["path", "from", "to", "folder"] {
+        let typed = json_arg_str(call.args_json, key)
+        if typed.is_empty() { continue }
+        if !keeps_to_places(call.name) {
+            if is_private_place(home, expand(home, typed.trim())) { out.push("$key is a private place, and Vein cannot keep this program out of it.") }
+            continue
+        }
+        let .Some(path) = agent_path(home, typed) else { out.push("$key is off limits, so the tool will be refused."); continue }
+        if key == "path" && call.name == "write_file" && (std.sys.Fs.exists(path) ?? true) { out.push("This replaces a file that is already there.") }
+        // The real place is worth a line only when a link leads somewhere else.
+        if path != expand(home, typed.trim()) { out.push("$key leads to: ${visible(path)}") }
+    }
+    out.push(describe_arguments(home, call.args_json))
+    std.text.join(out, "\n")
+}
+
+fn run_ai_generate_image(home: str, path_list: str, env_vars: Vec<(str, str)>, run: u64, provider: AiProvider, prompt: str, size: str, stops: std.sync.Mutex<Vec<u64>>) -> Answer
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, Native } {
+    let key = if provider.needs_key { ai_keychain_read(provider.id) } else { "" }
+    let auth = auth_curl_config(provider.protocol, key)
+    let body = build_image_gen_body("", prompt, size)
+    let req = AiHttpReq { method: "POST", url: "${provider.base_url}/images/generations", body, auth_cfg: auth, max_bytes: AI_IMG_MAX_BYTES * 2, seconds: 180 }
+    let got = ai_http_until(home, path_list, env_vars, req, { _ => was_stopped(stops, run) })
+    let .Some(raw) = text_of_answer(move got) else {
+        return .AiReplied { run, chat_id: "", in_window: false, text: "${provider.name} gave no picture.", usage: AiTokenUsage {}, ok: false, provider: provider.clone() }
+    }
+    let (b64, remote_url, err) = parse_image_gen_reply(raw)
+    if !err.is_empty() {
+        return .AiReplied { run, chat_id: "", in_window: false, text: err, usage: AiTokenUsage {}, ok: false, provider: provider.clone() }
+    }
+    let img_bytes: Vec<u8> = if !b64.is_empty() {
+        match try std.enc.base64_decode_vec_with(std.bytes.of_str(b64), .Standard, .Lenient) { .Ok(v) => v, .Err(_) => [] }
+    } else if !remote_url.is_empty() {
+        // The provider chose this address, so it may only be its own or a public one.
+        let same_host = url_host(remote_url) == url_host(provider.base_url)
+        let fetched: Option<std.bytes.Bytes> = if same_host { ai_http_data(home, path_list, env_vars, AiHttpReq { method: "GET", url: remote_url, max_bytes: AI_IMG_MAX_BYTES }) }
+            else { match ai_fetch_public(home, path_list, env_vars, remote_url, AI_IMG_MAX_BYTES) { .Ok(page) => Option.Some(page), .Err(_) => Option.None } }
+        match fetched {
+            .Some(buf) => [b for b in buf.view_of()]
+            .None => []
+        }
+    } else { [] }
+    // Nobody waits for it any more, so it is not kept either.
+    if was_stopped(stops, run) { return nothing_sent(run, AiPlace {}, provider, "Stopped.") }
+    // Counted under the model that made it, whose price is not that of the chat.
+    save_and_decode_ai_image(home, run, "Generated Image", img_bytes, AiProvider { model: IMAGE_MODEL, ..provider.clone() })
+}
+
+/// A large model has to be loaded first.
+const COMFY_NS: u64 = 600_000_000_000
+
+fn text_of_answer(move got: Option<std.bytes.Bytes>) -> Option<str> {
+    let .Some(b) = move got else { return .None }
+    let s: Option<str> = try b.to_str()
+    s
+}
+
+fn run_comfy_generate_image(home: str, path_list: str, env_vars: Vec<(str, str)>, run: u64, base_url: str, checkpoint: str, prompt: str, seed: u64, stops: std.sync.Mutex<Vec<u64>>) -> Answer
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    let dummy = AiProvider { id: "comfyui", name: "ComfyUI", base_url: base_url.clone(), needs_key: false }
+    let body = build_comfyui_prompt_body(prompt, checkpoint, seed)
+    let .Some(resp) = ai_http_text(home, path_list, env_vars, AiHttpReq { method: "POST", url: "$base_url/prompt", body }) else {
+        return .AiReplied { run, chat_id: "", in_window: false, text: "Could not reach ComfyUI at $base_url.", usage: AiTokenUsage {}, ok: false, provider: dummy }
+    }
+    let pid = json_arg_str(resp, "prompt_id")
+    if pid.is_empty() || !is_safe_comfy_part(pid, false) {
+        let said = comfyui_refusal(resp)
+        let text = if said.is_empty() { "ComfyUI did not take the job." } else { "ComfyUI did not take the job: $said" }
+        return .AiReplied { run, chat_id: "", in_window: false, text, usage: AiTokenUsage {}, ok: false, provider: dummy }
+    }
+    let found: Option<(str, str, str)> = .None
+    let until = std.sys.Clock.now() + COMFY_NS
+    while std.sys.Clock.now() < until {
+        if was_stopped(stops, run) { return nothing_sent(run, AiPlace {}, dummy, "Stopped.") }
+        if ai_http_text(home, path_list, env_vars, AiHttpReq { method: "GET", url: "$base_url/history/$pid" }) is .Some(hraw) {
+            if parse_comfyui_history(hraw, pid) is .Some(parts) { found = .Some(parts); break }
+            if comfyui_failed(hraw, pid) { return .AiReplied { run, chat_id: "", in_window: false, text: "ComfyUI could not make it. Its own window says why.", usage: AiTokenUsage {}, ok: false, provider: dummy } }
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    let .Some((fname, sub, kind)) = found else {
+        return .AiReplied { run, chat_id: "", in_window: false, text: "ComfyUI did not finish in ${COMFY_NS / 60_000_000_000} minutes. It may still make the picture.", usage: AiTokenUsage {}, ok: false, provider: dummy }
+    }
+    let view_url = "$base_url/view?filename=${escape(fname)}&subfolder=${escape(sub)}&type=${escape(kind)}"
+    let .Some(buf) = ai_http_data(home, path_list, env_vars, AiHttpReq { method: "GET", url: view_url, max_bytes: AI_IMG_MAX_BYTES }) else {
+        return .AiReplied { run, chat_id: "", in_window: false, text: "Could not download ComfyUI output image.", usage: AiTokenUsage {}, ok: false, provider: dummy }
+    }
+    let bytes = [b for b in buf.view_of()]
+    save_and_decode_ai_image(home, run, "ComfyUI Image", bytes, dummy)
+}
+
+fn save_and_decode_ai_image(home: str, run: u64, title: str, img_bytes: Vec<u8>, provider: AiProvider) -> Answer needs { std.sys.Fs, Native } {
+    if img_bytes.is_empty() {
+        return .AiReplied { run, chat_id: "", in_window: false, text: "Generated image payload was empty.", usage: AiTokenUsage {}, ok: false, provider: provider.clone() }
+    }
+    let dir = "${data_folder(home)}/ai-images"
+    let _ = ensure_private_dir(dir)
+    let (pid, nonce) = std.sys.Fs.temp_seed("ai-img")
+    let path = "$dir/img-$pid-$nonce.png"
+    if write_private_atomic(path, img_bytes.view_of()) is .Err {
+        return .AiReplied { run, chat_id: "", in_window: false, text: "Could not save generated image to disk.", usage: AiTokenUsage {}, ok: false, provider: provider.clone() }
+    }
+    let side: u32 = 340
+    let rgba: Vec<u8> = [0u8 for _ in 0..(side.to_u64() * side.to_u64() * 4)]
+    let packed = picture_pixels(path, side, mut rgba.view_of_mut())
+    let w = packed >> 32
+    let h = packed & 0xFFFFFFFF
+    if w == 0 || h == 0 {
+        return .AiReplied { run, chat_id: "", in_window: false, text: "Saved generated image to $path.", usage: AiTokenUsage {}, ok: true, provider: provider.clone() }
+    }
+    .AiImage { run, title: title.clone(), w, h, rgba, path, provider: provider.clone() }
+}

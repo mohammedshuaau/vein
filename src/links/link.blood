@@ -1,0 +1,259 @@
+/// Quicklinks: a name and a short word for a website, app, file or folder, with gaps to fill in.
+/// The fields are Raycast's, so a list exported from it can be used as it is.
+namespace vein
+
+@derive(Eq, std.Json) pub struct Link {
+    name: str = ""
+    /// `gh` in `gh laravel`.
+    keyword: str = ""
+    /// A web address or a path. `{argument name="Word"}` marks a gap.
+    link: str = ""
+    /// An emoji, or `site:` and the host whose own icon it wears (`LINK-07`).
+    icon: str = ""
+    /// Offer it for anything that is typed.
+    fallback: bool = false
+    /// Optional tags (`LINK-08`), searchable by `#tag` or tag words.
+    tags: Vec<str> = []
+    /// Optional application name to open this link with (`LINK-11`).
+    app: str = ""
+}
+
+/// What a new Vein starts with.
+pub fn starter_links() -> Vec<Link> {
+    [
+        Link { name: "Google", keyword: "g", link: "https://www.google.com/search?q={argument name=\"Search\"}", icon: "🔎", fallback: true }
+        Link { name: "GitHub", keyword: "gh", link: "https://github.com/search?q={argument name=\"Search\"}", icon: "🐙" }
+        Link { name: "YouTube", keyword: "yt", link: "https://www.youtube.com/results?search_query={argument name=\"Search\"}", icon: "📺" }
+        Link { name: "Wikipedia", keyword: "w", link: "https://en.wikipedia.org/w/index.php?search={argument name=\"Search\"}", icon: "📖" }
+        Link { name: "Downloads", link: "~/Downloads", icon: "📥" }
+    ]
+}
+
+fn gap_label(body: str) -> str {
+    let at: Option<u64> = try body.find("name=\"")
+    let .Some(i) = at else { return "Text" }
+    let rest = body[i + 6..body.len()].clone()
+    let end: Option<u64> = try rest.find("\"")
+    let .Some(e) = end else { return "Text" }
+    if e == 0 { "Text" } else { rest[0..e].clone() }
+}
+
+/// What has to be asked, each label once.
+pub fn labels(link: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in gaps(link) {
+        let head = g.head()
+        if head == "query" || head.starts_with("argument") { let label = gap_label(head); if !out.contains(label) { out.push(label) } }
+    }
+    out
+}
+
+/// The link as it is opened, with `ctx.values` in its gaps, `{date}`, `{clipboard}` and the others. Whatever comes from outside is written so that it stays one
+/// part of an address, and leads nowhere else in a path. This is done once and last, so a value is never read as a placeholder itself.
+pub fn fill_link(link: str, ctx: ExpandCtx) -> str {
+    // A link that is nothing but the clipboard opens what was copied.
+    if link.trim() == "{clipboard}" { return ctx.clipboard.trim().clone() }
+    expand_template(link, ExpandCtx { within: if is_path(link.trim()) { .Path } else { .Address }, ..ctx.clone() }).text
+}
+
+/// Whether a link needs what was copied, which can be a long text.
+pub fn names_clipboard(link: str) -> bool { for g in gaps(link) { if g.head() == "clipboard" { break true } } else { false } }
+
+/// Removes control characters and `..` parent-traversal segments from values substituted into local path quicklinks.
+fn sanitize_path_arg(value: str) -> str {
+    let clean = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 32 && b != 127 { clean.push_byte(b) }
+    }
+    let text = clean.to_str() ?? ""
+    let norm = text.replace("\\", "/")
+    let parts: Vec<str> = []
+    for seg in norm.split("/") {
+        if seg == ".." || seg == "." { continue }
+        parts.push(seg.clone())
+    }
+    let joined = std.text.join(parts, "/")
+    if joined.starts_with("/") { joined[1..joined.len()].clone() } else { joined }
+}
+
+pub fn link_target(name: str) -> str { "link:$name" }
+
+/// Parses comma-separated tags (`LINK-08`), normalizing to lowercase safe tokens (max 12 tags).
+pub fn parse_tags_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let t = lower(part.trim().replace("#", ""))
+        if t.is_empty() || t.len() > 32 || has_control_chars(t) || t.contains(" ") { continue }
+        if !out.contains(t) && out.len() < 12 { out.push(t) }
+    }
+    out
+}
+
+pub fn format_tags_csv(tags: Vec<str>) -> str { std.text.join(tags, ", ") }
+
+/// Validates an optional app name for `LINK-11` ("Open with a chosen app"), rejecting control bytes and shell chars.
+pub fn is_safe_open_app(app: str) -> bool {
+    let s = app.trim()
+    if s.is_empty() { return true }
+    if s.len() > 80 || has_control_chars(s) { return false }
+    for bad in [";", "|", "&", "`", "$", "(", ")", "<", ">", "\"", "'", "\\", ".."] {
+        if s.contains(bad) { return false }
+    }
+    true
+}
+
+/// Marks an icon that was fetched from the site of a link.
+const SITE_ICON: str = "site:"
+
+/// The host whose icon this link wears.
+pub fn Link.site(l: Link) -> Option<str> {
+    if !l.icon.starts_with(SITE_ICON) { return .None }
+    // It becomes the name of a file, and an imported quicklink can say anything here.
+    let host = l.icon[SITE_ICON.len()..l.icon.len()].clone()
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.') { return .None }
+    }
+    if host.is_empty() || host.len() > 200 || host.starts_with(".") { .None } else { .Some(host) }
+}
+
+/// A link with `word` in each of its gaps, so that it can be read as an address.
+fn without_gaps(link: str, word: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    for g in gaps(link) { out.push(link[done..g.from]); out.push(word); done = g.to }
+    out.push(link[done..link.len()])
+    out
+}
+
+/// The site that a link leads to, in small letters. Nothing when that depends on what is typed.
+pub fn link_host(link: str) -> str {
+    let host = lower(url_host(without_gaps(link, "x")))
+    if host == lower(url_host(without_gaps(link, "y"))) { host } else { "" }
+}
+
+/// The address of the icon of a public web site (`LINK-07`), always over https and from the site itself.
+pub fn favicon_url_for(link: str) -> Option<str> {
+    if validate_web_fetch_url(without_gaps(link, "x")) is .None { return .None }
+    let host = link_host(link)
+    if host.is_empty() { .None } else { .Some("https://$host/favicon.ico") }
+}
+
+/// An icon of one's own is drawn as it is. The one of a site is a picture, which stands over the symbol once it is there.
+pub fn Link.emoji(l: Link) -> str { if l.site() is .Some(_) { "" } else { l.icon.clone() } }
+pub fn Link.symbol(l: Link, usual: str) -> str { if l.emoji().is_empty() { usual.clone() } else { "" } }
+
+pub fn link_item(l: Link) -> Item {
+    let tag_words: Vec<str> = ["quicklink"]
+    let tag_disp: Vec<str> = []
+    for t in l.tags { tag_words.push("#$t"); tag_words.push(t.clone()); tag_disp.push("#$t") }
+    let extra = if !tag_disp.is_empty() && !l.app.is_empty() { " · ${std.text.join(tag_disp, " ")} · ${l.app}" }
+        else if !tag_disp.is_empty() { " · ${std.text.join(tag_disp, " ")}" }
+        else if !l.app.is_empty() { " · ${l.app}" }
+        else { "" }
+    Item {
+        kind: .Link, title: l.name.clone(), detail: "${l.link}$extra", target: link_target(l.name)
+        symbol: l.symbol("link"), emoji: l.emoji()
+        words: std.text.join(tag_words, " ")
+    }
+}
+
+/// How a link reads in a list: `github.com`, not the whole address with its gaps.
+pub fn brief(link: str) -> str {
+    let at: Option<u64> = try link.find("://")
+    let .Some(i) = at else { return link.clone() }
+    let rest = link[i + 3..link.len()].clone().replace("www.", "")
+    if labels(link).is_empty() { rest } else { rest.split("/")[0].clone() }
+}
+
+/// Whether `text` contains any ASCII control byte (`< 32` or `127`).
+pub fn has_control_chars(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 { return true }
+    }
+    false
+}
+
+/// Whether a quicklink target uses a safe web scheme (`https:`, `http:`, `mailto:`) or a local non-UNC path.
+pub fn is_safe_link_target(link: str) -> bool {
+    let t = link.trim()
+    if t.is_empty() || has_control_chars(t) || is_unc_path(t) { return false }
+    let low = lower(t)
+    if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:") { return true }
+    if low.contains(":") && !is_abs_path(t) { return false }
+    is_path(t)
+}
+
+/// The web address that `text` is, if it is one: `example.com`, `localhost:3000/x`, `https://a.b`.
+pub fn as_address(text: str) -> Option<str> {
+    if text.is_empty() || text.contains(" ") || text.contains("@") || has_control_chars(text) { return .None }
+    let low = lower(text)
+    if low.starts_with("https://") || low.starts_with("http://") { return if text.len() > 8 { .Some(text.clone()) } else { .None } }
+    if low.contains("://") { return .None }
+    let host = low.split("/")[0].split(":")[0].clone()
+    if host == "localhost" || host == "127.0.0.1" { return .Some("http://$text") }
+    let parts = host.split(".")
+    if parts.len() < 2 { return .None }
+    for part in parts { if part.is_empty() { return .None } }
+    let known = [
+        "com", "net", "org", "io", "dev", "app", "ai", "co", "me", "mv", "gov", "edu", "info", "xyz", "tv", "uk", "us", "eu", "de", "fr", "in", "au", "ca", "jp",
+        "cloud", "tech", "store", "shop", "online", "site", "blog", "page", "so", "to", "gg", "ly", "fm", "biz",
+    ]
+    for end in known { if parts[parts.len() - 1] == end { return .Some("https://$text") } }
+    .None
+}
+
+/// Whether `text` is being typed as a local path (POSIX or Windows, never UNC).
+pub fn is_path(text: str) -> bool { !is_unc_path(text) && (is_abs_path(text) || text.starts_with("~/") || text.starts_with("~\\") || text == "~") }
+
+/// Where the folder of a typed path ends, with its last sign.
+pub fn folder_end(path: str) -> u64 {
+    let cut: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { cut = i + 1 } }
+    cut
+}
+
+/// The name at the end of a path (handles both `/` and `\`).
+pub fn path_name(path: str) -> str {
+    let cut: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if (b == '/' || b == '\\') && i + 1 < path.len() { cut = i + 1 }
+    }
+    path[cut..path.len()].clone()
+}
+
+/// Decodes a Raycast-compatible JSON array of quicklinks, keeping only safe targets with both name and link.
+pub fn parse_links_json(text: str) -> Option<Vec<Link>> {
+    let raw: Option<Vec<Link>> = try std.json.decode<Vec<Link>>(text)
+    let .Some(list) = raw else { return .None }
+    let out: Vec<Link> = []
+    for l in list {
+        let name = l.name.trim()
+        let link = l.link.trim()
+        if !name.is_empty() && is_safe_link_target(link) {
+            let clean_tags = parse_tags_csv(format_tags_csv(l.tags))
+            let clean_app = if is_safe_open_app(l.app) { l.app.trim() } else { "" }
+            out.push(Link { name, link, keyword: lower(l.keyword.trim()), icon: l.icon.trim(), fallback: l.fallback, tags: clean_tags, app: clean_app })
+        }
+    }
+    .Some(out)
+}
+
+/// Merges imported quicklinks into `existing`, keeping existing names intact so an import cannot hijack them.
+pub fn merge_links(existing: Vec<Link>, incoming: Vec<Link>) -> (Vec<Link>, u64) {
+    let out = existing.clone()
+    let count: u64 = 0
+    for l in incoming {
+        let taken = for cur in out {
+            if cur.name == l.name { break true }
+        } else { false }
+        if !taken {
+            out.push(l.clone())
+            count += 1
+        }
+    }
+    (out, count)
+}

@@ -1,0 +1,81 @@
+/// Pure cross-platform panel drag & magnetic snap math (Spotlight / Raycast style).
+namespace vein
+
+/// Magnetic snap distance back to the default home spot (logical pixels).
+pub const SNAP_HOME_PX: f32 = 26.0
+/// Magnetic snap distance to the horizontal screen center line (logical pixels).
+pub const SNAP_CENTER_X_PX: f32 = 16.0
+
+/// Result of applying a drag step relative to the launcher's default home position.
+@derive(Copy, Eq) pub struct PanelSnap {
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    snapped_home: bool = false
+    snapped_center_x: bool = false
+}
+
+fn abs_f32(v: f32) -> f32 { if v < 0.0 { -v } else { v } }
+
+/// Computes the displayed offset `(dx, dy)` from the launcher's home slot, magnetically snapping to
+/// `(0, 0)` within `SNAP_HOME_PX` and to the vertical center axis (`dx == 0`) within `SNAP_CENTER_X_PX`.
+pub fn snap_panel_offset(raw_dx: f32, raw_dy: f32) -> PanelSnap {
+    if abs_f32(raw_dx) <= SNAP_HOME_PX && abs_f32(raw_dy) <= SNAP_HOME_PX {
+        return PanelSnap { dx: 0.0, dy: 0.0, snapped_home: true, snapped_center_x: true }
+    }
+    if abs_f32(raw_dx) <= SNAP_CENTER_X_PX {
+        return PanelSnap { dx: 0.0, dy: raw_dy, snapped_home: false, snapped_center_x: true }
+    }
+    PanelSnap { dx: raw_dx, dy: raw_dy, snapped_home: false, snapped_center_x: false }
+}
+
+/// Messages for dragging and resetting the launcher panel's screen position.
+@derive(Copy, Eq) pub enum PanelMsg {
+    Drag { dx: f32, dy: f32 }
+    End
+    Reset
+    /// Where it could be put. Dragging goes on from there, so it does not stick at the edge.
+    Stands { dx: f32, dy: f32 }
+}
+
+/// Applies a drag step with magnetic snap back to home `(0, 0)` and horizontal center line (`dx == 0`).
+fn State.update_panel_pos(mut s: State, msg: PanelMsg) {
+    match msg {
+        .Drag { dx, dy } => {
+            let snap = snap_panel_offset(s.panel_dx + dx, s.panel_dy + dy)
+            s.panel_dragging = true
+            s.panel_snapped = snap.snapped_home
+            s.panel_dx = snap.dx
+            s.panel_dy = snap.dy
+            s.effects.push(.MovePanel { dx: snap.dx, dy: snap.dy })
+            if snap.snapped_home { s.note = .Some(Note { text: "Snapped to centre" }) }
+            else if s.is_snapped() { s.note = .None }
+        }
+        .End => {
+            s.panel_dragging = false
+            if s.is_snapped() { s.note = .None }
+        }
+        .Stands { dx, dy } => { s.panel_dx = dx; s.panel_dy = dy }
+        .Reset => {
+            s.panel_dragging = false
+            s.panel_snapped = true
+            s.panel_dx = 0.0
+            s.panel_dy = 0.0
+            s.effects.push(.MovePanel { dx: 0.0, dy: 0.0 })
+            s.note = .Some(Note { text: "Launcher centred" })
+        }
+    }
+}
+
+/// Clamps a target panel origin `(x, y)` inside the visible display bounds `[vx, vy, vw, vh]` so the panel can never be dragged off-screen.
+pub fn clamp_panel_origin(x: f32, y: f32, width: f32, height: f32, vis_x: f32, vis_y: f32, vis_w: f32, vis_h: f32) -> (f32, f32) {
+    let pad: f32 = 12.0
+    let min_x = vis_x + pad
+    let max_x = if vis_w > width + pad * 2.0 { vis_x + vis_w - width - pad } else { vis_x }
+    let min_y = vis_y + pad
+    let max_y = if vis_h > height + pad * 2.0 { vis_y + vis_h - height - pad } else { vis_y }
+    let cx = if x < min_x { min_x } else if x > max_x { max_x } else { x }
+    let cy = if y < min_y { min_y } else if y > max_y { max_y } else { y }
+    (cx, cy)
+}
+
+fn State.is_snapped(s: State) -> bool { s.note is .Some(n) && n.text == "Snapped to centre" }

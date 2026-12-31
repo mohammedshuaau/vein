@@ -1,0 +1,168 @@
+/// The saving thread. It writes what the loop asks for, one after the other, so that a slow disk or a keychain that asks somebody never holds the window,
+/// and an older text never lands on a newer one.
+namespace vein
+
+/// Gives the thread what came together since the last turn.
+fn hand_over(saves: std.sync.Channel<SaveJob>, mut s: State) {
+    if s.outbox.is_empty() { return }
+    let next = std.mem.take(mut s.outbox)
+    for job in next { if saves.send(job.clone()) is .Err { return } }
+}
+
+fn run_saver(room: MediaRoom, saves: std.sync.Channel<SaveJob>, syncs: std.sync.Channel<SyncEffect>, answers: std.sync.Channel<Answer>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
+    let held = SaverHeld {}
+    loop {
+        let next: Option<SaveJob> = try saves.recv()
+        // The disk can have room again by now.
+        let .Some(job) = move next else { held.try_again(room.home, true); held.try_again(room.home, false); return }
+        if save_one(room, job, syncs, mut held) is .Some(answer) { if answers.send(answer) is .Err { return }; Native.post(EV_WORK) }
+    }
+}
+
+fn save_file(home: str, name: str, text: str, encrypt: bool) -> SaveEnd needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } { save_vault_text(home, name, text, encrypt) }
+
+/// What the thread keeps between two jobs.
+struct SaverHeld {
+    /// Whether every copy since the last word to the sync thread was saved.
+    copied: bool = true
+    /// The newest text of each file that could not be saved. It is tried again, and until then the other computers must not hear of it: the next start
+    /// would read the older file and take the difference for a deletion.
+    failed: Vec<SaveJob> = []
+}
+
+fn SaverHeld.forget(mut h: SaverHeld, file: str) { h.failed.retain({ j => match j { .File { name, .. } => name != file, _ => false } }) }
+
+fn SaverHeld.lacks(h: SaverHeld, file: str) -> bool { for j in h.failed { if j is .File { name, .. } && name == file { break true } } else { false } }
+
+/// Only those that need the keychain, or only those that do not, so that nobody is asked for a file that has nothing to do with it.
+fn SaverHeld.try_again(mut h: SaverHeld, home: str, sealed: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
+    for j in std.mem.take(mut h.failed) {
+        let .File { name, text, encrypt } = j else { continue }
+        if encrypt != sealed || save_file(home, name, text, encrypt) != .Saved { h.failed.push(j.clone()) }
+    }
+}
+
+fn SaverHeld.save(mut h: SaverHeld, home: str, job: SaveJob) -> SaveEnd needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
+    let .File { name, text, encrypt } = job else { return .Saved }
+    h.forget(name)
+    let end = save_file(home, name, text, encrypt)
+    if end != .Saved { h.failed.push(job.clone()) } else if !h.failed.is_empty() { h.try_again(home, encrypt) }
+    end
+}
+
+fn save_one(room: MediaRoom, job: SaveJob, syncs: std.sync.Channel<SyncEffect>, mut held: SaverHeld) -> Option<Answer> needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
+    let home = room.home.clone()
+    match job {
+        .File { .. } => { let end = held.save(home, job); if end == .Saved { .None } else { .Some(.NotSaved { end }) } }
+        .Parts { run, files } => {
+            for f in files { let _ = held.save(home, f) }
+            if !held.failed.is_empty() { held.try_again(home, true); held.try_again(home, false) }
+            if for name in SHARED_FILES { if held.lacks(name) { break true } } else { false } {
+                return .Some(.Sync { msg: .Failed { run, why: "Not everything here could be saved, so nothing is told to the others yet. Check the free space and the keychain" } })
+            }
+            let _ = syncs.send(.Keep { run })
+            .None
+        }
+        .Clip { clip, full, encrypt, replaces } => {
+            let end = save_clip(home, clip, full, encrypt)
+            if end != .Saved { held.copied = false; return .Some(.NotSaved { end }) }
+            if replaces != 0 { let _ = drop_clip_files(home, replaces) }
+            .None
+        }
+        .Copies { run, mine, encrypt } => {
+            let all = held.copied
+            held.copied = true
+            if !all { return .Some(.Sync { msg: .ClipsLost { run } }) }
+            let _ = syncs.send(.KeepClips { run, mine: mine.clone(), encrypt })
+            .None
+        }
+        .DropClip { id } => if drop_clip_files(home, id) { .None } else { .Some(.ClipsLeft { left: 0, stuck: 1 }) }
+        .ClearClips { pinned } => { let (left, stuck) = clear_clips_on_disk(home, pinned); if left + stuck == 0 { .None } else { .Some(.ClipsLeft { left, stuck }) } }
+        .ReadClips { turn } => { drop_stray_clips(home); let (found, whole) = read_all_clips(home); .Some(.Clips { found, whole, turn }) }
+        .ReadTexts { clips, then, turn, asked } => {
+            let texts: Vec<str> = []
+            for c in clips { if whole_clip(home, c) is .Some(t) { texts.push(t) } else { break } }
+            .Some(.ClipTexts { texts: if texts.len() == clips.len() { .Some(texts) } else { .None }, clips: clips.clone(), then, turn, asked })
+        }
+        .EncryptClips => .Some(.ClipsEncrypted { failed: encrypt_clips(home) })
+        .ReadLinks { after } => {
+            // What is in memory is newer than the file.
+            if held.lacks("links.json") { return .None }
+            let path = "${data_folder(home)}/links.json"
+            let unread = false
+            let found = load_or_tell<Vec<Link>>(path, mut unread)
+            .Some(.LinksRead { unread, found, after })
+        }
+        .ReadSnippets { after } => {
+            if held.lacks("snippets.json") { return .None }
+            let path = "${data_folder(home)}/snippets.json"
+            let unread = false
+            let found = load_or_tell<Vec<Snippet>>(path, mut unread)
+            .Some(.SnippetsRead { unread, found, after })
+        }
+        .ForgetFailed => { held.failed = []; .None }
+        .DeleteEverything { require_auth, provider_ids } => {
+            if syncs.send(.DeleteEverything { require_auth, provider_ids: provider_ids.clone() }) is .Err { return .Some(.EverythingDeleted { ok: false, reason: "Could not start. Reopen Vein" }) }
+            .None
+        }
+    }
+}
+
+/// What waited while somebody was asked whether everything should go. After a no it is saved, although Vein is quitting.
+fn save_what_waited(home: str, mut s: State) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
+    let held = SaverHeld {}
+    s.end_deleting(false)
+    for job in std.mem.take(mut s.outbox) {
+        if job is .File { .. } { let _ = held.save(home, job) }
+        if job is .Clip { clip, full, encrypt, .. } { let _ = save_clip(home, clip, full, encrypt) }
+        if job is .DropClip { id } { let _ = drop_clip_files(home, id) }
+        if job is .ClearClips { pinned } { let _ = clear_clips_on_disk(home, pinned) }
+    }
+}
+
+struct ClipAnswer { clips: Vec<Clip>, then: ClipUse, turn: u64, asked: u64 }
+
+/// After so long the app in front can be another one.
+const PASTE_WITHIN_NS: u64 = 3_000_000_000
+
+fn clips_left_words(left: u64, stuck: u64) -> str {
+    if left > 0 { "$left copies are locked, so they are still there. Allow the keychain and clear again" } else { "${how_many(stuck, "copy", "copies")} could not be deleted. Check the rights of Vein's folder" }
+}
+
+/// Uses copies whose text was read. A long one that is not whole any more is not used at all, because half a text looks like all of it.
+fn use_texts(texts: Option<Vec<str>>, a: ClipAnswer, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { std.sys.Clock, ui.WindowHost, Native } {
+    let (clips, then) = (a.clips.clone(), a.then)
+    let .Some(all) = texts else { if then != .Now { say_trouble("The rest of this copy cannot be read, so it was not used", mut r, mut s) }; return }
+    if all.is_empty() || clips.is_empty() { return }
+    let (text, c) = (all[0].clone(), clips[0].clone())
+    let puts = match then { .Put { .. } | .Queue | .Markdown { .. } | .Json { .. } => true, _ => false }
+    // Something newer was copied or used meanwhile, and that must not be lost.
+    if puts && a.turn != s.clip_use { say_trouble("Reading that copy took too long, so it was not used", mut r, mut s); return }
+    let soon = std.sys.Clock.now() - a.asked < PASTE_WITHIN_NS
+    let wants = match then { .Put { paste } | .Markdown { paste } | .Json { paste } => paste, _ => false }
+    // What goes there as a copy of its own. An entry that is put back is known already.
+    let own = match then { .Queue => std.text.join(all, "\n"), .Markdown { .. } => clip_as_markdown(c, text), .Json { .. } => clip_as_json(c, text), _ => "" }
+    let done = match then {
+        .Put { .. } => {
+            let put = Native.copy(std.bytes.of_str(text)) == 1
+            if put { s.clip_whole = .Some((c.id, text.clone())) } else { s.forget_now(); say_trouble("This copy could not be put back. Try again", mut r, mut s) }
+            put
+        }
+        .Queue => {
+            let put = copy_text(own, .Judged, mut r, mut s)
+            if put { tell(mut r, mut s, .Polish { msg: .QueueCopied { ids: [c.id for c in a.clips] } }) }
+            put
+        }
+        .Markdown { .. } => copy_text(own, .Judged, mut r, mut s)
+        .Json { .. } => copy_text(own, .Judged, mut r, mut s)
+        .Show => { tell(mut r, mut s, .ClipText { id: c.id, text }); false }
+        .Edit => { tell(mut r, mut s, .Polish { msg: .EditClipReady { id: c.id, text } }); false }
+        // Something else can have been copied while this was read.
+        .Now => { if s.clip_of_now() is .Some(now) && now.id == c.id { s.clip_whole = .Some((c.id, text)) }; false }
+    }
+    if !done || (wants && soon && paste_now(0)) { return }
+    if !own.is_empty() { s.note_own_copy(own, .Judged) }
+    if !wants { return }
+    if soon { say_aside(Note { text: COPIED_ONLY }, mut r, mut s) } else { say_aside(Note { text: "Copied. It was not pasted, because reading it took too long" }, mut r, mut s) }
+}

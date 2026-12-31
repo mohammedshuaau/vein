@@ -1,0 +1,148 @@
+/// The clipboard between computers: what may travel, what is new, and what a deletion means.
+namespace vein
+
+fn own_copy(id: u64, text: str) -> Clip { Clip { id, at: id / 1000, app: "Notes", app_id: "com.example.notes", ..text_clip(text) } }
+
+fn on_its_way(id: u64, text: str) -> SharedClip { SharedClip { id, kind: clip_kind(text), text: text.clone(), app: "Notes" } }
+
+fn from_desk(count: u64, clips: Vec<SharedClip>, gone: Vec<GoneClip>) -> ClipsFile { ClipsFile { device: DEV_B, name: "Attic", count, clips: clips.clone(), gone: gone.clone() } }
+
+fn came_texts(n: ClipsNews) -> Vec<str> { [a.shared.text.clone() for a in n.came] }
+
+test "only text, links, colours and pictures of this computer travel, and nothing personal" {
+    let list: Vec<Clip> = [
+        own_copy(9_000, "hello"), own_copy(8_000, "https://example.org"), own_copy(7_000, "#ff0000")
+        Clip { id: 6_000, kind: "files", text: "/home/me/plan.txt", size: 17 }
+        Clip { sensitive: "Email", ..own_copy(5_000, "ada@example.org") }
+        Clip { from: "Attic", born: 4, ..own_copy(4_000, "from elsewhere") }
+        own_copy(3_000, "ghp_abcdefghijklmnopqrstuvwxyz0123456789")
+        Clip { id: 2_000, kind: "image", width: 3, height: 2 }
+        Clip { size: SHARED_TEXT + 1, ..own_copy(1_000, "far too long") }
+    ]
+    assert [c.id for c in clips_to_share(clips_to_offer([hold(c.clone()) for c in list], []))] == [9_000, 8_000, 7_000, 2_000]
+}
+
+test "an entry that got its label only in a later version, or whose app is ignored now, stays" {
+    let old = own_copy(9_000, "ada@example.org")
+    assert old.sensitive.is_empty() && clips_to_share(clips_to_offer([hold(old)], [])).is_empty()
+    assert clips_to_share(clips_to_offer([hold(own_copy(9_000, "hello"))], ["COM.example.notes"])).is_empty()
+}
+
+test "the last used are shared, whatever their order, and not without end" {
+    let many: Vec<Clip> = [own_copy(1_299 - i, "copy $i") for i in 0..300u64]
+    let out = clips_to_share(clips_to_offer([hold(c.clone()) for c in many], []))
+    assert out.len() == 100 && out[0].id == 1_299 && out[99].id == 1_200
+    let pictures: Vec<Clip> = [Clip { id: i + 1, kind: "image", width: 1, height: 1 } for i in 0..40u64]
+    assert clips_to_share(clips_to_offer([hold(c.clone()) for c in pictures], [])).len() == 10
+    let large: Vec<Clip> = [Clip { size: SHARED_TEXT, ..own_copy(1_000 + i, "large $i") } for i in 0..60u64]
+    assert clips_to_share(clips_to_offer([hold(c.clone()) for c in large], [])).len() == 20
+}
+
+test "a copy comes once, and not again after it was let go of here" {
+    let first = news_of_clips(ClipsBook {}, [from_desk(1, [on_its_way(5_000, "one")], [])], 0)
+    assert came_texts(first) == ["one"]
+    let again = news_of_clips(first.book, [from_desk(2, [on_its_way(6_000, "two"), on_its_way(5_000, "one")], [])], 0)
+    assert came_texts(again) == ["two"]
+    assert came_texts(news_of_clips(again.book, [from_desk(2, [on_its_way(6_000, "two"), on_its_way(5_000, "one")], [])], 0)).is_empty()
+}
+
+test "a copy that comes back into the file of the other computer is not taken again" {
+    let first = news_of_clips(ClipsBook {}, [from_desk(1, [on_its_way(5_000, "one"), on_its_way(6_000, "two")], [])], 0)
+    let without = news_of_clips(first.book, [from_desk(2, [on_its_way(6_000, "two")], [])], 0)
+    assert came_texts(news_of_clips(without.book, [from_desk(3, [on_its_way(5_000, "one")], [])], 0)).is_empty()
+    // What is remembered has an end too.
+    let book = ClipsBook { others: [ClipsSeen { device: DEV_B, count: 1, ids: [i + 1 for i in 0..500u64] }] }
+    assert news_of_clips(book, [from_desk(2, [on_its_way(9_000, "new")], [])], 0).book.others[0].ids.len() == 500
+}
+
+test "an old file that somebody puts back changes nothing" {
+    let now = news_of_clips(ClipsBook {}, [from_desk(7, [on_its_way(6_000, "new")], [])], 0)
+    let old = news_of_clips(now.book, [from_desk(6, [on_its_way(5_000, "deleted long ago")], [GoneClip { mark: "x", at: 9 }])], 0)
+    assert old.came.is_empty() && old.gone.is_empty() && old.book == now.book
+}
+
+test "what was deleted on any computer does not come from another" {
+    let gone = gone_clip(own_copy(5_000, "one"))
+    let files: Vec<ClipsFile> = [from_desk(1, [on_its_way(5_000, "one"), on_its_way(5_500, "two")], []), ClipsFile { device: DEV_C, name: "Studio", count: 1, gone: [gone.clone()] }]
+    let n = news_of_clips(ClipsBook {}, files, 0)
+    assert came_texts(n) == ["two"] && n.gone == [gone.clone()]
+    assert news_of_clips(n.book, files, 0).gone.is_empty()
+    assert came_texts(news_of_clips(ClipsBook { gone: [gone] }, [from_desk(1, [on_its_way(5_000, "one")], [])], 0)).is_empty()
+}
+
+test "a deletion means the same text copied up to then, and not a later copy" {
+    let gone: Vec<GoneClip> = [gone_clip(own_copy(5_000, "one"))]
+    assert is_gone(gone, own_copy(4_000, "one")) && is_gone(gone, own_copy(5_000, "one"))
+    assert !is_gone(gone, own_copy(5_001, "one")) && !is_gone(gone, own_copy(4_000, "two"))
+    let picture = Clip { id: 7_000, kind: "image", width: 3, height: 2 }
+    let there = Clip { id: 7_009, born: 7_000, from: "Desk", kind: "image", width: 3, height: 2 }
+    assert is_gone([gone_clip(picture)], there) && !is_gone([gone_clip(picture)], Clip { born: 6_999, ..there.clone() })
+}
+
+test "what is older than the history here is left out" {
+    assert came_texts(news_of_clips(ClipsBook {}, [from_desk(1, [on_its_way(5_000, "old"), on_its_way(9_000, "new")], [])], 8_000)) == ["new"]
+}
+
+test "a picture that is still on its way is looked for again" {
+    let n = news_of_clips(ClipsBook {}, [from_desk(1, [SharedClip { id: 5_000, kind: "image", w: 2, h: 2 }], [])], 0)
+    let book = n.book.clone()
+    book.not_yet(n.came[0])
+    assert news_of_clips(book, [from_desk(1, [SharedClip { id: 5_000, kind: "image", w: 2, h: 2 }], [])], 0).came.len() == 1
+}
+
+test "files that cannot be right are refused, and entries that cannot be right are left out" {
+    let good = clips_file_text(from_desk(1, [on_its_way(5_000, "one")], []))
+    assert read_clips_file(good, DEV_B) is .Some(_) && read_clips_file(good, DEV_C) is .None
+    assert read_clips_file("", DEV_B) is .None && read_clips_file("{}", DEV_B) is .None && read_clips_file(clips_file_text(from_desk(0, [], [])), DEV_B) is .None
+    assert read_clips_file(clips_file_text(from_desk(1, [on_its_way(1_000 + i, "a") for i in 0..101u64], [])), DEV_B) is .None
+    let odd: Vec<SharedClip> = [on_its_way(0, "no time"), on_its_way(5, "  "), on_its_way(6, "482910"), on_its_way(7, "ada@example.org"), SharedClip { app: "a\nb", ..on_its_way(8, "app") }
+        SharedClip { id: 9, kind: "image" }
+        SharedClip { id: 10, kind: "image", w: 5, h: 70_000 }, on_its_way(TIME_MAX * 1000, "far away"), on_its_way(11, "fine")]
+    if read_clips_file(clips_file_text(ClipsFile { name: "At\ntic", ..from_desk(1, odd, []) }), DEV_B) is .Some(f) { assert [c.id for c in f.clips] == [11] && f.name == "At tic" } else { assert false }
+}
+
+test "names of files are exact, and tell copies from everything else" {
+    assert is_clips_file("$DEV_A.clips") && !is_clips_file("$DEV_A (Conflict).clips") && !is_clips_file("../$DEV_A.clips") && !is_clips_file("$DEV_A.vault") && !is_clips_file("ééééééééé.clips")
+    assert is_clip_picture("$DEV_A-123.clip") && !is_clip_picture("$DEV_A-12/3.clip") && !is_clip_picture("$DEV_A-.clip") && !is_clip_picture("$DEV_A.clips") && !is_clip_picture("$DEV_A-é.clip")
+    assert clip_picture_name(DEV_A, 123) == "$DEV_A-123.clip" && clips_file_name(DEV_A) == "$DEV_A.clips"
+    // An older Vein in the same folder takes none of them for its own.
+    assert !is_sync_file("$DEV_A.clips") && !is_sync_file("$DEV_A-123.clip") && is_shared_file("$DEV_A-123.clip") && is_shared_file("$DEV_A.vault")
+}
+
+test "a picture that never opens is given up after some tries" {
+    let b = ClipsBook {}
+    for i in 0..4u64 { let _ = i; assert b.try_again("x") }
+    assert !b.try_again("x") && b.try_again("y")
+}
+
+test "two long texts that only begin alike are two" {
+    let start = "a".repeat(5_000)
+    let (a, b) = (own_copy(5_000, "${start}one"), own_copy(4_000, "${start}two"))
+    assert !same_content(a, b) && !is_gone([gone_clip(a)], b) && is_gone([gone_clip(a)], a)
+    // An entry of an older version has no fingerprint of the whole.
+    assert same_content(a, Clip { whole: "", ..b.clone() })
+}
+
+test "a long text is cut only between letters, and comes whole" {
+    let text = "é".repeat(5_000)
+    let c = Arriving { device: DEV_B, name: "", shared: on_its_way(9_000, text) }.as_clip(3, 5_000)
+    assert c.long && c.size == 10_000 && c.text.len() <= CLIP_TEXT && c.at == 5 && c.born == 9_000 && c.from == "another computer"
+    assert clip_mark(c) == clip_mark(own_copy(9_000, text))
+}
+
+test "only so many deletions and computers are remembered, and the number of a file only grows" {
+    let b = ClipsBook {}
+    b.add_gone([GoneClip { mark: "m$i", at: i } for i in 0..600u64])
+    b.add_gone([GoneClip { mark: "m599", at: 599 }])
+    assert b.gone.len() == 500 && b.gone[0].at == 100 && b.gone[499].at == 599
+    let files: Vec<ClipsFile> = [ClipsFile { device: "00000000000000${10 + i}", count: 1 } for i in 0..40u64]
+    assert news_of_clips(ClipsBook {}, files, 0).book.others.len() == 32
+    assert next_count(ClipsBook { count: 5 }, 3) == 6 && next_count(ClipsBook {}, 1_000) == 1_000
+}
+
+test "what was said changes with every entry, deletion and name, and not by using an entry again" {
+    let list: Vec<Clip> = [own_copy(5_000, "one")]
+    let said = clips_said("Desk", list, [])
+    assert said == clips_said("Desk", [Clip { at: 99, times: 7, pinned: true, ..own_copy(5_000, "one") }], [])
+    assert said != clips_said("Attic", list, []) && said != clips_said("Desk", list, [gone_clip(list[0])]) && said != clips_said("Desk", [], [])
+}

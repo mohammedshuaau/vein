@@ -1,0 +1,74 @@
+/// Schedules only flag items for review. The ordinary approval path owns every run.
+namespace vein
+
+fn State.choose_schedule(mut s: State, remove: bool, mut cmds: ui.Cmds<Msg>) {
+    let options: Vec<Choice> = []
+    for recipe in s.automations.list {
+        if remove && !(for entry in s.prefs.daily { if entry.name == recipe.name { break true } } else { false }) { continue }
+        options.push(Choice { title: recipe.name.clone(), value: recipe.digest() })
+    }
+    if options.is_empty() { return }
+    let fields: Vec<Argument> = [choices("Automation", options)]
+    let values: Vec<str> = [options[0].value.clone()]
+    if !remove { fields.push(Argument { placeholder: "Time, such as 9:00 AM" }); values.push("") }
+    let title = if remove { "Stop Daily Review" } else { "Schedule Daily Review" }
+    s.show_form(.ScheduleRecipe { remove }, title, fields, values, mut cmds)
+}
+
+fn State.submit_schedule(mut s: State, remove: bool, mut cmds: ui.Cmds<Msg>) {
+    for recipe in s.automations.list.clone() {
+        if recipe.digest() != s.values[0] { continue }
+        let keep = [entry.clone() for entry in s.prefs.daily if entry.name != recipe.name]
+        if !remove {
+            let .Some(minute) = parse_hm_minutes(read_hm(s.values[1]) ?? "") else { s.recipe_error("Write a time such as 9:00 AM or 21:00"); return }
+            keep.push(DailyReview { name: recipe.name.clone(), digest: recipe.digest(), minute })
+        }
+        s.prefs.daily = keep
+        s.automations.delay = .None
+        if remove { s.effects.push(.SavePrefs) }
+        if !s.prefs.daily.is_empty() { s.effects.push(.ReadScheduleClock) }
+        s.settle(if remove { "Daily review stopped" } else { "Daily review scheduled" })
+        s.focus_recipes(mut cmds)
+        return
+    }
+    s.recipe_error("Automation changed. Reopen the schedule and choose again.")
+}
+
+fn State.check_schedules(mut s: State) {
+    let keep: Vec<DailyReview> = []
+    for recipe in s.automations.list {
+        for entry in s.prefs.daily {
+            if entry.name == recipe.name && entry.minute < DAY_SECONDS / MINUTE_SECONDS && entry.digest == recipe.digest() {
+                keep.push(entry.clone())
+                break
+            }
+        }
+    }
+    if keep.len() != s.prefs.daily.len() {
+        s.prefs.daily = keep
+        s.effects.push(.SavePrefs)
+        s.note = .Some(Note { text: "Schedules removed for changed or missing automations." })
+    }
+    s.automations.delay = .None
+    if !s.prefs.daily.is_empty() { s.effects.push(.ReadScheduleClock) }
+}
+
+fn State.advance_schedules(mut s: State, now: u64, offset: i64) {
+    s.automations.delay = .None
+    if s.prefs.daily.is_empty() || s.automations.list.is_empty() { return }
+    let local = now.to_i64() + offset
+    if local < 0 { return }
+    let delay = DAY_SECONDS
+    let previous = s.prefs.daily.clone()
+    for i in 0..s.prefs.daily.len() {
+        let wait = s.prefs.daily[i].advance(local.to_u64())
+        if wait < delay { delay = wait }
+        if !previous[i].due && s.prefs.daily[i].due { s.hud = .Some(Note { text: "Open Automations for review" }) }
+    }
+    s.automations.delay = .Some(s.real_wait(delay))
+    if previous != s.prefs.daily {
+        s.effects.push(.SavePrefs)
+        s.reindex()
+        if s.place == .Automations && s.page == .List { s.refresh() }
+    }
+}

@@ -1,0 +1,29 @@
+/// Zero-dependency Blood 0.0.22 kit for Vein interactive extensions (`EXT-30`, JSON-RPC 2.0 over stdin/stdout).
+namespace vein_ext
+
+@derive(Eq, std.Json) pub struct Action { title: str = "", @std.Json(rename: "do") kind: str = "", target: str = "", icon: str = "" }
+@derive(Eq, std.Json) pub struct Item { id: str = "", title: str = "", subtitle: str = "", icon: str = "", accessory: str = "", markdown: str = "", actions: Vec<Action> = [] }
+@derive(Eq, std.Json) pub struct Field { name: str = "", title: str = "", @std.Json(rename: "type") kind: str = "text", value: str = "", placeholder: str = "", required: bool = false }
+
+@derive(std.Json) struct ListRes { view: str = "list", title: str = "", live: bool = false, items: Vec<Item> = [] }
+@derive(std.Json) struct GridRes { view: str = "grid", title: str = "", columns: u64 = 3, items: Vec<Item> = [] }
+@derive(std.Json) struct FormRes { view: str = "form", title: str = "", submit_title: str = "Submit", fields: Vec<Field> = [], form: str = "" }
+@derive(std.Json) struct DoneRes { message: str = "", close: bool = false, refresh: bool = false }
+@derive(std.Json) struct Env<T: std.Json> { jsonrpc: str = "2.0", id: u64 = 0, result: T }
+
+pub fn reply_list(id: u64, title: str, items: Vec<Item>, live: bool = false) -> str {
+    std.json.encode(Env { id, result: ListRes { title: title.clone(), live, items: items.clone() } })
+}
+
+pub fn reply_grid(id: u64, title: str, columns: u64, items: Vec<Item>) -> str {
+    std.json.encode(Env { id, result: GridRes { title: title.clone(), columns: std.num.clamp<u64>(columns, 2, 4), items: items.clone() } })
+}
+
+/// `form` is a name for it, which comes back with what was filled in.
+pub fn reply_form(id: u64, title: str, submit_title: str, fields: Vec<Field>, form: str = "") -> str {
+    std.json.encode(Env { id, result: FormRes { title: title.clone(), submit_title: submit_title.clone(), fields: fields.clone(), form: form.clone() } })
+}
+
+pub fn reply_done(id: u64, message: str, close: bool = false, refresh: bool = false) -> str {
+    std.json.encode(Env { id, result: DoneRes { message: message.clone(), close, refresh } })
+}

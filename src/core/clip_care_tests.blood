@@ -1,0 +1,57 @@
+/// The history when copies, deletions and answers cross each other.
+namespace vein
+
+fn holding(ids: Vec<u64>) -> State {
+    let s = State.new(Prefs { clipboard: true }, [])
+    for id in ids { send(mut s, .Copied { clip: Clip { id, at: id, ..text_clip("text $id") } }) }
+    s
+}
+
+test "after something that was not kept nobody knows what is on the clipboard" {
+    let s = holding([5])
+    assert s.copied_now() == "text 5"
+    send(mut s, .CopyNotKept)
+    assert s.copied_now().is_empty()
+    send(mut s, .Copied { clip: Clip { id: 6, at: 6, ..text_clip("text 6") } })
+    assert s.copied_now() == "text 6"
+    s.set_clipboard(false)
+    s.set_clipboard(true)
+    assert s.copied_now().is_empty()
+    let first = s.clips[0].clip.clone()
+    s.use_clip(first, false)
+    assert s.copied_now() == "text 6"
+}
+
+test "an entry that was deleted while the disk was read does not come back" {
+    let s = holding([5, 6])
+    let read = [h.clip.clone() for h in s.clips]
+    s.drop_clip(5)
+    s.load_clips(read, true)
+    assert s.clips.len() == 1 && s.clips[0].clip.id == 6
+}
+
+test "a picture that was saved late goes below what was copied after it" {
+    let s = holding([5])
+    send(mut s, .Copied { clip: Clip { id: 4, at: 3, kind: "image" } })
+    assert s.clips.len() == 2 && s.clips[0].clip.id == 5 && s.copied_now() == "text 5"
+}
+
+test "a long text stays whole when the same one comes from another computer" {
+    let s = State.new(Prefs { clipboard: true }, [])
+    let long = "word ".repeat(2_000)
+    send(mut s, .Copied { clip: Clip { id: 5, at: 5, ..text_clip(long) }, full_text: long.clone() })
+    assert s.copied_now() == long
+    let again = Clip { id: 9, at: 9, ..text_clip(long) }
+    let _ = s.replace_same(mut again)
+    s.place_clip(again)
+    assert s.copied_now() == long
+}
+
+test "the queue is emptied only by what was really copied" {
+    let s = holding([5, 6])
+    s.clip_queue = [5, 6]
+    s.copy_all_queued()
+    assert s.clip_queue.len() == 2
+    send(mut s, .Polish { msg: .QueueCopied { ids: [5, 6] } })
+    assert s.clip_queue.is_empty()
+}

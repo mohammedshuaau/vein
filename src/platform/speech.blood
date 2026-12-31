@@ -1,0 +1,36 @@
+/// How keys are said aloud. Screen readers know the signs on a Mac's keys badly or not at all.
+namespace vein
+
+/// Signs that stand for keys, and what they are called.
+const KEY_WORDS: [(str, str); 13] = [
+    ("⌘", "Command"), ("⌥", "Option"), ("⌃", "Control"), ("⇧", "Shift"), ("↩", "Return"), ("⇥", "Tab"), ("⌫", "Delete")
+    ("↑", "Up Arrow"), ("↓", "Down Arrow"), ("←", "Left Arrow"), ("→", "Right Arrow"), ("Esc", "Escape"), (",", "Comma")
+]
+
+/// The name of one key, as it is said.
+pub fn key_word(sign: str) -> str {
+    for (own, word) in KEY_WORDS { if own == sign { return word.clone() } }
+    sign.clone()
+}
+
+/// The names of keys that are pressed together.
+pub fn key_words(keys: Vec<str>) -> str { std.text.join([key_word(k) for k in keys], " ") }
+
+/// A sentence with the signs of keys written out. Arrows stay, because they are said and often mean something else.
+pub fn sayable(text: str) -> str {
+    let out = text.clone()
+    for (sign, word) in KEY_WORDS { if !is_arrow(sign) && sign.len() > 1 && sign != "Esc" && out.contains(sign) { out = out.replace(sign, word) } }
+    out
+}
+
+fn is_arrow(sign: str) -> bool { sign == "↑" || sign == "↓" || sign == "←" || sign == "→" }
+
+/// Whether a letter is a sign that is said wrongly or not at all: that of a key, or a letter of a font with icons.
+pub fn is_unsayable(letter: u32) -> bool {
+    if (letter >= 0xE000 && letter <= 0xF8FF) || letter >= 0xF0000 { return true }
+    for (sign, _) in KEY_WORDS {
+        if is_arrow(sign) || sign.len() < 2 || sign == "Esc" { continue }
+        for c in sign.chars() { let n: u32 = c; if n == letter { return true } }
+    }
+    false
+}

@@ -1,0 +1,33 @@
+/// Finding programs, with folders of the test's own.
+namespace vein
+
+test "a program that is not found is never started by its bare name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-programs")?
+        defer { let _ = try dir.close() }
+        let here = dir.path().replace("\\", "/")
+        let windows = std.os.target() is .Windows
+        // A program that every such system has, and its folder.
+        let (name, place) = if windows { ("cmd.exe", "C:/Windows/System32") } else { ("ls", "/bin") }
+        assert resolve_program(name, here).is_empty() && resolve_program(name, "").is_empty()
+        assert resolve_program(name, place) == "$place/$name"
+        // A folder that is not named in full depends on where Vein happens to be.
+        for loose in [".", "bin", "../bin"] { assert resolve_program(name, loose).is_empty() }
+        assert resolve_program(name, ".${path_sep()}$here${path_sep()}$place") == "$place/$name"
+    }
+}
+
+test "what runs in an extension still learns how to reach the screen" {
+    let env = safe_child_env("/usr/bin", [("XAUTHORITY", "/run/x"), ("SECRET_TOKEN", "no")], [])
+    assert env.contains("XAUTHORITY=/run/x") && !env.contains("SECRET_TOKEN=no")
+}
+
+test "apps of the Store are found by the name that Windows gives them" {
+    provide { std.sys.Host } {
+        if !(std.os.target() is .Windows) { return }
+        let place = "${std.sys.Env.var("LOCALAPPDATA") ?? ""}/Microsoft/WindowsApps"
+        let there: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(place) ?? []]
+        if there.contains("wt.exe") { assert resolve_program("wt.exe", place) == "$place/wt.exe" }
+        assert resolve_program("vein-no-such.exe", place).is_empty()
+    }
+}

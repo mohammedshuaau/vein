@@ -1,0 +1,334 @@
+/// Cron expression writer & explainer (`DEV-10`) and bidirectional timestamp converter (`DEV-11`).
+namespace vein
+
+struct CronSpec {
+    expr: str
+    mins: Vec<bool>
+    hours: Vec<bool>
+    doms: Vec<bool>
+    months: Vec<bool>
+    dows: Vec<bool>
+    dom_any: bool
+    dow_any: bool
+}
+
+/// Parses a 5-field cron expression (or plain-language preset), explains it, and lists the next 5 runs.
+pub fn dev_cron_explain(input: str, now_s: u64, tz_offset_s: i64) -> DevOut {
+    let raw = input.trim()
+    if raw.is_empty() {
+        let presets = std.text.join([
+            "Enter a 5-field cron expression or preset:"
+            "  */5 * * * *     Every 5 minutes"
+            "  0 9 * * 1-5     Weekdays at 9:00 AM"
+            "  0 0 * * *       Every day at midnight"
+            "  @hourly, @daily, @weekly, @monthly, @yearly"
+        ], "\n")
+        return DevOut { ok: false, text: presets, copy: "" }
+    }
+    let expr = expand_cron_preset(raw)
+    let parts = [p.clone() for p in expr.replace("\t", " ").split(" ") if !p.is_empty()]
+    if parts.len() != 5 {
+        return DevOut { ok: false, text: "Invalid cron “$raw”: expected 5 fields (minute hour day-of-month month day-of-week).", copy: "" }
+    }
+    let .Some(mins) = parse_cron_field(parts[0], 0, 59, false) else { return DevOut { ok: false, text: "Invalid minute field: ${parts[0]} (expected 0–59)", copy: "" } }
+    let .Some(hours) = parse_cron_field(parts[1], 0, 23, false) else { return DevOut { ok: false, text: "Invalid hour field: ${parts[1]} (expected 0–23)", copy: "" } }
+    let .Some(doms) = parse_cron_field(parts[2], 1, 31, false) else { return DevOut { ok: false, text: "Invalid day-of-month field: ${parts[2]} (expected 1–31)", copy: "" } }
+    let .Some(months) = parse_cron_field(replace_month_names(parts[3]), 1, 12, false) else { return DevOut { ok: false, text: "Invalid month field: ${parts[3]} (expected 1–12 or JAN–DEC)", copy: "" } }
+    let .Some(dows) = parse_cron_field(replace_dow_names(parts[4]), 0, 7, true) else { return DevOut { ok: false, text: "Invalid day-of-week field: ${parts[4]} (expected 0–7 or SUN–SAT)", copy: "" } }
+    let spec = CronSpec { expr: expr.clone(), mins, hours, doms, months, dows, dom_any: parts[2].starts_with("*"), dow_any: parts[4].starts_with("*") }
+    let summary = explain_cron_fields(parts)
+    let lines: Vec<str> = ["Cron:    $expr", "Meaning: $summary"]
+    let start_s = if now_s > 0 { now_s.to_i64() + tz_offset_s } else { 1766750400 }
+    let next_runs = next_cron_runs(spec, start_s, 5)
+    if !next_runs.is_empty() {
+        lines.push("")
+        lines.push("Next ${next_runs.len()} runs (${if now_s > 0 { "local time" } else { "UTC" }}):")
+        for r in next_runs { lines.push("  $r") }
+    } else { lines.push(""); lines.push("It never runs, because there is no such day.") }
+    DevOut { ok: true, text: std.text.join(lines, "\n"), copy: expr }
+}
+
+fn expand_cron_preset(raw: str) -> str {
+    match lower(raw) {
+        "@hourly" | "hourly" | "every hour" => "0 * * * *"
+        "@daily" | "@midnight" | "daily" | "every day" | "daily at midnight" => "0 0 * * *"
+        "@weekly" | "weekly" | "every week" => "0 0 * * 0"
+        "@monthly" | "monthly" | "every month" => "0 0 1 * *"
+        "@yearly" | "@annually" | "yearly" => "0 0 1 1 *"
+        "every minute" => "* * * * *"
+        "every 5 minutes" => "*/5 * * * *"
+        "every 15 minutes" => "*/15 * * * *"
+        "every 30 minutes" => "*/30 * * * *"
+        "weekdays at 9am" | "weekdays at 9:00" => "0 9 * * 1-5"
+        _ => raw.clone()
+    }
+}
+
+fn replace_month_names(s: str) -> str {
+    let u = upper_ascii(s)
+    let names: [(str, str); 12] = [
+        ("JAN", "1"), ("FEB", "2"), ("MAR", "3"), ("APR", "4"), ("MAY", "5"), ("JUN", "6")
+        ("JUL", "7"), ("AUG", "8"), ("SEP", "9"), ("OCT", "10"), ("NOV", "11"), ("DEC", "12")
+    ]
+    let out = u
+    for (k, v) in names { out = out.replace(k, v) }
+    out
+}
+
+fn replace_dow_names(s: str) -> str {
+    let u = upper_ascii(s)
+    let names: [(str, str); 7] = [("SUN", "0"), ("MON", "1"), ("TUE", "2"), ("WED", "3"), ("THU", "4"), ("FRI", "5"), ("SAT", "6")]
+    let out = u
+    for (k, v) in names { out = out.replace(k, v) }
+    out
+}
+
+fn parse_cron_field(field: str, min_v: u64, max_v: u64, wrap_seven: bool) -> Option<Vec<bool>> {
+    let size = if wrap_seven { 7 } else { max_v + 1 }
+    let flags: Vec<bool> = [false for _ in 0..size]
+    let any = false
+    for part in field.split(",") {
+        let seg = part.trim()
+        if seg.is_empty() { return .None }
+        let step: u64 = 1
+        let range = seg.clone()
+        if seg.contains("/") {
+            let sp = seg.split("/")
+            if sp.len() != 2 { return .None }
+            range = sp[0].clone()
+            let so: Option<u64> = try std.num.parse_u64(sp[1])
+            let .Some(st) = so else { return .None }
+            if st == 0 || st > max_v + 1 { return .None }
+            step = st
+        }
+        let lo = min_v
+        let hi = max_v
+        if range == "*" {
+            lo = min_v
+            hi = if wrap_seven { 6 } else { max_v }
+        } else if range.contains("-") {
+            let rp = range.split("-")
+            if rp.len() != 2 { return .None }
+            let a: Option<u64> = try std.num.parse_u64(rp[0])
+            let b: Option<u64> = try std.num.parse_u64(rp[1])
+            let (.Some(av), .Some(bv)) = (a, b) else { return .None }
+            if av < min_v || bv > max_v || av > bv { return .None }
+            lo = av; hi = bv
+        } else {
+            let v: Option<u64> = try std.num.parse_u64(range)
+            let .Some(val) = v else { return .None }
+            if val < min_v || val > max_v { return .None }
+            lo = val
+            hi = if seg.contains("/") { if wrap_seven { 6 } else { max_v } } else { val }
+        }
+        let cur = lo
+        while cur <= hi {
+            let idx = if wrap_seven && cur == 7 { 0 } else { cur }
+            flags[idx] = true
+            any = true
+            cur += step
+        }
+    }
+    if any { .Some(flags) } else { .None }
+}
+
+fn explain_cron_fields(p: Vec<str>) -> str {
+    let time_part = if p[0] == "*" && p[1] == "*" { "Every minute" }
+        else if is_step(p[0]) && p[1] == "*" { each_step(p[0], 60, "minute", "of every hour") }
+        else if p[0] == "0" && p[1] == "*" { "Every hour on the hour" }
+        else if p[0] == "0" && is_step(p[1]) { each_step(p[1], 24, "hour", "of every day") }
+        else if is_digits(p[0]) && is_digits(p[1]) {
+            let ho: Option<u64> = try std.num.parse_u64(p[1])
+            let mo: Option<u64> = try std.num.parse_u64(p[0])
+            let h = ho ?? 0
+            let m = mo ?? 0
+            "At ${format_time_12h(h.to_i64(), m.to_i64())}"
+        } else { "At minute ${p[0]}, hour ${p[1]}" }
+    let extras: Vec<str> = []
+    // Two fields that both name days mean either of them.
+    let either = !p[2].starts_with("*") && !p[4].starts_with("*")
+    if p[3] != "*" { extras.push("in month ${p[3]}") }
+    if p[2] != "*" { extras.push("on day ${p[2]} of the month${if either { " or" } else { "" }}") }
+    if p[4] == "1-5" || upper_ascii(p[4]) == "MON-FRI" { extras.push("Monday through Friday") }
+    else if p[4] == "0,6" || p[4] == "6,0" { extras.push("on weekends") }
+    else if p[4] != "*" { extras.push("on weekday ${p[4]}") }
+    if extras.is_empty() { time_part } else { "$time_part, ${std.text.join(extras, ", ").replace(" or, ", " or ")}" }
+}
+
+/// Only a step, without anything else in its list.
+fn is_step(field: str) -> bool { field.starts_with("*/") && is_digits(field[2..field.len()]) }
+
+/// `*/45` begins again with each hour, so it is not every 45 minutes.
+fn each_step(field: str, whole: u64, what: str, of: str) -> str {
+    let step: Option<u64> = try std.num.parse_u64(field[2..field.len()])
+    let n = step ?? 1
+    if n == 1 { return "Every $what" }
+    if n == 0 || whole % n == 0 { return "Every $n ${what}s" }
+    "At ${what}s ${std.text.join(["${k * n}" for k in 0..(whole - 1) / n + 1], ", ")} $of"
+}
+
+fn is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) { if b < '0' || b > '9' { return false } }
+    true
+}
+
+fn next_cron_runs(spec: CronSpec, start_s: i64, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = ((start_s / 60) + 1) * 60
+    // Five times February 29, also around a year such as 2100 that has none.
+    let max_t = t + 366 * 28 * 86400
+    let steps: u64 = 0
+    while t < max_t && out.len() < limit && steps < 60000 {
+        steps += 1
+        let days = if t >= 0 { t / 86400 } else { (t - 86399) / 86400 }
+        let rem = ((t % 86400) + 86400) % 86400
+        let d = civil_from_days(days)
+        let dow = (((days + 4) % 7) + 7) % 7
+        if !spec.months[d.month.to_u64()] {
+            t = (days + 1) * 86400
+            continue
+        }
+        // Two fields that both name days mean either of them. One that begins with a star, also `*/2`, has to fit as well.
+        let (by_date, by_weekday) = (spec.doms[d.day.to_u64()], spec.dows[dow.to_u64()])
+        let day_ok = if spec.dom_any || spec.dow_any { by_date && by_weekday } else { by_date || by_weekday }
+        if !day_ok {
+            t = (days + 1) * 86400
+            continue
+        }
+        let hr = rem / 3600
+        if !spec.hours[hr.to_u64()] {
+            t = days * 86400 + (hr + 1) * 3600
+            continue
+        }
+        let mn = (rem % 3600) / 60
+        if spec.mins[mn.to_u64()] {
+            out.push("${weekday_name(days)}, ${format_pretty_date(d)} at ${format_time_12h(hr, mn)}")
+        }
+        t += 60
+    }
+    out
+}
+
+/// Converts Unix seconds/milliseconds or ISO-8601 date/time into full timestamp breakdown (`DEV-11`).
+pub fn dev_timestamp(input: str, now_s: u64, zone: LocalZone) -> DevOut {
+    let raw = input.trim()
+    let secs: i64 = if raw.is_empty() || lower(raw) == "now" {
+        now_s.to_i64()
+    } else if parse_unix_input(raw) is .Some(v) {
+        v
+    } else if parse_iso_timestamp(raw) is .Some(v) {
+        v
+    } else {
+        return DevOut { ok: false, text: "Unrecognized timestamp “$raw”. Try `now`, `1735200000`, `1735200000000`, or `2026-12-26T12:00:00Z`.", copy: "" }
+    }
+    let ms = secs * 1000
+    let utc = iso_utc_from_unix(secs)
+    let local_s = secs + zone.ahead(secs)
+    let ldays = if local_s >= 0 { local_s / 86400 } else { (local_s - 86399) / 86400 }
+    let lrem = ((local_s % 86400) + 86400) % 86400
+    let ld = civil_from_days(ldays)
+    let local_str = "${weekday_name(ldays)}, ${format_pretty_date(ld)} at ${format_time_12h(lrem / 3600, (lrem % 3600) / 60)}"
+    let rel = if now_s > 0 { relative_time(secs, now_s.to_i64()) } else { "" }
+    let lines: Vec<str> = [
+        "Unix (s):   $secs"
+        "Unix (ms):  $ms"
+        "UTC ISO:    $utc"
+        "Local:      $local_str"
+    ]
+    if !rel.is_empty() { lines.push("Relative:   $rel") }
+    let copy = if raw.is_empty() || lower(raw) == "now" || raw.contains("-") { "$secs" } else { utc.clone() }
+    DevOut { ok: true, text: std.text.join(lines, "\n"), copy }
+}
+
+/// Instant Calculator/Home timestamp conversion for `unix ...` or `timestamp ...` queries.
+pub fn convert_timestamp(query: str, now_s: u64, zone: LocalZone) -> Option<ConvResult> {
+    let low = lower(query.trim())
+    let arg = if low == "unix" || low == "timestamp" || low == "epoch" { "now" }
+        else if low.starts_with("unix ") { query.trim()[5..query.trim().len()].trim() }
+        else if low.starts_with("timestamp ") { query.trim()[10..query.trim().len()].trim() }
+        else if low.starts_with("epoch ") { query.trim()[6..query.trim().len()].trim() }
+        else { return .None }
+    let secs = if lower(arg) == "now" { if now_s == 0 { return .None }; now_s.to_i64() }
+        else if parse_unix_input(arg) is .Some(v) { v }
+        else if parse_iso_timestamp(arg) is .Some(v) { v }
+        else { return .None }
+    let utc = iso_utc_from_unix(secs)
+    let local_s = secs + zone.ahead(secs)
+    let ldays = if local_s >= 0 { local_s / 86400 } else { (local_s - 86399) / 86400 }
+    let lrem = ((local_s % 86400) + 86400) % 86400
+    let ld = civil_from_days(ldays)
+    let local_short = "${format_pretty_date(ld)} ${format_time_12h(lrem / 3600, (lrem % 3600) / 60)}"
+    if lower(arg) == "now" || arg.contains("-") {
+        .Some(ConvResult { title: "$secs", detail: "UTC $utc · Local $local_short", copy: "$secs" })
+    } else {
+        .Some(ConvResult { title: utc.clone(), detail: "Local $local_short · Unix $secs", copy: utc })
+    }
+}
+
+fn parse_unix_input(raw: str) -> Option<i64> {
+    let vo: Option<i64> = try std.num.parse_i64(raw)
+    let .Some(v) = vo else { return .None }
+    if v >= 100_000_000_000 || v <= -100_000_000_000 { .Some(v / 1000) } else { .Some(v) }
+}
+
+fn parse_iso_timestamp(raw: str) -> Option<i64> {
+    let s = raw.trim().replace("T", " ").replace("t", " ")
+    let ended = if s.ends_with("Z") || s.ends_with("z") { s[0..s.len() - 1].clone() } else { s }
+    let .Some((clean, ahead)) = without_offset(ended) else { return .None }
+    let parts = clean.split(" ")
+    if parts.len() > 2 { return .None }
+    let dparts = parts[0].split("-")
+    if dparts.len() != 3 { return .None }
+    let yo: Option<i64> = try std.num.parse_i64(dparts[0])
+    let mo: Option<i64> = try std.num.parse_i64(dparts[1])
+    let d_opt: Option<i64> = try std.num.parse_i64(dparts[2])
+    let (.Some(y), .Some(m), .Some(d)) = (yo, mo, d_opt) else { return .None }
+    if real_date(y, m, d) is .None { return .None }
+    let hr: i64 = 0
+    let mn: i64 = 0
+    let sc: i64 = 0
+    if parts.len() >= 2 && !parts[1].is_empty() {
+        let tp = parts[1].split(":")
+        if tp.len() < 2 { return .None }
+        let ho: Option<i64> = try std.num.parse_i64(tp[0])
+        let mno: Option<i64> = try std.num.parse_i64(tp[1])
+        let (.Some(hv), .Some(mv)) = (ho, mno) else { return .None }
+        hr = hv; mn = mv
+        if tp.len() >= 3 {
+            let sec_str = tp[2].split(".")[0].clone()
+            let sco: Option<i64> = try std.num.parse_i64(sec_str)
+            let .Some(sv) = sco else { return .None }
+            sc = sv
+        }
+        if hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 59 { return .None }
+    }
+    .Some(days_from_civil(y, m, d) * 86400 + hr * 3600 + mn * 60 + sc - ahead)
+}
+
+/// Takes `+05:00`, `+0500` or `+05` off the end. Answers the rest and the seconds, or nothing when it is no offset that exists.
+fn without_offset(text: str) -> Option<(str, i64)> {
+    // The minus signs of the date come before the time.
+    let from: u64 = match try text.find(":") { .Ok(i) => i, .Err(_) => return .Some((text.clone(), 0)) }
+    let at = for i in from..text.len() { if text.byte(i) == '+' || text.byte(i) == '-' { break i } } else { return .Some((text.clone(), 0)) }
+    let digits = text[at + 1..text.len()].clone().replace(":", "").clone()
+    let n: Option<i64> = try std.num.parse_i64(digits)
+    let .Some(v) = n else { return .None }
+    let (h, m) = if digits.len() == 2 { (v, 0i64) } else if digits.len() == 4 { (v / 100, v % 100) } else { return .None }
+    if v < 0 || h > 14 || m > 59 { return .None }
+    let secs = h * 3600 + m * 60
+    let rest = text[0..at].clone()
+    .Some((rest.trim().clone(), if text.byte(at) == '-' { -secs } else { secs }))
+}
+
+fn relative_time(target: i64, now: i64) -> str {
+    let diff = clamp_seconds(target) - clamp_seconds(now)
+    if diff == 0 { return "right now" }
+    let future = diff > 0
+    let abs_d = if future { diff } else { -diff }
+    let qty = if abs_d < 60 { "$abs_d seconds" }
+        else if abs_d < 3600 { "${abs_d / 60} minutes" }
+        else if abs_d < 86400 { "${abs_d / 3600} hours" }
+        else { "${abs_d / 86400} days" }
+    if future { "in $qty" } else { "$qty ago" }
+}

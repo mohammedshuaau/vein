@@ -1,0 +1,229 @@
+/// AI agent tools, per-tool approval rules (`AI-38`), script/extension/file/browser tools (`AI-29`..`AI-34`, `AI-39`).
+namespace vein
+
+/// Policy controlling whether an AI agent tool runs automatically, asks first, or is blocked (`AI-38`).
+@derive(Copy, Eq, std.Json) pub enum ApprovalPolicy { Allow, Ask, Deny }
+
+/// Stored approval rule for one tool name (`AI-38`).
+@derive(Eq, std.Json) pub struct ToolApprovalRule { tool: str = "", policy: ApprovalPolicy = .Ask }
+
+/// A pending tool invocation paused waiting for explicit user approval (`AI-38`).
+@derive(Eq) pub struct PendingToolCall {
+    chat_id: str = ""
+    call: AiToolCall = AiToolCall {}
+    summary: str = ""
+    /// True for screen capture (`AI-08`), which must ALWAYS ask and never offer "Always allow".
+    always_ask: bool = false
+    /// Who asked. The answer goes back there, even when another provider has been chosen meanwhile.
+    provider: AiProvider = AiProvider {}
+    /// The conversation until here, so that the model still knows it afterwards.
+    messages: Vec<AiMessage> = []
+    system_prompt: str = ""
+}
+
+/// What a tool may do before anyone chose. Everything that reads the user's files asks, because what it reads goes to the provider.
+pub fn default_tool_policy(tool: str) -> ApprovalPolicy {
+    match tool {
+        "search_files" | "vein_calculate" | "calendar_list_events" => .Allow
+        "search_file_contents" | "list_directory" | "read_text_file" => .Ask
+        "browser_search" | "browser_fetch" | "browser_open" | "calendar_create_event" => .Ask
+        "write_file" | "move_file" | "run_extension" | "coding_agent" | "capture_screen" => .Ask
+        _ => .Ask
+    }
+}
+
+/// Resolves the effective approval policy for `tool` (screen capture ALWAYS returns `.Ask`, per `AI-08`).
+pub fn resolve_tool_policy(rules: Vec<ToolApprovalRule>, tool: str) -> ApprovalPolicy {
+    if tool == "capture_screen" { return .Ask }
+    for r in rules { if r.tool == tool { return r.policy } }
+    default_tool_policy(tool)
+}
+
+/// Updates or inserts a per-tool approval rule (refuses overriding `capture_screen`).
+pub fn set_tool_policy(mut rules: Vec<ToolApprovalRule>, tool: str, policy: ApprovalPolicy) {
+    if tool == "capture_screen" || tool.trim().is_empty() { return }
+    for r in mut rules { if r.tool == tool { r.policy = policy; return } }
+    rules.push(ToolApprovalRule { tool: tool.clone(), policy })
+}
+
+pub fn policy_label(p: ApprovalPolicy) -> str {
+    match p { .Allow => "Allow", .Ask => "Ask every time", .Deny => "Deny" }
+}
+
+pub fn parse_policy(raw: str) -> ApprovalPolicy {
+    match lower(raw.trim()) {
+        "allow" | "yes" => .Allow
+        "deny" | "block" | "no" => .Deny
+        _ => .Ask
+    }
+}
+
+const CAL_CREATE_SCHEMA: str = r#"{"type":"object","properties":{"title":{"type":"string"},"date":{"type":"string","description":"YYYY-MM-DD"},
+"start_hm":{"type":"string","description":"HH:MM, 24 hours. Leave it out for all day"},"location":{"type":"string"}},"required":["title","date"]}"#
+
+/// Built-in agent tools exposed to AI models (`AI-30`, `AI-31`, `AI-33`, `AI-34`, `AI-39`) plus custom script & MCP tools.
+pub fn builtin_agent_tools(scripts: Vec<Script>, mcp_tools: Vec<AiToolDef>, rules: Vec<ToolApprovalRule>) -> Vec<AiToolDef> {
+    let all: Vec<AiToolDef> = [
+        AiToolDef {
+            name: "search_files", description: "Search the user's indexed files by name, size, date, or Git repo (`FIND`)."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}"
+        }
+        AiToolDef {
+            name: "search_file_contents", description: "Search inside local source code, PDFs, or ZIP files (`FIND`)."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}"
+        }
+        AiToolDef {
+            name: "list_directory", description: "List files and folders inside a local directory path."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}"
+        }
+        AiToolDef {
+            name: "read_text_file", description: "Read a bounded UTF-8 local text file (up to 64 KB)."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}"
+        }
+        AiToolDef {
+            name: "write_file", description: "Create or overwrite a local text file (requires user approval)."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}"
+        }
+        AiToolDef {
+            name: "move_file", description: "Move or rename a local file (requires user approval)."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"}},\"required\":[\"from\",\"to\"]}"
+        }
+        AiToolDef {
+            name: "browser_search", description: "Search the web and return titles, snippets, and URLs."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}"
+        }
+        AiToolDef {
+            name: "browser_fetch", description: "Fetch and extract readable text from an http:// or https:// web page."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}"
+        }
+        AiToolDef {
+            name: "browser_open", description: "Open an http:// or https:// URL in the user's default browser."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}"
+        }
+        AiToolDef {
+            name: "run_extension", description: "Query an installed Vein interactive extension."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"extension\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"}},\"required\":[\"extension\"]}"
+        }
+        AiToolDef {
+            name: "coding_agent", description: "Hand a coding task to an installed CLI coding agent (claude, codex, opencode, aider)."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"agent\":{\"type\":\"string\"},\"folder\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"}},\"required\":[\"agent\",\"folder\",\"prompt\"]}"
+        }
+        AiToolDef {
+            name: "calendar_list_events", description: "List today's and upcoming events from Vein's local cross-platform calendar (`AI-32`)."
+            schema_json: "{\"type\":\"object\",\"properties\":{}}"
+        }
+        AiToolDef {
+            name: "calendar_create_event", description: "Create a new event in Vein's local cross-platform calendar (`AI-32`, requires approval)."
+            schema_json: CAL_CREATE_SCHEMA
+        }
+    ]
+    for sc in scripts {
+        if script_is_ai_tool(sc) { all.push(script_to_tool_def(sc)) }
+    }
+    for mt in mcp_tools { all.push(mt.clone()) }
+    let out: Vec<AiToolDef> = []
+    for t in all {
+        if resolve_tool_policy(rules, t.name) != .Deny { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Whether a Vein script opted in to being exposed as a custom AI tool (`AI-29`: word `ai-tool` or detail tag `[ai-tool]`).
+pub fn script_is_ai_tool(sc: Script) -> bool {
+    // Nobody should give a password to a chat.
+    if sc.asks_password() { return false }
+    lower(sc.words).contains("ai-tool") || lower(sc.detail).contains("[ai-tool]")
+}
+
+/// The name of a script for a model. Titles can be the same or have no Latin letters, so the file is part of it: a rule for one never counts for another.
+pub fn script_tool_name(sc: Script) -> str { "script_${slugify_provider_id(sc.title)}_${sha256_hex(std.bytes.of_str(sc.path))[0..8]}" }
+
+/// Converts a Vein `Script` command into an `AiToolDef` JSON Schema (`AI-29`).
+pub fn script_to_tool_def(sc: Script) -> AiToolDef {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties"); w.begin_object()
+    let req: Vec<str> = []
+    for i in 0..sc.arguments.len() {
+        let arg = sc.arguments[i].clone()
+        let key = "arg${i + 1}"
+        w.key(key); w.begin_object()
+        w.field_str("type", "string")
+        w.field_str("description", arg.placeholder)
+        w.end_object()
+        if !arg.optional { req.push(key) }
+    }
+    w.end_object()
+    if !req.is_empty() {
+        w.key("required"); w.begin_array()
+        for r in req { w.str(r) }
+        w.end_array()
+    }
+    w.end_object()
+    AiToolDef {
+        name: script_tool_name(sc)
+        description: if sc.detail.is_empty() { "Run Vein script: ${sc.title}" } else { sc.detail.clone() }
+        schema_json: w.finish()
+    }
+}
+
+/// Validates a local file path for AI file tools (`AI-31`) and attachments (`AI-07`):
+/// blocks UNC paths, control chars, `..` traversal, `~/.ssh`, and Vein's own private data folder.
+pub fn validate_agent_file_path(home: str, raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 1024 || has_control_chars(trimmed) { return .None }
+    if is_unc_path(trimmed) { return .None }
+    let full = expand(home, trimmed)
+    if is_unc_path(full) || !is_abs_path(full) { return .None }
+    let norm = full.replace("\\", "/")
+    for seg in norm.split("/") {
+        if seg == ".." { return .None }
+    }
+    if is_private_place(home, norm) { return .None }
+    .Some(full)
+}
+
+/// Whether a path leads to passwords, keys, histories, or Vein's own folder. It is compared the way file systems do:
+/// without regard to case, doubled separators, `.` or letters that count as the same.
+pub fn is_private_place(home: str, path: str) -> bool {
+    if names_a_stream(path) { return true }
+    let low = comparable_path(path)
+    for place in private_places() { if low.contains(place) { return true } }
+    for place in private_roots() { if low.starts_with(place) { return true } }
+    let data = comparable_path(data_folder(home))
+    data.len() > 1 && low.starts_with(data)
+}
+
+/// `path` with one spelling for everything that means the same place, and a separator at the end.
+fn comparable_path(path: str) -> str {
+    let folded = lower(path.replace("\\", "/").replace("ſ", "s").replace("\u{212A}", "k"))
+    let out = ""
+    for seg in folded.split("/") { if !seg.is_empty() && seg != "." { out.push("/"); out.push(seg) } }
+    out.push("/")
+    without_volume_alias(out)
+}
+
+/// Builds the cross-platform argv for handing a task to a supported coding agent CLI (`AI-39`), zero shell. Or says why not.
+pub fn coding_agent_argv(agent: str, prompt: str) -> Result<(str, Vec<str>), str> {
+    // One line, because some of these programs end a task at the first line break.
+    let p = std.text.join([line.trim() for line in prompt.lines() if !line.trim().is_empty()], " ")
+    if p.is_empty() { return .Err("Say what the agent should do") }
+    if has_control_chars(p) { return .Err("The task has signs in it that cannot be passed on") }
+    // The programs would take it for one of their options.
+    if p.starts_with("-") { return .Err("A task cannot begin with “-”") }
+    match lower(agent.trim()) {
+        "claude" => .Ok(("claude", ["-p", p]))
+        "codex" => .Ok(("codex", ["exec", p]))
+        "opencode" => .Ok(("opencode", ["run", p]))
+        "aider" => .Ok(("aider", ["--yes", "--message", p]))
+        _ => .Err("Vein does not know this coding agent")
+    }
+}
+
+/// One argument of a JSON object, as `argument_text` reads it.
+pub fn json_arg_str(args_json: str, key: str) -> str {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(args_json)
+    let .Ok(root) = parsed else { return "" }
+    match root.get_view(key) { .Some(v) => argument_text(v), .None => "" }
+}

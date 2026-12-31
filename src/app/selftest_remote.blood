@@ -1,0 +1,182 @@
+/// `--selftest-remote`: signs in to a throwaway server on this computer, looks around, copies both ways, runs commands and opens a tunnel.
+/// The server is from scripts/ssh-fixture.sh, and nothing else is asked.
+namespace vein
+
+const REMOTE_STEP: u64 = 2210
+
+fn seed_remote_test(home: str, fixture: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !is_abs_path(fixture) { return false }
+    let _ = ensure_private_dir(data_folder(home))
+    let _ = save(home, "settings.json", Prefs { asked_permissions: true, files: false })
+    if (try std.sys.Fs.make_dir_all("$home/.ssh/machines")) is .Err || (try std.sys.Fs.make_dir_all("$home/Downloads")) is .Err { return false }
+    for name in ["config", "known_hosts", "machines/more.conf"] { if (try std.sys.Fs.copy_file("$fixture/home/.ssh/$name", "$home/.ssh/$name")) is .Err { return false } }
+    // Where the server is, for the steps.
+    let _ = write_private_atomic("$home/fixture", std.bytes.of_str(fixture))
+    write_private_atomic("$home/Downloads/plain.txt", std.bytes.of_str("mine")) is .Ok && write_private_atomic("$home/up \"1\".txt", std.bytes.of_str("going up")) is .Ok
+}
+
+fn text_of(path: str) -> str needs { std.sys.Fs } { let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, 1_048_576); if raw is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" } }
+
+fn begin_there(target: str, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    for i in 0..s.results.len() { if s.results[i].target == target { tell(mut r, mut s, .Pick { at: i }); return } }
+}
+
+fn fill_and_run(values: Vec<str>, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    for i in 0..values.len() { tell(mut r, mut s, .Value { at: i, text: values[i].clone() }) }
+    tell(mut r, mut s, .Run)
+}
+
+fn choose_there(target: str, words: str, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost } {
+    for i in 0..s.results.len() { if s.results[i].target == target { s.sel = i } }
+    choose_action(words, mut r, mut s)
+}
+
+fn self_test_remote(home: str, mut step: u64, mut r: ui.app.Runner<Win, Msg>, mut s: State) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, Native } {
+    let ok = true
+    let note = match s.note.clone() { .Some(n) => n.text, .None => "" }
+    let there = "${text_of("$home/fixture")}/there"
+    let names = [i.title.clone() for i in s.results]
+    let seen = s.output.clone()
+    match step - REMOTE_STEP {
+        1 => tell(mut r, mut s, .Summon)
+        5 => tell(mut r, mut s, .Typed { text: "ssh:" })
+        9 => { ok = check("the machines come from the settings of ssh, also included ones",
+            names.contains("orchid") && names.contains("behind") && names.contains("closed") && !names.contains("*")); begin_there("ssh:check", mut r, mut s) }
+        11 => {
+            ok = check("which are up is asked once for all", state_of(s, "orchid") == "Up" && state_of(s, "closed") == "On, but no SSH there" && state_of(s, "behind") == "Up")
+            begin_there("ssh:of:orchid", mut r, mut s)
+        }
+        13 => { ok = check("a machine has its own page", s.remote.view == .Machine && names.contains("Browse Files")); begin_there("ssh:do:load", mut r, mut s) }
+        15 => { ok = check("it tells its load", s.page == .Output && s.worked && s.output.contains("Processor") && s.output.contains("Memory") && s.output.contains("Storage")); tell(mut r, mut s, .Escape) }
+        16 => begin_there("ssh:do:run", mut r, mut s)
+        18 => fill_and_run(["printf 'a\\tb\\n'; echo \"$$HOME\" | wc -l; exit 3", "Try it"], mut r, mut s)
+        20 => { ok = check("a command answers with its text and its number", s.page == .Output && !s.worked && s.lines.len() > 2 && s.output.starts_with("a    b") && s.lines[0].contains("3")); tell(mut r,
+            mut s, .Escape) }
+        22 => { ok = check("a named command is kept", text_of("${data_folder(home)}/remote.json").contains("Try it")); begin_there("ssh:do:run", mut r, mut s) }
+        23 => { fill_and_run(["sleep 30", ""], mut r, mut s); tell(mut r, mut s, .Escape); begin_there("ssh:stop-run", mut r, mut s) }
+        24 => { ok = check("a command can be stopped", s.remote.last is .Some((_, out)) && out.text.starts_with("Stopped")); begin_there("ssh:do:files", mut r, mut s) }
+        25 => { ok = check("it begins at home there", s.page == .List && !s.remote.folder.is_empty()); tell(mut r, mut s, .Typed { text: there.clone() }) }
+        26 => begin_there("ssh:to:$there", mut r, mut s)
+        28 => {
+            ok = check("a folder is listed, with strange names whole",
+                names.contains("a folder") && names.contains("plain.txt") && names.contains("it's \"odd\" \\ [x]*?.txt") && names.contains("é.txt") && names.contains("shortcut"))
+            begin_there("ssh:file:plain.txt", mut r, mut s)
+        }
+        30 => { ok = check("a copy never replaces what is here",
+            note.contains("is in Downloads") && text_of("$home/Downloads/plain.txt") == "mine" && text_of("$home/Downloads/plain-2.txt") == "plain\n"); begin_there("ssh:file:it's \"odd\" \\ [x]*?.txt", mut r, mut s) }
+        32 => { ok = check("a strange name is copied under one that is allowed here",
+            note.contains("is in Downloads") && text_of("$home/Downloads/it's -odd- - [x]--.txt") == "odd"); choose_there("ssh:file:a folder", "Copy to Downloads", mut r, mut s) }
+        34 => { ok = check("a folder is copied whole", text_of("$home/Downloads/a folder/inside.txt") == "inside\n" && no_leftovers("$home/Downloads")); begin_there("ssh:send", mut r, mut s) }
+        36 => fill_and_run(["~/up \"1\".txt"], mut r, mut s)
+        38 => { ok = check("a file is copied there, and the list shows it", text_of("$there/up \"1\".txt") == "going up" && names.contains("up \"1\".txt")); begin_there("ssh:send", mut r, mut s) }
+        40 => { let _ = write_private_atomic("$home/up \"1\".txt", std.bytes.of_str("changed")); fill_and_run(["~/up \"1\".txt"], mut r, mut s) }
+        42 => { ok = check("nothing there is replaced", note.contains("already there") && text_of("$there/up \"1\".txt") == "going up" && no_leftovers(there)); begin_there("ssh:file:shortcut", mut r, mut s) }
+        44 => { ok = check("a link opens the folder behind it", names.contains("inside.txt")); tell(mut r, mut s, .Escape) }
+        46 => { ok = check("Escape goes back to the folder before", s.remote.folder.ends_with("/there")); tell(mut r, mut s, .Escape) }
+        48 => tell(mut r, mut s, .Escape)
+        50 => { ok = check("and then to the machine", s.remote.view == .Machine); begin_there("ssh:do:boxes", mut r, mut s) }
+        52 => { ok = check("containers are listed", names.contains("orchid-web") && names.contains("old-db")); begin_there("ssh:box:orchid-web", mut r, mut s) }
+        54 => { ok = check("a log is shown", s.page == .Output && s.output == "first line of orchid-web\nsecond line"); tell(mut r, mut s, .Escape) }
+        56 => choose_there("ssh:box:orchid-web", "Stop", mut r, mut s)
+        58 => { ok = check("stopping asks first", s.page == .Ask && !is_there("$there/../bin/stopped")); tell(mut r, mut s, .Run) }
+        61 => { ok = check("it was stopped, and the list is new", is_there("$there/../bin/stopped") && !s.remote.boxes.is_empty() && !s.remote.boxes[0].runs); tell(mut r, mut s, .Escape) }
+        63 => begin_there("ssh:do:services", mut r, mut s)
+        65 => { ok = check("a failed service comes first", !names.is_empty() && s.remote.services.len() == 2 && s.remote.services[0].name == "broken.service"); begin_there("ssh:svc:orchid.service", mut r, mut s) }
+        67 => { ok = check("its status is shown", s.page == .Output && s.output.contains("orchid.service - Orchid")); tell(mut r, mut s, .Escape) }
+        69 => choose_there("ssh:svc:orchid.service", "Restart", mut r, mut s)
+        71 => tell(mut r, mut s, .Run)
+        73 => { ok = check("a machine that wants a password says so", (s.output.contains("wants a password") || note.contains("wants a password")) && !is_there("$there/../bin/asked")); tell(mut r, mut s, .Escape) }
+        75 => { if s.remote.view != .Machine { tell(mut r, mut s, .Escape) } }
+        77 => begin_there("ssh:do:tunnel", mut r, mut s)
+        79 => fill_and_run(["Loop", "orchid", port_of(text_of("$home/.ssh/config")), "49391", ""], mut r, mut s)
+        82 => { ok = check("a tunnel stands, and ends at the port there", s.remote.open == ["Loop"]); begin_there("ssh:tun:Loop", mut r, mut s) }
+        84 => { ok = check("it closes again", s.remote.open.is_empty()); tell(mut r, mut s, .Escape) }
+        86 => begin_there("ssh:of:stranger", mut r, mut s)
+        88 => begin_there("ssh:do:files", mut r, mut s)
+        90 => { ok = check("an unknown machine is not trusted by itself", s.page == .Output && s.output.contains("does not know stranger yet")); tell(mut r, mut s, .Escape) }
+        92 => tell(mut r, mut s, .Escape)
+        94 => tell(mut r, mut s, .Escape)
+        96 => { let _ = Native.copy(std.bytes.of_str("open sesame")); choose_there("ssh:of:locked", "Save a Password", mut r, mut s) }
+        98 => fill_and_run(["passphrase"], mut r, mut s)
+        122 => {
+            ok = check("a passphrase goes to the keychain and not into a file", s.machine_named("locked") is .Some(m) && m.secret == "passphrase" && !text_of("${data_folder(home)}/remote.json").contains("sesame"))
+            begin_there("ssh:of:locked", mut r, mut s)
+        }
+        124 => begin_there("ssh:do:files", mut r, mut s)
+        126 => { ok = check("ssh gets it from there, and nothing is left behind", s.page == .List && !s.remote.folder.is_empty() && !s.remote.failed && no_leftovers("${data_folder(home)}/tmp"))
+            let fixture = text_of("$home/fixture")
+            s.read_indexes(["ssh://${text_of("$fixture/who").trim()}@orchid$fixture/index"])
+        }
+        129 => { ok = check("a private repository is read over SSH", s.shelf.indexes.len() == 1 && s.shelf.indexes[0].name == "Private" && no_leftovers("${data_folder(home)}/tmp"))
+        s.read_indexes(["ssh://nobody@stranger/x"]) }
+        132 => { ok = check("a server that nobody knows is refused", s.shelf.indexes.len() == 1); step = LAST_STEP + 1 }
+        _ => {}
+    }
+    if ok { 0 } else { std.sys.Stdio.eprintln("$seen | $note | ${std.text.join(names, ", ")}"); 9 }
+}
+
+/// Without how long it took.
+fn state_of(s: State, name: str) -> str { match s.remote.up.get_cloned(name) { .Some(.Up { .. }) => "Up", .Some(u) => u.words(), .None => "" } }
+
+/// The port of the server, from the settings that the fixture wrote last.
+fn port_of(settings: str) -> str { let port = ""; for m in settings.lines() { let (k, v) = split_key_val(m.trim()); if k == "Port" { port = v } }; port }
+
+/// Whether no unfinished copy or secret is left in a folder.
+fn no_leftovers(folder: str) -> bool needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    for e in entries ?? [] { if e.name.starts_with(".vein-") || e.name.starts_with("hdr-") { break false } } else { true }
+}
+
+/// Pictures of other machines for `--shot polish-ssh*`.
+fn seed_remote_shot(name: str, mut s: State) {
+    let long = name.contains("long")
+    let far = if long { "warehouse-backup-server-number-two-in-the-basement.example.org" } else { "nas" }
+    s.remote.found = [Machine { name: far.clone(), host: "nas.local", user: "me", port: 2222, configured: true }, Machine { name: "web-1", host: "web-1.example.org", user: "deploy", configured: true },
+        Machine { name: "studio", configured: true }]
+    s.remote.book = RemoteBook {
+        machines: [OwnMachine { name: "attic", host: "attic.local", wake: "a4:83:e7:12:34:56" }]
+        commands: [RemoteCommand { name: "Update the server", machine: "web-1", run: "sudo apt update && sudo apt upgrade -y", ask: true }]
+        tunnels: [Tunnel { name: "Database", machine: "web-1", port: 5432, to: 5432 }, Tunnel { name: "Ollama on studio", machine: "studio", port: 31434, to: 11434 }]
+    }
+    if name.contains("bare") { s.remote.found = []; s.remote.book = RemoteBook {} }
+    s.remote.up.insert(far.clone(), .Up { ms: 4 })
+    s.remote.up.insert("web-1", .Silent)
+    s.remote.open = ["Database"]
+    s.place = .Remote
+    s.shown = true
+    s.remote.at = far.clone()
+    s.reindex()
+    let c = ui.Cmds.new<Msg>()
+    if name.contains("machine") { s.remote.view = .Machine }
+    if name.contains("files") || name.contains("asking") || name.contains("send") {
+        s.remote.view = .Files
+        s.remote.folder = "/srv/media/photos"
+        if name.contains("asking") { s.remote.asking = 1 } else {
+            s.remote.files = [RemoteFile { name: "2026 summer", folder: true, when: "Dec 9 2026" }, RemoteFile { name: "current", link: true, when: "Dec 29 02:49" }
+                RemoteFile { name: if long { "a very long name of a file that somebody gave to it without thinking about others.tar.gz" } else { "backup.tar.gz" }
+                    size: 81_604_378_624, when: "Dec 28 23:10" }
+                RemoteFile { name: "é notes.txt", size: 812, when: "Jan 3 2026" }]
+        }
+    }
+    if name.contains("boxes") { s.remote.view = .Boxes; s.remote.boxes = [RemoteBox { name: "photos", image: "photoprism/photoprism:latest", status: "Up 3 weeks (healthy)", runs: true },
+        RemoteBox { name: "old-db", image: "postgres:15", status: "Exited (0) 2 months ago", runs: false }] }
+    if name.contains("services") { s.remote.view = .Services; s.remote.services = [RemoteService { name: "backup.service", about: "Nightly backup", runs: false, failed: true },
+        RemoteService { name: "ssh.service", about: "OpenBSD Secure Shell server", runs: true, failed: false }] }
+    if name.contains("copying") { s.remote.copying = .Some(RemoteJob { run: 1, title: "Copying backup.tar.gz", part: 42 }) }
+    s.refresh()
+    if name.contains("menu") { s.open_menu() }
+    if name.contains("add") { s.edit_machine(OwnMachine {}, "", mut c) }
+    if name.contains("tunnelform") { s.edit_tunnel(Tunnel {}, "", mut c) }
+    if name.contains("models") { if s.machine_named("studio") is .Some(m) { s.ask_models(m, mut c) } }
+    if name.contains("send") { s.ask_send(mut c) }
+    if name.contains("ask-run") { s.ask_about(.Remote { op: .AskRun { name: "Update the server" } }, "Update the server") }
+    if name.contains("ask-stop") { s.ask_about(.Remote { op: .Change { service: false, name: "photos", verb: "stop" } }, "photos") }
+    if name.contains("busy") { let _ = s.start_doing("Uptime on nas") }
+    if name.contains("load") {
+        let f = MachineFacts { system: "Debian 13 (Linux 6.12.0)", cores: 8, use: .Some(234), total: 33_554_432_000, used: 12_884_901_888, load: "0.42  0.51  0.60", up: 1_814_400, disks: [("/",
+            512_000_000_000, 128_000_000_000), ("/srv", 16_000_000_000_000, 9_200_000_000_000)], cards: ["a4:83:e7:12:34:56"] }
+        let text = machine_page(f)
+        s.show_dev_output(far, DevOut { ok: true, text: text.clone(), copy: text })
+    }
+    if name.contains("trouble") { s.remote.view = .Files; s.remote.asking = 0; let why = explain_ssh("Host key verification failed.", Machine { name: far }); s.look_failed(why) }
+}

@@ -1,0 +1,306 @@
+/// The small parts of the loop that can be tested without a window.
+namespace vein
+
+test "the recorder's answer is split into held keys and key" { assert halves(589825) == (9, 1) && halves(65535) == (0, 65535) }
+
+test "two sizes come back from one number" { assert two((1024 << 32) | 768) == (1024, 768) }
+
+test "an extension runs in its own process, stays warm across queries, and crashes cleanly" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-ext-test")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let ext_dir = "${extensions_dir(home)}/echo"
+        std.sys.Fs.make_dir_all(ext_dir)?
+        let manifest = r#"{"name":"echo","title":"Echo","version":"1.0.0","protocol":1,"run":["python3","main.py"],"commands":[{"name":"go","title":"Echo"}],"permissions":["clipboard:write"]}"#
+        std.sys.Fs.write("$ext_dir/vein.json", std.bytes.of_str(manifest))?
+        let py = """
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get("method")
+    if m == "close":
+        continue
+    if m == "query" and req.get("params", {}).get("text") == "crash":
+        sys.exit(2)
+    res = {"view": "list", "title": "Echo", "live": True, "items": [{"id": "1", "title": req.get("params", {}).get("text", "opened")}]}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}) + "\\n")
+    sys.stdout.flush()
+"""
+        std.sys.Fs.write("$ext_dir/main.py", std.bytes.of_str(py))?
+        let known = KnownCode {}
+        let found = find_extensions(home, mut known)
+        assert found.len() == 1 && found[0].name == "echo"
+        let path_list = std.sys.Env.var("PATH") ?? ""
+        let env_vars = std.sys.Env.vars()
+        let (live1, warm1, ans1) = call_ext(.None, home, path_list, env_vars, ExtCall { req: 1, ext: found[0].clone(), payload: encode_open(1, "go"), push: false, dark: true })
+        assert warm1 && ans1 is .ExtReplied { req: 1, .. }
+        let (live2, warm2, ans2) = call_ext(move live1, home, path_list, env_vars, ExtCall { req: 2, ext: found[0].clone(), payload: encode_query(2, "go", "hello"), push: false, dark: true })
+        assert warm2
+        let saw_hello = false
+        if ans2 is .ExtReplied { line, .. } { saw_hello = line.contains("hello") }
+        assert saw_hello
+        // A crashing extension returns ExtFailed and cleans up without harming Vein.
+        let (live3, warm3, ans3) = call_ext(move live2, home, path_list, env_vars, ExtCall { req: 3, ext: found[0].clone(), payload: encode_query(3, "go", "crash"), push: false, dark: true })
+        assert !warm3 && ans3 is .ExtFailed { req: 3, .. }
+        stop_ext(move live3)
+        // Missing executable fails cleanly.
+        let bad = ExtManifest { run: ["vein-nonexistent-program-xyz"], ..found[0] }
+        let (live4, warm4, ans4) = call_ext(.None, home, path_list, env_vars, ExtCall { req: 4, ext: bad, payload: encode_open(4, "go"), push: false, dark: true })
+        assert !warm4 && ans4 is .ExtFailed { req: 4, .. }
+        stop_ext(move live4)
+    }
+}
+
+test "idle extension processes stop and are reaped after the idle timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-ext-idle")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let ext_dir = "${extensions_dir(home)}/sleeper"
+        std.sys.Fs.make_dir_all(ext_dir)?
+        let manifest = r#"{"name":"sleeper","title":"Sleeper","version":"1.0.0","protocol":1,"run":["python3","main.py"],"commands":[{"name":"go","title":"Go"}]}"#
+        std.sys.Fs.write("$ext_dir/vein.json", std.bytes.of_str(manifest))?
+        let py = """
+import json, os, sys
+from pathlib import Path
+Path(os.environ["VEIN_DATA"]).mkdir(parents=True, exist_ok=True)
+(Path(os.environ["VEIN_DATA"]) / "pid").write_text(str(os.getpid()))
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("id") is not None:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"view": "list", "title": "Go", "items": []}}) + "\\n")
+        sys.stdout.flush()
+"""
+        std.sys.Fs.write("$ext_dir/main.py", std.bytes.of_str(py))?
+        let known = KnownCode {}
+        let found = find_extensions(home, mut known)
+        let jobs = std.sync.Channel.new<ExtJob>(0)
+        defer std.sync.Channel.release(move jobs)
+        let answers = std.sync.Channel.new<Answer>(0)
+        defer std.sync.Channel.release(move answers)
+        let path_list = std.sys.Env.var("PATH") ?? ""
+        let env_vars = std.sys.Env.vars()
+        let stops = std.sync.Mutex.new<Vec<u64>>([])
+        defer { let _ = std.sync.Mutex.into_inner(move stops) }
+        let replied = false
+        let alive_before = false
+        let dead_after = false
+        scope {
+            let worker = fork { run_extensions(home, path_list, env_vars, 200_000_000, jobs, answers, stops) }
+            let _ = jobs.send(.Call { call: ExtCall { req: 1, ext: found[0].clone(), payload: encode_open(1, "go"), push: false, dark: true } })
+            if (try answers.recv()) is .Ok(.ExtReplied { req: 1, .. }) { replied = true }
+            let pid_text_opt: Option<str> = try std.sys.Fs.read_text("${data_folder(home)}/extension-data/sleeper/pid")
+            if pid_text_opt is .Some(pid_text) {
+                let pid_opt: Option<u64> = try std.num.parse_u64(pid_text.trim())
+                if pid_opt is .Some(pid) {
+                    alive_before = (try std.sys.Process.kill(pid, 0)) is .Ok
+                    // Wait up to 2 s for the 200 ms idle timeout to stop and reap the child.
+                    let until = std.sys.Clock.now() + 2_000_000_000
+                    while std.sys.Clock.now() < until {
+                        if (try std.sys.Process.kill(pid, 0)) is .Err { dead_after = true; break }
+                    }
+                }
+            }
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert replied && alive_before && dead_after
+    }
+}
+
+test "the Python kit example extension runs end to end through Vein's host" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-py-kit")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let raw = std.sys.Fs.read_text("examples/extensions/quick-notes/vein.json")?
+        let .Some(ext) = parse_manifest("examples/extensions/quick-notes", raw) else { assert false; return }
+        let path_list = std.sys.Env.var("PATH") ?? ""
+        let env_vars = std.sys.Env.vars()
+        let (live1, warm1, a1) = call_ext(.None, home, path_list, env_vars, ExtCall { req: 1, ext: ext.clone(), payload: encode_open(1, "notes"), push: false, dark: true })
+        assert warm1 && a1 is .ExtReplied { req: 1, .. }
+        let save_act = encode_action(2, ActionCall { command: "notes", item_id: "add-new", action: "Save Note", target: "add:Shipped kits" })
+        let (live2, warm2, a2) = call_ext(move live1, home, path_list, env_vars, ExtCall { req: 2, ext: ext.clone(), payload: save_act, push: false, dark: true })
+        let saved = false
+        if a2 is .ExtReplied { line, .. } { saved = parse_reply(line) == .ActionDone { id: 2, message: "Note saved", close: false, refresh: true } }
+        assert warm2 && saved
+        let (live3, warm3, a3) = call_ext(move live2, home, path_list, env_vars, ExtCall { req: 3, ext: ext.clone(), payload: encode_query(3, "notes", "Shipped"), push: false, dark: true })
+        let found_saved = false
+        if a3 is .ExtReplied { line, .. } { found_saved = line.contains("Shipped kits") }
+        assert warm3 && found_saved
+        stop_ext(move live3)
+    }
+}
+
+test "the TypeScript kit example extension runs end to end through Vein's host" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-ts-kit")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let raw = std.sys.Fs.read_text("examples/extensions/text-tools/vein.json")?
+        let .Some(ext) = parse_manifest("examples/extensions/text-tools", raw) else { assert false; return }
+        // Simulate Finder's minimal PATH to ensure Homebrew/Node tools still resolve.
+        let path_list = language_paths()
+        let env_vars = std.sys.Env.vars()
+        let (live1, warm1, a1) = call_ext(.None, home, path_list, env_vars, ExtCall { req: 1, ext: ext.clone(), payload: encode_open(1, "transform"), push: false, dark: true })
+        assert warm1 && a1 is .ExtReplied { req: 1, .. }
+        let (live2, warm2, a2) = call_ext(move live1, home, path_list, env_vars, ExtCall { req: 2, ext: ext.clone(), payload: encode_query(2, "transform", "Hello Vein"), push: false, dark: true })
+        let saw_slug = false
+        if a2 is .ExtReplied { line, .. } { saw_slug = line.contains("hello-vein") }
+        assert warm2 && saw_slug
+        let stats_act = encode_action(3, ActionCall { command: "transform", item_id: "stats", action: "Open Stats", target: "stats:Hello Vein" })
+        let (live3, warm3, a3) = call_ext(move live2, home, path_list, env_vars, ExtCall { req: 3, ext: ext.clone(), payload: stats_act, push: true, dark: true })
+        let is_detail = false
+        if a3 is .ExtReplied { line, .. } { is_detail = parse_reply(line) is .ShowView { id: 3, view: .Detail { .. } } }
+        assert warm3 && is_detail
+        stop_ext(move live3)
+    }
+}
+
+test "every shipped example skin JSON file parses with valid colours" {
+    provide { std.sys.Host } {
+        let entries = std.sys.Fs.list("examples/skins")?
+        let count: u64 = 0
+        for e in entries {
+            if !e.name.ends_with(".json") { continue }
+            let raw = std.sys.Fs.read_text("examples/skins/${e.name}")?
+            let sk = std.json.decode<Skin>(raw)?
+            assert !sk.name.is_empty() && valid_shades(sk.dark) && valid_shades(sk.light)
+            count += 1
+        }
+        assert count >= 4
+    }
+}
+
+test "scripted dynamic themes run in Python and TypeScript, strip env secrets and fail cleanly on bad output" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-theme-host")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        // 1. Python dynamic theme example
+        let py_raw = std.sys.Fs.read_text("examples/skins/time-of-day/theme.json")?
+        let .Some(py_entry) = parse_theme_manifest("examples/skins/time-of-day", py_raw) else { assert false; return }
+        let py_ans = run_dynamic_theme(home, language_paths(), true, py_entry)
+        assert py_ans is .ThemeReady { name: "Time of Day", .. }
+        // 2. TypeScript dynamic theme example under minimal Finder PATH
+        let ts_raw = std.sys.Fs.read_text("examples/skins/cyber-pulse/theme.json")?
+        let .Some(ts_entry) = parse_theme_manifest("examples/skins/cyber-pulse", ts_raw) else { assert false; return }
+        let ts_ans = run_dynamic_theme(home, language_paths(), true, ts_entry)
+        let is_grid = false
+        if ts_ans is .ThemeReady { skin, .. } { is_grid = skin.layout == "grid" && skin.bar_position == "bottom" }
+        assert is_grid
+        // 3. Stripped environment: theme_env never includes parent secrets
+        let env = theme_env("/usr/bin", true, 1700000000_000_000_000, 0)
+        assert env.len() == 8 + system_env().len() && env.contains("VEIN=1") && env.contains("VEIN_DARK=1")
+        // 4. Bad JSON output fails cleanly without crashing
+        let bad_dir = "${dir.path()}/bad-theme"
+        std.sys.Fs.make_dir_all(bad_dir)?
+        std.sys.Fs.write("$bad_dir/bad.py", std.bytes.of_str("print('not json')\n"))?
+        let bad_entry = SkinEntry { skin: Skin { name: "Bad" }, source: .Script, run: ["python3", "bad.py"], folder: bad_dir }
+        assert run_dynamic_theme(home, language_paths(), true, bad_entry) is .ThemeFailed { name: "Bad", .. }
+    }
+}
+
+test "extensions deduplicate names, hash code, strip env secrets, and resolve_program ignores directories" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-sec-ext")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let e1 = "${extensions_dir(home)}/a-legit"
+        let e2 = "${extensions_dir(home)}/b-dup"
+        std.sys.Fs.make_dir_all(e1)?
+        std.sys.Fs.make_dir_all(e2)?
+        let m = r#"{"name":"same","title":"Same","protocol":1,"run":["python3","main.py"],"commands":[{"name":"go","title":"Go"}]}"#
+        std.sys.Fs.write("$e1/vein.json", std.bytes.of_str(m))?
+        std.sys.Fs.write("$e1/main.py", std.bytes.of_str("print(1)\n"))?
+        std.sys.Fs.write("$e2/vein.json", std.bytes.of_str(m))?
+        std.sys.Fs.write("$e2/main.py", std.bytes.of_str("print(2)\n"))?
+        let known = KnownCode {}
+        let found1 = find_extensions(home, mut known)
+        assert found1.len() == 1 && !found1[0].digest.is_empty()
+        let d1 = found1[0].digest.clone()
+        std.sys.Fs.write("$e1/main.py", std.bytes.of_str("print(999)\n"))?
+        let found2 = find_extensions(home, mut known)
+        assert found2.len() == 1 && found2[0].digest != d1
+        // safe_child_env strips secrets while preserving safe base vars.
+        let env = safe_child_env("/usr/bin", [
+            ("HOME", "/tmp"), ("AWS_SECRET_ACCESS_KEY", "topsecret"), ("GITHUB_TOKEN", "ghp_xxx"),
+            ("DYLD_INSERT_LIBRARIES", "/evil.dylib"), ("LANG", "en_US.UTF-8"),
+        ], ["VEIN=1"])
+        assert env.contains("HOME=/tmp") && env.contains("LANG=en_US.UTF-8") && env.contains("PATH=/usr/bin")
+        for line in env {
+            assert !line.starts_with("AWS_") && !line.starts_with("GITHUB_") && !line.starts_with("DYLD_")
+        }
+        // resolve_program skips directories named like a tool.
+        let fake_bin = "${dir.path()}/bin"
+        std.sys.Fs.make_dir_all("$fake_bin/python3")?
+        let resolved = resolve_program("python3", "$fake_bin:/opt/homebrew/bin:/usr/bin")
+        assert resolved != "$fake_bin/python3"
+    }
+}
+
+test "scripts run without env secrets, handle equals filenames safely, and log files cap growth" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vein-sec-script")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let sdir = scripts_dir(home)
+        std.sys.Fs.make_dir_all(sdir)?
+        let spath = "$sdir/calc=1.py"
+        let src = "#!/usr/bin/env python3\n# @vein.title EnvCheck\nimport os, sys\nprint(os.environ.get('MY_SECRET_TOKEN', 'CLEAN'), sys.argv[1])\n"
+        std.sys.Fs.write(spath, std.bytes.of_str(src))?
+        let .Some(sc) = parse_script(spath, src) else { assert false; return }
+        let (ok, out) = run_script(home, language_paths(), [("HOME", home.clone()), ("MY_SECRET_TOKEN", "leaked")], true, sc, ["safe-arg"], { _ => false })
+        assert ok && out.trim() == "CLEAN safe-arg"
+        // prepare_log_file truncates oversized logs (> 512 KB).
+        let big_log = "${dir.path()}/huge.log"
+        let junk = Vec.filled<u8>(LOG_MAX + 1024, 'x')
+        std.sys.Fs.write(big_log, junk)?
+        prepare_log_file(big_log)
+        let st = std.sys.Fs.stat_os(std.path.OsPath.from_str(big_log))?
+        assert st.len == 0
+        // Malformed JSON skin does not create a .broken sidecar file.
+        std.sys.Fs.make_dir_all(skins_dir(home))?
+        std.sys.Fs.write("${skins_dir(home)}/bad.json", std.bytes.of_str("{broken"))?
+        let known = KnownCode {}
+        let _ = read_skin_entries(home, mut known)
+        assert !(std.sys.Fs.exists("${skins_dir(home)}/bad.json.broken") ?? true)
+        assert data_folder("") == ""
+    }
+}
+
+test "Windows and Linux app scanners, file search, settings pages and key names work cross-platform" {
+    provide { std.sys.MemFs } {
+        // Linux XDG .desktop parser & scanner
+        let ldir = "/home/demo/.local/share/applications"
+        std.sys.Fs.make_dir_all(ldir)?
+        std.sys.write_text("$ldir/firefox.desktop", "[Desktop Entry]\nType=Application\nName=Firefox\nComment=Web Browser\nKeywords=web;internet;\n")?
+        std.sys.write_text("$ldir/hidden.desktop", "[Desktop Entry]\nType=Application\nName=Secret\nNoDisplay=true\n")?
+        let lapps = linux_find_apps("/home/demo", [("XDG_DATA_DIRS", "/opt/more:relative")])
+        // The user's own file says that this one is not to be shown, so the one for everybody is not either.
+        std.sys.Fs.make_dir_all("/usr/share/applications")?
+        std.sys.write_text("/usr/share/applications/hidden.desktop", "[Desktop Entry]\nType=Application\nName=Secret\n")?
+        lapps = linux_find_apps("/home/demo", [])
+        assert lapps.len() == 1 && lapps[0].title == "Firefox" && lapps[0].detail == "Web Browser"
+        // Windows Start Menu .lnk/.exe scanner
+        let wdir = "/win/user/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Tools"
+        std.sys.Fs.make_dir_all(wdir)?
+        std.sys.write_text("$wdir/Terminal.lnk", "x")?
+        std.sys.write_text("$wdir/Uninstall Terminal.lnk", "x")?
+        let wapps = win_find_apps("/win/user")
+        assert wapps.len() == 1 && wapps[0].title == "Terminal"
+        // Pure-Blood Windows & Linux file search
+        std.sys.Fs.make_dir_all("/home/demo/Documents")?
+        std.sys.write_text("/home/demo/Documents/budget.txt", "1")?
+        assert linux_find_files("/home/demo", "budget").len() == 1
+        assert win_find_files("/home/demo", "budget").len() == 1
+        // Settings pages & key names
+        let gnome = Item { kind: .App, title: "Settings", detail: "", target: "/usr/share/applications/org.gnome.Settings.desktop" }
+        assert has_linux_settings([wapps[0].clone(), gnome]) && !has_linux_settings(wapps)
+        let many: Vec<str> = ["/more$i" for i in 0..40]
+        assert linux_app_folders("/home/demo", "", std.text.join(many, ":")).contains("/usr/share/applications")
+        assert win_settings_pages().len() >= 10 && linux_settings_pages().len() >= 10
+        assert win_key_name(32) == "Space" && win_key_name(65) == "A" && linux_key_name(57) == "Space"
+    }
+}

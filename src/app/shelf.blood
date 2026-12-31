@@ -1,0 +1,43 @@
+/// Work for indexes, private repositories, signing, background commands, menu lines and sign-ins. What takes time runs on the runner threads.
+namespace vein
+
+fn carry_shelf(home: str, work: ShelfEffect, runs: std.sync.Channel<Chore>, desk: std.sync.Channel<DeskJob>, mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost, Native } {
+    match work {
+        .MenuLines { gen, text } => { let _ = Native.set_menu_lines(std.bytes.of_str(text), gen) }
+        // The token is read at once. Behind other work it would be what is copied later.
+        .KeepToken { host } => { let _ = desk.send(.KeepToken { home: home.clone(), host: host.clone() }) }
+        .ForgetToken { host } => { let _ = desk.send(.ForgetToken { home: home.clone(), host: host.clone() }) }
+        _ => if runs.send(.Shelf { work: work.clone(), only_in: if s.aloof { home.clone() } else { "" } }) is .Err { tell(mut r, mut s, .Noted { note: Note { text: "Could not start. Reopen Vein.", ok: false } }) }
+    }
+}
+
+fn shelf_job(room: MediaRoom, work: ShelfEffect) -> ShelfMsg
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, Native } {
+    match work {
+        .MenuLines { .. } => shelf_job(room, .Load { turn: 0 })
+        .Load { turn } => {
+            let lost = Unopened {}
+            let indexes = load_plain<Vec<ExtIndex>>(room.home, INDEXES_FILE, mut lost) ?? []
+            let hosts = load_plain<Vec<GitHost>>(room.home, GIT_HOSTS, mut lost) ?? []
+            let signed_in = load_plain<Vec<str>>(room.home, SIGN_INS, mut lost) ?? []
+            // Where things came from is only looked up when something is updated, and a damaged list is told with the others.
+            for name in [EXT_SOURCES, SKIN_SOURCES] { let _ = load_plain<Vec<ExtSource>>(room.home, name, mut lost) }
+            .Loaded { turn, indexes, hosts, signed_in, broken: lost.broken }
+        }
+        .ReadIndex { run, source, new } => .IndexRead { run, source: source.clone(), answer: read_and_keep(room, source, new) }
+        .DropIndex { slug } => { drop_index(room.home, slug); shelf_job(room, .Load { turn: 0 }) }
+        .LookFor { run, programs } => .LookedFor { run, missing: [p.clone() for p in programs if !program_here(p, room.paths)] }
+        // Those are carried out where the clipboard is read (`src/app/win_sys.blood`).
+        .KeepToken { .. } | .ForgetToken { .. } => shelf_job(room, .Load { turn: 0 })
+        .Sign { folder } => .Signed { answer: sign_folder(room, folder) }
+        .InstallSkin { run, source, digest, replace } => .SkinDone { run, source: source.clone(), end: install_skin(room, source, digest, replace) }
+        .RemoveSkin { run, name, place } => .SkinRemoved { run, name: name.clone(), why: remove_skin(room, name, place) }
+        .Background { req, ext, command, dark } => run_background(room, req, ext, command, dark)
+        .BeginSignIn { run, service } => begin_sign_in(room, run, service)
+        .PollSignIn { run, ext, service, device_code } => poll_sign_in(room, run, ext, service, device_code)
+        .SignOut { account } => .SignedOut { account: account.clone(), why: sign_out(room.home, account) }
+    }
+}
+
+/// Whether a program is on the search path of extensions.
+fn program_here(name: str, paths: str) -> bool needs { std.sys.Fs } { let found = resolve_program(name, paths); (found.contains("/") || found.contains("\\")) && is_executable_file(found) }

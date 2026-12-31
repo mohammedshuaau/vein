@@ -1,0 +1,87 @@
+/// The questions that Vein asks before something is lost, sent or replaced. They are drawn and said aloud from the same words.
+namespace vein
+
+/// A question, why it is asked, and one line about what it is for. `exact` is for a path or words that count letter by letter.
+struct Question { symbol: str, asks: str, why: str, detail: str = "", exact: bool = false }
+
+fn trash_question(asks: str, why: str) -> Question { Question { symbol: "trash.fill", asks: asks.clone(), why: why.clone() } }
+
+fn replace_question(asks: str, why: str) -> Question { Question { symbol: "doc.badge.arrow.up.fill", asks: asks.clone(), why: why.clone() } }
+
+pub fn State.question(s: State) -> Question {
+    let for_good = "This replaces the file on disk and cannot be undone."
+    match s.purpose.clone() {
+        .Ai { op } => s.ai_question(op)
+        .Tools { op } => match op {
+            .DeleteEvent { .. } => trash_question("Delete this calendar event?", "Removes the event from Vein's calendar. This cannot be undone.")
+            .DeleteContact { .. } => trash_question("Delete this contact?", "Removes the contact from disk. This cannot be undone.")
+            .ConfirmExportIcs { path } => replace_question("Overwrite existing calendar file?", "Replaces $path on disk and cannot be undone.")
+            .ConfirmExportVcf { path } => replace_question("Overwrite existing contacts file?", "Replaces $path on disk and cannot be undone.")
+            _ => trash_question(s.heading, "Press Return to continue.")
+        }
+        .Reach { .. } => Question { symbol: "character.cursor.ibeam", asks: "Let Vein watch for keywords while you type?"
+            why: "It has to see the keys that you press in other apps. It keeps only the last few in memory for some seconds, writes none down and sends none away. Nothing unfolds in password fields."
+            detail: "The text then goes in through the clipboard. The same command switches it off." }
+        .Space { op } => {
+            let name = shorten(s.heading, 40)
+            let detail = s.space_quits(op)
+            match op {
+                .Close { .. } => Question { symbol: "xmark.circle.fill", asks: "Close “$name”?", why: "Its apps are asked to quit. They can still ask about unsaved work.", detail }
+                .Replace { .. } => Question { symbol: "arrow.triangle.2.circlepath", asks: "Replace the apps in “$name”?", why: "Its apps and window places become what is open now. The rest stays." }
+                _ => trash_question("Delete “$name”?", "Its shortcut and short word go too. Open apps stay open. This cannot be undone.")
+            }
+        }
+        .Day { op } => { let (symbol, asks, why) = s.day_question(op); Question { symbol, asks, why } }
+        .Polish { op } => match op {
+            .ClearCalcHistory => trash_question("Clear calculator history?", "Deletes all saved calculation answers from disk.")
+            .ConfirmExportSettings { path } => replace_question("Overwrite settings file?", "Replaces $path on disk. API keys are never exported.")
+            .ConfirmExportAll { path } => replace_question("Overwrite backup bundle?", "Replaces $path on disk. Keychain secrets are never exported.")
+            .ConfirmImport => Question { symbol: "square.and.arrow.down.fill", asks: "Replace all your settings?"
+                why: "Favourites, short words, shortcuts and looks become those of the file. A copy of yours is kept as settings-before-import.json." }
+            .DeleteEverything => Question { symbol: "trash.slash.fill", asks: "Delete everything in Vein?"
+                why: "Settings, links, snippets, notes, events, contacts, copies, tasks, expenses, counted time, workspaces, machines, sync, AI chats, saved keys and what extensions keep go for good."
+                detail: "Your scripts, skins, extensions, automations and the pictures you took stay." }
+            .ExtReplace { update } => Question { symbol: "arrow.triangle.2.circlepath", asks: "Replace the changed files of “${shorten(update.title, 40)}”?"
+                why: "They differ from what Vein installed. Every file in its folder is replaced, for good." }
+            _ => Question { symbol: "questionmark.circle.fill", asks: s.heading.clone(), why: "Press Return to continue." }
+        }
+        .DeleteLink { name } => trash_question("Delete “$name”?", "Its short word and shortcut go too. This cannot be undone.")
+        .DeleteSnippet { name } => trash_question("Delete snippet “$name”?", "Its keyword and shortcut go too. This cannot be undone.")
+        .ClearClips => trash_question("Clear everything you copied?", s.clear_words())
+        .ConfirmExportLinks { path } | .ConfirmExportSnippets { path } => Question { detail: path, exact: true, ..replace_question("Overwrite existing file?", for_good) }
+        .SystemAction { code } => if code == SYS_EMPTY_TRASH { trash_question("${sys_label(code)} now?", "Everything in it is deleted for good. This cannot be undone.") }
+            else { Question { symbol: "power", asks: "${sys_label(code)} now?", why: "Unsaved work in open apps may be lost." } }
+        .DeleteFindIndex => trash_question(
+            "Delete Vein's file index?", if s.pictures.known > 0 { "The words read from ${s.pictures.known} pictures go too, and reading them again takes a while. The files themselves stay." }
+                else { "You can build it again at any time. The files themselves stay." })
+        _ => Question { symbol: "questionmark.circle.fill", asks: s.heading.clone(), why: "Press Return to continue." }
+    }
+}
+
+fn State.ai_question(s: State, op: AiForm) -> Question {
+    match op {
+        .ConfirmScreen => Question { symbol: "rectangle.dashed.badge.record", asks: "Capture your screen and send it to AI?"
+            why: "It goes to ${s.present_goal()}. Vein asks every time, and deletes the picture right after sending.", detail: s.ai.pending_screen_prompt.clone(), exact: true }
+        .DropKey { .. } => trash_question("Delete the key of ${s.heading}?", "It is removed from the keychain. Vein cannot bring it back.")
+        .SwapKey { provider_id } => if s.ai.has_key.get_cloned(provider_id) is .None {
+            Question { symbol: "key.fill", asks: "Save the copied key for ${s.heading}?", why: "Vein cannot tell whether there is a key already. If there is one, this takes its place." }
+        } else {
+            Question { symbol: "key.fill", asks: "Replace the key of ${s.heading}?", why: "What you copied takes its place. The old key cannot be brought back." }
+        }
+        .ClearChats => trash_question("Clear all saved AI chats?", "Deletes your local AI conversation history from disk. This cannot be undone.")
+        .DeleteChat { .. } => trash_question("Delete AI chat “${s.heading}”?", "Removes this conversation from your local history.")
+        .DeleteCommand { .. } => trash_question("Delete custom AI command “${s.heading}”?", "Removes this saved prompt template.")
+        .DeleteMemory { .. } => trash_question("Delete this AI memory note?", "AI will no longer include this note in future prompts.")
+        .RemoveMcp { name } => trash_question("Remove MCP server “$name”?", "Removes this server configuration and revokes its trust entry.")
+        _ => Question { symbol: "sparkles", asks: s.heading.clone(), why: "Press Return to continue." }
+    }
+}
+
+/// Names what closing ends.
+fn State.space_quits(s: State, op: SpaceForm) -> str {
+    let .Close { name } = op else { return "" }
+    let .Some(w) = s.space_at(name) else { return "" }
+    let all: Vec<str> = [a.name.clone() for a in w.apps]
+    for c in w.containers { all.push("container $c") }
+    std.text.join(all, ", ")
+}

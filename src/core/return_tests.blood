@@ -1,0 +1,129 @@
+/// What Return and Command-Return do, what the button beside them says, and questions that come late.
+namespace vein
+
+fn asks(op: Purpose) -> str { let s = sample(); s.purpose = op.clone(); s.page = .Ask; s.ask_verb() }
+
+test "the button on a question says what happens" {
+    assert asks(.Polish { op: .ConfirmImport }) == "Replace" && asks(.Polish { op: .FollowLink { name: "a", values: [] } }) == "Open"
+    assert asks(.Ai { op: .DropKey { provider_id: "x" } }) == "Delete" && asks(.Ai { op: .RemoveMcp { name: "x" } }) == "Remove" && asks(.Ai { op: .ConfirmCoding }) == "Run"
+    let s = sample()
+    s.purpose = .Polish { op: .EditClip { id: 1, paste: true } }
+    s.can_paste = true
+    assert s.form_verb() == "Paste"
+}
+
+test "an address that was typed is opened, and other words are searched" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "github.com" })
+    let said: Vec<str> = [s.verb(x) for x in s.results if x.kind == .Web]
+    assert said.len() > 1 && said[0] == "Open" && said[1] == "Search"
+}
+
+test "Command-Return does what the menu shows for it, and never writes a question down" {
+    let s = with_ai("Chess", "chess.exe")
+    s.uses = []
+    s.go(.Ai)
+    send(mut s, .Typed { text: "why does my knee hurt" })
+    s.sel = for i in 0..s.results.len() { if s.results[i].kind == .Ai { break i } } else { 99 }
+    assert s.sel < s.results.len()
+    s.effects = []
+    send(mut s, .RunAlt)
+    assert s.uses.is_empty() && !(for e in s.effects { if e is .Reveal { .. } { break true } } else { false })
+    let snip = sample()
+    snip.snippets = [Snippet { name: "Bye", text: "Kind regards" }]
+    snip.can_paste = true
+    snip.reindex()
+    snip.go(.Snippets)
+    snip.effects = []
+    send(mut snip, .RunAlt)
+    assert(for e in snip.effects { if e is .CopyText { text } && text == "Kind regards" { break true } } else { false })
+}
+
+test "a question about a file that is there comes only to whoever waits for it" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.go(.Links)
+    send(mut s, .ExportExists { path: "~/a.json", exists: true })
+    assert s.page == .Ask
+    let busy = sample()
+    send(mut busy, .Shown)
+    busy.show_form(.SaveLink { old: "" }, "New Quicklink", [Argument { placeholder: "Name" }], ["half"], mut ui.Cmds.new<Msg>())
+    send(mut busy, .ExportExists { path: "~/a.json", exists: true })
+    assert busy.page == .Arguments && busy.values[0] == "half" && busy.note is .Some(n) && n.text.contains("~/a.json")
+    let hidden = sample()
+    send(mut hidden, .Snip { msg: .ExportExists { path: "~/b.json", exists: true } })
+    assert hidden.page == .List && hidden.hud is .Some(_)
+}
+
+test "an import that ends late throws away no form" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.show_form(.SaveLink { old: "" }, "New Quicklink", [Argument { placeholder: "Name" }], ["half"], mut ui.Cmds.new<Msg>())
+    send(mut s, .LinksImported { found: .Some([Link { name: "New", link: "https://new.example" }]) })
+    assert s.page == .Arguments && s.values[0] == "half" && (for l in s.links { if l.name == "New" { break true } } else { false })
+}
+
+test "opening Settings leaves no page behind that waits" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.page = .Busy
+    send(mut s, .OpenSettings)
+    assert !s.shown && s.page != .Busy && s.settings
+}
+
+test "after Escape the chosen line can be seen" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.links = [Link { name: "Link $i", link: "https://a.example/$i" } for i in 0..60u64]
+    s.reindex()
+    s.go(.Links)
+    for _ in 0..15u64 { send(mut s, .Move { by: 1 }) }
+    let at = s.sel
+    s.page = .Output
+    s.offset = 0.0
+    send(mut s, .Escape)
+    let y = s.row_y(s.sel)
+    assert s.sel == at && at > 8 && y >= s.offset && y < s.offset + s.list_h()
+}
+
+test "a moved link stays the chosen one" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.links = [Link { name: "$n", link: "https://$n.example" } for n in ["a", "b", "c"]]
+    s.reindex()
+    s.go(.Links)
+    let _ = s.choose_again(link_target("c"))
+    s.move_link("c", -1)
+    assert s.results[s.sel].target == link_target("c")
+}
+
+test "a long question scrolls with the keys, to its end and back" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.purpose = .Media { op: .Moves }
+    s.media.plan_text = std.text.join(["file $i" for i in 0..80u64], "\n")
+    s.page = .Ask
+    for _ in 0..60u64 { send(mut s, .Move { by: 1 }) }
+    let end = s.review_offset
+    assert end > 0.0 && end + s.review_h() >= 80.0 * REVIEW_LINE_H - 1.0
+    for _ in 0..60u64 { send(mut s, .Move { by: -1 }) }
+    assert s.review_offset == 0.0
+}
+
+test "with only a bar on the screen Return shows the list first" {
+    let s = sample()
+    s.skin.bar_first = true
+    s.uses = [Use { target: own_app("Safari"), count: 1, last: 1 }]
+    send(mut s, .Shown)
+    s.effects = []
+    send(mut s, .Run)
+    assert s.open() && !(for e in s.effects { if e is .Open { .. } { break true } } else { false })
+}
+
+test "a converted time keeps all of its words when it is copied" {
+    let line = Item { kind: .Calc, title: "x", detail: "Local a · Unix 1766750000", target: "", symbol: CALC_HISTORY_SIGN }
+    assert calc_sum(line) == "Local a · Unix 1766750000"
+    let old = calc_history_items([CalcEntry { expr: "2+2", answer: "4", at: 5 }], 10)
+    assert calc_sum(old[0]) == "2+2"
+}

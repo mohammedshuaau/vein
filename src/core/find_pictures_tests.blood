@@ -1,0 +1,118 @@
+/// Searching in pictures from the launcher: off at first, one picture at a time, and nothing kept after it was switched off.
+namespace vein
+
+fn can_read(mut s: State) { send(mut s, .Shots { msg: .Can { can: SHOT_WORDS, gone: [] } }) }
+
+fn with_pictures() -> State {
+    let s = sample()
+    s.prefs.find_index = true
+    s.prefs.find_pictures = true
+    send(mut s, .Shown)
+    can_read(mut s)
+    s.effects = []
+    s
+}
+
+fn about_pictures(s: State) -> Vec<PictureWork> { [work.clone() for e in s.effects if e is .Find { work: .Pictures { work } }] }
+
+fn pictures(move msg: PictureMsg) -> Msg { .Find { msg: .Pictures { msg } } }
+
+test "pictures are not read until the user wants it, and only where it can be done" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.prefs.find_index = true
+    send(mut s, .Find { msg: .Stats { stats: FindStats { entries: 5 } } })
+    can_read(mut s)
+    assert about_pictures(s).is_empty()
+    send(mut s, .Typed { text: "image: tax" })
+    assert s.results.len() == 1 && s.results[0].target == "find-pictures"
+    send(mut s, .Run)
+    assert s.prefs.find_pictures && s.effects.contains(.SavePrefs) && about_pictures(s) == [PictureWork.Plan { encrypt: false }]
+    // Without a reader it is not offered at all.
+    let other = sample()
+    other.prefs.find_index = true
+    send(mut other, .Shown)
+    send(mut other, .Typed { text: "text search in pictures" })
+    for r in other.results { assert r.target != "find-pictures" }
+}
+
+test "one picture after the other, and never two at once" {
+    let s = with_pictures()
+    let job = PictureJob { path: "/p/a.png", size: 1, mtime: 1 }
+    send(mut s, .Find { msg: .Stats { stats: FindStats { entries: 5 } } })
+    assert about_pictures(s) == [PictureWork.Plan { encrypt: false }]
+    s.effects = []
+    send(mut s, pictures(.Planned { known: 0, left: 2, shut: false }))
+    // The index was read again while the first is on its way.
+    send(mut s, pictures(.Planned { known: 0, left: 2, shut: false }))
+    assert about_pictures(s) == [PictureWork.Next { encrypt: false }]
+    s.effects = []
+    send(mut s, pictures(.Next { job: .Some(job.clone()), known: 0, left: 1 }))
+    assert about_pictures(s) == [PictureWork.Read { job: job.clone() }]
+    s.effects = []
+    send(mut s, pictures(.Read { job: job.clone(), words: .Some("tax") }))
+    assert about_pictures(s) == [PictureWork.Keep { job: job.clone(), words: .Some("tax"), encrypt: false }]
+    s.effects = []
+    send(mut s, pictures(.Next { job: .None, known: 1, left: 0 }))
+    assert about_pictures(s).is_empty() && !s.pictures.busy && s.picture_status().starts_with("1 picture read")
+}
+
+test "switching it off forgets the words, and a late picture is dropped" {
+    let s = with_pictures()
+    s.pictures = PictureReading { busy: true, known: 4, left: 3 }
+    send(mut s, pictures(.Flip))
+    assert about_pictures(s) == [PictureWork.Forget] && s.pictures.known == 0
+    s.effects = []
+    send(mut s, pictures(.Read { job: PictureJob { path: "/p/a.png", size: 1, mtime: 1 }, words: .Some("late") }))
+    assert s.effects.is_empty() && !s.pictures.busy
+}
+
+test "a search in pictures shows only pictures, and says when there are none" {
+    let s = with_pictures()
+    s.files = [Item { kind: .File, title: "report.txt", detail: "", target: "/p/report.txt" }]
+    send(mut s, .Typed { text: "image: safari" })
+    // What was found before is no picture, and nothing is claimed before there is an answer.
+    assert s.results.len() == 1 && s.results[0].target == "find-settings" && s.rows[0].heading == "Searching"
+    send(mut s, .Pause { turn: s.turn })
+    assert s.effects.contains(.Find { work: .Search { query: "image: safari", turn: s.turn, now_s: s.now } })
+    send(mut s, .Files { turn: s.turn, found: [Item { kind: .File, title: "a.png", detail: "", target: "/p/a.png" }] })
+    assert s.results.len() == 1 && s.results[0].target == "/p/a.png"
+    send(mut s, .Files { turn: s.turn, found: [] })
+    assert s.rows[0].heading == "No picture has those words"
+    // An empty search shows nothing of the last one.
+    send(mut s, .Typed { text: "image:" })
+    assert s.results.len() == 1 && s.results[0].target == "find-settings"
+}
+
+test "with the index off nothing is searched, and the settings are offered" {
+    let s = with_pictures()
+    s.prefs.find_index = false
+    s.effects = []
+    send(mut s, .Typed { text: "image: tax" })
+    send(mut s, .Pause { turn: s.turn })
+    assert s.effects.is_empty() && s.results.len() == 1 && s.results[0].target == "find-settings"
+}
+
+test "encryption also covers the words, and an imported file cannot switch reading on" {
+    let s = with_pictures()
+    send(mut s, .Polish { msg: .VaultKeyReady { ok: true } })
+    assert about_pictures(s).contains(.Save { encrypt: true })
+    let p = keep_own_safeguards(Prefs { find_pictures: true, clip_words: true }, Prefs {})
+    assert !p.find_pictures && !p.clip_words
+}
+
+test "while everything is being deleted, nothing that was read is saved" {
+    let s = with_pictures()
+    s.pictures = PictureReading { busy: true, known: 4, left: 3 }
+    s.deleting = true
+    send(mut s, pictures(.Read { job: PictureJob { path: "/p/a.png", size: 1, mtime: 1 }, words: .Some("late") }))
+    assert s.effects.is_empty() && !s.pictures.busy
+    s.prefs.clipboard = true
+    s.prefs.clip_words = true
+    s.clips = [hold(copied_picture(3))]
+    s.clip_reading = 3
+    send(mut s, .ClipWords { id: 3, words: .Some("late") })
+    assert s.effects.is_empty()
+    send(mut s, .Polish { msg: .EverythingDeleted { ok: true, reason: "" } })
+    assert s.effects.contains(.DropClip { id: 3 }) && s.clips.is_empty() && !s.deleting && about_pictures(s).contains(.Forget)
+}

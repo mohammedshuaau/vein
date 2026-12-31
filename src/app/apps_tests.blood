@@ -1,0 +1,107 @@
+/// Removing apps and leftovers, on real files in a folder of their own.
+namespace vein
+
+/// Makes a file with all folders above it.
+fn put_file(path: str) needs { std.sys.Fs } {
+    assert (try std.sys.Fs.make_dir_all(folder_of(path))) is .Ok
+    assert write_private_atomic(path, std.bytes.of_str("0123456789")) is .Ok
+}
+
+fn long_ago(room: MediaRoom, paths: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Native } {
+    for p in paths { let (ok, _) = plainly(room, "touch", ["-h", "-t", "202601010000", p.clone()], room.home); assert ok }
+}
+
+fn put_app(home: str, name: str, id: str) needs { std.sys.Fs } { seed_test_app(home, name, id) }
+
+test "an app goes with its files, comes back whole, and nothing new is written over" {
+    provide { std.sys.Host, Native } {
+        if app_powers() & APPS_REMOVE == 0 { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-apps")?
+        defer { let _ = try dir.close() }
+        let (h, room) = (dir.path(), room_in(dir.path()))
+        let app = test_app_place(h, "Orchid")
+        put_app(h, "Orchid", "com.orchidtest.Orchid")
+        let files = test_app_files(h, "Orchid")
+        for f in files { put_file(f) }
+        let .Ok(plan) = find_belongings(room, app, "What It Calls Itself", false, []) else { assert false; return }
+        // Its own identifier, its helpers, and the folder with its name. Not one that only begins the same.
+        assert plan.parts[0].path == app && plan.parts.len() == 5 && !parts_text(plan.parts).contains("Orchids") && !plan.shared
+        let (moves, problems) = remove_things(room, plan)
+        assert problems.is_empty() && moves.len() == 5 && !is_there(app) && !is_there(files[0]) && is_there(files[2])
+        put_file(files[0])
+        let left = put_back(room, undo_moves(moves))
+        // One place was taken again, so that one stays in the trash.
+        assert left.len() == 1 && left[0].from == files[0] && is_there(left[0].to) && is_there("$app/Contents/Info.plist") && is_there(files[4])
+        // A second time there is nothing left to remove.
+        let (_, _) = remove_things(room, plan)
+        let (none, why) = remove_things(room, plan)
+        assert none.is_empty() && why.len() == 1 && why[0].contains("gone already")
+    }
+}
+
+test "a link to an app goes alone, and the app stays" {
+    provide { std.sys.Host, Native } {
+        if app_powers() & APPS_REMOVE == 0 { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-apps")?
+        defer { let _ = try dir.close() }
+        let (h, room) = (dir.path(), room_in(dir.path()))
+        let (app, link) = (test_app_place("$h/far", "Orchid"), test_app_place(h, "Orchid"))
+        put_app("$h/far", "Orchid", "com.orchidtest.Orchid")
+        let file = test_app_files(h, "Orchid")[0]
+        put_file(file)
+        assert (try std.sys.Fs.make_dir_all(folder_of(link))) is .Ok
+        let (ok, _) = plainly(room, "ln", ["-s", app.clone(), link.clone()], h)
+        assert ok
+        let .Ok(plan) = find_belongings(room, link, "Orchid", false, []) else { assert false; return }
+        assert plan.shared && plan.parts.len() == 1
+        let (moves, problems) = remove_things(room, plan)
+        assert problems.is_empty() && moves.len() == 1 && is_there("$app/Contents/Info.plist") && is_there(file)
+    }
+}
+
+test "only apps in a folder for apps, and files in the folders of apps, can be removed" {
+    provide { std.sys.Host, Native } {
+        if app_powers() & APPS_REMOVE == 0 { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-apps")?
+        defer { let _ = try dir.close() }
+        let (h, room) = (dir.path(), room_in(dir.path()))
+        put_file("$h/Documents/letter.txt")
+        put_app(h, "Vein", "app.vein.launcher")
+        assert find_belongings(room, "$h/Documents", "Documents", false, []) is .Err(_) && find_belongings(room, test_app_place(h, "Vein"), "Vein", false, []) is .Err(_)
+        for path in ["$h/Documents/letter.txt", "$h/Documents", h.clone(), "$h/Library", "$h/Library/Preferences", "$h/Library/Preferences/../../Documents", test_app_place(h, "Vein"), "/usr/bin/true", ""] {
+            let (moves, problems) = remove_things(room, Removal { name: "x", app: "", parts: [AppPart { path: path.clone(), size: .Some(1) }] })
+            assert moves.is_empty() && problems.len() == 1
+            let (more, _) = remove_things(room, Removal { name: "x", app: path.clone(), parts: [AppPart { path: path.clone() }] })
+            assert more.is_empty()
+        }
+        assert is_there("$h/Documents/letter.txt") && is_there(test_app_place(h, "Vein"))
+        // A test may end nothing outside its folder either.
+        assert !end_app(room, "/x/Other.app", "Other", .Force).is_empty() && !end_one(room, 1, "/sbin/launchd", "launchd").is_empty()
+    }
+}
+
+test "leftovers are old all the way down, and are looked at again before they go" {
+    provide { std.sys.Host, Native } {
+        if app_powers() & APPS_LEFT == 0 { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-apps")?
+        defer { let _ = try dir.close() }
+        let (h, room) = (dir.path(), room_in(dir.path()))
+        let caches = folder_of(folder_of(test_app_files(h, "x")[4]))
+        let (old, busy) = ("$caches/com.gonetest.Tool", "$caches/com.busytest.Tool")
+        put_file("$old/deep/a")
+        put_file("$busy/deep/db")
+        // The folders look old in both, but in one a file inside was written today.
+        long_ago(room, ["$old/deep/a", "$old/deep", old.clone(), "$busy/deep", busy])
+        let found = find_remains(room, ["com.other.App"])
+        assert found.len() == 1 && found[0].id == "com.gonetest.tool" && found[0].parts[0].path == old
+        assert find_remains(room, ["com.gonetest.New"]).is_empty() && find_remains(room, []).is_empty()
+        let plan = Removal { name: found[0].id.clone(), app: "", parts: found[0].parts.clone() }
+        // Something used it after it was listed.
+        put_file("$old/deep/b")
+        let (none, why) = remove_things(room, plan)
+        assert none.is_empty() && why.len() == 1 && why[0].contains("in use again") && is_there("$old/deep/a")
+        long_ago(room, ["$old/deep/b", "$old/deep", old.clone()])
+        let (moves, problems) = remove_things(room, plan)
+        assert moves.len() == 1 && problems.is_empty() && !is_there(old)
+    }
+}

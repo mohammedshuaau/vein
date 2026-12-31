@@ -1,0 +1,255 @@
+/// Manual automation runs. Approval covers exactly one reviewed invocation, never a later step.
+namespace vein
+
+pub enum RecipeMsg {
+    DeviceReady { id: u32, ok: bool }
+    DeviceChanged { id: u32 }
+    BatteryReading { id: u32, level: i32 }
+    Launched { id: u32, ok: bool = true }
+    SearchFocus { turn: u64 }
+    WatchFocus { id: u32 }
+    WatchReady { id: u32, ok: bool }
+    FileChanged { id: u32 }
+    Deadline
+    Loaded { request: u64, found: Vec<Recipe>, skipped: u64, battery: bool = false }
+    Problem { request: u64, text: str }
+    Finished { run: u64, ok: bool, text: str }
+}
+
+pub struct Automations {
+    battery_available: bool = false
+    device_id: u32 = 0
+    devices: Vec<DeviceReview> = []
+    launch_id: u32 = 0
+    launch: Option<LaunchReview> = .None
+    watch_id: u32 = 0
+    watch: Option<FileReview> = .None
+    delay: Option<u64> = .None
+    list: Vec<Recipe> = []
+    request: u64 = 0
+    history: Vec<str> = []
+    running: Option<u64> = .None
+    progress: Option<RecipeProgress> = .None
+}
+
+const RUN_HISTORY_LIMIT: u64 = 50
+
+fn recipe_item(title: str, detail: str, k: LineLook) -> Item { place_line("auto", title, detail, LineLook { words: "automation workflow script", ..k.clone() }) }
+
+fn State.recipe_items(s: State) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for recipe in s.automations.list {
+        let count = recipe.steps.len()
+        let detail = if count == 1 { recipe.steps[0].script.clone() } else { "$count steps · ${recipe.steps[0].script} first" }
+        let title = recipe.name.clone()
+        for entry in s.prefs.daily {
+            if entry.name != recipe.name { continue }
+            if entry.due { title = "Review due · $title" }
+            detail = "${entry.label()} · $detail"
+        }
+        if s.automations.watch is .Some(watch) && watch.name == recipe.name {
+            if watch.phase == .Due { title = "Review due · ${recipe.name}"; detail = "File changed · $detail" }
+            else { detail = "Watching file · $detail" }
+        }
+        if s.automations.launch is .Some(launch) && launch.name == recipe.name {
+            if launch.due { title = "Review due · ${recipe.name}"; detail = "App opened · $detail" }
+            else { detail = "Watching ${launch.title} · $detail" }
+        }
+        for watch in s.automations.devices {
+            if watch.name != recipe.name { continue }
+            let label = watch.source.label()
+            if watch.threshold is .Some(limit) {
+                if watch.phase == .Due { title = "Review due · ${recipe.name}" }
+                detail = "Battery ≤ $limit% · $detail"
+            } else if watch.source == .Webhook {
+                if watch.phase == .Due { title = "Review due · ${recipe.name}"; detail = "Webhook received · $detail" }
+                else { detail = "Local webhook · $detail" }
+            } else if watch.phase == .Due { title = "Review due · ${recipe.name}"; detail = "$label changed · $detail" }
+            else { detail = "$label watch · $detail" }
+        }
+        items.push(recipe_item(title, detail, LineLook { key: "run:${recipe.name}", symbol: "play.circle.fill" }))
+    }
+    if s.scripts.is_empty() { items.push(recipe_item("Add a Script", "Open Scripts to create your first action", LineLook { key: "scripts", symbol: "terminal.fill" })) }
+    else { items.push(recipe_item("New Automation", "Choose a script and save its inputs", LineLook { key: "new", symbol: "plus.circle.fill" })) }
+    if !s.automations.list.is_empty() { items.push(recipe_item("Use as Template", "Start a copy with a new name", LineLook { key: "copy", symbol: "doc.on.doc" })) }
+    if !s.automations.list.is_empty() {
+        items.push(s.watch_item())
+        items.push(s.device_item(.Network))
+        items.push(s.device_item(.Webhook))
+        if s.automations.battery_available || s.has_battery_watch() { items.push(s.device_item(.Battery)) }
+        if !s.apps.is_empty() { items.push(s.launch_item()) }
+        items.push(recipe_item("Schedule Daily Review", "Set or change a local time", LineLook { key: "schedule", symbol: "clock" }))
+        if !s.prefs.daily.is_empty() { items.push(recipe_item("Stop Daily Review", "Remove a schedule", LineLook { key: "unschedule", symbol: "clock" })) }
+    }
+    items.push(recipe_item("Run History", "This session only · no inputs or output", LineLook { key: "log", symbol: "clock" }))
+    items.push(recipe_item("Open Automations Folder", "Edit or share a JSON file", LineLook { key: "folder", symbol: "folder.fill" }))
+    items.push(recipe_item("Reload Automations", "Read scripts and automation files again", LineLook { key: "reload", symbol: "arrow.clockwise" }))
+    items
+}
+
+fn State.load_recipes(mut s: State, draft: Option<Recipe>) {
+    s.automations.request += 1
+    s.effects.push(.Recipes { request: s.automations.request, draft: draft.clone() })
+}
+
+fn State.recipe_error(mut s: State, text: str) {
+    s.note = .Some(Note { text: text.clone(), ok: false })
+}
+
+fn State.begin_recipe(mut s: State, target: str, mut cmds: ui.Cmds<Msg>) {
+    match target {
+        "auto:scripts" => { s.go(.Scripts); cmds.focus(field_id()) }
+        "auto:home" => { s.go(.Automations); cmds.focus(field_id()) }
+        "auto:reload" => { s.effects.push(.ScanScripts); s.load_recipes(.None) }
+        "auto:folder" => s.effects.push(.OpenRecipes)
+        "auto:new" => s.choose_recipe_script(Recipe { name: "", steps: [] }, mut cmds)
+        "auto:copy" => s.copy_recipe(mut cmds)
+        "auto:webhook" => s.choose_device(.Webhook, mut cmds)
+        "auto:stop-webhook" => s.stop_device(.Webhook, mut cmds)
+        "auto:battery" => s.choose_device(.Battery, mut cmds)
+        "auto:stop-battery" => s.stop_device(.Battery, mut cmds)
+        "auto:network" => s.choose_device(.Network, mut cmds)
+        "auto:stop-network" => s.stop_device(.Network, mut cmds)
+        "auto:launch" => s.choose_launch(mut cmds)
+        "auto:unlaunch" => { s.cancel_launch(); s.settle("App review cleared"); s.focus_recipes(mut cmds) }
+        "auto:watch" => s.choose_watch(mut cmds)
+        "auto:unwatch" => { s.cancel_watch(); s.settle("File review cleared"); s.focus_recipes(mut cmds) }
+        "auto:schedule" => s.choose_schedule(false, mut cmds)
+        "auto:unschedule" => s.choose_schedule(true, mut cmds)
+        "auto:log" => {
+            let text = if s.automations.history.is_empty() { "No runs this session." } else { std.text.join(s.automations.history, "\n") }
+            s.show_dev_output("Run History", DevOut { ok: true, text, copy: "" })
+        }
+        _ => for recipe in s.automations.list.clone() {
+            if target == "auto:run:${recipe.name}" {
+                if s.automations.running is .Some(_) { s.recipe_error("Wait for the current script to finish."); return }
+                s.review_step(RecipeProgress { recipe: recipe.clone() })
+                if s.page == .Ask { s.acknowledge_review(recipe.name) }
+                return
+            }
+        }
+    }
+}
+
+fn State.review_step(mut s: State, progress: RecipeProgress) {
+    let step = progress.recipe.steps[progress.index].clone()
+    let .Some(script) = recipe_script(s.scripts, step.script) else {
+        s.leave_page()
+        s.recipe_error("Check “${step.script}” for a missing script, duplicate name or unsupported input.")
+        return
+    }
+    let .Some(values) = step_values(step, script, progress.previous, progress.iteration) else {
+        s.leave_page()
+        s.recipe_error("Check the inputs for “${step.script}” in the automation file.")
+        return
+    }
+    let heading = "${progress.recipe.name} · Step ${progress.index + 1} of ${progress.recipe.steps.len()}"
+    if step.repeat > 1 { heading = "$heading · Run ${progress.iteration} of ${step.repeat}" }
+    s.script = .Some(script)
+    s.values = values
+    s.automations.progress = .Some(progress.clone())
+    s.ask_about(.ApproveRecipe, heading)
+}
+
+fn State.approve_recipe(mut s: State) {
+    let .Some(script) = s.script.clone() else { return }
+    if s.automations.running is .Some(_) || s.automations.progress is .None { return }
+    s.run += 1
+    s.automations.running = .Some(s.run)
+    s.page = .Busy
+    s.effects.push(.RunRecipe { run: s.run, script, values: s.values.clone() })
+}
+
+fn State.finish_recipe(mut s: State, run: u64, ok: bool, text: str) {
+    if s.automations.running != .Some(run) { return }
+    s.automations.running = .None
+    let .Some(progress) = s.automations.progress.clone() else { return }
+    s.automations.progress = .None
+    let step = progress.index + 1
+    let status = if ok { "Succeeded" } else { "Failed" }
+    let cycle = if progress.recipe.steps[progress.index].repeat > 1 { " · Run ${progress.iteration}" } else { "" }
+    let log: Vec<str> = ["#$run  $status · ${progress.recipe.name} · Step $step$cycle"]
+    for old in s.automations.history { if log.len() < RUN_HISTORY_LIMIT { log.push(old.clone()) } }
+    s.automations.history = log
+    if s.run != run || s.page != .Busy || !s.shown || s.purpose != .ApproveRecipe { return }
+    if ok {
+        progress.advance(text)
+        if progress.index < progress.recipe.steps.len() { s.review_step(progress); return }
+    }
+    let title = progress.recipe.name.clone()
+    s.leave_page()
+    s.show_dev_output(title, DevOut { ok, text: if text.trim().is_empty() { status } else { text.clone() }, copy: "" })
+}
+
+fn State.update_recipes(mut s: State, move msg: RecipeMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .DeviceReady { id, ok } => s.update_device(id, .Some(ok))
+        .DeviceChanged { id } => s.device_changed(id)
+        .BatteryReading { id, level } => s.battery_reading(id, level)
+        .Launched { id, ok } => s.launch_notice(id, ok)
+        .SearchFocus { turn } => if s.shown && s.page == .List && s.place == .Automations && turn == s.turn { cmds.focus(field_id()) }
+        .WatchFocus { id } => if s.shown && id == s.automations.watch_id && s.purpose == .WatchRecipe && s.page == .Arguments && s.value_at == 1 {
+            cmds.focus(value_id(1))
+        }
+        .WatchReady { id, ok } => s.watch_ready(id, ok, mut cmds)
+        .FileChanged { id } => s.file_changed(id, mut cmds)
+        .Deadline => if s.automations.delay is .Some(_) { s.effects.push(.ReadScheduleClock) }
+        .Finished { run, ok, text } => s.finish_recipe(run, ok, text)
+        .Loaded { request, found, skipped, battery } => if request == s.automations.request {
+            s.automations.battery_available = battery
+            s.automations.list = found
+            s.validate_watch()
+            s.validate_launch()
+            s.validate_devices()
+            s.check_schedules()
+            s.reindex()
+            if s.page == .Busy && s.purpose is .SaveRecipe { .. } { s.leave_page(); s.clear(); s.note = .Some(Note { text: "Automation saved" }) }
+            if s.place == .Automations {
+                if skipped > 0 { s.recipe_error("Skipped $skipped invalid files. Check the automations folder.") }
+                s.refresh()
+            }
+        }
+        .Problem { request, text } => if request == s.automations.request {
+            if s.page == .Busy && s.purpose is .SaveRecipe { .. } {
+                s.page = .Arguments
+                s.recipe_error(text)
+                // The field is drawn again only after this.
+                cmds.focus(value_id(s.value_at))
+                cmds.after(std.time.millis(40), .ResumeFocus { turn: s.turn })
+                return
+            }
+            s.automations.list = []
+            s.validate_watch()
+            s.validate_launch()
+            s.validate_devices()
+            s.automations.delay = .None
+            s.reindex()
+            s.refresh()
+            if s.place == .Automations { s.recipe_error(text) }
+        }
+    }
+}
+
+/// Retry once after the form is replaced by the list. Leaving the place invalidates the retry.
+fn State.focus_recipes(s: State, mut cmds: ui.Cmds<Msg>) {
+    cmds.focus(field_id())
+    cmds.after(std.time.millis(40), .Recipes { msg: .SearchFocus { turn: s.turn } })
+}
+
+/// A single approval screen acknowledges all pending reasons to review that workflow.
+fn State.acknowledge_review(mut s: State, name: str) {
+    let changed = false
+    for watch in s.automations.devices.clone() {
+        if watch.name == name && watch.phase == .Due { s.cancel_device(watch.source); changed = true }
+    }
+    if s.automations.launch is .Some(launch) && launch.due && launch.name == name { s.cancel_launch(); changed = true }
+    if s.automations.watch is .Some(watch) && watch.phase == .Due && watch.name == name { s.cancel_watch(); changed = true }
+    for i in 0..s.prefs.daily.len() {
+        if s.prefs.daily[i].name == name && s.prefs.daily[i].due {
+            s.prefs.daily[i].due = false
+            s.effects.push(.SavePrefs)
+            changed = true
+        }
+    }
+    if changed { s.reindex(); s.refresh() }
+}

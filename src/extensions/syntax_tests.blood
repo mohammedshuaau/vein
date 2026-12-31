@@ -1,0 +1,66 @@
+/// Tests for Vein's pure-Blood syntax highlighter (`LOOK-19`).
+namespace vein
+
+test "JSON lines highlight keys, strings, numbers, booleans, null and punctuation" {
+    let spans = highlight_line("  \"status\": 200, \"ok\": true, \"err\": null, \"msg\": \"hi \\\"vein\\\"\"", "json")
+    let has_key = false
+    let has_num = false
+    let has_kw = false
+    let has_str = false
+    for sp in spans {
+        if sp.kind == .Key && sp.text == "\"status\"" { has_key = true }
+        if sp.kind == .Number && sp.text == "200" { has_num = true }
+        if sp.kind == .Keyword && sp.text == "true" { has_kw = true }
+        if sp.kind == .String && sp.text.contains("vein") { has_str = true }
+    }
+    assert has_key && has_num && has_kw && has_str
+}
+
+test "Blood, Python, SQL, XML and Diff lines highlight keywords, types, comments and tags" {
+    let blood_spans = highlight_line("pub fn run(mut s: State) -> u64 { // fast", "blood")
+    let b_kw = for sp in blood_spans { if sp.kind == .Keyword && sp.text == "fn" { break true } } else { false }
+    let b_ty = for sp in blood_spans { if sp.kind == .Type && sp.text == "State" { break true } } else { false }
+    let b_u64 = for sp in blood_spans { if sp.kind == .Type && sp.text == "u64" { break true } } else { false }
+    let b_cmt = for sp in blood_spans { if sp.kind == .Comment && sp.text == "// fast" { break true } } else { false }
+    assert b_kw && b_ty && b_u64 && b_cmt
+
+    let py_spans = highlight_line("def greet(name): # say hi", "python")
+    assert (for sp in py_spans { if sp.kind == .Keyword && sp.text == "def" { break true } } else { false })
+    assert (for sp in py_spans { if sp.kind == .Comment && sp.text == "# say hi" { break true } } else { false })
+
+    let sql_spans = highlight_line("SELECT id, name FROM users WHERE active = 1 -- active", "sql")
+    assert (for sp in sql_spans { if sp.kind == .Keyword && sp.text == "SELECT" { break true } } else { false })
+    assert (for sp in sql_spans { if sp.kind == .Comment && sp.text == "-- active" { break true } } else { false })
+
+    let xml_spans = highlight_line("<item id=\"42\">hello</item>", "xml")
+    assert (for sp in xml_spans { if sp.kind == .Type && sp.text == "item" { break true } } else { false })
+    assert (for sp in xml_spans { if sp.kind == .Key && sp.text == "id" { break true } } else { false })
+    assert (for sp in xml_spans { if sp.kind == .String && sp.text == "\"42\"" { break true } } else { false })
+
+    assert highlight_line("+added line", "diff")[0].kind == .Added
+    assert highlight_line("-removed line", "diff")[0].kind == .Removed
+    assert highlight_line("@@ -1,2 +1,2 @@", "diff")[0].kind == .Keyword
+}
+
+test "syntax highlighter handles empty, UTF-8 emoji, unterminated strings and huge lines safely" {
+    assert highlight_line("", "json").is_empty()
+    let utf8 = highlight_line("let icon = \"🔌 Vein 🚀\" // ok", "blood")
+    assert (for sp in utf8 { if sp.kind == .String && sp.text.contains("🔌") { break true } } else { false })
+    let unterm = highlight_line("\"unterminated string", "json")
+    assert unterm.len() == 1 && unterm[0].kind == .String
+    let huge = ""
+    for _ in 0..120u64 { huge.push("a + 1, ") }
+    let capped = highlight_line(huge, "js")
+    assert capped.len() <= MAX_CODE_SPANS
+    // Bare hex digest starting with digits is kept as Plain, never split into Number + Plain.
+    let hash_spans = highlight_line("55b0af25c2f79b7b4dd7", "")
+    assert hash_spans.len() == 1 && hash_spans[0].kind == .Plain
+}
+
+test "markdown preserves fenced code language tags for syntax highlighting" {
+    let md = "# Response\n\n```json\n{\"ok\": true}\n```\n\n```blood\nlet x = 1\n```"
+    let lines = parse_markdown(md, 60)
+    let saw_json = for l in lines { if l.kind == .Code && l.lang == "json" && l.text.contains("true") { break true } } else { false }
+    let saw_blood = for l in lines { if l.kind == .Code && l.lang == "blood" && l.text.contains("let x") { break true } } else { false }
+    assert saw_json && saw_blood
+}

@@ -1,0 +1,95 @@
+/// What goes to the disk. The loop only puts it here; a thread of its own writes it in this order, because a file can have to wait for the keychain.
+namespace vein
+
+/// What to do with a long copy once all of it was read.
+@derive(Copy, Eq) pub enum ClipUse { Put { paste: bool }, Queue, Show, Edit, Markdown { paste: bool }, Json { paste: bool }, Now }
+
+/// How saving a file ended.
+@derive(Copy, Eq) pub enum SaveEnd { Saved, Locked, Disk, TooLarge }
+
+@derive(Eq) pub enum SaveJob {
+    /// `encrypt` only for files that may be.
+    File { name: str, text: str, encrypt: bool }
+    /// What a round of syncing brought. The others hear of it only when all of it is safe.
+    Parts { run: u64, files: Vec<SaveJob> }
+    /// `replaces` is an older entry with the same content, or 0. Its files go only when the new ones are there.
+    Clip { clip: Clip, full: str, encrypt: bool, replaces: u64 = 0 }
+    /// Copies from elsewhere were put in line before this. The sync thread may remember them only when every one was saved.
+    Copies { run: u64, mine: Vec<Clip>, encrypt: bool }
+    DropClip { id: u64 }
+    /// Everything that is not pinned, also what could not be read.
+    ClearClips { pinned: Vec<u64> }
+    ReadClips { turn: u64 }
+    /// `turn` and `asked` say for how long the answer may still be pasted.
+    ReadTexts { clips: Vec<Clip>, then: ClipUse, turn: u64 = 0, asked: u64 = 0 }
+    EncryptClips
+    /// `after` is how many lists had been saved when this was asked, so an answer from before a change is known.
+    ReadLinks { after: u64 }
+    ReadSnippets { after: u64 }
+    /// Everything was deleted, so what could not be saved before is not tried again.
+    ForgetFailed
+    /// Handed on to the thread of sync, so that no round is on its way while everything goes.
+    DeleteEverything { require_auth: bool, provider_ids: Vec<str> }
+}
+
+/// Files that may be encrypted, and so depend on the system's keychain.
+pub const VAULT_FILES: [str; 12] = ["day.json", "app-use.json", "remote.json", "shots.json", "workspaces.json", "notes.json", "calendar.json", "contacts.json", "calc-history.json",
+    "ai-chats.json", "ai-profile.json", "ai-memory.json"]
+
+/// Files that other computers can share (`src/core/sync_round.blood`).
+pub const SHARED_FILES: [str; 7] = ["settings.json", "links.json", "snippets.json", "ai-commands.json", "notes.json", "calendar.json", "contacts.json"]
+
+/// Files that were there and could not be read. The locked ones are never written over. Of the broken ones a copy was kept, and Vein goes on without them.
+@derive(Eq) pub struct Unopened { locked: Vec<str> = [], broken: Vec<str> = [] }
+
+/// Files that hold something of the user and are read late. Nothing may take their place before they were read, or it would hold only what is new.
+const LATE_FILES: [str; 4] = ["ai-commands.json", "ai-approvals.json", "ai-mcp.json", "ai-usage.json"]
+
+fn State.file_job(s: State, name: str, text: str) -> SaveJob { .File { name: name.clone(), text: text.clone(), encrypt: s.prefs.encrypt_storage && for f in VAULT_FILES { if f == name { break true } } else { false } } }
+
+/// Saves one of the user's files. What the keychain did not open is never written over.
+fn State.keep_file(mut s: State, name: str, text: str) {
+    if s.locked.contains(name) { s.not_saved(.Locked); return }
+    s.list_saved(name)
+    let job = s.file_job(name, text)
+    // Only the newest text of a file counts.
+    let line = s.take_line()
+    line.retain({ j => match j { .File { name: n, .. } => n != name, _ => true } })
+    line.push(job)
+    s.put_line(line)
+}
+
+/// An answer about a list that was read before this moment says nothing about it any more.
+fn State.list_saved(mut s: State, name: str) { if name == "links.json" { s.links_saved += 1 } else if name == "snippets.json" { s.snippets_saved += 1 } }
+
+/// Until everything is really deleted, what is to be saved waits: somebody can still say no.
+fn State.take_line(mut s: State) -> Vec<SaveJob> { if s.deleting { std.mem.take(mut s.held_jobs) } else { std.mem.take(mut s.outbox) } }
+
+fn State.put_line(mut s: State, move line: Vec<SaveJob>) { if s.deleting { s.held_jobs = line } else { s.outbox = line } }
+
+/// Deleting everything has ended. After a no the jobs that waited go on their way, and after a yes they are for things that are gone.
+fn State.end_deleting(mut s: State, gone: bool) {
+    s.deleting = false
+    let waited = std.mem.take(mut s.held_jobs)
+    if gone { s.outbox.push(.ForgetFailed) } else { for j in waited { s.outbox.push(j.clone()) } }
+}
+
+fn State.not_saved(mut s: State, end: SaveEnd) {
+    let why = match end {
+        .Saved => return
+        .Locked => "Not saved. Allow the keychain and reopen Vein"
+        .Disk => "Not saved. Check that the disk has free space"
+        .TooLarge => "Not saved, because there is too much in it. Delete something you do not need"
+    }
+    let said = Note { text: why, ok: false }
+    s.note = .Some(said.clone())
+    if !s.shown { s.hud = .Some(said) }
+}
+
+/// Puts something else in the line.
+fn State.keep(mut s: State, move job: SaveJob) {
+    if job is .DeleteEverything { .. } { s.outbox.push(job); return }
+    let line = s.take_line()
+    line.push(job)
+    s.put_line(line)
+}

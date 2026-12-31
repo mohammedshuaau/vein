@@ -1,0 +1,28 @@
+/// Pictures of searching in pictures, for `vein --shot`.
+namespace vein
+
+/// Searching in pictures: `pictures`, `pictures-off`, `pictures-none` and `pictures-clip`, also with `-light` or a skin.
+fn preview_pictures(mut s: State, name: str) {
+    if name.starts_with("settings") { s.shots.can = .Some(SHOT_WORDS); s.prefs.find_pictures = true; s.pictures = PictureReading { known: 1240, left: 18 } }
+    if name.starts_with("settings-clip") { s.settings_tab = .Data; s.prefs.clipboard = true; s.prefs.clip_words = true }
+    if !name.starts_with("pictures") { return }
+    s.shots.can = .Some(SHOT_WORDS)
+    s.prefs.find_index = true
+    s.prefs.find_pictures = !name.contains("-off")
+    s.pictures = PictureReading { known: 1240, left: 18 }
+    if name.contains("-clip") {
+        s.prefs.clipboard = true; s.prefs.clip_words = true; s.now = 10_000
+        let words = "Orchid Garden\nInvoice 4821 for the greenhouse, the shelves and everything that grows on them"
+        s.clips = [hold(Clip { id: 1, at: 9_950, kind: "image", app: "Browser", width: 2880, height: 1800, words, read: true })]
+        s.place = .Clipboard; s.query = "orchid invoice"
+        return
+    }
+    s.query = "image: orchid"
+    if name.contains("-none") { return }
+    let long = "a photo with a name that goes on for much longer than anyone would ever like to read.heic"
+    let line = "${"orchid and more of them ".repeat(3)}…"
+    s.files = [
+        Item { kind: .File, title: "Screenshot 2026-12-29 at 1.14.05 AM.png", detail: "“Orchid Garden, invoice 4821” · ~/Pictures/Screenshots", target: "/p/a.png" }
+        Item { kind: .File, title: long, detail: "“$line” · ~/Pictures/A folder with a long name/And another in it", target: "/p/b.heic" }
+    ]
+}

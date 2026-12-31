@@ -1,0 +1,104 @@
+/// Copied pictures and the words in them.
+namespace vein
+
+fn copied_picture(id: u64) -> Clip { Clip { id, at: id, kind: "image", app: "Browser", app_id: "browser", width: 10, height: 10 } }
+
+fn clips_saved(s: State) -> u64 { [1u64 for e in s.effects if e is .SaveClip { .. }].len() }
+
+fn reading_copies() -> State {
+    let s = keeping()
+    can_read(mut s)
+    send(mut s, .FlipClipWords)
+    s.effects = []
+    s
+}
+
+test "copied pictures are read only after it was switched on, the newest first" {
+    let s = keeping()
+    can_read(mut s)
+    send(mut s, .Copied { clip: copied_picture(1) })
+    send(mut s, .Copied { clip: copied_picture(2) })
+    assert !s.effects.contains(.ReadClipWords { id: 1 }) && !s.effects.contains(.ReadClipWords { id: 2 })
+    send(mut s, .FlipClipWords)
+    assert s.effects.contains(.ReadClipWords { id: 2 }) && !s.effects.contains(.ReadClipWords { id: 1 })
+    send(mut s, .ClipWords { id: 2, words: .Some("Orchid") })
+    assert s.effects.contains(.ReadClipWords { id: 1 })
+}
+
+test "a copied picture is found by its words, and says which line" {
+    let s = reading_copies()
+    send(mut s, .Copied { clip: copied_picture(5) })
+    assert s.effects.contains(.ReadClipWords { id: 5 })
+    send(mut s, .Go { place: .Clipboard })
+    send(mut s, .Typed { text: "4821 orchid" })
+    assert s.results.is_empty()
+    send(mut s, .ClipWords { id: 5, words: .Some("Orchid Garden\nInvoice 4821") })
+    assert s.results.len() == 1 && s.results[0].detail.starts_with("“Invoice 4821” · Browser")
+    let kept = Clip { words: "Orchid Garden\nInvoice 4821", read: true, ..copied_picture(5) }
+    assert s.effects.contains(.SaveClip { clip: kept })
+    send(mut s, .Typed { text: "orchid zebra" })
+    assert s.results.is_empty()
+}
+
+test "a picture that could not be read is not tried again until later" {
+    let s = reading_copies()
+    send(mut s, .Copied { clip: copied_picture(5) })
+    send(mut s, .ClipWords { id: 5, words: .None })
+    s.effects = []
+    s.learn_clips()
+    assert s.effects.is_empty() && !s.clips[0].clip.read
+    // Switching it off and on is another try.
+    send(mut s, .FlipClipWords)
+    send(mut s, .FlipClipWords)
+    assert s.effects.contains(.ReadClipWords { id: 5 })
+}
+
+test "words that arrive after the picture was deleted, or it was switched off, are dropped" {
+    let s = reading_copies()
+    send(mut s, .Copied { clip: copied_picture(5) })
+    s.drop_clip(5)
+    s.effects = []
+    send(mut s, .ClipWords { id: 5, words: .Some("late") })
+    assert s.clips.is_empty() && s.effects.is_empty()
+    send(mut s, .Copied { clip: copied_picture(6) })
+    send(mut s, .FlipClipWords)
+    s.effects = []
+    send(mut s, .ClipWords { id: 6, words: .Some("late") })
+    assert s.clips[0].clip.words.is_empty() && !s.clips[0].clip.read && s.effects.is_empty()
+}
+
+test "switching it off forgets every word" {
+    let s = reading_copies()
+    send(mut s, .Copied { clip: copied_picture(5) })
+    send(mut s, .ClipWords { id: 5, words: .Some("Orchid") })
+    s.effects = []
+    send(mut s, .FlipClipWords)
+    assert s.clips[0].clip.words.is_empty() && !s.clips[0].low.contains("orchid") && s.effects.contains(.SaveClip { clip: copied_picture(5) })
+}
+
+test "entries that are read from disk while it is off lose their words there too" {
+    let s = keeping()
+    can_read(mut s)
+    s.effects = []
+    send(mut s, .Clips { found: [Clip { words: "Orchid", read: true, ..copied_picture(5) }] })
+    assert s.clips[0].clip.words.is_empty() && s.effects.contains(.SaveClip { clip: copied_picture(5) })
+}
+
+test "the words can be forgotten while the history is off" {
+    let s = sample()
+    send(mut s, .Shown)
+    s.prefs.clip_words = true
+    s.reindex()
+    assert s.clip_words_commands().len() == 1
+    send(mut s, .FlipClipWords)
+    assert s.effects.contains(.ReadClips) && !s.prefs.clip_words
+}
+
+test "a long history is written a few entries at a time" {
+    let s = reading_copies()
+    for i in 1..31u64 { s.clips.push(hold(Clip { words: "Orchid", read: true, ..copied_picture(i) })) }
+    send(mut s, .FlipClipWords)
+    assert clips_saved(s) == 8
+    for _ in 0..5u64 { send(mut s, .ClipsForget) }
+    assert clips_saved(s) == 30 && s.clip_forgets.is_empty()
+}

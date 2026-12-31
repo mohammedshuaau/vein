@@ -1,0 +1,87 @@
+/// Integration tests for parallel walker, zstd persistence, duplicate detection, and pure core prompts.
+namespace vein
+
+test "the file index starts off, toggles, confirms delete, and blocks raw UNC roots" {
+    let s = State.new(Prefs {}, [])
+    s.shown = true
+    assert !s.prefs.find_index && !s.prefs.find_asked && s.prefs.find_gitignore
+    let cmds = ui.Cmds.new<Msg>()
+    // Turning on sets find_index + find_asked and emits Rebuild effect.
+    update(mut s, .Find { msg: .Flip }, mut cmds)
+    assert s.prefs.find_index && s.prefs.find_asked && s.find_stats.indexing
+    // Typing in Files emits instant zero-debounce Search when index is on!
+    s.effects.clear()
+    update(mut s, .Go { place: .Files }, mut cmds)
+    update(mut s, .Typed { text: "readme" }, mut cmds)
+    let searched = for e in s.effects { if e is .Find { work: .Search { .. } } { break true } } else { false }
+    assert searched
+    // Adding a raw UNC path is rejected cleanly.
+    s.open_find_root_form(mut cmds)
+    s.values = ["\\\\server\\share"]
+    s.submit(mut cmds)
+    assert s.prefs.find_roots.is_empty() && s.note is .Some(Note { ok: false, .. })
+    // Adding a mounted drive path succeeds.
+    s.values = ["~/Backup"]
+    s.submit(mut cmds)
+    assert s.effects.contains(.LookForRoot { path: "~/Backup" }) && s.prefs.find_roots.is_empty()
+    send(mut s, .Find { msg: .RootLooked { path: "~/Backup", there: true } })
+    assert s.prefs.find_roots == ["~/Backup"]
+    // Delete File Index requires confirmation (Rule U6), then disables and emits Delete.
+    s.effects.clear()
+    let del_item = Item { kind: .Command, title: "Delete File Index", detail: "", target: "find-delete" }
+    assert s.begin_find(del_item, mut cmds)
+    assert s.page == .Ask && s.purpose == .DeleteFindIndex
+    update(mut s, .Run, mut cmds)
+    assert s.page == .List && !s.prefs.find_index
+    let deleted = for e in s.effects { if e is .Find { work: .Delete } { break true } } else { false }
+    assert deleted
+}
+
+fn State.open_find_root_form(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let it = Item { kind: .Command, title: "Add Folder", detail: "", target: "find-add-root" }
+    let _ = s.begin_find(it, mut cmds)
+}
+
+test "parallel walker respects gitignore, detects Git repos, saves zstd, and finds exact duplicates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-find-test")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/project/.git")?
+        std.sys.Fs.make_dir_all("$root/docs")?
+        std.sys.Fs.make_dir_all("$root/node_modules/pkg")?
+        std.sys.write_text("$root/.gitignore", "*.log\n")?
+        std.sys.write_text("$root/ignored.log", "skip me")?
+        std.sys.write_text("$root/project/main.blood", "fn main() { // unique_content_marker\n}\n")?
+        std.sys.write_text("$root/docs/copy1.txt", "identical duplicate payload 12345")?
+        std.sys.write_text("$root/docs/copy2.txt", "identical duplicate payload 12345")?
+        std.sys.write_text("$root/docs/unique.txt", "something completely different")?
+        std.sys.write_text("$root/node_modules/pkg/index.js", "ignored default dir")?
+
+        let idx = build_find_index(root, [], [], true, 1766750400)
+        assert idx.len() >= 4
+        // Ignored .log and node_modules must NOT appear in index.
+        assert idx.search(parse_find_query("ignored.log", 1766750400), 10).is_empty()
+        assert idx.search(parse_find_query("index.js", 1766750400), 10).is_empty()
+        // Git repo detected automatically.
+        let repos = idx.search(parse_find_query("git repos", 1766750400), 10)
+        assert repos.len() == 1 && repos[0].name == "project"
+        // Save zstd 0600 index and reload cleanly.
+        save_find_index(root, mut idx)
+        assert idx.disk_bytes > 0
+        let loaded = load_find_index(root)
+        assert loaded.len() == idx.len()
+        // On-demand streaming content search finds unique_content_marker.
+        let chits = search_find_index(root, loaded, "in:unique_content_marker", 1766750400)
+        assert chits.len() == 1 && chits[0].title == "main.blood"
+        // On-demand Thompson NFA regex search works across filenames and source lines.
+        let rhits = search_find_index(root, loaded, "regex:unique_[a-z]+_marker", 1766750400)
+        assert !rhits.is_empty()
+        // 3-stage duplicate finder reports copy1.txt & copy2.txt cleanly.
+        let dups = run_find_duplicates(root, loaded)
+        assert dups.ok && dups.text.contains("copy1.txt") && dups.text.contains("copy2.txt") && !dups.text.contains("unique.txt")
+        // Delete removes persisted zstd file cleanly.
+        assert delete_find_index_file(root)
+        assert load_find_index(root).len() == 0
+    }
+}

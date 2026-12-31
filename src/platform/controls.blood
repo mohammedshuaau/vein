@@ -1,0 +1,49 @@
+/// Which controls of the system can work here. What can never work is not offered.
+namespace vein
+
+/// Whether Vein can put windows of other programs in their place here.
+pub fn places_windows() -> bool { std.os.target() is .MacOs || std.os.target() is .Windows }
+
+/// Whether Vein can see here what is typed in other apps. Wayland shows it to no program.
+pub fn can_unfold() -> bool { std.os.target() is .MacOs || std.os.target() is .Windows }
+
+/// Whether a program can drag something out of its window here.
+pub fn drags_out() -> bool { std.os.target() is .MacOs || std.os.target() is .Windows }
+
+/// Whether a browser tells the addresses of its tabs here.
+pub fn reads_tabs() -> bool { std.os.target() is .MacOs }
+
+/// Whether the system's glass always covers the whole window, with corners of its own. The window is then exactly as large as the panel.
+pub fn glass_fills_window() -> bool { std.os.target() is .Windows }
+
+/// How much of the skin's own colour lies over the glass. Apple's glass keeps text readable by itself. Elsewhere it is only a blur, and half-transparent colours
+/// come out far brighter over it than over a colour.
+pub fn glass_tint() -> f32 { if std.os.target() is .MacOs { 0.0 } else { 0.86 } }
+
+/// How round that glass is, for a skin with these corners.
+pub fn glass_corner(radius: f32) -> f32 { if radius <= 1.0 { 0.0 } else { 8.0 } }
+
+/// Whether this system has a way to do what a system command stands for (`src/search/system_cmds.blood`).
+pub fn system_can(code: u32) -> bool { can_on(std.os.target(), code) }
+
+/// Whether it takes a desktop that lets one program act on the windows of others. Vein can press keys on the same desktops.
+pub fn needs_open_desktop(code: u32) -> bool {
+    !places_windows() && (acts_on_front(code) || code == SYS_DISPLAY_OFF || code == SYS_SHOW_DESKTOP)
+}
+
+/// Whether a control can take minutes, so that the quick ones do not wait behind it.
+pub fn takes_long(code: u32) -> bool { code == SYS_EMPTY_TRASH || code == SYS_RESTART_FRONT }
+
+fn can_on(os: std.os.Os, code: u32) -> bool {
+    match os {
+        .MacOs => true
+        .Windows => code != SYS_STAGE_MANAGER && code != SYS_WIFI_TOGGLE && code != SYS_EJECT_DISKS && code != SYS_RESTART_FRONT
+        _ => !(code == SYS_STAGE_MANAGER || code == SYS_EJECT_DISKS || code == SYS_QUIT_ALL || code == SYS_RESTART_FRONT || code == SYS_HIDE_OTHERS || code == SYS_SHOW_ALL)
+    }
+}
+
+/// Whether the desktop leaves the bar of a window to the program. GNOME does under Wayland, and Blood draws none.
+pub fn bare_windows(wayland: str, desktop: str) -> bool { std.os.target() is .Linux && !wayland.is_empty() && desktop.contains("GNOME") }
+
+/// Whether other windows can be arranged here, now or once somebody allowed it. Under Wayland, and without its helpers under X11, they never can.
+pub fn arranges_windows(allowed: bool) -> bool { allowed || !(std.os.target() is .Linux) }

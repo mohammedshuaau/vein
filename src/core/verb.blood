@@ -1,0 +1,56 @@
+/// The word for what Return does, so the footer and the action menu always say the same thing.
+namespace vein
+
+/// Marks the line that opens an address which was typed. All others of its kind search the web.
+pub const TYPED_ADDRESS: str = "typed-address"
+
+/// Commands that show a folder, a file or a page. Every other command does something, so it says "Run".
+fn opens_something(target: str) -> bool {
+    for start in ["open-", "mon:", "space:open:", "ai:open-chat:", "tool:shot:", "tool:contact:", "tool:event:"] { if target.starts_with(start) { return true } }
+    match target {
+        "settings" | "find-settings" | "pol:open-settings-file" | "auto:folder" | "auto:home" | "auto:log" => true
+        "ai:chat-window" | "tool:notes-window" | "tool:open-emoji" | "space:home" | "space:trouble" | "media:home" | "shot:home" | "shot:folder" | "shot:settings" | "media:more" | "media:chosen" => true
+        _ => false
+    }
+}
+
+pub fn State.verb(s: State, item: Item) -> str {
+    let target = item.target.clone()
+    match item.kind {
+        .Calc => "Copy"
+        .Web => if item.words == TYPED_ADDRESS { "Open" } else { "Search" }
+        .Skin => "Apply"
+        .Clip | .Snippet => if s.can_paste { "Paste" } else { "Copy" }
+        .Window => if !s.can_paste { if permission_can_prompt() { "Allow…" } else { "Unavailable" } }
+            else if target.starts_with("winopen:") { "Switch" }
+            else if target.starts_with("winmenu:") { "Run" }
+            else if target.starts_with("winlay:") { "Arrange" }
+            else { "Move" }
+        .Script | .Dev => "Run"
+        .Command | .Ai | .Tool => if target.starts_with("auto:run:") { "Review" }
+            else if target.starts_with("tool:join:") { "Join" }
+            else if target.starts_with("tool:emoji:") { if s.can_paste { "Paste" } else { "Copy" } }
+            else if target.starts_with("apps:") { manager_verb(target) }
+            else if target.starts_with("day:") { s.day_verb(target) }
+            else if target.starts_with("now:") { s.moment_verb(target) }
+            else if target.starts_with("ssh:") { s.remote_verb(target) }
+            else if target.starts_with("sync:") { s.sync_verb(target) }
+            else if target.starts_with("shelf:") { s.shelf_verb(target) }
+            else if target == "media:clear" { "Let Go" }
+            else if target == "media:stop" || target == "shot:stop" { "Stop" }
+            else if shot_kind_of(target) is .Some(k) { match k { .Film | .Gif => "Record", .Words | .Codes => "Read", .Colour => "Pick", _ => "Capture" } }
+            else if opens_something(target) { "Open" }
+            else { "Run" }
+        _ => "Open"
+    }
+}
+
+fn verb_symbol(verb: str) -> str {
+    match verb {
+        "Run" => "play.fill"
+        "Review" => "eye.fill"
+        "Paste" => "doc.on.clipboard.fill"
+        "Copy" => "doc.on.doc.fill"
+        _ => "arrow.up.forward.app.fill"
+    }
+}

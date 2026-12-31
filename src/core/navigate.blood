@@ -1,0 +1,328 @@
+/// Moving around: tiles, places and pages.
+namespace vein
+
+/// What Return does, on whatever is showing.
+fn State.act(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    match s.page {
+        // What is not shown yet cannot have been meant.
+        .List => if !s.open() { s.peek = true }
+            else if s.at_home() && s.tile is .Some(t) && t < s.tiles().len() { s.go(s.tiles()[t]) }
+            else if s.at_home() && s.widget is .Some(w) { s.activate_home_widget(w, mut cmds) }
+            else if s.sel < s.results.len() {
+                let item = s.results[s.sel].clone()
+                s.begin(item, mut cmds)
+            }
+        .Actions => if s.can_run_action() {
+            let a = s.menu[s.menu_at].clone()
+            let item = s.subject.clone()
+            s.close_menu()
+            if s.page == .Ext { cmds.after(std.time.millis(40), .Ext { msg: .FocusField }) } else { cmds.focus(field_id()) }
+            if a.deed is .ExtAct { index } {
+                let (actions, item_id) = (s.ext_menu.actions.clone(), s.ext_menu.item.clone())
+                if index < actions.len() { s.ext_do_action(actions[index].clone(), item_id, mut cmds) }
+            } else if item is .Some(it) { s.perform(a, it, mut cmds) }
+        }
+        .Ask => match s.purpose.clone() {
+            .ApproveRecipe => s.approve_recipe()
+            .DeleteLink { name } => { s.delete_link(name); cmds.focus(field_id()) }
+            .DeleteSnippet { name } => { s.delete_snippet(name); cmds.focus(field_id()) }
+            .ClearClips => { s.clear_clips(); cmds.focus(field_id()) }
+            .RunExt { name, cmd } => s.trust_and_open_ext(name, cmd, mut cmds)
+            .TrustTheme { name } => { s.trust_and_apply_theme(name); cmds.focus(field_id()) }
+            .ConfirmExportLinks { path } => { s.leave_page(); s.effects.push(.ExportLinks { path }); cmds.focus(field_id()) }
+            .ConfirmExportSnippets { path } => { s.leave_page(); s.effects.push(.ExportSnippets { path }); cmds.focus(field_id()) }
+            .SystemAction { code } => { s.leave_page(); s.hide(); s.effects.push(.SystemAction { code }) }
+            .DeleteFindIndex => { s.leave_page(); s.confirm_delete_find_index(); cmds.focus(field_id()) }
+            .Ai { op } => { let _ = s.confirm_ai_ask(op); cmds.focus(field_id()) }
+            .Tools { op } => { let _ = s.confirm_tools_ask(op); cmds.focus(field_id()) }
+            .Polish { op } => { let _ = s.confirm_polish_ask(op); cmds.focus(field_id()) }
+            .Space { op } => s.submit_space(op, mut cmds)
+            .Media { op } => s.submit_media(op, mut cmds)
+            .Shots { op } => s.submit_shots(op, mut cmds)
+            .Manage { op } => s.submit_manager(op, mut cmds)
+            .Remote { op } => s.submit_remote(op, mut cmds)
+            .Sync { op } => s.submit_sync(op, mut cmds)
+            .Shelf { op } => s.submit_shelf(op, mut cmds), .Reach { op } => { s.agree_reach(op); cmds.focus(field_id()) }
+            .Day { .. } => s.submit_day(), .Moment { op } => s.submit_moment(op, mut cmds)
+            _ => { s.trust(); s.go_run() }
+        }
+        .Arguments => { s.submit(mut cmds); if s.page == .List { cmds.focus(field_id()) } }
+        .Busy | .Keys => {}
+        .Ext => s.ext_run_primary(mut cmds)
+        .Ai => if s.can_follow_up() { s.send_follow_up() } else if !s.ai.panel_waiting { s.leave_page(); s.follow(); cmds.focus(field_id()) }
+        .Output if s.takes_dictation() => s.end_dictating(true)
+        .Output | .Picture => { s.leave_page(); s.back_to_skins(); s.follow(); cmds.focus(field_id()) }
+    }
+}
+
+/// From a list inside a place to the place, and from there to Home.
+fn State.step_out(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.place == .Day && s.day.view != .Overview { s.show_day(.Overview, mut cmds); return }
+    if s.place == .Moment && s.moment_step_out() { cmds.focus(field_id()); return }
+    if s.place == .Remote && s.remote_step_out(mut cmds) { return }
+    if s.place == .Manager && s.manager.view != .Overview { s.show_apps(.Overview, mut cmds) } else { s.go(.Home) }
+}
+
+fn State.go(mut s: State, place: Place) {
+    if s.place == .Skins && place != .Skins { s.revert_skin_preview() }
+    // Its late answer would act on whatever is open then.
+    if s.ext is .Some(_) { s.ext_exit() }
+    s.leave_page()
+    if place != .Manager { s.stop_looking_up() }
+    s.place = place
+    if place == .Media { s.effects.push(.Media { work: .Look }) }
+    if place == .Shots { s.effects.push(.Shots { work: .Look { paths: [o.path.clone() for o in s.shots.list] } }); s.effects.push(.ReadClock) }
+    if place == .Manager { s.enter_manager() }
+    if place == .Remote { s.enter_remote() }
+    if place == .Sync || place == .Extensions { s.effects.push(.ReadClock) }
+    s.forget_moment()
+    if place == .Day { s.day.view = .Overview; s.effects.push(.ReadClock) }
+    if place == .Automations { s.load_recipes(.None) }
+    if place == .Clipboard { s.effects.push(.LoadThumbs); if s.shares_clips() { s.effects.push(.ReadClock) } }
+    if place == .Windows { s.effects.push(.Polish { work: .LoadWindows }) }
+    s.tile = .None
+    s.widget = .None
+    s.clear()
+    s.ask_readings()
+    if place == .Skins { s.select_active_skin() }
+    if place == .Media && s.media.working is .Some(_) { s.select_first_tool() }
+}
+
+/// Handles search typing, snapping straight into a Place chip when a Home prefix like `ext:` is typed (`LAUNCH-33`).
+fn State.handle_typed(mut s: State, move text: str, mut cmds: ui.Cmds<Msg>) {
+    let next_text = move text
+    let jumped = false
+    if s.page == .List && s.place == .Home {
+        if parse_place_prefix(next_text) is .Some((place, rest)) && s.offers(place) {
+            s.go(place)
+            next_text = rest
+            jumped = true
+            cmds.focus(field_id())
+        }
+    }
+    s.query = next_text
+    s.tile = .None
+    s.widget = .None
+    s.top()
+    s.turn += 1
+    s.note = .None
+    s.schedule_file_search(mut cmds)
+    if s.prefs.calculator && needs_live_rates(s.query) && s.rates_are_old() { s.rates_asked = .Some(s.now); s.effects.push(.FetchRates) }
+    s.refresh()
+    // “in 20 minutes” counts from now, and the panel can have been open for a while.
+    if s.place == .Day { s.effects.push(.ReadClock) }
+    if jumped && s.place == .Skins && s.query.is_empty() { s.select_active_skin() }
+    if s.place == .Skins { s.preview_selected_skin() }
+}
+
+/// Whether somebody still waits for the answer with this number.
+pub fn State.awaits(s: State, run: u64) -> bool { run == s.run && s.shown && s.page == .Busy }
+
+fn State.leave_page(mut s: State) {
+    // Whatever takes the place of the page: the microphone does not stay open behind it.
+    if s.takes_dictation() { s.end_dictating(true) }
+    s.drop_moment()
+    if s.purpose is .Sync { op: .Protect } { s.drop_draft() }
+    if s.purpose is .Shelf { op: .Code } { s.drop_code() }
+    s.cancel_panel_chat()
+    if s.purpose is .Ai { op: .DraftAutomation } { s.note = .None }
+    if s.automations.watch is .Some(watch) && watch.phase == .Starting { s.cancel_watch() }
+    if s.automations.running is .None { s.automations.progress = .None }
+    if s.page == .Keys { s.stop_keys() }
+    s.subject = .None
+    s.fields = []
+    s.heading = ""
+    s.monitor.showing = ""
+    s.day.month = .None
+    s.from_link = false
+    s.purpose = .Script
+    s.menu = []
+    s.menu_query = ""
+    s.script = .None
+    s.ask_ext = .None
+    s.ask_theme = .None
+    s.values = []
+    s.lines = []
+    s.output = ""
+    s.output_secret = false
+    s.page = .List
+    s.offset = 0.0
+    s.wheel = false
+    // Answers can come while another page covers the list.
+    s.renew_remote()
+    s.review_offset = 0.0
+    // The list stands where the chosen line can be seen.
+    s.follow()
+}
+
+/// Up/Down move cleanly through Home tiles, Home Panel Widgets (when shown), and seamlessly into/out of the list below.
+fn State.move_by(mut s: State, by: i64) {
+    let n = s.results.len()
+    if !s.open() { s.peek = true; return }
+    let tiles = s.tiles()
+    let tc = tiles.len()
+    let has_tiles = s.at_home() && tc > 0
+    let has_widgets = s.widgets_h() > 0.0
+    let split = tile_split(tc)
+    let two = split < tc
+    if s.widget is .Some(w) && has_widgets {
+        let _ = w
+        if by > 0 {
+            s.widget = .None
+            if n > 0 { s.sel = 0 } else if has_tiles { s.tile = .Some(0) } else { s.widget = .Some(0) }
+        } else {
+            s.widget = .None
+            if has_tiles { s.tile = .Some(if two { split } else { 0 }) } else if n > 0 { s.sel = n - 1 } else { s.widget = .Some(0) }
+        }
+    } else if s.tile is .Some(t) && has_tiles {
+        if by > 0 {
+            if two && t < split {
+                let next = split + t
+                s.tile = .Some(if next < tc { next } else { tc - 1 })
+            } else if has_widgets {
+                s.tile = .None
+                s.widget = .Some(std.num.min<u64>(t, s.prefs.visible_tools().len() - 1))
+            } else if n > 0 {
+                s.tile = .None
+                s.sel = 0
+            } else if two {
+                s.tile = .Some(if t >= split { t - split } else { 0 })
+            }
+        } else {
+            if two && t >= split {
+                s.tile = .Some(t - split)
+            } else if n > 0 {
+                s.tile = .None
+                s.sel = n - 1
+            } else if has_widgets {
+                s.tile = .None
+                s.widget = .Some(0)
+            } else if two {
+                let next = split + t
+                s.tile = .Some(if next < tc { next } else { tc - 1 })
+            }
+        }
+    } else if (has_tiles || has_widgets) && ((by < 0 && s.sel == 0) || (by > 0 && s.sel + 1 >= n)) {
+        if by < 0 && has_widgets { s.widget = .Some(0) }
+        else if has_tiles { s.tile = .Some(if by < 0 && two { split } else { 0 }) }
+        else { s.widget = .Some(0) }
+        s.sel = 0
+    } else if n > 0 {
+        s.sel = if by > 0 { (s.sel + 1) % n } else { (s.sel + n - 1) % n }
+    }
+    if s.place == .Skins { s.preview_selected_skin() }
+    s.follow()
+}
+
+/// To the first line or the last.
+fn State.jump(mut s: State, last: bool) {
+    if s.page == .Ext { s.ext_jump(last); return }
+    if s.page == .Actions && !s.menu.is_empty() { s.menu_to(if last { s.menu.len() - 1 } else { 0 }); return }
+    if s.page == .Output || s.page == .Ai {
+        s.wheel = false
+        // An answer that is still on its way has no lines of its own yet.
+        s.offset = if last { s.bound(1_000_000.0) } else { 0.0 }
+    } else if s.page == .List && s.open() && !s.results.is_empty() {
+        s.tile = .None; s.widget = .None
+        s.sel = if last { s.results.len() - 1 } else { 0 }
+        if s.place == .Skins { s.preview_selected_skin() }
+        s.follow()
+    }
+}
+
+/// Where a line of the web leads now. One with `{clipboard}` was filled when the list was made, and something else can have been copied since.
+/// None when nobody knows what was copied.
+fn State.web_address(s: State, item: Item) -> Option<str> {
+    let .Some(l) = s.link_at(item.link) else { return .Some(item.target.clone()) }
+    if !names_clipboard(l.link) { return .Some(item.target.clone()) }
+    if s.copied_now().trim().is_empty() { return .None }
+    // After a short word the line is what was typed behind it, and otherwise all of it was typed.
+    .Some(fill_link(l.link, s.link_ctx(l.link, [if item.detail.is_empty() { s.query.trim() } else { item.title.clone() }])))
+}
+
+/// Opens `item`, or shows it in the file manager when `alt` is set.
+fn State.launch(mut s: State, item: Item, alt: bool) {
+    match item.kind {
+        .Calc => {
+            record_calc_history(mut s.calc_history, calc_sum(item), item.title, s.now, item.target)
+            s.effects.push(.Polish { work: .SaveCalcHistory })
+            s.effects.push(.CopyText { text: item.target.clone(), how: .Plain })
+        }
+        .Command => {
+            match item.target {
+                "new-script" => s.effects.push(.NewScript)
+                "open-scripts" => s.effects.push(.OpenScripts)
+                "open-extensions" => s.effects.push(.Ext { work: .OpenFolder })
+                "open-skins" => s.effects.push(.OpenSkins)
+                _ => { s.settings = true; s.effects.push(.Login { want: 2 }) }
+            }
+        }
+        // Running one goes through State.begin.
+        .Clip | .Extension | .Skin | .Snippet | .Window | .Place => return
+        .Script | .Link => if item.kind == .Script { s.effects.push(.Reveal { target: item.target.clone() }) } else { return }
+        .Web => {
+            let .Some(address) = s.web_address(item) else { s.say(s.copy_unknown(), false); return }
+            s.open_with(match s.link_at(item.link) { .Some(l) => l.app, .None => "" }, address)
+        }
+        _ => {
+            if item.kind == .App && s.check_focus_app_block(item.title) { return }
+            s.remember(item.target)
+            s.effects.push(if alt && item.kind != .Pane { .Reveal { target: item.target.clone() } } else { .Open { target: item.target.clone() } })
+        }
+    }
+    s.hide()
+}
+
+fn State.remember(mut s: State, target: str) {
+    s.clock += 1
+    let found = false
+    for u in mut s.uses { if u.target == target { u.count += 1; u.last = s.clock; found = true } }
+    if !found { s.uses.push(Use { target: target.clone(), count: 1, last: s.clock }) }
+    s.effects.push(.SaveUses)
+}
+
+fn State.stop_recording(mut s: State) {
+    if !s.recording { return }
+    s.recording = false
+    s.recording_icon = false
+    s.key_problem = ""
+    s.effects.push(.Record { on: false })
+    s.effects.push(.BindKey)
+}
+
+/// Whether a typed path is followed here.
+fn State.browses(s: State) -> bool { s.place == .Home || s.place == .Files }
+
+fn State.hide(mut s: State) {
+    s.paused_panel = false
+    if s.ext is .Some(_) { s.ext_exit() }
+    s.conceal_panel()
+}
+
+fn State.conceal_panel(mut s: State) {
+    if s.purpose == .ApproveRecipe || (s.purpose == .WatchRecipe && s.page != .Arguments) { s.leave_page() }
+    // Discard debounce callbacks and file results queued for the visible panel.
+    s.turn += 1
+    s.stop_looking_up()
+    s.revert_skin_preview()
+    if s.takes_dictation() { s.end_dictating(true); s.leave_page() }
+    if s.page == .Keys || s.page == .Busy || s.ai.panel_waiting || s.ai.panel_run is .Some(_) { s.leave_page() }
+    s.shown = false
+    s.focused = false
+    if s.moment.view != .Overview { s.forget_moment(); s.query = ""; s.refresh() }
+    s.forget_readings()
+    s.settle_about()
+    s.last_hide_at = s.now
+    if s.prefs.reset_delay_s > 0 { s.just_hidden = true; s.effects.push(.ReadClock) }
+}
+
+fn State.clear(mut s: State) {
+    s.query = ""
+    s.widget = .None
+    s.turn += 1
+    s.top()
+    s.peek = false
+    s.note = .None
+    s.files.clear()
+    s.refresh()
+}

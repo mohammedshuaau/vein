@@ -1,0 +1,24 @@
+/// The regular expression tools must stay quick on text made to slow them down.
+namespace vein
+
+test "searching long text for a pattern that never matches stays quick" {
+    let re = compile_regex("a*b", "")
+    assert re is .Some(_)
+    if re is .Some(r) {
+        assert !r.matches_bytes(std.bytes.of_str("a".repeat(200_000)))
+        assert r.matches_bytes(std.bytes.of_str("${"a".repeat(200_000)}b"))
+    }
+    if compile_regex("^end$$", "m") is .Some(r) { assert r.matches_bytes(std.bytes.of_str("start\nend\nmore")) && !r.matches_bytes(std.bytes.of_str("the end")) }
+}
+
+test "a count that is too large is said, however large it is" {
+    for many in ["65", "1001", "2000", "99999999999999999999999"] { assert dev_regex_test("a{$many}", "aaa", "").text.contains("repetition") && dev_regex_test("a{1,$many}", "aaa", "").text.contains("repetition") }
+}
+
+test "the regex tester gives up instead of freezing" {
+    let none = dev_regex_test("a*b", "a".repeat(60_000), "")
+    assert none.ok && none.text.starts_with("No matches")
+    let slow = dev_regex_test("(a*b|c)", "${"a".repeat(60_000)}c", "")
+    assert slow.text.contains("too long to finish")
+    assert dev_regex_test("b", "abcb", "").text.starts_with("2 matches")
+}

@@ -1,0 +1,127 @@
+/// What each system tells about its apps, and where apps keep their files.
+namespace vein
+
+/// Whether Vein can move things to the trash here.
+pub fn has_trash() -> bool { app_powers() & APPS_REMOVE != 0 }
+
+/// The bits of `src/apps/app.blood` that work here.
+pub fn app_powers() -> u32 {
+    match std.os.target() {
+        .MacOs => APPS_FACTS | APPS_REMOVE | APPS_STARTERS | APPS_LEFT | APPS_UPDATES | APPS_END
+        .Windows => APPS_STARTERS | APPS_END
+        _ => APPS_STARTERS | APPS_UPDATES | APPS_END
+    }
+}
+
+/// The same app can run under a second path that the system keeps for itself.
+pub fn plain_app_path(path: str) -> str { if std.os.target() is .MacOs { mac_plain_app_path(path) } else { path.clone() } }
+
+/// Whether the app came with the system, which keeps it.
+pub fn is_system_app(path: str) -> bool { if std.os.target() is .MacOs { mac_is_system_app(path) } else { false } }
+
+/// Whether an app at `path` may be removed: directly in a folder for apps, or one folder deeper.
+pub fn is_removable_app(home: str, path: str) -> bool {
+    if !(std.os.target() is .MacOs) || !is_app(path) || is_system_app(path) || path.contains("/../") { return false }
+    for f in ["/Applications", "$home/Applications"] {
+        if folder_of(path) == f || (folder_of(folder_of(path)) == f && !folder_of(path).ends_with(".app")) { return true }
+    }
+    false
+}
+
+/// Where apps keep their files, named after them.
+pub fn app_part_folders(home: str) -> Vec<AppFolder> { if std.os.target() is .MacOs && !home.is_empty() { mac_app_part_folders(home) } else { [] } }
+
+/// Vein's own files, and those of the system, are nobody's leftovers.
+pub fn is_own_maker(maker: str) -> bool { maker == "com.apple" || maker == "app.vein" }
+
+/// What an app may ask for, from its key. Empty for what says nothing to people.
+pub fn ask_words(key: str) -> str { if std.os.target() is .MacOs { mac_ask_words(key) } else { "" } }
+
+/// What an app is signed for.
+pub fn right_words(key: str) -> str { if std.os.target() is .MacOs { mac_right_words(key) } else { "" } }
+
+pub fn permission_advice() -> str { if std.os.target() is .MacOs { "What you allowed is in System Settings, under Privacy & Security" } else { "" } }
+
+pub fn app_store_name() -> str { match std.os.target() { .MacOs => "App Store", .Windows => "Microsoft Store", _ => "The software center" } }
+
+/// Why an app could not be moved to the Trash.
+pub fn removal_advice() -> str {
+    if std.os.target() is .MacOs { "The system refused it. Allow Vein in System Settings under Privacy & Security, App Management, or move it to the Trash in Finder" } else { "The system refused it" }
+}
+
+/// The page of the system's settings about what starts by itself: its title and address.
+pub fn starters_page() -> Option<(str, str)> {
+    match std.os.target() {
+        .MacOs => .Some(("Login Items in System Settings", "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"))
+        .Windows => .Some(("Startup Apps in Windows Settings", "ms-settings:startupapps"))
+        _ => .None
+    }
+}
+
+/// The address that tells the version of apps from the system's store.
+pub fn store_lookup(ids: Vec<str>) -> str {
+    if !(std.os.target() is .MacOs) || ids.is_empty() { return "" }
+    "https://itunes.apple.com/lookup?entity=macSoftware&bundleId=${std.text.join([escape(i) for i in ids], ",")}"
+}
+
+/// A program that knows which of its packages are old, its arguments, and words for its environment.
+pub fn packages_command() -> Option<(str, Vec<str>, Vec<str>)> {
+    match std.os.target() {
+        .MacOs => .Some(("brew", ["outdated", "--cask", "--json=v2"], ["HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_ANALYTICS=1", "HOMEBREW_NO_ENV_HINTS=1"]))
+        .Windows => .None
+        _ => .Some(("flatpak", ["remote-ls", "--updates", "--app", "--columns=name,application,version"], []))
+    }
+}
+
+pub fn package_program_name() -> str { if std.os.target() is .MacOs { "Homebrew" } else { "Flatpak" } }
+
+/// Where the system's store shows what is new.
+pub fn store_updates_page() -> str { if std.os.target() is .MacOs { "macappstore://showUpdatesPage" } else { "" } }
+
+/// Where a test puts an app of its own.
+fn test_app_place(home: str, name: str) -> str { "$home/Applications/$name.app" }
+
+/// Files that a test makes for an app of its own: one that is its own, two of others, and two of its own in folders.
+fn test_app_files(home: str, name: str) -> Vec<str> {
+    let lib = "$home/Library"
+    [
+        "$lib/Preferences/com.orchidtest.Orchid.plist", "$lib/Preferences/com.orchidtest.Orchid.beta.plist", "$lib/Preferences/com.orchidtest.Orchids.plist"
+        "$lib/Logs/$name/today.txt", "$lib/Caches/com.orchidtest.Orchid/é.bin"
+    ]
+}
+
+/// Vein itself, and programs without which nobody could go on working.
+pub fn never_end(path: str) -> bool {
+    let name = lower(program_name(path))
+    if name == "vein" { return true }
+    match std.os.target() {
+        .MacOs => is_one_of(name, ["finder", "loginwindow", "windowserver", "launchd", "kernel_task"])
+        .Windows => is_one_of(name, ["explorer", "csrss", "winlogon", "wininit", "services", "lsass", "smss", "dwm", "svchost", "applicationframehost"])
+        _ => is_one_of(name, ["systemd", "init", "gnome-shell", "plasmashell", "kwin_wayland", "kwin_x11", "xorg", "xwayland", "sway", "hyprland"])
+    }
+}
+
+/// What to type in a terminal to update one package.
+pub fn package_update_words(name: str) -> str { if std.os.target() is .MacOs { "brew upgrade --cask $name" } else { "flatpak update" } }
+
+/// Whether an app can be opened by the file it runs from. Those of the Microsoft Store cannot, only by their id.
+pub fn opens_by_file(path: str) -> bool { !(std.os.target() is .Windows) || !lower(path).replace("/", "\\").contains("\\windowsapps\\") }
+
+/// Whether an app has no file that anyone could look for, because the store of the system keeps it.
+pub fn lives_in_store(path: str) -> bool { std.os.target() is .Windows && path.starts_with(STORE_APP) }
+
+/// How an app is named that the system keeps in no folder, followed by its id.
+const STORE_APP: str = "shell:AppsFolder\\"
+
+/// Adds what `Native.store_apps` told, without the names that are there already.
+pub fn with_store_apps(found: Vec<Item>, told: str) -> Vec<Item> {
+    if told.is_empty() { return found.clone() }
+    let out = found.clone()
+    for line in told.lines() {
+        let p = line.split("\t")
+        if p.len() != 2 || p[0].is_empty() || p[1].trim().is_empty() || out.any({ i => i.title == p[1] }) { continue }
+        out.push(Item { kind: .App, title: p[1].clone(), detail: "", target: "$STORE_APP${p[0]}" })
+    }
+    out.sort_by { a, b => lower(a.title).cmp(lower(b.title)) }
+    out
+}

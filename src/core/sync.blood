@@ -1,0 +1,229 @@
+/// Sync and teams in the launcher: what is known, what is listed, and what can be done with each line.
+namespace vein
+
+/// Where the key comes from when syncing begins.
+@derive(Copy, Eq) pub enum KeyFrom { New, Copied, None }
+
+/// Parts of the user's things that changed and have to be saved.
+@derive(Copy, Eq) pub enum GoodsPart { Settings, Links, Snippets, Commands, Notes, Calendar, Contacts }
+
+/// Work for the app side. Everything but `Load`, `Save` and `Install` runs on the sync thread.
+@derive(Eq) pub enum SyncEffect {
+    Load, Save, SaveTeams
+    /// The password of the server comes from the clipboard, before the code does.
+    KeepPassword { setup: SyncSetup, secret: str = "" }, Begin { setup: SyncSetup, key: KeyFrom, code: str = "" }
+    Round { run: u64, setup: SyncSetup, goods: Goods, losses: LossAnswer, encrypt: bool, clips: bool }
+    /// Saves the parts that changed, and then lets the thread write its file.
+    Install { run: u64, parts: Vec<GoodsPart> }, Keep { run: u64 }
+    /// Everything goes, and no round is on its way meanwhile.
+    DeleteEverything { require_auth: bool, provider_ids: Vec<str> }
+    /// Writes the book again, after encryption was switched on.
+    SealBook, CopyCode, Stop { setup: SyncSetup }, Forget { setup: SyncSetup, device: str }
+    ReadTeam { run: u64, source: str }, KeepTeam { run: u64 }, DropTeam { slug: str }
+    /// Copies: read what the others have, save what this computer tells them, pass on a deletion, and take back what was shared.
+    LookAtClips { run: u64, setup: SyncSetup, oldest: u64, read: bool, have: Vec<str> }, KeepClips { run: u64, mine: Vec<Clip>, encrypt: bool }
+    TellGone { gone: Vec<GoneClip>, encrypt: bool }, WithdrawClips { setup: SyncSetup }, ClipNews
+    LookForTeam { folder: str, text: str }, WriteTeam { folder: str, text: str }
+}
+
+/// Another computer that shares, as its file tells. `trouble` says why that file is left out.
+@derive(Eq) pub struct SyncOther { device: str, name: str = "", saved: u64 = 0, trouble: str = "" }
+
+pub enum SyncMsg {
+    Loaded { setup: SyncSetup, teams: Vec<Team> }
+    Began { setup: SyncSetup, why: str }, PasswordKept { why: str }
+    Met { run: u64, next: Goods, news: Vec<str>, copies: Vec<str>, others: Vec<SyncOther> }, Asks { run: u64, losses: Vec<Loss> }
+    Failed { run: u64, why: str }, Kept { run: u64, device: str, at: u64, why: str }
+    /// Something here changed, and some time later that change should go out.
+    Changed, Due { gen: u64 }
+    ClipsMet { run: u64, came: Vec<CameClip>, gone: Vec<GoneClip> }, ClipsKept { run: u64, why: str }, ClipsLost { run: u64 }, ClipsMore { run: u64 }, ClipsTrouble { why: str }, ClipsChanged, ClipsDue { gen: u64 }
+    CodeCopied { ok: bool }, Stopped { why: str }, Forgotten { device: str, why: str }
+    TeamRead { run: u64, source: str, file: TeamFile, extensions: Vec<TeamExt>, why: str }, TeamKept { run: u64, why: str }
+    TeamLooked { folder: str, text: str, there: bool, why: str }, TeamWritten { folder: str, why: str }
+}
+
+@derive(Eq) pub enum SyncForm {
+    Folder, Server, Protect, Kinds, Losses, Off, ForgetComputer { device: str }
+    JoinTeam, TakeTeam, LeaveTeam { slug: str }, MakeTeam, WriteTeam { folder: str, text: str, there: bool }
+}
+
+@derive(Copy, Eq) pub enum SyncDeed { Forget, Refresh, Leave, CopySource }
+
+/// A team that was read and waits for a yes.
+pub struct TeamOffer { run: u64, team: Team, pieces: Vec<Piece> = [], plan: TeamPlan, leaving: bool = false }
+
+pub struct Sync {
+    setup: SyncSetup = SyncSetup {}
+    loaded: bool = false
+    /// Setting up is on its way. The form stays until it is answered.
+    beginning: bool = false
+    /// A server that took the password and waits for the choice of protection.
+    draft: Option<SyncSetup> = .None
+    /// The round on its way, or 0. `sent` is what this computer had when it began.
+    run: u64 = 0
+    runs: u64 = 0
+    sent: Option<Goods> = .None
+    tries: u64 = 0
+    /// Someone asked for this round and waits for the answer.
+    asked: bool = false
+    /// When the last one began, also one that failed.
+    tried: u64 = 0
+    /// A change here waits to go out. `again` says that one came during a round.
+    waiting: bool = false
+    again: bool = false
+    gen: u64 = 0
+    others: Vec<SyncOther> = []
+    losses: Vec<Loss> = []
+    /// What was answered about them, for a round that has to be sent twice.
+    answer: LossAnswer = .Ask
+    came: u64 = 0
+    /// How many changes the round that just ended brought.
+    just: u64 = 0
+    /// Kinds whose file could not be read when Vein started.
+    unread: Vec<str> = []
+    /// The text of the team file for which the folder is being looked at.
+    writing: str = ""
+    /// What the last round that changed something did, and why the last one failed.
+    report: str = ""
+    trouble: str = ""
+    clips: ClipShare = ClipShare {}
+    teams: Vec<Team> = []
+    /// The team that is being read, or 0.
+    reading: u64 = 0
+    offer: Option<TeamOffer> = .None
+}
+
+fn sync_item(title: str, detail: str, k: LineLook) -> Item { place_line("sync", title, detail, k) }
+
+pub fn State.team_at(s: State, slug: str) -> Option<Team> { for t in s.sync.teams { if t.slug == slug { return .Some(t.clone()) } }; .None }
+
+fn State.sync_state_line(s: State) -> str {
+    let y = s.sync.setup.clone()
+    if s.sync.run != 0 { return "Working…" }
+    if !s.sync.trouble.is_empty() { return s.sync.trouble.clone() }
+    if !s.sync.clips.trouble.is_empty() { return "Clipboard: ${s.sync.clips.trouble}" }
+    let place = if y.kind == "server" { url_host(y.place) } else { path_name(y.place) }
+    let when = if y.last == 0 { "not yet" } else if s.now == 0 { "" } else { "last ${ago(s.now, y.last)}" }
+    "Through ${one_line(shorten(place, 40))}${if when.is_empty() { "" } else { " · $when" }}${if y.sealed { "" } else { " · not encrypted" }}"
+}
+
+fn State.sync_now_line(s: State) -> Item { sync_item("Sync Now", s.sync_state_line(), LineLook { key: "now", symbol: "arrow.triangle.2.circlepath", words: "synchronize update computers" }) }
+
+/// What can be started, also from Home.
+fn State.sync_making(s: State) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if s.sync.setup.on {
+        out.push(sync_item("What Is Synced", s.synced_words(), LineLook { key: "kinds", symbol: "list.bullet", words: "choose settings notes links" }))
+        if s.sync.setup.sealed { out.push(sync_item("Copy the Sync Code", "For another computer. Whoever has it can read everything", LineLook { key: "code", symbol: "key.fill", words: "add computer key" })) }
+        if s.sync.setup.kind == "server" && !s.sync.setup.user.is_empty() {
+            out.push(sync_item("Replace the Server Password", "Copy the new one first", LineLook { key: "password", symbol: "lock.rotation", words: "login" }))
+        }
+        out.push(sync_item("Turn Off Sync", "Everything stays on this computer", LineLook { key: "off", symbol: "xmark.circle.fill", words: "stop disable" }))
+    } else {
+        out.push(sync_item("Sync Through a Folder", "A cloud drive, a network disk or a Git folder", LineLook { key: "folder", symbol: "folder.badge.plus", words: "synchronize computers icloud dropbox" }))
+        out.push(sync_item("Sync Through Your Own Server", "Nextcloud or anything else that speaks WebDAV", LineLook { key: "server", symbol: "server.rack", words: "synchronize webdav nextcloud self-hosted" }))
+    }
+    out.push(sync_item("Join a Team", "Links, snippets, settings and extensions that a team shares", LineLook { key: "join", symbol: "person.2.fill", words: "shared company folder git" }))
+    out.push(sync_item("Share with a Team", "Write a team file from what you have here", LineLook { key: "make", symbol: "square.and.arrow.up.fill", words: "create publish team" }))
+    out
+}
+
+fn State.synced_words(s: State) -> str {
+    let names = [g.title.clone() for g in GOODS if s.sync.setup.kinds.contains(g.key)]
+    if names.is_empty() { "Nothing yet" } else { std.text.join(names, ", ") }
+}
+
+fn State.sync_now_items(s: State) -> Vec<Item> {
+    let out: Vec<Item> = []
+    if !s.sync.losses.is_empty() {
+        out.push(sync_item("Bring Back What Is Gone", loss_words(s.sync.losses), LineLook { key: "restore", symbol: "arrow.uturn.backward", words: "deleted missing answer" }))
+        out.push(sync_item("Delete It Everywhere", "If you deleted it on purpose", LineLook { key: "wipe", symbol: "trash.fill", words: "deleted missing answer" }))
+    }
+    if s.sync.setup.on { out.push(s.sync_now_line()) }
+    if s.sync.reading != 0 { out.push(sync_item("Reading the Team…", "This can take a moment", LineLook { key: "wait", symbol: "arrow.down.doc.fill" })) }
+    if s.sync.offer is .Some(o) && !o.leaving && !o.plan.is_empty() {
+        out.push(sync_item("See What ${o.team.name} Has for You", "Nothing changes before you say yes", LineLook { key: "offer", symbol: "person.2.fill", words: "team new take over" }))
+    }
+    if !s.sync.report.is_empty() { out.push(sync_item("What Sync Changed", how_many(s.sync.came, "change came in", "changes came in"), LineLook { key: "report", symbol: "text.alignleft",
+        words: "report conflicts copies" })) }
+    out
+}
+
+fn loss_words(list: Vec<Loss>) -> str { std.text.join(["${l.lost} of ${l.had} ${lower(goods_title(l.kind))} are gone here" for l in list], ", ") }
+
+fn State.other_item(s: State, o: SyncOther) -> Item {
+    let when = if o.saved == 0 || s.now == 0 { "Shares" } else { "Last change ${ago(s.now, o.saved)}" }
+    sync_item(if o.name.is_empty() { "A computer without a name" } else { shorten(o.name, 40) }, if o.trouble.is_empty() { when } else { o.trouble.clone() }, LineLook { key: "other:${o.device}", symbol: "display" })
+}
+
+fn team_item(t: Team) -> Item {
+    let ready = t.extensions.len()
+    let parts: Vec<str> = [how_many(t.taken.len(), "thing", "things")]
+    if ready > 0 { parts.push(how_many(ready, "extension", "extensions")) }
+    sync_item(t.name, "${std.text.join(parts, " and ")} from ${one_line(shorten(t.source, 50))}", LineLook { key: "team:${t.slug}", symbol: "person.2.fill", words: "team refresh" })
+}
+
+/// The extensions of a team: which are new here, which have changed, and which are as they were.
+fn State.team_ext_items(s: State, t: Team) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for x in t.extensions {
+        let own = s.ext_manifest(x.name)
+        let version = if x.version.is_empty() { "" } else { " · ${x.version}" }
+        let detail = match own { .None => "Not installed$version", .Some(m) => if m.version == x.version { "Installed$version" } else { "Installed · ${m.version}, and the team has ${x.version}" } }
+        out.push(sync_item(x.title, detail, LineLook { key: "ext:${t.slug}/${x.name}", symbol: "puzzlepiece.extension.fill", words: "extension ${t.name}" }))
+    }
+    out
+}
+
+fn State.sync_items(s: State) -> Vec<Item> {
+    let out: Vec<Item> = [sync_item("Sync & Teams", "The same Vein on every computer", LineLook { key: "home", symbol: "arrow.triangle.2.circlepath", words: "synchronize share team" })]
+    if s.sync.setup.on { out.push(s.sync_now_line()) }
+    for i in s.sync_making() { out.push(i.clone()) }
+    for t in s.sync.teams { out.push(team_item(t)) }
+    out
+}
+
+fn State.browse_sync(mut s: State, query: str) {
+    let q = lower(query)
+    let packed = q.replace(" ", "")
+    s.section("Now", fitting(q, packed, s.sync_now_items()))
+    if s.sync.setup.on { s.section("Your other computers", fitting(q, packed, [s.other_item(o) for o in s.sync.others])) }
+    for t in s.sync.teams.clone() {
+        let lines: Vec<Item> = [team_item(t)]
+        for x in s.team_ext_items(t) { lines.push(x.clone()) }
+        s.section("Your team ${t.name}", fitting(q, packed, lines))
+    }
+    s.section("Manage", fitting(q, packed, s.sync_making()))
+}
+
+pub fn is_passing_sync(target: str) -> bool {
+    for start in ["sync:other:", "sync:ext:", "sync:restore", "sync:wipe", "sync:wait", "sync:report", "sync:offer"] { if target.starts_with(start) { break true } } else { false }
+}
+
+fn sync_action(deed: SyncDeed, title: str, symbol: str) -> Action { action(.Sync { deed }, title, symbol, []) }
+
+fn State.sync_actions(s: State, item: Item) -> Vec<Action> {
+    let out: Vec<Action> = []
+    if after(item.target, "sync:other:") is .Some(_) { out.push(sync_action(.Forget, "Forget This Computer", "trash.fill")) }
+    if after(item.target, "sync:team:") is .Some(_) {
+        out.push(sync_action(.CopySource, "Copy Its Address", "doc.on.doc.fill"))
+        out.push(sync_action(.Leave, "Leave This Team", "rectangle.portrait.and.arrow.right"))
+    }
+    out
+}
+
+pub fn State.sync_verb(s: State, target: str) -> str {
+    if target == "sync:now" { return "Sync" }
+    if target == "sync:code" { return "Copy" }
+    if target == "sync:restore" { return "Bring Back" }
+    if target == "sync:wipe" { return "Delete…" }
+    if target.starts_with("sync:team:") { return "Refresh" }
+    if after(target, "sync:ext:") is .Some(rest) { return if s.ext_manifest(kind_after_slash(rest)) is .Some(_) { "Update" } else { "Install" } }
+    "Open"
+}
+
+/// The name behind the slug of a team.
+fn kind_after_slash(rest: str) -> str { let parts = rest.split("/"); parts[parts.len() - 1].clone() }
+
+/// Lets go of everything, after it was deleted.
+fn State.forget_sync(mut s: State) { s.sync = Sync { loaded: true, runs: s.sync.runs + 1, gen: s.sync.gen + 1 } }

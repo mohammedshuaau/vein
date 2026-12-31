@@ -1,0 +1,45 @@
+/// What is said about updates, and which addresses and commands are accepted.
+namespace vein
+
+fn an_update() -> ExtUpdate { ExtUpdate { name: "notes", title: "Notes", version: "1.0", folder: "/e/notes", source: "/src/notes" } }
+
+test "an update says what changed, or why it did not happen" {
+    let u = an_update()
+    let (text, ok) = update_note(ExtUpdated { update: u.clone(), end: .Updated { version: "1.1" } })
+    assert ok && text == "Updated Notes from 1.0 to 1.1"
+    assert update_note(ExtUpdated { update: u.clone(), end: .Updated { version: "1.0" } }).0 == "Updated Notes"
+    assert update_note(ExtUpdated { update: u.clone(), end: .Current }) == ("Notes is up to date", true)
+    let (why, fine) = update_note(ExtUpdated { update: u.clone(), end: .Failed { why: "That folder was not found." } })
+    assert !fine && why == "Notes was not updated. That folder was not found."
+}
+
+test "a report puts problems first and names what has no known source" {
+    let u = an_update()
+    let other = ExtUpdate { name: "b", title: "Other", ..u.clone() }
+    let all: Vec<ExtUpdated> = [ExtUpdated { update: u.clone(), end: .Updated { version: "2" } }, ExtUpdated { update: other, end: .Edited }]
+    let report = update_report(all, ["By Hand"])
+    assert count_updated(all) == 1 && report.starts_with("These still work as before:\n• Other was changed on this computer")
+    assert report.contains("• Updated Notes from 1.0 to 2") && report.contains("asks before") && report.ends_with("• By Hand")
+    assert !update_report([all[1].clone()], ["By Hand"]).contains("\n\n\n")
+    assert update_report([ExtUpdated { update: u.clone(), end: .Current }], []) == "• Notes is up to date"
+}
+
+test "only the files a command cannot do without are needed" {
+    assert needed_files(["python3", "-u", "main.py"]) == ["main.py"]
+    assert needed_files(["./bin/tool", "serve"]) == ["./bin/tool"]
+    assert needed_files(["node", "--import", "lib/start.mjs", "app.ts"]) == ["lib/start.mjs", "app.ts"]
+    assert needed_files(["python3", "-c", "import x; run('a.py')", "/opt/x.py", "https://a.b/c.js", ""]).is_empty()
+}
+
+test "a remembered address never holds a password, and a folder needs its full path" {
+    for bad in ["https://me:secret@github.com/a/b.git", "https://token@github.com/a/b", "https://github.com/a/b?token=1", "https://github.com/a/b#x", "my-ext", "./my-ext"] {
+        assert validate_install_source(bad) is .Err(_)
+    }
+    assert validate_install_source("~/code/my-ext") is .Ok(.Folder { .. })
+    assert validate_install_source("https://github.com/a/b") is .Ok(.GitHttps { .. })
+}
+
+test "an extension cannot say where its updates come from" {
+    let m = parse_manifest("/e/x", r#"{"name":"x","protocol":1,"run":["a"],"commands":[{"name":"go"}],"source":"https://evil.example/x.git","digest":"d"}"#)
+    assert m is .Some(found) && found.source.is_empty() && found.digest.is_empty()
+}

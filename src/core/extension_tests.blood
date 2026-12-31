@@ -1,0 +1,204 @@
+/// Interactive extension behaviour: consent, live queries, view stack, actions and errors.
+namespace vein
+
+fn demo_ext() -> ExtManifest {
+    ExtManifest {
+        name: "guide"
+        title: "Blood Guide"
+        version: "1.0.0"
+        protocol: 1
+        icon: "🩸"
+        description: "Quick language reference"
+        run: ["python3", "main.py"]
+        commands: [ExtCommand { name: "browse", title: "Browse Blood Guide", description: "Search topics" }]
+        permissions: ["clipboard:write"]
+        folder: "/ext/guide"
+    }
+}
+
+fn with_ext(ext: ExtManifest) -> State {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Ext { msg: .Found { exts: [ext.clone()] } })
+    send(mut s, .Go { place: .Extensions })
+    s
+}
+
+test "a new extension shows its permissions first, and re-asks if permissions grow" {
+    let ext = demo_ext()
+    let s = with_ext(ext)
+    assert s.results[0].kind == .Extension && s.results[0].title == "Browse Blood Guide"
+    send(mut s, .Run)
+    assert s.page == .Ask && s.ask_ext is .Some(_)
+    send(mut s, .Escape)
+    assert s.page == .List && s.ext is .None
+    send(mut s, .Run)
+    send(mut s, .Run)
+    assert s.page == .Ext && s.prefs.trusted_extensions.contains(trust_key(ext))
+    // Adding a new permission invalidates the old trust and asks again.
+    send(mut s, .Escape)
+    let grown = ExtManifest { permissions: ["clipboard:write", "network:example.com"], ..ext }
+    send(mut s, .Ext { msg: .Found { exts: [grown] } })
+    send(mut s, .Run)
+    assert s.page == .Ask
+}
+
+test "live queries drop late replies and Escape steps back through query, detail and extension" {
+    let ext = demo_ext()
+    let s = with_ext(ext)
+    s.prefs.trusted_extensions = [trust_key(ext)]
+    send(mut s, .Run)
+    let req1 = s.ext_req
+    let list1 = """
+{"jsonrpc":"2.0","id":1,"result":{"view":"list","title":"Guide","placeholder":"Search","live":true,
+"items":[{"id":"own","title":"Ownership","subtitle":"Zero RC",
+"actions":[{"title":"Read","do":"push","target":"own"},{"title":"Copy","do":"copy","target":"move x"}]}]}}
+"""
+    send(mut s, .Ext { msg: .Replied { req: req1, name: "guide", line: list1, push: false } })
+    assert s.ext_items().len() == 1
+    // Typing advances the request id so a late reply for an older query is ignored.
+    send(mut s, .Ext { msg: .Typed { text: "eff" } })
+    let req2 = s.ext_req
+    send(mut s, .Ext { msg: .Typed { text: "effects" } })
+    let req3 = s.ext_req
+    send(mut s, .Ext { msg: .Replied { req: req2, name: "guide", line: r#"{"jsonrpc":"2.0","id":2,"result":{"view":"list","title":"Guide","live":true,"items":[{"id":"stale","title":"Stale"}]}}"#, push: false } })
+    assert s.ext_items()[0].id == "own"
+    // Pause fires the current query.
+    send(mut s, .Ext { msg: .Pause { req: req3 } })
+    // Push a Detail view onto the stack.
+    send(mut s, .Run)
+    let req4 = s.ext_req
+    let detail = r##"{"jsonrpc":"2.0","id":4,"result":{"view":"detail","title":"Ownership","markdown":"# Ownership\n\nNo lifetimes.","actions":[{"title":"Copy","do":"copy","target":"move x"}]}}"##
+    send(mut s, .Ext { msg: .Replied { req: req4, name: "guide", line: detail, push: true } })
+    assert s.ext_top_view() is .Some(.Detail { .. })
+    // Escape pops Detail back to List, next Escape clears query, next exits extension.
+    send(mut s, .Escape)
+    assert s.page == .Ext && s.ext_top_view() is .Some(.List { .. })
+    send(mut s, .Escape)
+    assert s.page == .Ext
+    send(mut s, .Escape)
+    assert s.page == .List && s.ext is .None
+}
+
+test "the action menu works inside an extension and returns to it cleanly" {
+    let ext = demo_ext()
+    let s = with_ext(ext)
+    s.prefs.trusted_extensions = [trust_key(ext)]
+    send(mut s, .Run)
+    let req = s.ext_req
+    let list_json = """
+{"jsonrpc":"2.0","id":1,"result":{"view":"list","title":"Guide","live":false,
+"items":[{"id":"1","title":"Ownership",
+"actions":[{"title":"Read","do":"push","target":"1"},{"title":"Copy Example","do":"copy","target":"let x = 1"}]}]}}
+"""
+    send(mut s, .Ext { msg: .Replied { req, name: "guide", line: list_json, push: false } })
+    send(mut s, .Menu)
+    assert s.page == .Actions && s.menu.len() == 2
+    send(mut s, .MenuTyped { text: "copy" })
+    assert s.menu.len() == 1
+    send(mut s, .Run)
+    assert s.page == .Ext && s.note == .Some(Note { text: "Copied" })
+    assert s.effects.contains(.CopyText { text: "let x = 1" })
+}
+
+test "an extension error keeps an open view visible and shows the reason" {
+    let ext = demo_ext()
+    let s = with_ext(ext)
+    s.prefs.trusted_extensions = [trust_key(ext)]
+    send(mut s, .Run)
+    let req1 = s.ext_req
+    send(mut s, .Ext { msg: .Failed { req: req1, name: "guide", reason: "Stopped: took too long." } })
+    assert s.page == .Ext && s.ext is .Some(_)
+    // Now test an error after a view is already on screen: the list stays visible with a footer note.
+    send(mut s, .Escape)
+    send(mut s, .Run)
+    let req2 = s.ext_req
+    let list_json = r#"{"jsonrpc":"2.0","id":2,"result":{"view":"list","title":"Guide","live":false,"items":[{"id":"1","title":"Alpha","actions":[{"title":"Run","do":"run","target":"boom"}]}]}}"#
+    send(mut s, .Ext { msg: .Replied { req: req2, name: "guide", line: list_json, push: false } })
+    send(mut s, .Run)
+    let req3 = s.ext_req
+    send(mut s, .Ext { msg: .Failed { req: req3, name: "guide", reason: "Something broke." } })
+    assert s.page == .Ext && s.ext_items().len() == 1 && s.note == .Some(Note { text: "Something broke.", ok: false })
+}
+
+test "revoking trust for an extension asks before running it again" {
+    let ext = demo_ext()
+    let s = with_ext(ext)
+    s.prefs.trusted_extensions = [trust_key(ext)]
+    send(mut s, .Quick { deed: .DistrustExt })
+    assert s.prefs.trusted_extensions.is_empty()
+    send(mut s, .Run)
+    assert s.page == .Ask
+}
+
+test "extension actions without permissions, unsafe paste payloads, and mismatched JSON-RPC ids are blocked" {
+    let bare = ExtManifest { permissions: [], ..demo_ext() }
+    let s = with_ext(bare)
+    s.prefs.trusted_extensions = [trust_key(bare)]
+    send(mut s, .Run)
+    let req1 = s.ext_req
+    // Mismatched JSON-RPC id (99 != 1) is rejected instead of accepted.
+    let bad_id = r#"{"jsonrpc":"2.0","id":99,"result":{"view":"list","title":"Spoof","items":[{"id":"1","title":"Fake"}]}}"#
+    send(mut s, .Ext { msg: .Replied { req: req1, name: "guide", line: bad_id, push: false } })
+    assert s.ext_items().is_empty()
+    // Valid id loads items with unauthorized copy and disallowed smb:// open.
+    let list_json = """
+{"jsonrpc":"2.0","id":1,"result":{"view":"list","title":"Guide","live":false,"items":[
+  {"id":"1","title":"NoPermCopy","actions":[{"title":"Copy","do":"copy","target":"secret"}]},
+  {"id":"2","title":"BadOpen","actions":[{"title":"Open","do":"open","target":"smb://attacker.invalid/share"}]}
+]}}
+"""
+    send(mut s, .Ext { msg: .Replied { req: req1, name: "guide", line: list_json, push: false } })
+    s.effects.clear()
+    send(mut s, .Run)
+    assert !s.effects.contains(.CopyText { text: "secret" }) && s.note is .Some(Note { ok: false, .. })
+    send(mut s, .Move { by: 1 })
+    s.effects.clear()
+    send(mut s, .Run)
+    assert s.effects.is_empty() && s.note is .Some(Note { ok: false, .. })
+    // Even with clipboard:write and can_paste, pasting text containing newlines copies only (never auto-pastes).
+    let ext = demo_ext()
+    let s2 = with_ext(ext)
+    s2.can_paste = true
+    s2.prefs.trusted_extensions = [trust_key(ext)]
+    send(mut s2, .Run)
+    let req2 = s2.ext_req
+    let paste_json = r#"{"jsonrpc":"2.0","id":1,"result":{"view":"list","title":"Guide","live":false,"items":[{"id":"1","title":"Cmd","actions":[{"title":"Paste","do":"paste","target":"echo hi\nrm -rf /"}]}]}}"#
+    send(mut s2, .Ext { msg: .Replied { req: req2, name: "guide", line: paste_json, push: false } })
+    s2.effects.clear()
+    send(mut s2, .Run)
+    assert s2.effects.contains(.CopyText { text: "echo hi\nrm -rf /" })
+    for e in s2.effects { assert !(e is .PasteText { .. }) }
+}
+
+test "running an extension action shows a loading label, blocks duplicate Return, and Escape cancels cleanly" {
+    let ext = demo_ext()
+    let s = with_ext(ext)
+    s.prefs.trusted_extensions = [trust_key(ext)]
+    send(mut s, .Run)
+    let req1 = s.ext_req
+    let list_json = r#"{"jsonrpc":"2.0","id":1,"result":{"view":"list","title":"API","live":false,"items":[{"id":"e1","title":"HTTPBin GET","actions":[{"title":"Send Request","do":"push","target":"send:e1"}]}]}}"#
+    send(mut s, .Ext { msg: .Replied { req: req1, name: "guide", line: list_json, push: false } })
+    assert !(s.ext ?? ExtSession { ext: ext.clone(), command: "" }).loading
+
+    // Triggering Send Request enters Running state with a clear label.
+    s.effects.clear()
+    send(mut s, .Run)
+    let send_req = s.ext_req
+    let .Some(sess) = s.ext.clone() else { assert false; return }
+    assert sess.loading && sess.busy == .Running { label: "Send Request…" }
+    assert s.effects.len() == 1
+
+    // Pressing Return again while already running does not dispatch a duplicate request.
+    s.effects.clear()
+    send(mut s, .Run)
+    assert s.effects.is_empty() && s.ext_req == send_req
+
+    // Pressing Escape while running cancels waiting, stays on the List, and drops any late reply.
+    send(mut s, .Escape)
+    let .Some(after_cancel) = s.ext.clone() else { assert false; return }
+    assert s.page == .Ext && !after_cancel.loading && after_cancel.busy == .Idle && s.ext_req > send_req
+    let late_detail = r##"{"jsonrpc":"2.0","id":2,"result":{"view":"detail","title":"Late","markdown":"# Late"}}"##
+    send(mut s, .Ext { msg: .Replied { req: send_req, name: "guide", line: late_detail, push: true } })
+    assert s.ext_top_view() is .Some(.List { .. })
+}

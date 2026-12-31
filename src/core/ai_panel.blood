@@ -1,0 +1,118 @@
+/// Launcher conversations keep the follow-up draft separate from saved history until success.
+namespace vein
+
+fn follow_up_id() -> ui.Id { panel_id().child("follow").child("input") }
+
+pub fn State.can_follow_up(s: State) -> bool {
+    s.page == .Ai && !s.ai.panel_waiting && s.ai.panel_provider is .Some(_) && s.ai.panel_chat_id.starts_with("chat_")
+}
+
+fn State.composer_h(s: State) -> f32 { if s.can_follow_up() { 56.0 } else { 0.0 } }
+
+fn follow_up_turn(text: str, provider: AiProvider, now: u64) -> AiTurn {
+    AiTurn { role: "user", text: text.trim(), model: provider.model.clone(), at: now }
+}
+
+fn State.include_follow_up(s: State, mut turns: Vec<AiTurn>, provider: AiProvider) {
+    if s.ai.panel_draft.trim().is_empty() { return }
+    turns.push(follow_up_turn(s.ai.panel_draft, provider, s.now))
+    if turns.len() > AI_TURNS_MAX { turns = [turns[i].clone() for i in 1..turns.len()] }
+}
+
+fn State.send_follow_up(mut s: State) {
+    if !s.can_follow_up() || s.ai.panel_draft.trim().is_empty() { return }
+    if s.ai.panel_draft.len() > AI_ATTACH_TEXT_MAX {
+        s.note = .Some(Note { text: "Shorten the follow-up to 64 KiB or less", ok: false })
+        return
+    }
+    let .Some(provider) = s.ai.panel_provider.clone() else { return }
+    let id = s.ai.panel_chat_id.clone()
+    let turns: Vec<AiTurn> = []
+    for c in s.ai.chats { if c.id == id && c.provider_id == provider.id { turns = c.turns.clone(); break } }
+    // The list of its models can have come meanwhile, which changes nothing.
+    let same = match s.active_ai_provider() { .Some(p) => p.id == provider.id && same_destination(p, provider) && p.model == provider.model, .None => false }
+    if turns.is_empty() || !same {
+        s.note = .Some(Note { text: "Chat or provider changed. Start a new question.", ok: false })
+        return
+    }
+    s.include_follow_up(mut turns, provider)
+    let sys = build_system_prompt(s.ai.profile, s.ai.memories, "")
+    s.dispatch_ai_chat(id, provider, sys, turns, "", AiAskOpts { title: shorten(s.ai.panel_draft.trim(), 52) })
+}
+
+fn State.open_panel_chat(mut s: State) {
+    if !s.can_follow_up() { return }
+    if s.ai.active_chat_id != s.ai.panel_chat_id { s.stop_window_reply() }
+    s.ai.active_chat_id = s.ai.panel_chat_id.clone()
+    s.ai.chat_offset = 0.0
+    if s.ai.chat_draft.is_empty() { s.ai.chat_draft = s.ai.panel_draft.clone() }
+}
+
+/// The launcher shows that it waits for the answer with the number `run`. Leaving the page ends the work.
+fn State.wait_for_ai(mut s: State) {
+    if s.ai.panel_run is .Some(old) && old != s.run { s.effects.push(.CancelAi { run: old }); s.drop_held(old) }
+    s.ai.panel_run = .Some(s.run)
+    s.page = .Busy
+}
+
+fn State.cancel_panel_chat(mut s: State) {
+    if s.ai.panel_run is .Some(run) {
+        s.effects.push(.CancelAi { run })
+        s.drop_held(run)
+        // Its answer must not land on whatever comes next.
+        s.run += 1
+        s.ai.panel_run = .None
+    }
+    s.ai.pending_tool = .None
+    s.ai.panel_waiting = false
+    s.ai.panel_provider = .None
+    s.ai.panel_draft = ""
+    s.settle_about()
+}
+
+fn State.show_partial(mut s: State, run: u64, id: str, text: str) {
+    if run != s.run || !s.shown || !s.ai.panel_waiting || id != s.ai.panel_chat_id || (s.page != .Busy && s.page != .Ai) { return }
+    let tail = s.offset >= s.bound(1_000_000.0)
+    s.page = .Ai
+    s.ai.panel_md = parse_markdown(text, ((s.skin.width - 56.0) / 7.5).to_u64())
+    s.output = text.clone()
+    if tail { s.offset = s.bound(1_000_000.0) }
+}
+
+fn State.finish_answer(mut s: State, chat_id: str, in_window: bool, answer: AiReply, provider: AiProvider, mut cmds: ui.Cmds<Msg>) {
+    let ok = answer.error.is_empty()
+    let text = answer.text.clone()
+    if !in_window { s.ai.panel_run = .None }
+    let inline = !in_window && chat_id.starts_with("chat_")
+    if inline {
+        if !s.ai.panel_waiting || chat_id != s.ai.panel_chat_id || !s.shown || (s.page != .Busy && s.page != .Ai) { return }
+        s.ai.panel_waiting = false
+        if ok && !s.ai.panel_draft.is_empty() {
+            for c in mut s.ai.chats {
+                if c.id == chat_id { c.turns.push(follow_up_turn(s.ai.panel_draft, provider, s.now)); break }
+            }
+            s.ai.panel_draft = ""
+        }
+    }
+    if ok {
+        s.append_assistant_turn(chat_id, text, provider.model)
+    }
+    if in_window {
+        s.end_window_reply()
+        s.ai.chat_status = if ok { "" } else { text.clone() }
+    } else if s.shown && (s.page == .Busy || s.page == .Ai) {
+        s.ai.panel_md = parse_markdown(text, ((s.skin.width - 56.0) / 7.5).to_u64())
+        s.output = text.clone()
+        s.worked = ok
+        s.lines = wrap(text, ((s.skin.width - 48.0) / 7.6).to_u64())
+        s.offset = 0.0
+        s.page = .Ai
+        if inline {
+            cmds.focus(follow_up_id())
+            cmds.after(std.time.millis(40), .Ai { msg: .PanelFocus { run: s.run } })
+        }
+        s.note = if ok { .None } else { .Some(Note { text: "AI request failed", ok: false }) }
+    }
+    s.reindex()
+    s.refresh()
+}

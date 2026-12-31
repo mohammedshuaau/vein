@@ -1,0 +1,184 @@
+/// The history on disk: one small file per entry, in a folder that only the user can read.
+namespace vein
+
+/// Folder permissions (octal 700) and file permissions (octal 600): owner-only.
+const ONLY_OWNER: u32 = 448
+const ONLY_OWNER_FILE: u32 = 384
+/// For files that others are meant to read, as in the folder of a team.
+const SHARED_FILE: u32 = 420
+const CLIP_FILE_MAX: u64 = 1_048_576
+
+/// The small picture of an image: 72 by 72 pixels of four bytes.
+pub const THUMB_SIDE: u64 = 72
+pub const THUMB_BYTES: u64 = 20736
+
+/// A clip captured in memory before filtering, so nothing sensitive ever touches disk.
+struct CapturedClip { clip: Clip, full_text: str, prev_app_id: str }
+
+/// Two numbers of 32 bits that a native function returns in one of 64.
+pub fn two(x: u64) -> (u64, u64) { (x >> 32, x & 4294967295) }
+
+fn clips_dir(home: str) -> str { "${data_folder(home)}/clips" }
+
+/// Writes `bytes` to `path` so that only the user can read them, and so that after a power cut either the old file is there or the new one.
+pub fn write_private_atomic(path: str, bytes: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs } { write_private_mode(path, bytes, ONLY_OWNER_FILE) }
+
+/// The same with other permissions, for a program that has to stay one.
+pub fn write_private_mode(path: str, bytes: [u8], mode: u32) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let made = try std.sys.AtomicFile.create(path, mode)
+    let f = match move made { .Ok(f) => f, .Err(e) => return .Err(e) }
+    let wrote = try std.sys.AtomicFile.write_all(f, bytes)
+    if wrote is .Err(e) { std.sys.AtomicFile.abort(move f); return .Err(e) }
+    try std.sys.AtomicFile.commit_durable(move f, .Ordered)
+}
+
+fn save_clip(home: str, c: Clip, full_text: str = "", encrypt: bool = false) -> SaveEnd needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
+    if !ready_clips(home) { return .Disk }
+    if c.long && !full_text.is_empty() {
+        let text_end = write_vault_file("${clips_dir(home)}/${c.id}.txt", "clip:${c.id}.txt", std.bytes.of_str(full_text), encrypt)
+        if text_end != .Saved { std.sys.Stdio.eprintln("vein: could not save long copied text"); return text_end }
+    }
+    let end = write_vault_file("${clips_dir(home)}/${c.id}.json", "clip:${c.id}.json", std.bytes.of_str(std.json.encode(c)), encrypt)
+    if end != .Saved { std.sys.Stdio.eprintln("vein: could not save what was copied") }
+    end
+}
+
+/// False when something of it is still there.
+fn drop_clip_files(home: str, id: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let all = true
+    for end in ["json", "txt", "png", "thumb"] {
+        let path = "${clips_dir(home)}/$id.$end"
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let gone = try std.sys.Fs.remove(path)
+        if gone is .Err { std.sys.Stdio.eprintln("vein: could not delete $path"); all = false }
+    }
+    all
+}
+
+/// Ensures the private data folder and `clips/` exist with `0700` permissions when created.
+fn ready_clips(home: str) -> bool needs { std.sys.Fs } {
+    let dir = clips_dir(home)
+    if std.sys.Fs.exists(dir) ?? false { return true }
+    let base = data_folder(home)
+    if !(std.sys.Fs.exists(base) ?? false) {
+        if (try std.path.parent(base)) is .Ok(parent) {
+            if (try std.sys.Fs.make_dir_all(parent)) is .Err { return false }
+        }
+        if (try std.sys.Fs.create_dir_mode(base, ONLY_OWNER)) is .Err && !(std.sys.Fs.exists(base) ?? false) { return false }
+    }
+    let parent = try std.sys.Fs.make_dir_all(base)
+    let made = try std.sys.Fs.create_dir_mode(dir, ONLY_OWNER)
+    parent is .Ok && made is .Ok
+}
+
+/// Deletes texts and pictures that belong to no entry, which earlier versions could leave behind.
+fn drop_stray_clips(home: str, rested_ms: u64 = 60_000) needs { std.sys.Clock, std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(clips_dir(home)) { .Ok(list) => list, .Err(_) => return }
+    let known: Map<str, bool> = Map.new()
+    for e in entries { if e.name.ends_with(".json") { known.insert(e.name[0..e.name.len() - 5].clone(), true) } }
+    let now_ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    for e in entries {
+        let parts = e.name.split(".")
+        if parts.len() != 2 || (parts[1] != "png" && parts[1] != "thumb" && parts[1] != "txt") || known.contains(parts[0]) { continue }
+        // A picture is written a moment before its entry. Its name says when it was copied, which can be long ago on another computer.
+        let path = "${clips_dir(home)}/${e.name}"
+        let there: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+        let .Some(st) = there else { continue }
+        if std.num.max<i64>(st.modified.ns, 0).to_u64() / 1_000_000 + rested_ms <= now_ms { if (try std.sys.Fs.remove(path)) is .Err { continue } }
+    }
+}
+
+fn read_clips(home: str) -> Vec<Clip> needs { std.sys.Fs, Native } { read_all_clips(home).0 }
+
+/// The entries, and whether every one could be opened. False when the keychain does not give the key, not for a file that is damaged or whose key is gone for good.
+fn read_all_clips(home: str) -> (Vec<Clip>, bool) needs { std.sys.Fs, Native } {
+    let shut = false
+    let ring = KeyRing {}
+    defer ring.wipe()
+    let out: Vec<Clip> = []
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(clips_dir(home))
+    for e in entries ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let stem = e.name[0..e.name.len() - 5].clone()
+        let .Some(b) = read_by_ring("${clips_dir(home)}/${e.name}", "clip:$stem.json", CLIP_FILE_MAX, mut ring) else { if ring.asked && !ring.ready() && !may_make_key() { shut = true }; continue }
+        let text: Option<str> = try b.to_str()
+        let .Some(t) = text else { continue }
+        let c: Option<Clip> = try std.json.decode<Clip>(t)
+        if c is .Some(clip) && clip.id > 0 { out.push(clip) }
+    }
+    (out, !shut)
+}
+
+fn fetch(which: u32) -> str needs { Native } {
+    let none: Vec<u8> = []
+    let size = Native.clip_get(which, mut none)
+    if size == 0 { return "" }
+    let room = Vec.filled<u8>(size, 0)
+    let _ = Native.clip_get(which, mut room)
+    std.text.from_utf8(room) ?? ""
+}
+
+/// There is a new copy that is not kept: marked as private, too large, or of a kind that Vein does not know. Nothing of it is told.
+const COPY_UNKEPT: u32 = 4
+
+/// Reads what was just copied into memory only (writes nothing to disk until filtered by `State.add_clip`).
+fn take_clip(kind: u32, last: u64) -> Option<CapturedClip> needs { std.sys.Clock, Native } {
+    if kind == 0 { return .None }
+    let ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    let c = Clip { id: if ms > last { ms } else { last + 1 }, at: ms / 1000, app: fetch(1), app_id: fetch(2) }
+    let prev_app_id = fetch(3)
+    // Saving an image takes a while, so that is done on the search thread after ignored-app checks.
+    if kind == 3 { c.kind = "image"; return .Some(CapturedClip { clip: c, full_text: "", prev_app_id }) }
+    let text = fetch(0)
+    let short = if kind == 2 { Clip { kind: "files", text: text.clone(), size: text.len() } } else { text_clip(text) }
+    let full = if short.long { text } else { "" }
+    .Some(CapturedClip { clip: Clip { id: c.id, at: c.at, app: c.app, app_id: c.app_id, ..short }, full_text: full, prev_app_id })
+}
+
+/// All of a text. Nothing when the rest of a long one cannot be read, because its start alone would be another text.
+fn whole_clip(home: str, c: Clip) -> Option<str> needs { std.sys.Fs, Native } {
+    if !c.long { return .Some(c.text.clone()) }
+    let .Some(b) = read_vault_file("${clips_dir(home)}/${c.id}.txt", "clip:${c.id}.txt", CLIP_FILE_MAX) else { return .None }
+    let text: Option<str> = try b.to_str()
+    text
+}
+
+/// Deletes every entry that is not pinned. Answers how many cannot be told apart because the keychain is closed, and how many could not be deleted.
+fn clear_clips_on_disk(home: str, pinned: Vec<u64>) -> (u64, u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, Native } {
+    let ring = KeyRing {}
+    defer ring.wipe()
+    let (left, stuck): (u64, u64) = (0, 0)
+    // A folder that cannot be read is not an empty one.
+    let entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(clips_dir(home)) { .Ok(list) => list, .Err(_) => return (0, if std.sys.Fs.exists(clips_dir(home)) ?? true { 1 } else { 0 }) }
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let stem = e.name[0..e.name.len() - 5].clone()
+        let id: Option<u64> = try std.num.parse_u64(stem)
+        let .Some(id) = id else { continue }
+        if pinned.contains(id) { continue }
+        let raw = read_by_ring("${clips_dir(home)}/${e.name}", "clip:$stem.json", CLIP_FILE_MAX, mut ring)
+        if raw is .None && ring.asked && !ring.ready() && !may_make_key() { left += 1; continue }
+        let text: Option<str> = match raw { .Some(b) => try b.to_str(), .None => .None }
+        let c: Option<Clip> = match text { .Some(t) => try std.json.decode<Clip>(t), .None => .None }
+        if match c { .Some(x) => x.pinned, .None => false } { continue }
+        if !drop_clip_files(home, id) { stuck += 1 }
+    }
+    drop_stray_clips(home)
+    (left, stuck)
+}
+
+/// Lets go of the picture that was read last and must not be kept.
+fn drop_waiting_image() needs { Native } { let _ = Native.clip_save_image(std.bytes.of_str(""), std.bytes.of_str("")) }
+
+/// Writes the image that was just copied. `.None` when it could not be read or written.
+fn keep_image(home: str, move c: Clip) -> Option<Clip> needs { std.sys.Fs, std.sys.Stdio, Native } {
+    // Without a folder the call below fails, but it still takes this picture off the waiting list.
+    let _ = ready_clips(home)
+    let path = "${clips_dir(home)}/${c.id}"
+    let size = Native.clip_save_image(std.bytes.of_str("$path.png"), std.bytes.of_str("$path.thumb"))
+    if size == 0 || !small_picture("$path.png", "$path.thumb") { let _ = drop_clip_files(home, c.id); return .None }
+    let (w, h) = two(size)
+    c.width = w
+    c.height = h
+    .Some(c)
+}

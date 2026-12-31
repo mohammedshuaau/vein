@@ -1,0 +1,243 @@
+/// Running a script: questions first, then the run, then its answer.
+namespace vein
+
+/// What the runner answers when a script is not the one that was allowed.
+pub const SCRIPT_CHANGED: str = "This script changed since you allowed it. Run it again to review it."
+
+fn State.script_at(s: State, path: str) -> Option<Script> {
+    for k in s.scripts { if k.path == path { return .Some(k.clone()) } }
+    .None
+}
+
+/// Runs a script with answers it brought itself, from one of its own actions.
+fn State.start_with(mut s: State, path: str, values: Vec<str>) {
+    let .Some(script) = s.script_at(path) else { return }
+    s.heading = script.title.clone()
+    s.fields = script.arguments.clone()
+    s.script = .Some(script)
+    s.values = values.clone()
+    s.ask_or_run()
+}
+
+/// Begins with whatever has to be asked first.
+fn State.start(mut s: State, path: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some(script) = s.script_at(path) else { return }
+    s.heading = script.title.clone()
+    s.purpose = .Script
+    // Passwords are asked for at the very end, by the system, which hides what is typed.
+    s.fields = [a.clone() for a in script.arguments if !a.is_password()]
+    s.values = [first_value(a) for a in s.fields]
+    s.value_at = 0
+    s.script = .Some(script)
+    s.offset = 0.0
+    if s.values.is_empty() { s.ask_or_run() } else { s.page = .Arguments; cmds.focus(value_id(0)) }
+}
+
+fn first_value(a: Argument) -> str { if a.kind == "dropdown" && !a.data.is_empty() { a.data[0].value.clone() } else { "" } }
+
+/// Moves to the next choice of a list argument.
+fn State.choose(mut s: State, by: i64) {
+    let a = s.fields[s.value_at].clone()
+    s.note = .None
+    let n = a.data.len()
+    if a.kind != "dropdown" || n == 0 { return }
+    let at: u64 = 0
+    for i in 0..n { if a.data[i].value == s.values[s.value_at] { at = i } }
+    s.values[s.value_at] = a.data[if by > 0 { (at + 1) % n } else { (at + n - 1) % n }].value.clone()
+    s.follow_provider()
+}
+
+/// What a field is called, without the explanation or the example that follows.
+fn field_name(said: str) -> str { let name = said.split(", such as ")[0].split(" (e.g. ")[0].split(". ")[0].clone(); if name.ends_with(".") { name[0..name.len() - 1].clone() } else { name } }
+
+/// Checks the answers; the first empty one that is needed gets the keyboard.
+fn State.submit(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    for i in 0..s.values.len() {
+        if s.values[i].trim().is_empty() && !s.fields[i].optional {
+            s.value_at = i
+            s.note = .Some(.{ text: "${field_name(s.fields[i].placeholder)} is needed", ok: false })
+            cmds.focus(value_id(i))
+            return
+        }
+    }
+    match s.purpose.clone() {
+        .WatchDevice { source } => s.submit_device(source, mut cmds)
+        .WatchLaunch => s.submit_launch(mut cmds)
+        .WatchRecipe => s.submit_watch()
+        .ScheduleRecipe { remove } => s.submit_schedule(remove, mut cmds)
+        .ChooseRecipe { .. } | .CopyRecipe | .AddRecipeStep { .. } | .SaveRecipe { .. } | .ApproveRecipe => s.submit_recipe(mut cmds)
+        .Script | .DeleteLink { .. } | .ClearClips | .RunExt { .. } | .TrustTheme { .. }
+        | .ConfirmExportLinks { .. } | .DeleteSnippet { .. } | .ConfirmExportSnippets { .. } | .SystemAction { .. } | .DeleteFindIndex => s.ask_or_run()
+        .OpenLink { name } => if s.link_at(name) is .Some(l) { let values = s.values.clone(); s.follow_link(l, values) }
+        .SaveLink { old } => s.save_link(old)
+        .SaveSnippet { old } => s.save_snippet(old)
+        .UseSnippet { name, paste } => if s.snippet_at(name) is .Some(sn) { let values = s.values.clone(); s.use_snippet(sn, values, paste) }
+        .SetAlias { target } => s.save_alias(target)
+        .ImportLinks => { let path = s.values[0].trim(); s.leave_page(); s.effects.push(.ImportLinks { path }) }
+        .ExportLinks => { let path = s.values[0].trim(); s.leave_page(); s.effects.push(.CheckExportLinks { path }) }
+        .ImportSnippets => { let path = s.values[0].trim(); s.leave_page(); s.effects.push(.ImportSnippets { path }) }
+        .ExportSnippets => { let path = s.values[0].trim(); s.leave_page(); s.effects.push(.CheckExportSnippets { path }) }
+        .DevTool { tool } => s.submit_dev(tool)
+        .FindAddRoot | .FindAddExclude | .FindContent => { let _ = s.submit_find_form(s.purpose.clone(), mut cmds) }
+        .Ai { op } => { let _ = s.submit_ai_form(op) }
+        .Tools { op } => { let _ = s.submit_tools_form(op, mut cmds) }
+        .Polish { op } => { let _ = s.submit_polish_form(op, mut cmds) }
+        .Space { op } => s.submit_space(op, mut cmds)
+        .Media { op } => s.submit_media(op, mut cmds)
+        .Shots { op } => s.submit_shots(op, mut cmds)
+        .Manage { op } => s.submit_manager(op, mut cmds)
+        .Remote { op } => s.submit_remote(op, mut cmds)
+        .Sync { op } => s.submit_sync(op, mut cmds)
+        .Shelf { op } => s.submit_shelf(op, mut cmds)
+        .Day { .. } => s.submit_day(), .Moment { op } => s.submit_moment(op, mut cmds)
+        .Limits => s.save_limits(mut cmds)
+        .PreviewFile | .Reach { .. } => {}
+    }
+}
+
+pub fn State.is_script_trusted(s: State, script: Script) -> bool {
+    s.prefs.trusted.contains(script_trust_key(script))
+}
+
+/// Questions whose details can be long get a page that scrolls.
+fn State.asks_with_details(s: State) -> bool {
+    match s.purpose.clone() {
+        .ApproveRecipe | .RunExt { .. } | .TrustTheme { .. } => true
+        .Script => s.script is .Some(_)
+        .Media { .. } | .Manage { .. } | .Remote { .. } | .Moment { .. } | .Sync { .. } | .Shelf { .. } => true
+        .Ai { op } => match op { .ApproveTool | .ConfirmCoding | .TrustMcp { .. } | .ConfirmSemantic => true, _ => false }
+        _ => false
+    }
+}
+
+fn State.ask_or_run(mut s: State) {
+    let .Some(script) = s.script.clone() else { return }
+    s.note = .None
+    if script.confirm || s.from_link || !s.is_script_trusted(script) { let (purpose, heading) = (s.purpose.clone(), s.heading.clone()); s.ask_about(purpose, heading) } else { s.go_run() }
+}
+
+fn State.trust(mut s: State) {
+    let .Some(script) = s.script.clone() else { return }
+    let key = script_trust_key(script)
+    if s.prefs.trusted.contains(key) { return }
+    s.prefs.trusted.retain({ k => k != script.path && !k.starts_with("${script.path}|") })
+    s.prefs.trusted.push(key)
+    s.effects.push(.SavePrefs)
+}
+
+/// What a script gets, in the order of its arguments. A form leaves the passwords out of its values, while an action of the script brings a value for
+/// `each` argument, or for more or fewer. The place of a password that is missing stays empty, and the runner has the system ask for it.
+fn script_values(script: Script, given: Vec<str>, each: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for i in 0..script.arguments.len() {
+        let a = script.arguments[i].clone()
+        if a.is_password() && (!each || at >= given.len()) {
+            // With fewer values than arguments, those before it are missing too.
+            for _ in out.len()..i + 1 { out.push("") }
+        } else if at < given.len() {
+            out.push(if a.encoded { escape(given[at]) } else { given[at].clone() })
+            at += 1
+        }
+    }
+    while at < given.len() { out.push(given[at].clone()); at += 1 }
+    out
+}
+
+fn State.go_run(mut s: State) {
+    s.from_link = false
+    let .Some(script) = s.script.clone() else { return }
+    let values = script_values(script, s.values, s.fields.len() == script.arguments.len())
+    s.run += 1
+    s.remember(script.path)
+    let mode = script.mode
+    s.effects.push(.RunScript { run: s.run, script, values })
+    if mode == .Silent { s.leave_page(); s.hide() } else { s.page = .Busy }
+}
+
+/// Shows a script's answer the way it asked for. If the panel has moved on, it becomes a brief message.
+fn State.finish(mut s: State, run: u64, path: str, text: str, ok: bool, mut cmds: ui.Cmds<Msg>) {
+    // The next start reads it again, finds it is not trusted, and asks.
+    if !ok && text == SCRIPT_CHANGED { s.effects.push(.ScanScripts); if run == 0 { return } }
+    if run == 0 {
+        let said = first_line(text)
+        if s.inline.get_view(path) is .Some(old) && old == said { return }
+        s.inline.insert(path.clone(), said)
+        s.reindex()
+        s.refresh()
+        return
+    }
+    let title = "Script"
+    let mode: Mode = .Compact
+    for k in s.scripts { if k.path == path { title = k.title.clone(); mode = k.mode } }
+    let said = last_line(text)
+    let note = Note { text: if said.is_empty() { if ok { "$title: done" } else { "$title: failed" } } else { said }, ok }
+    if run != s.run || !s.shown || s.page != .Busy { s.hud = .Some(note); return }
+    if mode == .Full || (!ok && text.trim().contains("\n")) {
+        s.page = .Output
+        s.output = text.clone()
+        s.worked = ok
+        s.lines = wrap(if text.trim().is_empty() { note.text } else { text }, ((s.skin.width - 48.0) / 7.6).to_u64())
+        s.offset = 0.0
+    } else {
+        s.leave_page()
+        s.note = .Some(note)
+        s.focus_list(mut cmds)
+    }
+}
+
+/// Asks trusted inline scripts for a fresh line when opened (`force`) or when their `refreshTime` elapses.
+fn State.run_inline(mut s: State, force: bool, mut cmds: ui.Cmds<Msg>) {
+    let asked: u64 = 0
+    for k in s.scripts {
+        if k.mode != .Inline || k.confirm || !k.arguments.is_empty() || !s.is_script_trusted(k) || asked >= 10 { continue }
+        let last = s.inline_at.get_cloned(k.path) ?? 0
+        let due = if k.refresh_s == 0 { force } else if last == 0 || s.now == 0 { force } else { s.now >= last + k.refresh_s }
+        if !due { continue }
+        asked += 1
+        s.inline_at.insert(k.path.clone(), s.now)
+        s.effects.push(.RunScript { run: 0, script: k.clone(), values: [] })
+    }
+    s.schedule_inline(mut cmds)
+}
+
+/// Schedules the next inline refresh tick only while the panel is visible (zero idle CPU while hidden).
+fn State.schedule_inline(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !s.shown { return }
+    let soonest: u64 = 0
+    for k in s.scripts {
+        if k.mode != .Inline || k.confirm || k.refresh_s == 0 || !k.arguments.is_empty() || !s.is_script_trusted(k) { continue }
+        if soonest == 0 || k.refresh_s < soonest { soonest = k.refresh_s }
+    }
+    if soonest == 0 { return }
+    s.inline_gen += 1
+    cmds.after(std.time.millis((soonest * 1000).to_i64()), .InlineTick { gen: s.inline_gen, wait_s: soonest })
+}
+
+/// What the page says that only waits.
+pub fn State.busy_words(s: State) -> str {
+    if s.waits_for_media() { return s.media_waiting() }
+    match s.purpose.clone() {
+        .Manage { .. } => s.manager.waiting.clone()
+        .Remote { .. } => s.remote.waiting.clone()
+        .Moment { .. } => s.moment.waiting.clone()
+        .WatchRecipe => "Starting file watch. Escape cancels."
+        .Script => "Running. Escape hides this, and the answer will still appear."
+        _ => if s.ai.panel_run is .Some(_) { "Working. Escape stops it." } else { "Working. Escape leaves it." }
+    }
+}
+
+/// The name of the option that is chosen in a form.
+fn choice_title(a: Argument, value: str) -> str {
+    for c in a.data { if c.value == value { return c.title.clone() } }
+    value.clone()
+}
+
+/// What a list says that has nothing in it: a title, which can be empty, and a line below it.
+pub fn State.empty_words(s: State) -> (str, str) {
+    if s.browses() && s.prefs.files && s.prefs.find_index && is_suffix_search(s.query) {
+        return (if s.find_stats.indexing { "Indexing files…" } else { "No matching files" }, "Try fewer words or check indexed folders in Search settings.")
+    }
+    let body = match s.place { .Manager => s.manager_empty(), .Remote => s.remote_empty(), .Moment => s.moment_empty(), _ => s.place.sign().empty }
+    (if s.query.trim().len() > 1 || s.place == .Home { "Nothing found" } else { "" }, body)
+}

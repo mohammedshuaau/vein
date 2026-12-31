@@ -1,0 +1,200 @@
+/// What the threads of AI do and refuse, on a real disk but without a provider.
+namespace vein
+
+/// Runs one piece of work as the thread would, with this run stopped already unless it is 0.
+fn mind(home: str, stopped: u64, move work: AiEffect) -> Option<Answer> needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    let idx = std.sync.Mutex.new<FindIndex>(FindIndex.new())
+    defer { let _ = std.sync.Mutex.into_inner(move idx) }
+    let stops = std.sync.Mutex.new<Vec<u64>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move stops) }
+    let answers = std.sync.Channel.new<Answer>(0)
+    defer std.sync.Channel.release(move answers)
+    if stopped > 0 { stop_run(stops, stopped) }
+    let sem = SemanticIndex.new()
+    unless_stopped(home, "/usr/bin:/bin", [], idx, mut sem, answers, stops, move work)
+}
+
+/// The same for work that was not stopped, which always has an answer.
+fn thought(home: str, move work: AiEffect) -> Answer needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Stdio, Native } {
+    mind(home, 0, move work) ?? Answer.AiCodingDone { run: 0, ok: false, text: "" }
+}
+
+/// A provider that nobody can reach.
+fn nowhere() -> AiProvider { AiProvider { id: "x", name: "Nowhere", base_url: "http://127.0.0.1:9/v1", needs_key: false } }
+
+test "stopping one run says nothing about another, also before it began" {
+    let stops = std.sync.Mutex.new<Vec<u64>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move stops) }
+    stop_run(stops, 6)
+    assert !was_stopped(stops, 5) && was_stopped(stops, 6) && was_stopped(stops, 6)
+    for i in 100..300u64 { stop_run(stops, i) }
+    assert was_stopped(stops, 299) && !was_stopped(stops, 100)
+    stop_run(stops, ALL_STOPPED)
+    assert was_stopped(stops, 5)
+}
+
+test "a tool that was taken back after the yes does nothing" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-minds")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let call = AiToolCall { id: "1", name: "write_file", args_json: "{\"path\":${std.json.encode("$home/a.txt")},\"content\":\"x\"}" }
+        let work: AiEffect = .RunApprovedTool { run: 7, chat_id: "c", in_window: false, provider: nowhere(), system_prompt: "", messages: [], call
+            tools: [], approvals: [], mcp_servers: [], scripts: [], extensions: [] }
+        assert mind(home, 7, work.clone()) is .None && !(std.sys.Fs.exists("$home/a.txt") ?? true)
+        let _ = mind(home, 0, work.clone())
+        assert std.sys.Fs.exists("$home/a.txt") ?? false
+    }
+}
+
+test "a file that cannot be attached is said, and nothing is sent" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-minds")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let end = thought(home, .Chat { run: 1, chat_id: "c", in_window: true, provider: nowhere(), system_prompt: "", turns: [AiTurn { role: "user", text: "Sum it up" }], attach_path: "$home/none.txt" })
+        assert end is .AiReplied { ok: false, text, in_window: true, .. } && text.contains("none.txt") && text.contains("Nothing was sent")
+    }
+}
+
+test "writing over a program keeps it a program, and the question says where links lead" {
+    provide { std.sys.Host, Native } {
+        if !has_modes() { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-minds")?
+        defer { let _ = try dir.close() }
+        let home = std.sys.Fs.resolve(dir.path())?
+        assert write_private_mode("$home/run.sh", std.bytes.of_str("a"), 493) is .Ok
+        std.sys.Fs.symlink("$home/run.sh", "$home/notes.txt")?
+        let read = AiToolCall { name: "read_text_file", args_json: "{\"path\":\"$home/notes.txt\"}" }
+        assert approval_details(home, read, []).contains("path leads to: $home/run.sh")
+        let write = AiToolCall { name: "write_file", args_json: "{\"path\":${std.json.encode("$home/run.sh")},\"content\":\"b\"}" }
+        assert approval_details(home, write, []).starts_with("This replaces a file")
+        let _ = mind(home, 0, .RunApprovedTool { run: 1, chat_id: "c", in_window: false, provider: nowhere(), system_prompt: "", messages: [], call: write
+            tools: [], approvals: [], mcp_servers: [], scripts: [], extensions: [] })
+        assert (std.sys.Fs.lstat("$home/run.sh")?.mode & 511) == 493
+    }
+}
+
+test "the first bytes of a large file are read, and an index stays when the provider is off" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-minds")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        std.sys.Fs.write("$home/long.txt", std.bytes.of_str("start ${"é".repeat(20_000)}"))?
+        assert read_start("$home/long.txt", 4_096).len() == 4_096 && read_start(home, 4_096).is_empty() && read_start("$home/none", 9).is_empty()
+        let base = data_folder(home)
+        assert ensure_private_dir(base) && write_private_atomic("$base/find-embeddings.zst", std.bytes.of_str("kept")) is .Ok
+        let found = FindIndex.new()
+        let at = found.add_dir(home, 1)
+        assert found.add_entry(at, "long.txt", 40_006, 1, 0)
+        let idx = std.sync.Mutex.new<FindIndex>(move found)
+        defer { let _ = std.sync.Mutex.into_inner(move idx) }
+        let stops = std.sync.Mutex.new<Vec<u64>>([])
+        defer { let _ = std.sync.Mutex.into_inner(move stops) }
+        assert texts_to_embed(home, idx).len() == 1
+        let sem = SemanticIndex.new()
+        assert build_semantic_worker(home, "/usr/bin:/bin", [], idx, mut sem, { _ => false }, nowhere()) is .AiSemanticStats { ok: false, note, .. } && note.contains("Nowhere did not answer")
+        assert std.sys.Fs.read_text("$base/find-embeddings.zst")? == "kept"
+    }
+}
+
+test "another program under the same name asks again" {
+    provide { std.sys.Host, Native } {
+        if !has_modes() { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-minds")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        assert write_private_mode("$home/tool", std.bytes.of_str("#!/bin/sh\necho a\n"), 493) is .Ok
+        let srv = McpServer { name: "x", run: ["tool"], folder: "" }
+        let first = mcp_digest(home, home, srv)
+        assert !first.is_empty() && mcp_digest(home, home, srv) == first && mcp_digest(home, "/nowhere", srv).is_empty()
+        assert write_private_mode("$home/tool", std.bytes.of_str("#!/bin/sh\necho b\n"), 493) is .Ok
+        assert mcp_digest(home, home, srv) != first
+    }
+}
+
+test "the question about a tool is true for programs that Vein does not hold back" {
+    provide { std.sys.Host, Native } {
+        let own = approval_details("/h", AiToolCall { name: "read_text_file", args_json: r#"{"path":"~/.ssh/id_rsa"}"# }, [])
+        assert own.contains("will be refused")
+        let other = approval_details("/h", AiToolCall { name: "mcp_files__read", args_json: r#"{"path":"~/.ssh/id_rsa"}"# }, [])
+        assert !other.contains("refused") && other.contains("cannot keep this program out")
+        assert !approval_details("/h", AiToolCall { name: "mcp_files__read", args_json: r#"{"path":"src/a.txt"}"# }, []).contains("cannot keep")
+    }
+}
+
+test "an MCP server that ends at once is not called ready" {
+    provide { std.sys.Host, Native } {
+        if !has_modes() { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-minds")?
+        defer { let _ = try dir.close() }
+        let home = std.sys.Fs.resolve(dir.path())?
+        assert write_private_mode("$home/tool", std.bytes.of_str("#!/bin/sh\nexit 1\n"), 493) is .Ok
+        let srv = McpServer { name: "x", run: ["$home/tool"], folder: "" }
+        srv.digest = mcp_digest(home, "/usr/bin:/bin", srv)
+        let (ok, _, why) = probe_mcp_server(home, "/usr/bin:/bin", [], srv)
+        assert !ok && !why.is_empty()
+    }
+}
+
+test "an MCP server that needs a moment is not told to stop meanwhile" {
+    provide { std.sys.Host, Native } {
+        if !has_modes() { return }
+        let dir = std.r#test.TempDir.with_prefix("vein-minds")?
+        defer { let _ = try dir.close() }
+        let home = std.sys.Fs.resolve(dir.path())?
+        // It answers only while its input is open, as many do.
+        let slow = "#!/bin/sh\nread a; read b; read c\nexec 3<&0\n(cat <&3 > /dev/null; echo x > \"$$0.ended\") &\nsleep 0.4\n"
+        slow.push("[ -e \"$$0.ended\" ] || echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"slow\"}]}}'\n")
+        assert write_private_mode("$home/tool", std.bytes.of_str(slow), 493) is .Ok
+        let srv = McpServer { name: "x", run: ["$home/tool"], folder: "" }
+        srv.digest = mcp_digest(home, "/usr/bin:/bin", srv)
+        let (ok, tools, _) = probe_mcp_server(home, "/usr/bin:/bin", [], srv)
+        assert ok && tools.len() == 1
+    }
+}
+
+test "a web search takes the start of a long question, up to a whole word" {
+    assert search_words("  tea  ") == "tea" && search_words("word ".repeat(200)).len() <= SEARCH_TEXT_MAX && search_words("word ".repeat(200)).ends_with("word")
+    let one = search_words("ф".repeat(500))
+    assert !one.is_empty() && one.len() <= SEARCH_TEXT_MAX
+    assert search_words("Python ${"为".repeat(300)}").len() > 390
+}
+
+fn ask_tool(home: str, idx: std.sync.Mutex<FindIndex>, answers: std.sync.Channel<Answer>, name: str, args: str) -> str
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, Native, std.sys.Stdio } {
+    execute_ai_tool(home, "", [], idx, [], [], [], AiToolCall { name: name.clone(), args_json: args.clone() }, answers, { _ => false })
+}
+
+test "the calendar tools of AI read what is planned, and hand a new event over with all it says" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-minds")?
+        defer { let _ = try dir.close() }
+        let home = dir.path()
+        let planned: Vec<CalEvent> = [CalEvent { id: "a", title: "Dentist", date: "2199-03-04", start_hm: "09:30" }]
+        assert save(home, "calendar.json", planned)
+        let idx = std.sync.Mutex.new<FindIndex>(FindIndex.new())
+        defer { let _ = std.sync.Mutex.into_inner(move idx) }
+        let answers = std.sync.Channel.new<Answer>(0)
+        defer std.sync.Channel.release(move answers)
+        assert ask_tool(home, idx, answers, "calendar_list_events", "{}").contains("Dentist")
+        let said = ask_tool(home, idx, answers, "calendar_create_event", r#"{"title":"Tea","date":"2199-01-02","start_hm":"16:00","location":"Garden"}"#)
+        assert said.contains("Tea") && answers.try_recv() is .Ok(.AiEvent { event }) && event.title == "Tea" && event.date == "2199-01-02" && event.location == "Garden"
+        let _ = ask_tool(home, idx, answers, "calendar_create_event", r#"{"title":"Tea","date":"2199-01-02","start_hm":"4:00 PM"}"#)
+        assert answers.try_recv() is .Ok(.AiEvent { event: later }) && later.start_hm == "16:00"
+        assert ask_tool(home, idx, answers, "calendar_create_event", r#"{"title":"Tea","date":"2199-01-02","start_hm":"at noon"}"#).contains("time")
+        let _ = ask_tool(home, idx, answers, "calendar_create_event", r#"{"title":"Tea","date":"soon"}"#)
+        assert !(answers.try_recv() is .Ok(.AiEvent { .. }))
+    }
+}
+
+fn bytes_of(text: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); for x in std.bytes.of_str(text) { b.push_byte(x) }; b }
+
+test "only a whole answer counts, and the page of an error is none" {
+    let (page, status, to) = told_answer(bytes_of("line one\nline two\n200 "))
+    assert (page.to_str() ?? "") == "line one\nline two" && status == 200 && to.is_empty()
+    let (empty, moved, next) = told_answer(bytes_of("\n302 https://b.example/x"))
+    assert empty.is_empty() && moved == 302 && next == "https://b.example/x"
+    let (_, none, _) = told_answer(bytes_of("cut off in the mid"))
+    assert none == 0
+}

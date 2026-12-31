@@ -1,0 +1,9 @@
+/// Offline Chat window fixture for checking the live response and Stop action.
+namespace vein
+
+fn preview_chat_stream(mut s: State) {
+    s.ai.chat_open = true
+    s.ai.chats[0].turns.push(AiTurn { role: "user", text: "What would you measure next?" })
+    s.start_window_reply(1, "c1", "")
+    s.ai.window_partial = "I would compare **latency** across three input sizes.\n\n- Start with a small batch.\n- Repeat with the same inputs."
+}
