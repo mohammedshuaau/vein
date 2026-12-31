@@ -3,26 +3,13 @@
 Where Vein is going. What it can do today is in the [features](FEATURES.md).
 
 ## Now
-Making version 0.52 solid on every system.
+Version 0.52 is out, with everything below under Done. The next steps come from people who use it:
 
-- [ ] Windows: everyday use with real apps, two displays, and larger text
-- [ ] Linux: GNOME and KDE on real computers
-- [ ] Dictation, expanding snippets and dragging, tested in everyday apps
-
-## Next
-Making Vein easy to get.
-
-- [ ] Downloads for Mac, Windows and Linux
-- [ ] An installer for Windows
-- [ ] Packages for Linux
-- [ ] Homebrew
-- [ ] Automatic updates
-- [ ] Automatic tests for every change
+- [ ] Polish for everyday use on Mac, Windows and Linux. [Tell us what you find](https://github.com/mohammedshuaau/vein/issues)
 
 ## Later
 - [ ] A website
-- [ ] Guides for making skins and extensions
-- [ ] A marketplace to find and share them
+- [ ] A marketplace to find and share skins and extensions
 - [ ] Glass on more Linux desktops
 
 ## Done
@@ -34,5 +21,6 @@ Making Vein easy to get.
 - [x] Encrypted sync
 - [x] Windows and Linux
 - [x] Dictation, and snippets that expand while you type
+- [x] Guides for [skins](guides/skins.md) and [extensions](guides/extensions.md)
 
 Something missing? [Open an issue](https://github.com/mohammedshuaau/vein/issues).

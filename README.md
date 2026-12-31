@@ -37,7 +37,7 @@ Everything is in **[Features](FEATURES.md)**, and what comes next is in the **[R
 
 ## Get it running
 
-You build it yourself for now. It takes a few minutes. Install [Blood 0.0.22](https://blood-lang.org), then:
+You build it yourself, which takes a few minutes. Install [Blood 0.0.22](https://blood-lang.org), then:
 
 ```sh
 git clone https://github.com/mohammedshuaau/vein.git
@@ -93,6 +93,8 @@ print(len(sys.argv[1].split()), "words")
 
 **A skin** is a small JSON file. Take [one of these](examples/skins) and change the colours.
 
+The guides take you through it step by step: **[Making a skin](guides/skins.md)** and **[Making commands and extensions](guides/extensions.md)**.
+
 ## Good to know
 
 | | Mac | Windows 11 | Linux |
@@ -103,7 +105,7 @@ print(len(sys.argv[1].split()), "words")
 | Screenshots | ✓ | Whole screen | With your desktop's tool |
 | Dictation | ✓ | ✓ | With whisper.cpp |
 
-- There is no installer yet, and Vein does not update itself
+- There is no installer, and Vein does not update itself
 - Windows warns about Vein, because it is not signed
 - **Not tested yet:** dictation with a real voice, expanding snippets and dragging in everyday apps, browser tabs in workspaces, KDE, and Linux outside a virtual machine
 

@@ -7,6 +7,9 @@ Bug reports, ideas, skins, extensions and code are all welcome.
 
 Found a security problem? Please use **Report a vulnerability** on the Security page of this repository instead of an open issue.
 
+## Make a skin or an extension
+No need to touch Vein's code: see [Making a skin](guides/skins.md) and [Making commands and extensions](guides/extensions.md).
+
 ## Change the code
 1. Build Vein as the [README](README.md#get-it-running) describes
 2. The code is in `src/`, one folder for each subject. What differs between Mac, Windows and Linux belongs in `src/platform/`
