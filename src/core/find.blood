@@ -23,6 +23,7 @@ pub enum FindMsg {
     /// How far a walk is, and how many seconds it has been waiting for one folder.
     Walking { run: u64, found: u64, place: str, waits_s: u64 }
     StopWalk
+    Late { turn: u64 }
     Reindex
     AskDeleteSettings
     CancelDeleteSettings
@@ -123,32 +124,20 @@ fn State.schedule_file_search(mut s: State, mut cmds: ui.Cmds<Msg>) {
     }
     let want_files = s.prefs.files && (s.place == .Home || s.place == .Files)
     if !want_files || (s.place == .Home && parse_emoji_query(q) is .Some(_)) { s.files.clear(); return }
-    if picture_query(q) is .Some(typed) {
-        // What an earlier search found must not stand there as pictures.
-        s.files.clear()
-        if typed.is_empty() || !s.reads_pictures() { return }
-    }
-    if is_suffix_search(q) {
-        s.files.clear()
-        if !s.prefs.find_index { return }
-    }
-    if parse_semantic_query(q) is .Some(_) {
-        cmds.after(std.time.millis(TYPING_PAUSE), .Pause { turn: s.turn })
-        return
-    }
-    if s.prefs.find_index && (q.len() >= 2 || is_smart_find_query(q)) {
-        let parsed = parse_find_query(q, s.now)
-        if parsed.mode == .Names {
-            // In-memory flat arena responds in microseconds: zero typing pause needed!
-            s.effects.push(.Find { work: .Search { query: q.clone(), turn: s.turn, now_s: s.now } })
-        } else {
-            cmds.after(std.time.millis(TYPING_PAUSE), .Pause { turn: s.turn })
-        }
-    } else if q.len() >= 2 {
-        cmds.after(std.time.millis(TYPING_PAUSE), .Pause { turn: s.turn })
-    } else {
-        s.files.clear()
-    }
+    if !s.can_look_for(q) { s.files.clear(); return }
+    if parse_semantic_query(q) is .Some(_) { cmds.after(std.time.millis(TYPING_PAUSE), .Pause { turn: s.turn }); return }
+    s.await_files(mut cmds)
+    if s.prefs.find_index && parse_find_query(q, s.now).mode == .Names {
+        // The index is in memory and answers in microseconds, so nobody has to stop typing first.
+        s.effects.push(.Find { work: .Search { query: q.clone(), turn: s.turn, now_s: s.now } })
+    } else { cmds.after(std.time.millis(TYPING_PAUSE), .Pause { turn: s.turn }) }
+}
+
+/// Whether these words are enough for a search in files, and the search is there. Search by meaning has rules of its own.
+fn State.can_look_for(s: State, q: str) -> bool {
+    if picture_query(q) is .Some(typed) { return !typed.is_empty() && s.reads_pictures() }
+    if is_suffix_search(q) { return s.prefs.find_index }
+    q.len() >= 2 || (s.prefs.find_index && is_smart_find_query(q))
 }
 
 /// Handles a debounced `.Pause` tick: routes `meaning:` to `FIND-14`, Vein's index when enabled, or OS `FindFiles` when off.
@@ -304,6 +293,7 @@ fn State.update_find(mut s: State, move msg: FindMsg, mut cmds: ui.Cmds<Msg>) {
         }
         .Walking { run, found, place, waits_s } => if run == s.find_run && s.find_stats.indexing { s.find_walk = FindWalk { found, place, waits_s } }
         .StopWalk => s.stop_walk()
+        .Late { turn } => s.files_are_late(turn)
         .Reindex => if s.prefs.find_index { s.trigger_reindex() }
         .AskDeleteSettings => s.find_confirm_delete = true
         .CancelDeleteSettings => s.find_confirm_delete = false

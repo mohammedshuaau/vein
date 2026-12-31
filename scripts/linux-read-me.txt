@@ -39,4 +39,5 @@ GOOD TO KNOW
 - It does not update itself. Your data is in ~/.local/share/vein
 
 IT DOES NOT START?
-Run "./bin/vein --show" in a terminal and send what it says to whoever gave you this, with the name of your system.
+Run "./bin/vein --show" in a terminal and tell us what it says, with the name of your system:
+https://github.com/mohammedshuaau/vein/issues

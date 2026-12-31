@@ -1,0 +1,182 @@
+/// What stands on the screen between a key and the answer of the file index. Nothing may flash there, whichever key it was.
+namespace vein
+
+fn file_named(name: str) -> Item { Item { kind: .File, title: name.clone(), detail: "", target: "/work/$name" } }
+
+/// The launcher with an index, after `typed` was answered with these files.
+fn with_files(typed: str, found: Vec<Item>) -> State {
+    let s = sample()
+    s.prefs.find_index = true
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: typed.clone() })
+    send(mut s, .Files { turn: s.turn, found: found.clone() })
+    s.effects = []
+    s
+}
+
+fn listed_names(s: State) -> Vec<str> { [r.title.clone() for r in s.results] }
+
+/// Whether the index was asked for this, with the number that is waited for.
+fn asks_index(s: State, query: str) -> bool { for e in s.effects { if e is .Find { work: .Search { query: q, turn, .. } } { if q == query && turn == s.turn { return true } } }; false }
+
+test "a key in a search by kind of file changes nothing on the screen until the index has answered" {
+    let two = [file_named("garden-a.png"), file_named("garden-b.png")]
+    let s = with_files("garden *.png", [two[0].clone(), two[1].clone()])
+    assert listed_names(s) == ["garden-a.png", "garden-b.png"]
+    let (rows, high) = (s.rows.len(), s.list_h())
+    // A space, the space gone again, another letter, and that one gone too.
+    for text in ["garden *.png ", "garden *.png", "garden a *.png", "garden *.png"] {
+        s.effects = []
+        send(mut s, .Typed { text: text.clone() })
+        assert listed_names(s) == ["garden-a.png", "garden-b.png"] && s.rows.len() == rows && s.list_h() == high
+        assert asks_index(s, text.trim())
+        send(mut s, .Files { turn: s.turn, found: [two[0].clone(), two[1].clone()] })
+        assert listed_names(s) == ["garden-a.png", "garden-b.png"]
+    }
+}
+
+test "a list that was empty stays so, and does not say it again or show something else first" {
+    let s = with_files("garden *.zzz", [])
+    let (head, _) = s.empty_words()
+    assert head == "No matching files"
+    for text in ["garden *.zzz ", "garden *.zzz", "garde *.zzz"] {
+        send(mut s, .Typed { text: text.clone() })
+        assert s.results.is_empty() && s.empty_words().0 == "No matching files"
+    }
+    // The first files appear at once with the answer.
+    send(mut s, .Files { turn: s.turn, found: [file_named("a.zzz")] })
+    assert listed_names(s) == ["a.zzz"]
+}
+
+test "nobody is told that nothing was found before the index has looked" {
+    let s = sample()
+    s.prefs.find_index = true
+    send(mut s, .Shown)
+    s.results = []
+    s.rows = []
+    send(mut s, .Typed { text: "*.png" })
+    assert s.awaits_files() && s.empty_words() == ("", "")
+    // An index that is busy for long.
+    send(mut s, .Find { msg: .Late { turn: s.turn } })
+    assert s.empty_words().0 == "Searching…"
+    send(mut s, .Files { turn: s.turn, found: [] })
+    assert s.empty_words().0 == "No matching files"
+    // The clock of an older key says nothing about this one.
+    let t = with_files("*.png", [file_named("a.png")])
+    let old = t.turn
+    send(mut t, .Typed { text: "*.png " })
+    send(mut t, .Find { msg: .Late { turn: old } })
+    assert listed_names(t) == ["a.png"]
+}
+
+test "files of another search do not stay when the index takes long" {
+    let s = with_files("*.png", [file_named("a.png")])
+    send(mut s, .Typed { text: "*.dmg" })
+    assert listed_names(s) == ["a.png"]
+    send(mut s, .Find { msg: .Late { turn: s.turn } })
+    assert s.results.is_empty()
+    // Its late answer is still shown.
+    send(mut s, .Files { turn: s.turn, found: [file_named("b.dmg")] })
+    assert listed_names(s) == ["b.dmg"]
+}
+
+fn opens_file(s: State, target: str) -> bool { for e in s.effects { if e is .Open { target: t } { if t == target { return true } } }; false }
+
+test "Return before the answer opens the new file and never the one from before" {
+    let s = with_files("*.png", [file_named("a.png")])
+    send(mut s, .Typed { text: "*.dmg" })
+    send(mut s, .Run)
+    assert !opens_file(s, "/work/a.png") && s.shown
+    // An answer to an older key comes first, and is not meant.
+    send(mut s, .Files { turn: s.turn - 1, found: [file_named("old.png")] })
+    assert !opens_file(s, "/work/old.png")
+    send(mut s, .Files { turn: s.turn, found: [file_named("b.dmg")] })
+    assert opens_file(s, "/work/b.dmg") && !opens_file(s, "/work/a.png")
+}
+
+test "Return is forgotten when nothing is found, when more is typed, and when Vein closes" {
+    let s = with_files("*.png", [file_named("a.png")])
+    send(mut s, .Typed { text: "*.dmg" })
+    send(mut s, .Run)
+    send(mut s, .Files { turn: s.turn, found: [] })
+    assert s.shown && !opens_file(s, "/work/a.png")
+    let t = with_files("*.png", [file_named("a.png")])
+    send(mut t, .Typed { text: "*.dmg" })
+    send(mut t, .Run)
+    send(mut t, .Typed { text: "*.dmg x" })
+    send(mut t, .Files { turn: t.turn, found: [file_named("x.dmg")] })
+    assert !opens_file(t, "/work/x.dmg")
+    let u = with_files("*.png", [file_named("a.png")])
+    send(mut u, .Typed { text: "*.dmg" })
+    send(mut u, .Run)
+    let waited = u.turn
+    send(mut u, .Hide)
+    send(mut u, .Files { turn: waited, found: [file_named("b.dmg")] })
+    assert !opens_file(u, "/work/b.dmg")
+}
+
+test "a file that was clicked or moved to is the one that opens" {
+    let two = [file_named("a.png"), file_named("b.png")]
+    let s = with_files("*.png", [two[0].clone(), two[1].clone()])
+    send(mut s, .Typed { text: "*.png " })
+    send(mut s, .Pick { at: 1 })
+    assert opens_file(s, "/work/b.png")
+    let t = with_files("*.png", [two[0].clone(), two[1].clone()])
+    send(mut t, .Typed { text: "*.png " })
+    send(mut t, .Move { by: 1 })
+    send(mut t, .Run)
+    assert opens_file(t, "/work/b.png")
+}
+
+test "apps and commands appear at once, and leaving the search ends the wait" {
+    let s = with_files("*.png", [file_named("a.png")])
+    send(mut s, .Typed { text: "mail" })
+    assert !s.holds_page() && !s.results.is_empty() && s.results[0].title == "Mail"
+    // Return opens the app now, without waiting for files.
+    send(mut s, .Run)
+    assert !s.runs_later(.Run) && s.file_wait.then == .Nothing
+    let t = with_files("*.png", [file_named("a.png")])
+    send(mut t, .Typed { text: "*.png " })
+    send(mut t, .Typed { text: "" })
+    assert !t.awaits_files() && t.at_home()
+    // Without the index there is nothing to wait for.
+    let u = sample()
+    send(mut u, .Shown)
+    send(mut u, .Typed { text: "*.png" })
+    assert !u.awaits_files() && u.results[0].target == "find-settings"
+}
+
+test "a search in pictures stays on the screen in the same way" {
+    let s = with_pictures()
+    send(mut s, .Typed { text: "image: tax" })
+    send(mut s, .Files { turn: s.turn, found: [file_named("bill.png")] })
+    for text in ["image: tax ", "image: tax", "image: taxi"] {
+        send(mut s, .Typed { text: text.clone() })
+        assert listed_names(s) == ["bill.png"]
+    }
+    // Not one that is over.
+    send(mut s, .Typed { text: "image:" })
+    assert !s.awaits_files() && !listed_names(s).contains("bill.png")
+}
+
+test "whatever kind of file search it is, a key neither empties the list nor says too early that nothing was found" {
+    for index in [true, false] {
+        for typed in ["budget", "budget report", "*.pdf", "ext:zip old", "code *.dmg", "size:>1kb", "budget modified:today", "in: words", "pdf: words", "zip: words", "regex: a.c", "git repos", "image: tax"] {
+            if !index && (is_suffix_search(typed) || typed.starts_with("image:")) { continue }
+            let s = with_pictures()
+            s.prefs.find_index = index
+            send(mut s, .Go { place: .Files })
+            send(mut s, .Typed { text: typed.clone() })
+            // Nobody has looked yet.
+            assert !s.empty_words().0.contains("found") && !s.empty_words().0.contains("No ")
+            send(mut s, .Files { turn: s.turn, found: [file_named("one.txt")] })
+            assert listed_names(s).contains("one.txt")
+            for text in ["$typed ", typed.clone(), "${typed}x", typed.clone()] {
+                send(mut s, .Typed { text: text.clone() })
+                assert listed_names(s).contains("one.txt")
+            }
+            send(mut s, .Files { turn: s.turn, found: [] })
+            assert !listed_names(s).contains("one.txt") && !s.awaits_files()
+        }
+    }
+}

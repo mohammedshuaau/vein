@@ -235,6 +235,7 @@ fn choice_title(a: Argument, value: str) -> str {
 
 /// What a list says that has nothing in it: a title, which can be empty, and a line below it.
 pub fn State.empty_words(s: State) -> (str, str) {
+    if s.awaits_files() && !s.file_wait.none { return (if s.file_wait.late { "Searching…" } else { "" }, "") }
     if s.browses() && s.prefs.files && s.prefs.find_index && is_suffix_search(s.query) {
         return (if s.find_stats.indexing { "Indexing files…" } else { "No matching files" }, "Try fewer words or check indexed folders in Search settings.")
     }

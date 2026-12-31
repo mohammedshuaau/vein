@@ -1,0 +1,10 @@
+# Asks for newer versions of the actions with a pull request, which is then built and tested like any other.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

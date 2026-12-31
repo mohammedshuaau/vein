@@ -37,7 +37,28 @@ Everything is in **[Features](FEATURES.md)**, and what comes next is in the **[R
 
 ## Get it running
 
-You build it yourself. That takes about ten minutes, most of them downloads. Pick your system:
+There are two ways: **[download it](#download-it)**, or **[build it yourself](#build-it-yourself)**.
+
+## Download it
+
+Take the file for your computer from the **[newest release](https://github.com/mohammedshuaau/vein/releases/latest)**, unpack it, and open *Read me first*.
+
+| Your computer | File ends in |
+|---|---|
+| Mac with an Apple chip, macOS 15 or newer | `mac.zip` |
+| Windows 11, Intel or AMD | `windows.zip` |
+| Linux, Intel or AMD | `linux-x86_64.tar.gz` |
+
+**The downloads are not signed**, so your computer warns you the first time:
+
+- **Mac:** open Vein once, then choose **Open Anyway** in **System Settings › Privacy & Security**
+- **Windows:** choose **More info**, then **Run anyway**. Smart App Control, where it is on, does not let Vein run at all
+
+GitHub builds every release from the source you see here. To check a file: `gh attestation verify FILE --repo mohammedshuaau/vein`
+
+## Build it yourself
+
+That takes about ten minutes, most of them downloads. Pick your system:
 **[Mac](#mac)** · **[Windows](#windows)** · **[Ubuntu and Debian](#ubuntu-and-debian)** · **[Other Linux](#other-linux)**
 
 ### Mac
@@ -177,7 +198,6 @@ The guides take you through it step by step: **[Making a skin](guides/skins.md)*
 | Dictation | ✓ | ✓ | With whisper.cpp |
 
 - There is no installer, and Vein does not update itself
-- Windows warns about Vein, because it is not signed
 - **Not tested yet:** dictation with a real voice, expanding snippets and dragging in everyday apps, browser tabs in workspaces, KDE, and Linux outside a virtual machine
 
 ## Join in

@@ -76,6 +76,7 @@ test "Home accepts uppercase and spaced Extensions prefixes and leaves dedicated
     send(mut s, .Files { turn: s.turn, found: [Item { kind: .File, title: "old.dmg", target: "/old.dmg", detail: "" }] })
     assert s.results.len() == 1 && s.results[0].title == "old.dmg"
     send(mut s, .Typed { text: "*.dmg no-match" })
+    send(mut s, .Files { turn: s.turn, found: [] })
     assert s.results.is_empty()
     send(mut s, .Typed { text: "ext:" })
     assert s.place == .Extensions

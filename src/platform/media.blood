@@ -51,10 +51,12 @@ pub fn archive_silence() -> str { if std.os.target() is .Windows { "The archive 
 pub fn archive_flags() -> Vec<str> { if std.os.target() is .MacOs { ["--no-mac-metadata"] } else { [] } }
 
 /// Copies a file or a folder with everything that belongs to it, into a folder that does not have it yet.
+/// PowerShell reads through every module it has to find a short command name, which can take many seconds. The full name is found at once.
 pub fn copy_command(from: str, to: str) -> (str, Vec<str>, Vec<str>) {
+    let ps = "Microsoft.PowerShell.Management\\Copy-Item -LiteralPath $$env:VEIN_FROM -Destination $$env:VEIN_TO -Recurse -ErrorAction Stop"
     match std.os.target() {
         .MacOs => ("/bin/cp", ["-Rpc", from.clone(), to.clone()], [])
-        .Windows => ("powershell", ["-NoProfile", "-NonInteractive", "-Command", "Copy-Item -LiteralPath $$env:VEIN_FROM -Destination $$env:VEIN_TO -Recurse -ErrorAction Stop"], ["VEIN_FROM=$from", "VEIN_TO=$to"])
+        .Windows => ("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], ["VEIN_FROM=$from", "VEIN_TO=$to"])
         _ => ("cp", ["-a", "--reflink=auto", "--", from.clone(), to.clone()], [])
     }
 }

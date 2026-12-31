@@ -1,0 +1,192 @@
+# Builds and tests Vein on Mac, Windows and Linux for every pull request and every push to main.
+# A push to main with a new version number in package.blood becomes a release, once all three have passed.
+name: Build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Nobody needs the result for a pull request that has moved on. On main every push has a group of its own and is built to its end.
+concurrency:
+  group: build-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Style and version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      new: ${{ steps.version.outputs.new }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Style
+        run: python3 scripts/standards.py
+      - name: Is this version new?
+        id: version
+        run: |
+          version=$(python3 scripts/ci/release-notes.py --version)
+          python3 scripts/ci/release-notes.py > /dev/null
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then new=false; else new=true; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "Version $version, new: $new" >> "$GITHUB_STEP_SUMMARY"
+
+  mac:
+    name: Mac
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/blood-cache
+          key: blood-mac-${{ hashFiles('package.lock', 'package.blood') }}-${{ github.sha }}
+          restore-keys: blood-mac-${{ hashFiles('package.lock', 'package.blood') }}-
+      # Some tests start extensions in TypeScript.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      # An app does not know the folder of this job, only those in which programs usually are.
+      - run: sudo mkdir -p /usr/local/bin && sudo ln -sf "$(command -v node)" /usr/local/bin/node
+      - name: Install Blood
+        run: |
+          python3 scripts/ci/tools.py blood "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+      - name: Build and pack
+        run: scripts/pack-mac.sh
+      - name: Test
+        run: python3 scripts/tests.py
+      - name: Keep the cache small
+        run: blood cache prune --max-gb 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac
+          path: build/Vein-*-mac.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/blood-cache
+          key: blood-linux-${{ hashFiles('package.lock', 'package.blood') }}-${{ github.sha }}
+          restore-keys: blood-linux-${{ hashFiles('package.lock', 'package.blood') }}-
+      # Some tests start extensions in TypeScript.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      # An app does not know the folder of this job, only those in which programs usually are.
+      - run: sudo mkdir -p /usr/local/bin && sudo ln -sf "$(command -v node)" /usr/local/bin/node
+      - name: Install the libraries, clang and Blood
+        run: |
+          scripts/ci/linux-setup.sh "$RUNNER_TEMP/blood"
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+      - name: Build and pack
+        run: scripts/pack-linux.sh
+      - name: Lint
+        run: scripts/ci/lint.sh
+      - name: Test
+        run: BLOOD_CC="$PWD/build/cc" python3 scripts/tests.py
+      - name: Keep the cache small
+        run: blood cache prune --max-gb 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: build/Vein-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/blood-cache
+          key: blood-windows-${{ hashFiles('package.lock', 'package.blood') }}-${{ github.sha }}
+          restore-keys: blood-windows-${{ hashFiles('package.lock', 'package.blood') }}-
+      # Some tests start extensions in TypeScript.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          python scripts\ci\tools.py blood "$env:RUNNER_TEMP\blood"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "$env:RUNNER_TEMP\blood\bin" >> $env:GITHUB_PATH
+          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP\blood-cache" >> $env:GITHUB_ENV
+      - name: Build, pack and test
+        shell: pwsh
+        run: scripts\ci\windows.ps1
+      - name: Keep the cache small
+        run: blood cache prune --max-gb 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: build\Vein-*-windows.zip
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: [check, mac, linux, windows]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.check.outputs.new == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Two pushes with the same new version must not make the same release at once.
+    concurrency: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: packs
+          merge-multiple: true
+      - name: Three packs, and their checksums
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          cd packs
+          sha256sum "Vein-$VERSION-mac.zip" "Vein-$VERSION-windows.zip" "Vein-$VERSION-linux-x86_64.tar.gz" | tee SHA256SUMS.txt
+      - name: Say where they were built
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: packs/Vein-*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: scripts/ci/publish.sh "$VERSION"
