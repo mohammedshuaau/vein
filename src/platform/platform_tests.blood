@@ -19,3 +19,8 @@ test "places of mail, browsers and passwords are closed to AI on every system" {
         assert(for x in private_places() { if path.contains(x) { break true } } else { false })
     }
 }
+
+test "a copy on Windows does not make PowerShell search all its modules" {
+    let (program, args, _) = copy_command("a", "b")
+    if std.os.target() is .Windows { assert args[3].starts_with("Microsoft.PowerShell.Management\\Copy-Item ") } else { assert program.ends_with("cp") }
+}
