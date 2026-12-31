@@ -1,0 +1,87 @@
+/// The walk that makes the file index, as the user sees it: beginning, how far it is, stopping, and what came of it.
+namespace vein
+
+/// How far the walk is that goes on now.
+@derive(Eq) pub struct FindWalk { found: u64 = 0, place: str = "", waits_s: u64 = 0 }
+
+/// From here on the user is told which folder does not answer.
+const WAITS_LONG_S: u64 = 10
+
+fn State.next_plan(mut s: State) -> FindPlan {
+    s.find_run += 1
+    s.find_walk = FindWalk {}
+    s.find_stats.indexing = true
+    FindPlan {
+        run: s.find_run, roots: s.prefs.find_roots.clone(), excludes: s.prefs.find_excludes.clone()
+        gitignore: s.prefs.find_gitignore, clouds: s.prefs.find_clouds, now_s: s.now
+    }
+}
+
+/// Begins again from the start. A walk with older settings ends.
+fn State.trigger_reindex(mut s: State) {
+    s.end_walk()
+    s.find_paused = false
+    let plan = s.next_plan()
+    s.effects.push(.Find { work: .Rebuild { plan } })
+    s.offer_walk_commands()
+}
+
+/// Looks whether the index still fits the disk. Not while a walk goes on, and not after the user stopped one.
+fn State.refresh_index(mut s: State) {
+    if !s.prefs.find_index || s.find_stats.indexing || s.find_paused { return }
+    let plan = s.next_plan()
+    s.effects.push(.Find { work: .RefreshIfStale { plan } })
+}
+
+/// Beginning and stopping take turns in the list, also in one that is on the screen now.
+fn State.offer_walk_commands(mut s: State) {
+    s.reindex()
+    s.refresh_kept()
+}
+
+/// Tells the threads that nobody waits for this walk any more.
+fn State.end_walk(mut s: State) {
+    if !s.find_stats.indexing { return }
+    s.find_stats.indexing = false
+    s.find_walk = FindWalk {}
+    s.effects.push(.CancelAi { run: FIND_WALKS + s.find_run })
+}
+
+fn State.stop_walk(mut s: State) {
+    if !s.find_stats.indexing { return }
+    s.end_walk()
+    // It would begin again the next time that Vein opens.
+    s.find_paused = true
+    s.offer_walk_commands()
+}
+
+/// What is read from the disk at the start says nothing about a walk that goes on.
+fn State.take_stats(mut s: State, stats: FindStats) {
+    if stats.run != 0 && stats.run != s.find_run { return }
+    let goes_on = s.find_stats.indexing && stats.run != s.find_run
+    let ended = s.find_stats.indexing && !goes_on
+    s.find_stats = FindStats { indexing: goes_on, ..stats }
+    if ended { s.find_walk = FindWalk {}; s.offer_walk_commands() }
+}
+
+/// Human-readable status summary for Settings -> Fast File Index.
+pub fn find_status_line(s: State) -> str {
+    let w = s.find_walk
+    if s.find_stats.indexing {
+        if w.waits_s >= WAITS_LONG_S && !w.place.is_empty() { return "Waiting for ${shorten(w.place, 28)} to answer. ${w.found} found so far" }
+        return if w.found == 0 { "Indexing files in the background…" } else { "Indexing… ${w.found} found so far" }
+    }
+    if !s.prefs.find_index {
+        return if has_system_file_index() { "Off — using system file search (opt-in)" }
+            else { "Off — turn on for instant microsecond file search" }
+    }
+    let st = s.find_stats
+    if st.entries >= FIND_MAX_ENTRIES { return "Full: ${st.entries} files and folders. Exclude some folders, because the rest is not found" }
+    if st.cut == .Time { return "${st.entries} files. Some folders took too long and are missing. Exclude slow ones" }
+    if s.find_paused { return if st.entries == 0 { "Stopped. Choose Reindex now to begin again" } else { "${st.entries} files from the last time. Indexing was stopped" } }
+    if st.entries == 0 { return "Enabled — ready to index your folders" }
+    let disk = if st.disk_bytes > 0 { " · ${format_bytes(st.disk_bytes)} on disk" } else { "" }
+    let speed = if st.build_ms > 0 { " · ${st.build_ms} ms" } else { "" }
+    let repos = if st.git_repos > 0 { " · ${st.git_repos} Git repos" } else { "" }
+    "${st.entries} files$disk$repos$speed"
+}

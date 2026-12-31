@@ -1,9 +1,9 @@
 /// Vein: a keyboard launcher. Press the shortcut, type, press Return.
 Package {
     name: "vein"
-    version: "0.52.0"
+    version: "0.53.0"
     entry: "vein.main"
-    toolchain: "0.0.22"
+    toolchain: "0.0.28"
     ffi: Ffi {
         symbols: ["vein_*"]
         macos: Link {
@@ -11,7 +11,7 @@ Package {
             c_sources: [
                 "src/platform/mac/auth.m", "src/platform/mac/clipboard.m", "src/platform/mac/events.m", "src/platform/mac/focus.m", "src/platform/mac/front.m", "src/platform/mac/glass.m", "src/platform/mac/keychain.m", "src/platform/mac/keys.m", "src/platform/mac/login.m", "src/platform/mac/menu.m"
                 "src/platform/mac/press.m", "src/platform/mac/paste.m", "src/platform/mac/launch.m", "src/platform/mac/battery.m", "src/platform/mac/network.m", "src/platform/mac/webhook.m", "src/platform/mac/watch.m", "src/platform/mac/recorder.m", "src/platform/mac/system.m", "src/platform/mac/windows.m", "src/platform/mac/spaces.m", "src/platform/mac/monitor.m", "src/platform/mac/processes.m", "src/platform/mac/media.m", "src/platform/mac/documents.m", "src/platform/mac/shots.m", "src/platform/mac/film.m", "src/platform/mac/workspace.m", "src/platform/mac/apps.m", "src/platform/mac/remote.m", "src/platform/mac/moment.m"
-                "src/platform/mac/drag.m", "src/platform/mac/secret.m", "src/platform/mac/expand.m", "src/platform/mac/dictate.m", "src/platform/mac/tabs.m"
+                "src/platform/mac/drag.m", "src/platform/mac/secret.m", "src/platform/mac/expand.m", "src/platform/mac/dictate.m", "src/platform/mac/tabs.m", "src/platform/mac/clouds.m"
             ]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
             frameworks: ["AppKit", "Carbon", "Foundation", "ApplicationServices", "CoreServices", "ImageIO", "LocalAuthentication", "QuartzCore", "IOKit", "SystemConfiguration", "Security", "ServiceManagement", "UniformTypeIdentifiers"]
@@ -21,7 +21,7 @@ Package {
             c_sources: [
                 "src/platform/win/auth.c", "src/platform/win/clipboard.c", "src/platform/win/clipboard_image.c", "src/platform/win/paste.c", "src/platform/win/events.c", "src/platform/win/owner.c", "src/platform/win/private.c", "src/platform/win/focus.c", "src/platform/win/front.c", "src/platform/win/glass.c", "src/platform/win/keychain.c", "src/platform/win/login.c", "src/platform/win/menu.c"
                 "src/platform/win/battery.c", "src/platform/win/network.c", "src/platform/win/webhook.c", "src/platform/win/watch.c", "src/platform/win/recorder.c", "src/platform/win/system.c", "src/platform/win/windows.c", "src/platform/win/spaces.c", "src/platform/win/monitor.c", "src/platform/win/media.c", "src/platform/win/shots.c", "src/platform/win/workspace.c", "src/platform/win/apps.c", "src/platform/win/remote.c", "src/platform/win/moment.c"
-                "src/platform/win/pictures.c", "src/platform/win/icon.c", "src/platform/win/drag.c", "src/platform/win/emoji.c", "src/platform/win/secret.c", "src/platform/win/expand.c", "src/platform/win/expand_field.c", "src/platform/win/dictate.c", "src/platform/win/absent.c"
+                "src/platform/win/pictures.c", "src/platform/win/icon.c", "src/platform/win/drag.c", "src/platform/win/emoji.c", "src/platform/win/secret.c", "src/platform/win/expand.c", "src/platform/win/expand_field.c", "src/platform/win/dictate.c", "src/platform/win/clouds.c", "src/platform/win/absent.c"
             ]
             c_flags: ["-Wall", "-Wextra"]
             libs: ["ws2_32", "bcrypt", "iphlpapi", "user32", "shell32", "dwmapi", "advapi32", "powrprof", "psapi", "ole32", "windowscodecs", "version", "pathcch", "gdi32", "shlwapi", "uxtheme", "d2d1", "dwrite"]
@@ -31,7 +31,7 @@ Package {
             c_sources: [
                 "src/platform/linux/auth.c", "src/platform/linux/clipboard.c", "src/platform/linux/clipboard_put.c", "src/platform/linux/board.c", "src/platform/linux/board_x11.c", "src/platform/linux/board_wayland.c", "src/platform/linux/paste.c", "src/platform/linux/events.c", "src/platform/linux/programs.c", "src/platform/linux/speech.c", "src/platform/linux/focus.c", "src/platform/linux/front.c", "src/platform/linux/glass.c", "src/platform/linux/keychain.c", "src/platform/linux/login.c", "src/platform/linux/menu.c"
                 "src/platform/linux/battery.c", "src/platform/linux/network.c", "src/platform/linux/webhook.c", "src/platform/linux/watch.c", "src/platform/linux/recorder.c", "src/platform/linux/system.c", "src/platform/linux/windows.c", "src/platform/linux/spaces.c", "src/platform/linux/monitor.c", "src/platform/linux/media.c", "src/platform/linux/shots.c", "src/platform/linux/workspace.c", "src/platform/linux/apps.c", "src/platform/linux/remote.c", "src/platform/linux/moment.c", "src/platform/linux/symbols.c"
-                "src/platform/linux/bus.c", "src/platform/linux/shortcut.c", "src/platform/linux/icons.c", "src/platform/linux/pictures.c", "src/platform/linux/secret.c", "src/platform/linux/whisper.c", "src/platform/linux/dictate.c", "src/platform/linux/drag.c", "src/platform/linux/tabs.c", "src/platform/linux/expand.c"
+                "src/platform/linux/bus.c", "src/platform/linux/shortcut.c", "src/platform/linux/icons.c", "src/platform/linux/pictures.c", "src/platform/linux/secret.c", "src/platform/linux/whisper.c", "src/platform/linux/dictate.c", "src/platform/linux/drag.c", "src/platform/linux/tabs.c", "src/platform/linux/expand.c", "src/platform/linux/clouds.c"
             ]
             c_flags: ["-Wall", "-Wextra"]
             libs: ["pthread", "wayland-client", "xcb"]
@@ -42,5 +42,6 @@ Package {
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "motion", source: .Blood }
     ]
 }

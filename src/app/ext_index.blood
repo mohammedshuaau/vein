@@ -90,7 +90,8 @@ fn check_index(folder: str, address: str) -> u8 needs { std.sys.Dns, std.sys.Env
     let whole: Option<str> = try std.sys.Fs.resolve(folder)
     let bad: u64 = 0
     let names: Vec<str> = []
-    for e in (file ?? IndexFile {}).extensions {
+    let listed = match file { .Some(f) => f.extensions.clone(), .None => [] }
+    for e in listed {
         let why = entry_problem(e, address)
         if why.is_empty() && names.contains(lower(e.name)) { why = "The name is there twice" }
         names.push(lower(e.name))

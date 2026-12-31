@@ -113,7 +113,7 @@ test "a script that changed is not run, and the next start reads it again" {
 }
 
 test "a file name search cannot be turned into a look inside files" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Native } {
         let idx = FindIndex.new()
         for q in ["in:secret", "regex:s.*", "pdf:x", "zip:x"] {
             let ask = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_search_files\",\"arguments\":{\"query\":\"$q\"}}}"

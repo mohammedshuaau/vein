@@ -233,6 +233,7 @@ pub struct State {
     tile_drag: Option<TileDrag> = .None
     /// Live status of Vein's opt-in fast file index (arena itself stays on the worker thread).
     find_stats: FindStats = FindStats {}
+    find_run: u64 = 0, find_paused: bool = false, find_walk: FindWalk = FindWalk {}
     find_confirm_delete: bool = false
     pictures: PictureReading = PictureReading {}
     /// Runtime AI state (providers live in Prefs; keys live ONLY in OS keychain).

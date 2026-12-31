@@ -39,12 +39,12 @@ fn cap(mut v: ui.View<Msg>, key: str, label: str, p: Pal) {
 
 /// A number that moves smoothly to `target`, but only while the panel shows. A hidden window draws no
 /// frames, so an animation there would never end and would keep waking the processor.
-fn glide(s: State, name: str, target: f32, token: ui.motion.Token, mut v: ui.View<Msg>) -> f32 {
+fn glide(s: State, name: str, target: f32, token: motion.Token, mut v: ui.View<Msg>) -> f32 {
     if s.shown { v.spring(name, target, token) } else { target }
 }
 
 /// Same as `glide`, for controls inside the Settings window (never animates when Settings is closed).
-fn glide_settings(s: State, name: str, target: f32, token: ui.motion.Token, mut v: ui.View<Msg>) -> f32 {
+fn glide_settings(s: State, name: str, target: f32, token: motion.Token, mut v: ui.View<Msg>) -> f32 {
     if s.settings { v.spring(name, target, token) } else { target }
 }
 

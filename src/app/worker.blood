@@ -13,8 +13,8 @@ fn is_errand(job: Job) -> bool {
 
 /// Hands on to `errands` what would hold up the searches, except in the thread that carries out errands.
 priv fn work(home: str, path_list: str, env_vars: Vec<(str, str)>, jobs: std.sync.Channel<Job>, errands: std.sync.Channel<Job>, runs_errands: bool,
-    answers: std.sync.Channel<Answer>, find_idx: std.sync.Mutex<FindIndex>, sample_apps: bool)
-    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Native } {
+    answers: std.sync.Channel<Answer>, find_idx: std.sync.Mutex<FindIndex>, sample_apps: bool, walks: std.sync.Channel<FindPlan>, stops: std.sync.Mutex<Vec<u64>>)
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, Native } {
     defer Native.watch_file_end()
     defer { let _ = Native.watch_network(0); let _ = Native.watch_battery(0); let _ = Native.watch_webhook(std.bytes.of_str(""), 0) }
     let pictures = PictureShelf {}
@@ -57,7 +57,11 @@ priv fn work(home: str, path_list: str, env_vars: Vec<(str, str)>, jobs: std.syn
             .Folder { query, turn } => .Files { turn, found: list_folder(home, query) }
             .Files { query, turn } => .Files { turn, found: find_files(home, query) }
             .Dev { run, tool, values } => run_dev_job(home, path_list, env_vars, run, tool, values)
+            .Find { work: .Rebuild { plan } } => { let _ = walks.send(plan.clone()); continue }
+            .Find { work: .RefreshIfStale { plan } } => match stats_if_fresh(home, find_idx, plan) { .Some(stats) => .FindStats { stats }, .None => { let _ = walks.send(plan.clone()); continue } }
             .Find { work } => handle_find_work(home, find_idx, mut pictures, move work)
+            // One that was stopped, or whose index was deleted meanwhile, must not come back.
+            .Indexed { run, roots, idx } => if was_stopped(stops, FIND_WALKS + run) { continue } else { rebuild_index(home, find_idx, mut pictures, roots, run, move idx) }
             .Tools { work } => handle_tools_work(home, path_list, env_vars, move work)
             .Polish { work } => handle_polish_work(home, path_list, env_vars, move work)
         }
@@ -66,18 +70,19 @@ priv fn work(home: str, path_list: str, env_vars: Vec<(str, str)>, jobs: std.syn
     }
 }
 
-/// The index is locked only while something is looked up or put in its place. Building one takes seconds, and AI looks files up meanwhile.
+/// What is known, when it still fits the disk or was too much work to do again so soon.
+fn stats_if_fresh(home: str, shared: std.sync.Mutex<FindIndex>, plan: FindPlan) -> Option<FindStats> needs { std.sys.Fs } {
+    if indexed_files(shared) == 0 { let _ = put_index(shared, load_find_index(home)) }
+    shared.with { idx => if idx.len() > 0 && (rests_still(idx.build_ms, idx.updated_at, plan.now_s) || !find_index_needs_refresh(idx)) { .Some(FindStats { run: plan.run, ..idx.stats() }) } else { .None } }
+}
+
+/// The index is locked only while something is looked up or put in its place. Building one is for the walkers (`find_walk.blood`), which take as long as they need.
 fn handle_find_work(home: str, shared: std.sync.Mutex<FindIndex>, mut pictures: PictureShelf, move work: FindEffect) -> Answer
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Native } {
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, Native } {
     match move work {
         .Load => { pictures.planned = false; put_index(shared, load_find_index(home)) }
-        .Rebuild { roots, excludes, gitignore, now_s } => rebuild_index(home, shared, mut pictures, roots, build_find_index(home, roots, excludes, gitignore, now_s))
-        .RefreshIfStale { roots, excludes, gitignore, now_s } => {
-            if indexed_files(shared) == 0 { let _ = put_index(shared, load_find_index(home)) }
-            let fresh = shared.with { idx => idx.len() > 0 && !find_index_needs_refresh(idx) }
-            if fresh { return .FindStats { stats: shared.with { idx => idx.stats() } } }
-            rebuild_index(home, shared, mut pictures, roots, build_find_index(home, roots, excludes, gitignore, now_s))
-        }
+        // The loop above has given these to the walkers.
+        .Rebuild { .. } | .RefreshIfStale { .. } => .FindStats { stats: shared.with { idx => idx.stats() } }
         .Search { query, turn, now_s } => .Files { turn
             found: if picture_query(query) is .Some(typed) { search_picture_words(home, pictures, typed) } else { shared.with { idx => search_find_index(home, idx, query, now_s) } } }
         // What was not saved yet is read again later.
@@ -99,10 +104,12 @@ fn put_index(shared: std.sync.Mutex<FindIndex>, move next: FindIndex) -> Answer 
     .FindStats { stats }
 }
 
-fn rebuild_index(home: str, shared: std.sync.Mutex<FindIndex>, mut pictures: PictureShelf, roots: Vec<str>, move next: FindIndex) -> Answer needs { std.sys.Fs, std.sys.Stdio, Native } {
+fn rebuild_index(home: str, shared: std.sync.Mutex<FindIndex>, mut pictures: PictureShelf, roots: Vec<str>, run: u64, move next: FindIndex) -> Answer needs { std.sys.Fs, std.sys.Stdio, Native } {
     save_find_index(home, mut next)
     note_rebuilt(home, roots, mut pictures)
-    put_index(shared, move next)
+    let stats = FindStats { run, ..next.stats() }
+    let _ = put_index(shared, move next)
+    .FindStats { stats }
 }
 
 fn run_scripts(home: str, path_list: str, env_vars: Vec<(str, str)>, runs: std.sync.Channel<Chore>, answers: std.sync.Channel<Answer>)

@@ -2,41 +2,46 @@
 namespace vein
 
 test "equal files larger than their first page are found as duplicates" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
         let dir = std.r#test.TempDir.with_prefix("vein-dup")?
         defer { let _ = try dir.close() }
         let d = dir.path()
         assert put(d, "a.bin", "x".repeat(20_000)) && put(d, "b.bin", "x".repeat(20_000)) && put(d, "c.bin", "${"x".repeat(19_999)}y")
-        let out = run_find_duplicates(d, build_find_index(d, [d.clone()], [], false, 1))
+        let out = run_find_duplicates(d, walked(d, FindPlan { roots: [d.clone()], gitignore: false, now_s: 1 }))
         assert out.text.starts_with("Found 1 duplicate group") && out.text.contains("a.bin") && !out.text.contains("c.bin")
     }
 }
 
 test "one large folder beside small ones is indexed to its end" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
         let dir = std.r#test.TempDir.with_prefix("vein-many")?
         defer { let _ = try dir.close() }
         let d = dir.path()
         for k in ["a", "b", "c", "d", "e"] { std.sys.Fs.make_dir_all("$d/$k")? }
         for i in 0..1_500u64 { assert put("$d/a", "f$i.txt", "") }
         assert put("$d/e", "last.txt", "x")
-        let idx = build_find_index(d, [d.clone(), "$d/a"], [], false, 1)
+        let idx = walked(d, FindPlan { roots: [d.clone(), "$d/a"], gitignore: false, now_s: 1 })
         assert idx.len() == 5 + 1_500 + 1
-        // Room for all threads together is given out in shares, and never more than there is.
-        let left = std.sync.Mutex.new<u64>(3)
-        let w = WalkShard {}
-        assert w.takes_one(left) && w.takes_one(left) && w.takes_one(left) && !w.takes_one(left)
-        let _ = std.sync.Mutex.into_inner(move left)
+        // There is room for so many and never for more, whichever thread comes last. Then the walk ends and says why.
+        let y = WalkYard { places: no_places() }
+        let found: Vec<WalkEntryRec> = [WalkEntryRec { dir_idx: 0, name: "f$i", size: 1, mtime: 1, flags: 0 } for i in 0..2u64]
+        let inner: Vec<WalkItem> = []
+        y.take_in("/a", 1, found, mut inner, 3, false)
+        assert y.cut == .No
+        // A folder that found no place is not walked either.
+        let late: Vec<WalkItem> = [WalkItem { path: "/b/f0", at: 0 }, WalkItem { path: "/b/f1", at: 1 }]
+        y.take_in("/b", 1, found, mut late, 3, false)
+        assert late.len() == 1 && late[0].at == 2 && y.entries.len() == 3 && y.cut == .Full && made_index(y, 1, 0).len() == 3
     }
 }
 
 test "looking into files begins with the newest and says when it did not look at all" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
         let dir = std.r#test.TempDir.with_prefix("vein-look")?
         defer { let _ = try dir.close() }
         let d = dir.path()
         for i in 0..5u64 { assert put(d, "f$i.txt", "orchid") }
-        let idx = build_find_index(d, [d.clone()], [], false, 1)
+        let idx = walked(d, FindPlan { roots: [d.clone()], gitignore: false, now_s: 1 })
         assert search_content_stream("$d/home", idx, "orchid").len() == 5
         let out: Vec<Item> = []
         look_inside(idx, newest_of(idx, "", 1_000, { _ => true }), 1_000, 0, mut out) { _ => "x" }

@@ -4,8 +4,8 @@ namespace vein
 /// Background work for the worker-owned `FindIndex` arena (zero mutexes, zero arena clones across threads).
 @derive(Eq) pub enum FindEffect {
     Load
-    Rebuild { roots: Vec<str>, excludes: Vec<str>, gitignore: bool, now_s: u64 }
-    RefreshIfStale { roots: Vec<str>, excludes: Vec<str>, gitignore: bool, now_s: u64 }
+    Rebuild { plan: FindPlan }
+    RefreshIfStale { plan: FindPlan }
     Search { query: str, turn: u64, now_s: u64 }
     Unload
     Delete
@@ -19,6 +19,10 @@ pub enum FindMsg {
     DismissPrompt
     RootLooked { path: str, there: bool }
     FlipGitignore
+    FlipClouds
+    /// How far a walk is, and how many seconds it has been waiting for one folder.
+    Walking { run: u64, found: u64, place: str, waits_s: u64 }
+    StopWalk
     Reindex
     AskDeleteSettings
     CancelDeleteSettings
@@ -32,11 +36,11 @@ pub enum FindMsg {
 }
 
 /// Command-list mode for Vein's Fast File Index (Rule S8: explicit enum instead of two booleans).
-@derive(Copy, Eq) pub enum FindCmdMode { Off, Prompt, On }
+@derive(Copy, Eq) pub enum FindCmdMode { Off, Prompt, On, Walking }
 
 /// Whether to show the calm one-time prompt to enable the fast file index on OSes without a built-in fast indexer.
 pub fn State.find_cmd_mode(s: State) -> FindCmdMode {
-    if s.prefs.find_index { .On }
+    if s.prefs.find_index { if s.find_stats.indexing { .Walking } else { .On } }
     else if !s.prefs.find_asked && !has_system_file_index() { .Prompt }
     else { .Off }
 }
@@ -62,11 +66,14 @@ pub fn find_commands(mode: FindCmdMode) -> Vec<Item> {
             detail: "Search file names instantly, even with system search off"
             target: "find-enable", symbol: "bolt.fill", words: "index fast file search enable turn on"
         })
-        .On => {
-            out.push(Item {
+        .On | .Walking => {
+            out.push(if mode == .Walking { Item {
+                kind: .Command, title: "Stop Indexing Files", detail: "Keep what was found the last time"
+                target: "find-stop", symbol: "stop.circle", words: "stop cancel indexing files index"
+            } } else { Item {
                 kind: .Command, title: "Reindex Files Now", detail: "Rebuild Vein's fast file index from disk"
                 target: "find-reindex", symbol: "arrow.clockwise", words: "reindex rebuild refresh files index"
-            })
+            } })
             out.push(Item {
                 kind: .Command, title: "Search Inside Files", detail: "Search source code, PDFs, ZIPs, or regex across indexed files"
                 target: "find-content", symbol: "doc.text.magnifyingglass", words: "grep content search inside code pdf zip regex"
@@ -175,6 +182,7 @@ fn State.begin_find(mut s: State, item: Item, mut cmds: ui.Cmds<Msg>) -> bool {
         "find-disable" => { s.set_find_enabled(false); s.settle("Fast File Index turned off") }
         "find-dismiss" => { s.prefs.find_asked = true; s.effects.push(.SavePrefs); s.settle("Using system file search") }
         "find-reindex" => { s.trigger_reindex(); s.settle("Reindexing files in the background…") }
+        "find-stop" => { s.stop_walk(); s.settle("Indexing stopped. What was found before is still there") }
         "find-delete" => { s.ask_about(.DeleteFindIndex, "Delete File Index") }
         "find-git" => { s.go(.Files); s.query = "git repos"; s.turn += 1; s.schedule_file_search(mut cmds); s.refresh() }
         "find-git-week" => { s.go(.Files); s.query = "projects changed this week"; s.turn += 1; s.schedule_file_search(mut cmds); s.refresh() }
@@ -252,23 +260,16 @@ fn State.set_find_enabled(mut s: State, on: bool) {
     if on {
         s.trigger_reindex()
     } else {
-        s.find_stats.indexing = false
+        s.end_walk()
         s.effects.push(.Find { work: .Unload })
     }
     s.reindex()
     s.refresh()
 }
 
-fn State.trigger_reindex(mut s: State) {
-    s.find_stats.indexing = true
-    s.effects.push(.Find { work: .Rebuild {
-        roots: s.prefs.find_roots.clone(), excludes: s.prefs.find_excludes.clone()
-        gitignore: s.prefs.find_gitignore, now_s: s.now
-    } })
-}
-
 fn State.confirm_delete_find_index(mut s: State) {
     s.prefs.find_index = false
+    s.end_walk()
     s.find_stats = FindStats {}
     s.pictures = PictureReading { busy: s.pictures.busy }
     s.find_confirm_delete = false
@@ -296,6 +297,13 @@ fn State.update_find(mut s: State, move msg: FindMsg, mut cmds: ui.Cmds<Msg>) {
             s.effects.push(.SavePrefs)
             if s.prefs.find_index { s.trigger_reindex() }
         }
+        .FlipClouds => {
+            s.prefs.find_clouds = !s.prefs.find_clouds
+            s.effects.push(.SavePrefs)
+            if s.prefs.find_index { s.trigger_reindex() }
+        }
+        .Walking { run, found, place, waits_s } => if run == s.find_run && s.find_stats.indexing { s.find_walk = FindWalk { found, place, waits_s } }
+        .StopWalk => s.stop_walk()
         .Reindex => if s.prefs.find_index { s.trigger_reindex() }
         .AskDeleteSettings => s.find_confirm_delete = true
         .CancelDeleteSettings => s.find_confirm_delete = false
@@ -311,7 +319,7 @@ fn State.update_find(mut s: State, move msg: FindMsg, mut cmds: ui.Cmds<Msg>) {
             if s.prefs.find_index { s.trigger_reindex() }
         }
         .Stats { stats } => {
-            s.find_stats = stats
+            s.take_stats(stats)
             s.plan_pictures()
             if s.shown && s.prefs.find_index && (s.place == .Home || s.place == .Files) && !s.query.trim().is_empty() {
                 s.schedule_file_search(mut cmds)
@@ -327,20 +335,4 @@ fn State.update_find(mut s: State, move msg: FindMsg, mut cmds: ui.Cmds<Msg>) {
         }
         .Pictures { msg: m } => s.update_pictures(move m)
     }
-}
-
-/// Human-readable status summary for Settings -> Fast File Index.
-pub fn find_status_line(s: State) -> str {
-    if s.find_stats.indexing { return "Indexing files in the background…" }
-    if !s.prefs.find_index {
-        return if has_system_file_index() { "Off — using system file search (opt-in)" }
-            else { "Off — turn on for instant microsecond file search" }
-    }
-    let st = s.find_stats
-    if st.entries >= FIND_MAX_ENTRIES { return "Full: ${st.entries} files and folders. Exclude some folders, because the rest is not found" }
-    if st.entries == 0 { return "Enabled — ready to index your folders" }
-    let disk = if st.disk_bytes > 0 { " · ${format_bytes(st.disk_bytes)} on disk" } else { "" }
-    let speed = if st.build_ms > 0 { " · ${st.build_ms} ms" } else { "" }
-    let repos = if st.git_repos > 0 { " · ${st.git_repos} Git repos" } else { "" }
-    "${st.entries} files$disk$repos$speed"
 }

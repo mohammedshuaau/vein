@@ -239,7 +239,7 @@ fn draw_switch(on: bool, p: Pal, mut v: ui.View<Msg>) {
     let off = if p.dark { ink(WHITE, 0.09) } else { ink(BLACK, 0.28) }
     let track = v.style(ui.Style { bg: .Some(if on { p.accent } else { off }), corners: .Capsule, animate: true })
     let knob = v.style(ui.Style { bg: .Some(ink(WHITE, 1.0)), corners: .Capsule, shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.25 })
-    let x = v.spring("x", if on { 18.0 } else { 2.0 }, ui.motion.POP)
+    let x = v.spring("x", if on { 18.0 } else { 2.0 }, motion.POP)
     v.row("sw", ui.Box { w: .Fixed(38.0), h: .Fixed(22.0), align: .Center, style: track }) { mut v =>
         say(mut v, "n", if on { "On" } else { "Off" })
         v.spacer("g", .Fixed(x), .Fixed(1.0))

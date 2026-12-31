@@ -1,0 +1,98 @@
+/// The keys of the launcher while the cursor is in a field. A field must never keep one of them to itself, on any system and with any version of Blood.
+namespace vein
+
+/// Draws the launcher with the cursor in `field`, presses the keys one after the other, and gives back what was asked for.
+fn pressed(mut s: State, field: ui.Id, keys: Vec<(ui.KeyIn, ui.Mods)>) {
+    let scene = ui.Scene.open<Msg>(1024, s.skin.width, s.window_h())
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_one(s, false, mut v) })
+    scene.input_with(mut s, ui.Input.Focus { id: field }, { s, mut v => draw_one(s, false, mut v) }, { mut s, move m, move c => takes(mut s, move m, move c) })
+    for k in keys {
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_one(s, false, mut v) })
+        scene.input_with(mut s, ui.Input.Key { key: k.0, mods: k.1 }, { s, mut v => draw_one(s, false, mut v) }, { mut s, move m, move c => takes(mut s, move m, move c) })
+    }
+}
+
+fn alone(key: ui.KeyIn) -> (ui.KeyIn, ui.Mods) { (key, ui.Mods {}) }
+
+fn with_rows() -> State {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Typed { text: "a" })
+    s
+}
+
+test "the arrows move through the list while the cursor is in the search field" {
+    let s = with_rows()
+    assert s.results.len() > 2 && s.sel == 0
+    pressed(mut s, field_id(), [alone(.Down), alone(.Down)])
+    assert s.sel == 2
+    pressed(mut s, field_id(), [alone(.Up)])
+    assert s.sel == 1 && s.query == "a"
+    // To the end and back, which a field would take for its own beginning and end.
+    pressed(mut s, field_id(), [(.Down, ui.Mods { cmd: true })])
+    assert s.sel == s.results.len() - 1
+    pressed(mut s, field_id(), [(.Up, ui.Mods { cmd: true })])
+    assert s.sel == 0
+    let held = ui.Mods { ctrl: true }
+    pressed(mut s, field_id(), [(.Char { ch: 'n' }, held)])
+    assert s.sel == 1
+    pressed(mut s, field_id(), [(.Char { ch: 'p' }, held)])
+    assert s.sel == 0
+}
+
+test "Backspace in an empty field leaves the place, and in a full one it does not" {
+    let s = sample()
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Snippets })
+    pressed(mut s, field_id(), [alone(.Backspace)])
+    assert s.place == .Home
+    send(mut s, .Go { place: .Snippets })
+    send(mut s, .Typed { text: "abc" })
+    pressed(mut s, field_id(), [alone(.Backspace)])
+    assert s.place == .Snippets
+}
+
+test "the arrows move through the actions while the cursor is in their field" {
+    let s = with_rows()
+    send(mut s, .Menu)
+    assert s.page == .Actions && s.menu.len() > 1
+    let before = s.menu_at
+    pressed(mut s, menu_field_id(), [alone(.Down)])
+    assert s.menu_at == before + 1
+}
+
+test "every key that the launcher knows comes before the field" {
+    for mode in ["", "emacs", "vim"] {
+        let s = with_rows()
+        s.prefs.key_mode = mode.clone()
+        let known = panel_keys(s)
+        assert known.len() > 20
+        let c = std.sync.Mutex.new<u64>(0)
+        for k in known {
+            // What each one does is tried elsewhere. Here only that the panel hears it.
+            if k.key is .Hotkey { .. } { continue }
+            let scene = ui.Scene.open<Msg>(1024, s.skin.width, s.window_h())
+            scene.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_one(s, false, mut v) })
+            scene.input_with(mut s, ui.Input.Focus { id: field_id() }, { s, mut v => draw_one(s, false, mut v) }, { mut _, move _, move c => c })
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, { s, mut v => draw_one(s, false, mut v) })
+            let heard = c.with { mut n => n = 0; n }
+            scene.input_with(mut s, ui.Input.Key { key: k.key, mods: k.mods }, { s, mut v => draw_one(s, false, mut v) }, { mut _, move m, move cm => if !(m is .Typed { .. }) { c.with { mut n => n += 1 } }; cm })
+            assert c.with { n => n } == heard + 1
+        }
+        let _ = std.sync.Mutex.into_inner(move c)
+    }
+}
+
+test "a form moves to its next field with the arrow, and keeps what was typed" {
+    let s = sample()
+    s.shown = true
+    s.fields = [Argument { placeholder: "One" }, Argument { placeholder: "Two" }]
+    s.values = ["a", "b"]
+    s.page = .Arguments
+    pressed(mut s, value_id(0), [alone(.Down)])
+    assert s.value_at == 1 && s.values == ["a", "b"]
+}

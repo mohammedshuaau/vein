@@ -28,8 +28,8 @@ cat > "$bundle"/Contents/Info.plist <<'P'
   <key>CFBundleExecutable</key><string>Vein</string>
   <key>CFBundleIconFile</key><string>Vein</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.52.0</string>
-  <key>CFBundleVersion</key><string>63</string>
+  <key>CFBundleShortVersionString</key><string>0.53.0</string>
+  <key>CFBundleVersion</key><string>64</string>
   <key>CFBundleURLTypes</key><array><dict>
     <key>CFBundleURLName</key><string>app.vein.launcher.url</string>
     <key>CFBundleURLSchemes</key><array><string>vein</string></array>

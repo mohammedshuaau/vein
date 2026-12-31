@@ -20,6 +20,7 @@ Everything Vein can do today. Some things exist only on a Mac so far, and the [R
 - Filter by kind, size and date, or just write "PDFs I downloaded yesterday"
 - Find Git repositories, projects changed this week, and duplicate files
 - Leaves out the folders you choose, and what `.gitignore` names
+- Cloud and network folders (Google Drive, iCloud Drive, OneDrive, network disks) join in when you say so, and nothing is downloaded
 
 ## Calculator
 - Sums, percentages, functions and number bases

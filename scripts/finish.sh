@@ -26,7 +26,7 @@ python3 scripts/test-kits.py || fail "extension kits"
 code=src
 [ -z "$(find $code -type f ! -name '*_tests.blood' -newer build/vein | head -1)" ] || fail "the build is older than the code"
 
-size=$(du -sk .blood 2>/dev/null | cut -f1)
+size=$(du -sk "${BLOOD_CACHE_DIR:-$HOME/.cache/blood}" 2>/dev/null | cut -f1)
 [ "${size:-0}" -lt 8388608 ] || fail "old build pieces take $((size / 1048576)) GB: run scripts/clean.sh"
 
 python3 - <<'P' || fail "links in the documents"

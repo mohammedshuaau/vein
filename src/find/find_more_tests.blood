@@ -43,7 +43,7 @@ fn State.open_find_root_form(mut s: State, mut cmds: ui.Cmds<Msg>) {
 }
 
 test "parallel walker respects gitignore, detects Git repos, saves zstd, and finds exact duplicates" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
         let tmp = std.r#test.TempDir.with_prefix("vein-find-test")?
         defer { let _ = try tmp.close() }
         let root = tmp.path()
@@ -58,7 +58,7 @@ test "parallel walker respects gitignore, detects Git repos, saves zstd, and fin
         std.sys.write_text("$root/docs/unique.txt", "something completely different")?
         std.sys.write_text("$root/node_modules/pkg/index.js", "ignored default dir")?
 
-        let idx = build_find_index(root, [], [], true, 1766750400)
+        let idx = walked(root, FindPlan { now_s: 1766750400 })
         assert idx.len() >= 4
         // Ignored .log and node_modules must NOT appear in index.
         assert idx.search(parse_find_query("ignored.log", 1766750400), 10).is_empty()

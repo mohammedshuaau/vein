@@ -2,14 +2,14 @@
 namespace vein
 
 /// An ordinary window. In a test it floats and never takes the keyboard from whoever is using the computer.
-fn side_window(s: State, size: ui.app.Size, least: ui.app.Size) -> ui.app.WindowKind {
+fn side_window(s: State, size: ui.Size, least: ui.Size) -> ui.app.WindowKind {
     if s.aloof { .FloatingPanel { size, focus: .NoKey, visible: true } } else { .Standard { initial_size: size, min: .Some(least) } }
 }
 
 fn declare(s: State, hud_placed: bool, mut sh: ui.app.Shell<Win, Msg>) needs {} {
     let theme: ui.tokens.Theme = if s.dark() { .Dark } else { .Light }
     sh.window_with(.Panel, "Vein", ui.app.WindowSpec {
-        kind: .FloatingPanel { size: ui.app.Size.new(s.skin.width, s.frame_h()), focus: if s.aloof { .NoKey } else { .NonActivating }, visible: s.shown }, theme
+        kind: .FloatingPanel { size: ui.Size.new(s.skin.width, s.frame_h()), focus: if s.aloof { .NoKey } else { .NonActivating }, visible: s.shown }, theme
     })
     sh.on_close(.Hide)
     if s.automations.delay is .Some(delay) {
@@ -28,29 +28,29 @@ fn declare(s: State, hud_placed: bool, mut sh: ui.app.Shell<Win, Msg>) needs {} 
     if s.clip_expiry() is .Some(wait) { sh.every("clips", std.time.millis(wait.to_i64() * 1000), .ClipsDue) }
     sh.on_change({ info => .Focused { on: info.focused } })
     if s.hud is .Some(note) {
-        sh.window_with(.Hud, "Vein message", ui.app.WindowSpec { kind: .OverlayHud { size: ui.app.Size.new(HUD_W, HUD_H), ignores_mouse: true, visible: hud_placed }, theme })
+        sh.window_with(.Hud, "Vein message", ui.app.WindowSpec { kind: .OverlayHud { size: ui.Size.new(HUD_W, HUD_H), ignores_mouse: true, visible: hud_placed }, theme })
         // A timer goes on as it was when its name stays, so a new message needs one of its own.
         sh.every("hud ${note.text}", std.time.millis(if note.long { HUD_LONG } else { HUD_TIME }), .HudGone)
     }
     declare_stickies(s, theme, mut sh)
     if s.settings {
-        let size = ui.app.Size.new(SETTINGS_W, SETTINGS_H)
+        let size = ui.Size.new(SETTINGS_W, SETTINGS_H)
         sh.window_with(.Settings, "Vein Settings", ui.app.WindowSpec { kind: side_window(s, size, size), theme })
         sh.on_close(.CloseSettings); sh.on_change({ info => .InUse { side: .Settings, on: info.focused } })
     }
     if s.ai.chat_open {
-        let size = ui.app.Size.new(AI_CHAT_W, AI_CHAT_H)
-        sh.window_with(.AiChat, "Vein AI Chat", ui.app.WindowSpec { kind: side_window(s, size, ui.app.Size.new(640.0, 480.0)), theme })
+        let size = ui.Size.new(AI_CHAT_W, AI_CHAT_H)
+        sh.window_with(.AiChat, "Vein AI Chat", ui.app.WindowSpec { kind: side_window(s, size, ui.Size.new(640.0, 480.0)), theme })
         sh.on_close(.Ai { msg: .CloseChatWindow }); sh.on_change({ info => .InUse { side: .Chat, on: info.focused } })
     }
     if s.shots.drawing is .Some(_) {
-        sh.window_with(.Draw, "Draw on Picture", ui.app.WindowSpec { kind: side_window(s, ui.app.Size.new(DRAW_W, DRAW_H), ui.app.Size.new(900.0, 420.0)), theme })
+        sh.window_with(.Draw, "Draw on Picture", ui.app.WindowSpec { kind: side_window(s, ui.Size.new(DRAW_W, DRAW_H), ui.Size.new(900.0, 420.0)), theme })
         // Asks first when something is not saved. The window stays until the state lets go of it.
         sh.on_close(.Shots { msg: .Draw { msg: .Escape } }); sh.on_change({ info => .InUse { side: .Draw, on: info.focused } })
     }
     if s.tools.notes_open {
-        let size = ui.app.Size.new(NOTES_WIN_W, NOTES_WIN_H)
-        sh.window_with(.Notes, "Vein Floating Notes", ui.app.WindowSpec { kind: side_window(s, size, ui.app.Size.new(520.0, 380.0)), theme })
+        let size = ui.Size.new(NOTES_WIN_W, NOTES_WIN_H)
+        sh.window_with(.Notes, "Vein Floating Notes", ui.app.WindowSpec { kind: side_window(s, size, ui.Size.new(520.0, 380.0)), theme })
         sh.on_close(.Tools { msg: .CloseNotesWindow }); sh.on_change({ info => .InUse { side: .Notes, on: info.focused } })
     }
 }

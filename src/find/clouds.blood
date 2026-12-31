@@ -1,0 +1,76 @@
+/// Folders of a cloud or a network: which ones the index leaves out, and what of them still counts as the user's own.
+namespace vein
+
+/// `away` belongs to a cloud or a network. `own` are the user's Desktop, Documents and the like, wherever the system keeps them.
+@derive(Eq) pub struct Clouds { away: Vec<str> = [], own: Vec<str> = [] }
+
+/// Reads the lines of `Native.cloud_folders`.
+pub fn read_clouds(text: str) -> Clouds {
+    let c = Clouds {}
+    for line in text.lines() {
+        let .Ok(tab) = try line.find("\t") else { continue }
+        let path = plain_folder(line[tab + 1..line.len()])
+        if path.is_empty() || path == "/" { continue }
+        if line.starts_with("away\t") && !c.away.contains(path) { c.away.push(path) } else if line.starts_with("own\t") && !c.own.contains(path) { c.own.push(path) }
+    }
+    c
+}
+
+/// Whether this is the outermost folder of a cloud or a network. The walk stops in front of it.
+pub fn Clouds.begins_at(c: Clouds, path: str) -> bool {
+    if c.away.is_empty() { return false }
+    let p = path.replace("\\", "/")
+    for a in c.away { if same_folder(a, p) { return true } }
+    false
+}
+
+/// Whether `path` lies in `folder`, or is it.
+pub fn is_within(path: str, folder: str) -> bool {
+    let (p, f) = (plain_folder(path), plain_folder(folder))
+    if f.is_empty() { return false }
+    if same_folder(p, f) { return true }
+    let start = if f.ends_with("/") { f.clone() } else { "$f/" }
+    p.len() > start.len() && p.is_char_boundary(start.len()) && same_folder(p[0..start.len()], start)
+}
+
+/// Whether a walk that begins in `root` comes to `path`, or stops before it because a cloud lies between them.
+fn Clouds.reaches(c: Clouds, root: str, path: str) -> bool {
+    if !is_within(path, root) { return false }
+    for a in c.away { if is_within(path, a) && is_within(a, root) && !same_folder(plain_folder(a), plain_folder(root)) { return false } }
+    true
+}
+
+/// Where the walk begins. A folder that the user named is indexed even in a cloud. Desktop and Documents that a cloud has moved stay in the index
+/// when they would be in it without the cloud, unless the user left them out. Nothing is walked twice.
+pub fn walk_roots(home: str, roots_in: Vec<str>, excludes: Vec<str>, c: Clouds) -> Vec<str> {
+    let all = every_find_root(home, roots_in)
+    for own in c.own {
+        let moved = for a in c.away { if is_within(own, a) { break true } } else { false }
+        let meant = for r in all { if is_within(own, r) { break true } } else { false }
+        if moved && meant && !is_path_ignored(own, last_part(own), true, [], excludes) && !(for r in all { if same_folder(plain_folder(r), own) { break true } } else { false }) { all.push(own.clone()) }
+    }
+    [r.clone() for r in all if !(for o in all { if o != r && c.reaches(o, r) { break true } } else { false })]
+}
+
+fn last_part(path: str) -> str { match try path.rfind("/") { .Ok(at) => path[at + 1..path.len()].clone(), .Err(_) => path.clone() } }
+
+/// What is indexed with these settings, for one walk. The number tells a late answer from the one that is waited for.
+@derive(Eq) pub struct FindPlan {
+    run: u64 = 0
+    roots: Vec<str> = []
+    excludes: Vec<str> = []
+    gitignore: bool = true
+    /// Clouds and networks as well.
+    clouds: bool = false
+    now_s: u64 = 0
+}
+
+/// Why a walk ended before it had seen everything.
+@derive(Copy, Eq) pub enum FindCut { No, Time, Full }
+
+/// A walk that took long is not repeated each time that Vein opens: its rest is twenty times as long as its work.
+pub fn rests_still(build_ms: u64, updated_at: u64, now_s: u64) -> bool {
+    build_ms > SLOW_WALK_MS && now_s >= updated_at && now_s - updated_at < std.num.min<u64>(build_ms, 3_600_000) / 1_000 * 20
+}
+
+const SLOW_WALK_MS: u64 = 20_000

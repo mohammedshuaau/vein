@@ -28,6 +28,9 @@ fn shot(name: str, path: str) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sy
         s.prefs.find_roots = ["~/Projects", "~/Archive"]
         s.prefs.find_excludes = ["dist", "~/Downloads/Scratch"]
     }
+    if name.starts_with("settings-find-walking") { s.find_stats.indexing = true; s.find_walk = FindWalk { found: 12_480, place: "~/Projects", waits_s: 1 } }
+    if name.starts_with("settings-find-waiting") { s.find_stats.indexing = true; s.find_walk = FindWalk { found: 12_480, place: "~/A folder with a long name/that lies deep in another/and never answers", waits_s: 42 } }
+    if name.starts_with("settings-find-cut") { s.find_stats.cut = .Time }
     if name.starts_with("settings-provider") {
         let provider = ai_provider_presets()[0].clone()
         s.settings_tab = .Data; s.ai.editor = .Some(ProviderEditor { original: provider.clone(), draft: provider })

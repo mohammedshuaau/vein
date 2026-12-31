@@ -1,40 +1,7 @@
-/// Cross-platform parallel `PoolTasks` filesystem walker, incremental mtime check, and `zstd` `0600` index storage (`FIND-01`..`FIND-05`).
+/// The file index on disk (`zstd`, readable by the user only), whether it is still fresh, and the small reads that the walk needs.
 namespace vein
 
-const FIND_WALK_MAX_DEPTH: u64 = 16
 const FIND_GITIGNORE_MAX: u64 = 65_536
-const FIND_WORKERS: u64 = 4
-
-/// The threads take room for so many entries at a time out of what is left for all of them, so a large folder beside small ones does not run out early.
-const FIND_SHARE: u64 = 1_024
-
-struct WalkCfg {
-    excludes: Vec<str>
-    use_gitignore: bool
-}
-
-struct WalkEntryRec {
-    dir_idx: u32
-    name: str
-    size: u64
-    mtime: i64
-    flags: u8
-}
-
-struct WalkShard {
-    dirs: Vec<(str, i64)> = []
-    entries: Vec<WalkEntryRec> = []
-    /// Room that this thread has taken and not used yet.
-    room: u64 = 0
-}
-
-/// Whether there is room for one more entry.
-fn WalkShard.takes_one(mut w: WalkShard, left: std.sync.Mutex<u64>) -> bool {
-    if w.room == 0 { w.room = left.with { mut n => let got = std.num.min<u64>(n, FIND_SHARE); n -= got; got } }
-    if w.room == 0 { return false }
-    w.room -= 1
-    true
-}
 
 pub fn find_index_path(home: str) -> str { "${data_folder(home)}/find-index.zst" }
 
@@ -66,65 +33,6 @@ fn delete_find_index_file(home: str) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.remove(p)) is .Ok
 }
 
-/// Builds a fresh flat packed `FindIndex` in parallel across up to 4 worker tasks (`PoolTasks`).
-fn build_find_index(home: str, roots_in: Vec<str>, excludes_in: Vec<str>, use_gitignore: bool, now_s: u64) -> FindIndex
-    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
-    let t0 = std.sys.Clock.now()
-    let roots = resolve_find_roots(home, roots_in)
-    let excludes = [expand(home, plain_folder(e)) for e in excludes_in if !e.trim().is_empty()]
-    let top_dirs: Vec<(str, Vec<IgnoreRule>)> = []
-    let root_shard = WalkShard {}
-    for root in roots {
-        if is_unc_path(root) { continue }
-        let rules = if use_gitignore { read_dir_gitignore(root) } else { [] }
-        let st_mt = dir_mtime_s(root)
-        let d_id = root_shard.dirs.len().to_u32()
-        root_shard.dirs.push((root.clone(), st_mt))
-        let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(root)
-        for e in listed ?? [] {
-            if e.name.is_empty() || e.kind == .Symlink { continue }
-            if e.kind == .Dir && is_default_excluded_dir(e.name) { continue }
-            if e.name.starts_with(".") && e.kind == .Dir && e.name != ".config" { continue }
-            let full = join_path(root, e.name)
-            if is_path_ignored(full, e.name, e.kind == .Dir, rules, excludes) { continue }
-            let (sz, mt) = entry_stat(full)
-            let is_dir = e.kind == .Dir
-            let is_git = is_dir && has_git_dir(full)
-            let fl: u8 = (if is_dir { FIND_FLAG_DIR } else { 0 }) | (if is_git { FIND_FLAG_GIT } else { 0 })
-            root_shard.entries.push(WalkEntryRec { dir_idx: d_id, name: e.name.clone(), size: sz, mtime: mt, flags: fl })
-            if is_dir { top_dirs.push((full, rules.clone())) }
-        }
-    }
-    let buckets: Vec<Vec<(str, Vec<IgnoreRule>)>> = [[] for _ in 0..FIND_WORKERS]
-    for i in 0..top_dirs.len() { buckets[i % FIND_WORKERS].push(top_dirs[i].clone()) }
-    let cfg = WalkCfg { excludes, use_gitignore }
-    let left = std.sync.Mutex.new<u64>(FIND_MAX_ENTRIES - std.num.min<u64>(FIND_MAX_ENTRIES, root_shard.entries.len()))
-    defer { let _ = std.sync.Mutex.into_inner(move left) }
-    let s0 = WalkShard {}
-    let s1 = WalkShard {}
-    let s2 = WalkShard {}
-    let s3 = WalkShard {}
-    scope {
-        let t_a = fork { walk_bucket(buckets[0], cfg, left) }
-        let t_b = fork { walk_bucket(buckets[1], cfg, left) }
-        let t_c = fork { walk_bucket(buckets[2], cfg, left) }
-        let t_d = fork { walk_bucket(buckets[3], cfg, left) }
-        s0 = std.tasks.Task.join_ok(move t_a)
-        s1 = std.tasks.Task.join_ok(move t_b)
-        s2 = std.tasks.Task.join_ok(move t_c)
-        s3 = std.tasks.Task.join_ok(move t_d)
-    }
-    let idx = FindIndex.new()
-    idx.updated_at = now_s
-    merge_shard(mut idx, root_shard)
-    merge_shard(mut idx, s0)
-    merge_shard(mut idx, s1)
-    merge_shard(mut idx, s2)
-    merge_shard(mut idx, s3)
-    idx.build_ms = (std.sys.Clock.now() - t0) / 1_000_000
-    idx
-}
-
 /// Fast incremental mtime check on indexed directories (runs only when Vein is opened, never while hidden).
 fn find_index_needs_refresh(idx: FindIndex) -> bool needs { std.sys.Fs } {
     let total = idx.dir_count()
@@ -140,12 +48,7 @@ fn find_index_needs_refresh(idx: FindIndex) -> bool needs { std.sys.Fs } {
     false
 }
 
-/// The folders to index. One inside another would put everything in it into the index twice.
-fn resolve_find_roots(home: str, roots_in: Vec<str>) -> Vec<str> {
-    let all = every_find_root(home, roots_in)
-    [r.clone() for r in all if !lies_in_another(r, all)]
-}
-
+/// What the user named, or the home folder.
 fn every_find_root(home: str, roots_in: Vec<str>) -> Vec<str> {
     let all: Vec<str> = []
     for r in roots_in {
@@ -156,62 +59,9 @@ fn every_find_root(home: str, roots_in: Vec<str>) -> Vec<str> {
     all
 }
 
-fn lies_in_another(path: str, all: Vec<str>) -> bool {
-    let p = path.replace("\\", "/")
-    for r in all { if r != path && p.starts_with(if r.ends_with("/") || r.ends_with("\\") { r.replace("\\", "/") } else { "${r.replace("\\", "/")}/" }) { return true } }
-    false
-}
-
-fn walk_bucket(items: Vec<(str, Vec<IgnoreRule>)>, cfg: WalkCfg, left: std.sync.Mutex<u64>) -> WalkShard needs { std.sys.Fs } {
-    let shard = WalkShard {}
-    for pair in items { let _ = walk_dir_rec(pair.0, pair.1, 1, cfg, left, mut shard) }
-    shard
-}
-
-/// Recursively walks `dir` without following symlinks, returning latest descendant mtime for Git repo freshness.
-fn walk_dir_rec(dir: str, parent_rules: Vec<IgnoreRule>, depth: u64, cfg: WalkCfg, left: std.sync.Mutex<u64>, mut shard: WalkShard) -> i64 needs { std.sys.Fs } {
-    if depth > FIND_WALK_MAX_DEPTH { return 0 }
-    let rules = parent_rules.clone()
-    if cfg.use_gitignore {
-        for r in read_dir_gitignore(dir) { rules.push(r.clone()) }
-    }
-    let st_mt = dir_mtime_s(dir)
-    let latest = st_mt
-    let d_id = shard.dirs.len().to_u32()
-    shard.dirs.push((dir.clone(), st_mt))
-    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
-    for e in listed ?? [] {
-        if e.name.is_empty() || e.kind == .Symlink { continue }
-        let is_dir = e.kind == .Dir
-        if is_dir && (is_default_excluded_dir(e.name) || e.name.starts_with(".")) { continue }
-        let full = join_path(dir, e.name)
-        if is_path_ignored(full, e.name, is_dir, rules, cfg.excludes) { continue }
-        if !shard.takes_one(left) { break }
-        let (sz, mt) = entry_stat(full)
-        if mt > latest { latest = mt }
-        let is_git = is_dir && has_git_dir(full)
-        let fl: u8 = (if is_dir { FIND_FLAG_DIR } else { 0 }) | (if is_git { FIND_FLAG_GIT } else { 0 })
-        let rec_idx = shard.entries.len()
-        shard.entries.push(WalkEntryRec { dir_idx: d_id, name: e.name.clone(), size: sz, mtime: mt, flags: fl })
-        if is_dir {
-            let sub_mt = walk_dir_rec(full, rules, depth + 1, cfg, left, mut shard)
-            if sub_mt > latest { latest = sub_mt }
-            if is_git && sub_mt > shard.entries[rec_idx].mtime { shard.entries[rec_idx].mtime = sub_mt }
-        }
-    }
-    latest
-}
-
-fn merge_shard(mut idx: FindIndex, shard: WalkShard) {
-    let dir_map: Vec<u32> = Vec.with_capacity(shard.dirs.len())
-    for pair in shard.dirs { dir_map.push(idx.add_dir(pair.0, pair.1)) }
-    for rec in shard.entries {
-        let mapped = dir_map[rec.dir_idx.to_u64()]
-        if !idx.add_entry(mapped, rec.name, rec.size, rec.mtime, rec.flags) { break }
-    }
-}
-
-fn read_dir_gitignore(dir: str) -> Vec<IgnoreRule> needs { std.sys.Fs } {
+fn read_dir_gitignore(dir: str) -> Vec<IgnoreRule> needs { std.sys.Fs, Native } {
+    // Reading one that is only in a cloud would fetch it.
+    if Native.file_here(std.bytes.of_str(join_path(dir, ".gitignore"))) != 1 { return [] }
     let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(join_path(dir, ".gitignore"), FIND_GITIGNORE_MAX)
     let .Some(b) = raw else { return [] }
     let text = b.to_str() ?? ""

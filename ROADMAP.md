@@ -3,7 +3,7 @@
 Where Vein is going. What it can do today is in the [features](FEATURES.md).
 
 ## Now
-Version 0.52 is out, with everything below under Done. The next steps come from people who use it:
+Version 0.53 is out, with everything below under Done. The next steps come from people who use it:
 
 - [ ] Polish for everyday use on Mac, Windows and Linux. [Tell us what you find](https://github.com/mohammedshuaau/vein/issues)
 

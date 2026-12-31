@@ -7,7 +7,7 @@ fn seed_ai_test(home: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let base = data_folder(home)
     let _ = ensure_private_dir(base)
     let _ = ensure_private_dir("$home/Notes")
-    if (try std.sys.write_text("$home/Notes/architecture.md", "Vein uses Blood 0.0.22 SIMD arenas for instant local search.")) is .Err { return }
+    if (try std.sys.write_text("$home/Notes/architecture.md", "Vein uses Blood 0.0.28 SIMD arenas for instant local search.")) is .Err { return }
     if (try std.sys.write_text("$home/Notes/cooking.md", "Sourdough bread recipe with flour, water, salt, and fermentation.")) is .Err { return }
     // Seed a tiny zero-dependency Python stdio MCP echo server inside the isolated selftest home.
     let mcp_py = """

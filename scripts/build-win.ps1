@@ -1,4 +1,4 @@
-# Builds vein.exe on Windows 11. Needs Blood 0.0.22, clang, and Visual Studio 2022 or its Build Tools with C++ and a Windows SDK.
+# Builds vein.exe on Windows 11. Needs Blood 0.0.28, clang, and Visual Studio 2022 or its Build Tools with C++ and a Windows SDK.
 # If Blood does not find clang, name it in BLOOD_CC.
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path -Parent $PSScriptRoot)

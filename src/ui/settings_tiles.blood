@@ -52,7 +52,7 @@ fn draw_what_to_show_card(s: State, p: Pal, mut v: ui.View<Msg>) {
     let total_h = rows.len().to_f32() * WHAT_ROW_H
     let dragged_key = match s.tile_drag.clone() { .Some(d) => if d.lifted { d.key } else { "" }, .None => "" }
     let lifted = !dragged_key.is_empty()
-    let lift = glide_settings(s, "drag_lift", if lifted { 1.0 } else { 0.0 }, ui.motion.POP, mut v)
+    let lift = glide_settings(s, "drag_lift", if lifted { 1.0 } else { 0.0 }, motion.POP, mut v)
     let card_st = v.style(ui.Style {
         bg: .Some(p.card), radius: 12.0, corners: .Squircle, border_w: 1.0, border: .Some(p.line), clip_children: true
     })

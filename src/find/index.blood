@@ -18,6 +18,9 @@ pub const FIND_FLAG_GIT: u8 = 2
     build_ms: u64 = 0
     indexing: bool = false
     ready: bool = false
+    /// The walk that found this, 0 for what was read from the disk.
+    run: u64 = 0
+    cut: FindCut = .No
 }
 
 /// One search hit returned from the flat arena.
@@ -54,6 +57,7 @@ pub struct FindIndex {
     updated_at: u64 = 0
     disk_bytes: u64 = 0
     build_ms: u64 = 0
+    cut: FindCut = .No
 }
 
 pub fn FindIndex.new() -> FindIndex { FindIndex {} }
@@ -68,7 +72,7 @@ pub fn FindIndex.stats(idx: FindIndex) -> FindStats {
     FindStats {
         entries: idx.len(), dirs: idx.dir_count(), git_repos: repos
         disk_bytes: idx.disk_bytes, updated_at: idx.updated_at, build_ms: idx.build_ms
-        indexing: false, ready: idx.len() > 0 || idx.updated_at > 0
+        indexing: false, ready: idx.len() > 0 || idx.updated_at > 0, cut: idx.cut
     }
 }
 
