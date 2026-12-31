@@ -159,6 +159,12 @@ pub shareable extern service Native {
     fn step_back() = "vein_step_back"
     /// Whether what is in a file is on this computer: 1 yes, 0 it is not there, or reading it would fetch it from the internet.
     fn file_here(path: [u8]) -> u32 = "vein_file_here"
+    /// 1 for a folder whose list is on this computer. Listing any other one of a cloud would wait for the network.
+    fn folder_here(path: [u8]) -> u32 = "vein_folder_here"
+    /// Lines of `away` and a folder of a cloud or network, and of `own` and a folder of the user that a cloud may have moved. Returns the length needed.
+    fn cloud_folders(home: [u8], mut out: [u8]) -> u64 = "vein_cloud_folders"
+    /// Ends Vein at once, also when one of its threads waits for a disk that never answers.
+    fn leave(code: u32) = "vein_leave"
     /// Draws a rich text file onto the pages of a PDF.
     fn document_make(from: [u8], to: [u8]) -> i32 = "vein_document_make"
     /// Marks all that came out of the file `from` as coming from where that came from, so that the system still warns about it.

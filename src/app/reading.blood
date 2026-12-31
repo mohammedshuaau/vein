@@ -18,7 +18,7 @@ fn run_reader(room: MediaRoom, reads: std.sync.Channel<ReadJob>, answers: std.sy
         let next: Result<ReadJob, std.sync.RecvTimeoutError> = if helper is .Some(_) { std.sync.Channel.recv_timeout(reads, READER_IDLE_NS) }
             else { let one: Option<ReadJob> = try reads.recv(); match move one { .Some(j) => .Ok(j), .None => .Err(.Closed) } }
         let work = match move next {
-            .Ok(j) => j
+            .Ok(j) => j.clone()
             .Err(.Timeout) => { stop_reader(move helper); helper = .None; continue }
             .Err(.Closed) => { stop_reader(move helper); return }
         }

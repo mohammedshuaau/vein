@@ -1,4 +1,4 @@
-/// Zero-dependency Blood 0.0.22 kit for Vein interactive extensions (`EXT-30`, JSON-RPC 2.0 over stdin/stdout).
+/// Zero-dependency Blood 0.0.28 kit for Vein interactive extensions (`EXT-30`, JSON-RPC 2.0 over stdin/stdout).
 namespace vein_ext
 
 @derive(Eq, std.Json) pub struct Action { title: str = "", @std.Json(rename: "do") kind: str = "", target: str = "", icon: str = "" }

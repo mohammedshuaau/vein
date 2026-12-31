@@ -1,0 +1,126 @@
+/// The walk that makes the index, as the user sees it: how far it is, stopping it, and answers that come late.
+namespace vein
+
+fn indexing() -> State {
+    let s = sample()
+    send(mut s, .Shown)
+    s.effects = []
+    send(mut s, .Find { msg: .Flip })
+    s
+}
+
+fn plans(s: State) -> Vec<FindPlan> {
+    let out: Vec<FindPlan> = []
+    for e in s.effects { if e is .Find { work: .Rebuild { plan } } { out.push(plan.clone()) } else if e is .Find { work: .RefreshIfStale { plan } } { out.push(plan.clone()) } }
+    out
+}
+
+fn has_command(s: State, target: str) -> bool { for c in find_commands(s.find_cmd_mode()) { if c.target == target { return true } }; false }
+
+test "clouds are left out until the user wants them" {
+    let s = indexing()
+    assert !s.prefs.find_clouds && !plans(s)[0].clouds
+    let first = s.find_run
+    s.effects = []
+    send(mut s, .Find { msg: .FlipClouds })
+    assert s.prefs.find_clouds && s.effects.contains(.SavePrefs) && plans(s)[0].clouds
+    // The walk with the older settings ends.
+    assert s.effects.contains(.CancelAi { run: FIND_WALKS + first }) && s.find_run == first + 1
+    // With the index off nothing begins.
+    let off = sample()
+    send(mut off, .Find { msg: .FlipClouds })
+    assert plans(off).is_empty()
+}
+
+test "the user sees how far a walk is, and which folder does not answer" {
+    let s = indexing()
+    assert find_status_line(s).starts_with("Indexing files")
+    send(mut s, .Find { msg: .Walking { run: s.find_run, found: 1200, place: "~/Work", waits_s: 1 } })
+    assert find_status_line(s) == "Indexing… 1200 found so far"
+    send(mut s, .Find { msg: .Walking { run: s.find_run, found: 1200, place: "~/Far", waits_s: 30 } })
+    assert find_status_line(s).starts_with("Waiting for ~/Far to answer")
+    // One from an older walk says nothing about this one.
+    send(mut s, .Find { msg: .Walking { run: s.find_run - 1, found: 9, place: "", waits_s: 0 } })
+    assert s.find_walk.found == 1200
+}
+
+test "a stopped walk stays stopped, and keeps what was found before" {
+    let s = indexing()
+    send(mut s, .Find { msg: .Stats { stats: FindStats { entries: 50 } } })
+    assert s.find_stats.indexing && has_command(s, "find-stop") && !has_command(s, "find-reindex")
+    s.effects = []
+    send(mut s, .Find { msg: .StopWalk })
+    assert !s.find_stats.indexing && s.find_stats.entries == 50 && s.effects.contains(.CancelAi { run: FIND_WALKS + s.find_run })
+    assert has_command(s, "find-reindex") && !has_command(s, "find-stop") && find_status_line(s).contains("stopped")
+    // Its last word comes late.
+    send(mut s, .Find { msg: .Walking { run: s.find_run, found: 99, place: "", waits_s: 0 } })
+    assert s.find_walk.found == 0
+    // Opening Vein does not begin it again. The user does.
+    s.effects = []
+    send(mut s, .Hide)
+    send(mut s, .Summon)
+    assert plans(s).is_empty()
+    send(mut s, .Find { msg: .Reindex })
+    assert plans(s).len() == 1 && s.find_stats.indexing
+    // Stopping twice, or when nothing goes on, does nothing.
+    let quiet = sample()
+    send(mut quiet, .Find { msg: .StopWalk })
+    assert quiet.effects.is_empty() && !quiet.find_paused
+}
+
+test "opening Vein during a long walk does not begin it again" {
+    let s = indexing()
+    s.effects = []
+    for _ in 0..3u64 { send(mut s, .Hide); send(mut s, .Summon) }
+    assert plans(s).is_empty()
+    // Once it is over, opening looks whether something changed, once at a time.
+    send(mut s, .Find { msg: .Stats { stats: FindStats { entries: 5, run: s.find_run } } })
+    assert !s.find_stats.indexing
+    for _ in 0..3u64 { send(mut s, .Hide); send(mut s, .Summon) }
+    assert plans(s).len() == 1
+}
+
+test "an answer of an older walk changes nothing" {
+    let s = indexing()
+    let old = s.find_run
+    send(mut s, .Find { msg: .Reindex })
+    send(mut s, .Find { msg: .Stats { stats: FindStats { entries: 7, run: old } } })
+    assert s.find_stats.entries == 0 && s.find_stats.indexing
+    send(mut s, .Find { msg: .Stats { stats: FindStats { entries: 8, run: s.find_run } } })
+    assert s.find_stats.entries == 8 && !s.find_stats.indexing
+}
+
+test "deleting the index and switching it off end the walk" {
+    for msg in [FindMsg.ConfirmDelete, FindMsg.Flip] {
+        let s = indexing()
+        s.effects = []
+        send(mut s, .Find { msg: msg.clone() })
+        assert !s.find_stats.indexing && s.effects.contains(.CancelAi { run: FIND_WALKS + s.find_run })
+    }
+}
+
+test "an index that is not complete says so" {
+    let s = indexing()
+    send(mut s, .Find { msg: .Stats { stats: FindStats { entries: 7, run: s.find_run, cut: .Time } } })
+    assert find_status_line(s).contains("missing")
+}
+
+test "the list on the screen changes when a walk ends, and the chosen row stays" {
+    let s = sample()
+    s.prefs.find_index = true
+    send(mut s, .Shown)
+    send(mut s, .Go { place: .Files })
+    send(mut s, .Find { msg: .Reindex })
+    assert shows(s, "find-stop") && !shows(s, "find-reindex")
+    s.sel = 2
+    let chosen = s.results[2].target.clone()
+    send(mut s, .Find { msg: .Stats { stats: FindStats { entries: 5, run: s.find_run } } })
+    assert shows(s, "find-reindex") && !shows(s, "find-stop") && s.results[s.sel].target == chosen
+    // A form that is open stays open.
+    send(mut s, .Find { msg: .Reindex })
+    s.page = .Arguments
+    send(mut s, .Find { msg: .Stats { stats: FindStats { entries: 5, run: s.find_run } } })
+    assert s.page == .Arguments
+}
+
+fn shows(s: State, target: str) -> bool { for r in s.results { if r.target == target { return true } }; false }

@@ -74,7 +74,15 @@ fn draw_clip_icon(s: State, item: Item, size: f32, mut v: ui.View<Msg>) -> bool 
 /// An emoji in its colours: Vein's own picture of it, or what the system draws.
 fn draw_emoji(s: State, emoji: str, size: f32, mut v: ui.View<Msg>) {
     if s.picture_of("emoji:$emoji") is .Some(image) { v.image("i", ui.Size { w: size, h: size }, image); return }
-    v.icon("i", emoji, ui.Size { w: size, h: size }, ui.IconSpec { kind: .Emoji, pt_size: size * 0.8, tint: .Native {} })
+    draw_system_emoji(emoji, size, mut v)
+}
+
+/// The library fills the whole square with it, so the square is as large as the tile that other rows have there.
+fn draw_system_emoji(emoji: str, size: f32, mut v: ui.View<Msg>) {
+    let side = size * 0.86
+    v.row("i", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v =>
+        v.icon("e", emoji, ui.Size { w: side, h: side }, ui.IconSpec { kind: .Emoji, pt_size: side, tint: .Native {} })
+    }
 }
 
 fn draw_icon(item: Item, size: f32, mut v: ui.View<Msg>) {
@@ -84,7 +92,7 @@ fn draw_icon(item: Item, size: f32, mut v: ui.View<Msg>) {
         return
     }
     if !item.emoji.is_empty() {
-        v.icon("i", item.emoji, ui.Size { w: size, h: size }, ui.IconSpec { kind: .Emoji, pt_size: size * 0.8, tint: .Native {} })
+        draw_system_emoji(item.emoji, size, mut v)
         return
     }
     if item.symbol.is_empty() && !draws_app_icons() {

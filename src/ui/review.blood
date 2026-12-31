@@ -9,7 +9,7 @@ fn draw_review(s: State, r: Review, p: Pal, mut v: ui.View<Msg>) {
         v.text_box("title", r.question, .Fill, .Fixed(21.0), title)
         v.text_box("advice", r.advice, .Fill, .Fixed(17.0), label)
         let lines = review_lines(r.details, s.skin.width)
-        let gliding = glide(s, "review", s.review_offset, ui.motion.SWIFT, mut v)
+        let gliding = glide(s, "review", s.review_offset, motion.SWIFT, mut v)
         let first = std.num.min<u64>((gliding / REVIEW_LINE_H).to_u64(), lines.len())
         let end = std.num.min<u64>(first + (s.review_h() / REVIEW_LINE_H).to_u64() + 2, lines.len())
         let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * REVIEW_LINE_H - gliding, sticky: .None, count: lines.len() }

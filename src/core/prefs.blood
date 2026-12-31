@@ -64,6 +64,8 @@ pub const SOURCES: [Source; 5] = [.Apps, .Panes, .Files, .Calculator, .Web]
     find_asked: bool = false
     /// Whether Vein's file index respects `.gitignore` files (`FIND-02`).
     find_gitignore: bool = true
+    /// Whether the index also goes into folders of clouds and networks. Only what is already on this computer is listed.
+    find_clouds: bool = false
     /// Whether the words in pictures are read, so that `image:` finds them (`FIND-09`). Needs the index.
     find_pictures: bool = false
     /// Optional folders or mounted drives to index (empty = user home folder).

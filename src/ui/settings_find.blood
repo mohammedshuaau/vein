@@ -32,6 +32,18 @@ pub fn draw_find_settings(s: State, p: Pal, mut v: ui.View<Msg>) {
                 draw_switch(s.prefs.find_gitignore, p, mut v)
             }
         }
+        if on {
+            inset_rule(mut v, "r6", p)
+            v.row("clouds", ui.Box { h: .Fixed(48.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 0.0), style: row_st }) { mut v =>
+                v.on_click(.Find { msg: .FlipClouds })
+                draw_symbol(mut v, "i", "network", 24.0, 15.0, 1, p.soft)
+                v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("a", "Include cloud and network folders", name)
+                    v.text("b", cloud_words(), note)
+                }
+                draw_switch(s.prefs.find_clouds, p, mut v)
+            }
+        }
         if on && s.can_read_pictures() {
             inset_rule(mut v, "r5", p)
             v.row("pics", ui.Box { h: .Fixed(48.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 0.0), style: row_st }) { mut v =>
@@ -49,9 +61,9 @@ pub fn draw_find_settings(s: State, p: Pal, mut v: ui.View<Msg>) {
             v.row("acts", ui.Box { h: .Fixed(48.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
                 if on {
                     v.row("reindex", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: pill }) { mut v =>
-                        v.on_click(.Find { msg: .Reindex })
-                        draw_symbol(mut v, "i", "arrow.clockwise", 13.0, 11.0, 1, p.soft)
-                        v.text("l", if s.find_stats.indexing { "Indexing…" } else { "Reindex now" }, btn_tx)
+                        v.on_click(.Find { msg: if s.find_stats.indexing { .StopWalk } else { .Reindex } })
+                        draw_symbol(mut v, "i", if s.find_stats.indexing { "stop.circle" } else { "arrow.clockwise" }, 13.0, 11.0, 1, p.soft)
+                        v.text("l", if s.find_stats.indexing { "Stop indexing" } else { "Reindex now" }, btn_tx)
                     }
                 }
                 if s.find_confirm_delete {

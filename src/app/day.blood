@@ -134,7 +134,7 @@ fn declare_stickies(s: State, theme: ui.tokens.Theme, mut sh: ui.app.Shell<Win, 
     for n in s.day.book.stickies {
         if !n.open { continue }
         sh.window_with(.Sticky { id: n.id }, "Sticky note", ui.app.WindowSpec {
-            kind: .FloatingPanel { size: ui.app.Size.new(STICKY_W, STICKY_H), focus: .NoKey, visible: s.day.placed.contains(n.id) }, theme
+            kind: .FloatingPanel { size: ui.Size.new(STICKY_W, STICKY_H), focus: .NoKey, visible: s.day.placed.contains(n.id) }, theme
         })
         sh.on_close(.Day { msg: .CloseSticky { id: n.id } })
     }

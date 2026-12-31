@@ -92,8 +92,8 @@ if not licence.exists() or "MIT License" not in licence.read_text(encoding="utf-
 shared = [p for p in ROOT.rglob("*") if p.is_file() and p.suffix in (".blood", ".m", ".c", ".h", ".md", ".mdc", ".sh", ".ps1", ".py", ".json", ".swift", ".js", ".ts", ".rs", ".txt", ".entitlements", "")
           and not any(part in (".blood", "build", "Vein.app", ".git", "docs") for part in p.relative_to(ROOT).parts[:-1])]
 for path in shared:
-    # Private notes of whoever works here are not part of the project.
-    if path.name == "standards.py" or path.name.endswith(".local.md") or path.name in ("AGENTS.md", "HANDOFF.md"):
+    # Private notes of whoever works here are not part of the project, and neither is the file `.git` of a worktree.
+    if path.name in ("standards.py", ".git") or path.name.endswith(".local.md") or path.name in ("AGENTS.md", "HANDOFF.md"):
         continue
     found = re.search(r"/Users/\w+|C:\\Users\\\w+|\b192\.168\.\d+\.\d+|[\w.]+@(gmail|icloud|outlook)\.\w+|\bsk-[A-Za-z0-9]{16,}|BEGIN [A-Z ]*PRIVATE KEY", path.read_text(encoding="utf-8", errors="ignore"))
     if found:

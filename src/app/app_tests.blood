@@ -45,7 +45,7 @@ for line in sys.stdin:
         assert !warm3 && ans3 is .ExtFailed { req: 3, .. }
         stop_ext(move live3)
         // Missing executable fails cleanly.
-        let bad = ExtManifest { run: ["vein-nonexistent-program-xyz"], ..found[0] }
+        let bad = ExtManifest { run: ["vein-nonexistent-program-xyz"], ..found[0].clone() }
         let (live4, warm4, ans4) = call_ext(.None, home, path_list, env_vars, ExtCall { req: 4, ext: bad, payload: encode_open(4, "go"), push: false, dark: true })
         assert !warm4 && ans4 is .ExtFailed { req: 4, .. }
         stop_ext(move live4)

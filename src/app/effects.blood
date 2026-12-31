@@ -18,7 +18,7 @@ enum Job {
     Folder { query: str, turn: u64 }
     Files { query: str, turn: u64 }
     Dev { run: u64, tool: DevTool, values: Vec<str> }
-    Find { work: FindEffect }
+    Find { work: FindEffect }, Indexed { run: u64, roots: Vec<str>, idx: FindIndex }
     Tools { work: ToolsEffect }
     Polish { work: PolishEffect }
     Trip { trip: Trip }

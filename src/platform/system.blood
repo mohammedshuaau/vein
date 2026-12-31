@@ -309,3 +309,6 @@ pub fn program_name(path: str) -> str {
     for end in if std.os.target() is .MacOs { [".app", ".xpc"] } else { [".exe", ".app"] } { if lower(name).ends_with(end) && name.len() > end.len() { return name[0..name.len() - end.len()].clone() } }
     name
 }
+
+/// Whether two paths with plain slashes name the same folder. Only Linux tells capitals apart.
+pub fn same_folder(a: str, b: str) -> bool { if std.os.target() is .Linux { a == b } else { a.len() == b.len() && lower(a) == lower(b) } }

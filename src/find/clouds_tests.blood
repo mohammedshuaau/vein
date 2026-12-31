@@ -1,0 +1,51 @@
+/// Which folders of clouds and networks the index walks into, on every system alike.
+namespace vein
+
+fn with_moved() -> Clouds { read_clouds("away\t/home/u/One\naway\t/home/u/net disk\nown\t/home/u/One/Desktop\nown\t/home/u/One/Documents\nown\t/home/u/Music\n") }
+
+test "a cloud is left out at its outermost folder, and nothing beside it" {
+    let c = with_moved()
+    assert c.begins_at("/home/u/One") && c.begins_at("/home/u/net disk")
+    for p in ["/home/u/One/x", "/home/u/OneMore", "/home/u", "/home/u/net", ""] { assert !c.begins_at(p) }
+    assert read_clouds("away\tC:\\Users\\u\\One\\\n").begins_at("C:\\Users\\u\\One")
+}
+
+test "Desktop and Documents that a cloud has moved are still indexed" {
+    assert walk_roots("/home/u", [], [], with_moved()) == ["/home/u", "/home/u/One/Desktop", "/home/u/One/Documents"]
+    // With clouds switched on the walk comes there by itself, and nothing is in the index twice.
+    assert walk_roots("/home/u", [], [], Clouds {}) == ["/home/u"]
+    // Who chose other folders did not ask for them.
+    assert walk_roots("/home/u", ["~/Music"], [], with_moved()) == ["/home/u/Music"]
+    // Who left them out does not get them back.
+    assert walk_roots("/home/u", [], ["/home/u/One"], with_moved()) == ["/home/u"]
+    assert walk_roots("/home/u", [], ["Desktop"], with_moved()) == ["/home/u", "/home/u/One/Documents"]
+}
+
+test "a folder in a cloud that the user named is indexed, and only once" {
+    let c = with_moved()
+    c.own = []
+    assert walk_roots("/home/u", ["~", "~/One"], [], c) == ["/home/u", "/home/u/One"]
+    assert walk_roots("/home/u", ["~", "~/One/Work", "~/Music"], [], c) == ["/home/u", "/home/u/One/Work"]
+    assert walk_roots("/home/u", ["~/One", "~/One/Work"], [], c) == ["/home/u/One"]
+    // The user's own Documents, named by hand, are not added a second time.
+    assert walk_roots("/home/u", ["~", "~/One/Documents"], [], with_moved()) == ["/home/u", "/home/u/One/Documents", "/home/u/One/Desktop"]
+}
+
+test "what the system says about clouds is read with care" {
+    assert read_clouds("") == Clouds {} && read_clouds("away\t\naway\t/\nnonsense\n\tx\nown\n") == Clouds {}
+    assert read_clouds("away\t/a\naway\t/a/\naway\t/a\n").away == ["/a"]
+    assert read_clouds("away\t/home/ü/Wolke ☁\n").begins_at("/home/ü/Wolke ☁")
+}
+
+test "one folder lies in another only at a whole name" {
+    assert is_within("/a/b", "/a") && is_within("/a", "/a/") && is_within("/a", "/") && !is_within("/ab", "/a") && !is_within("/a", "/a/b") && !is_within("/a", "")
+    // A cut at a number of bytes must not fall into a letter.
+    assert !is_within("/aé", "/ab") && !is_within("/éé", "/abc")
+}
+
+test "a long walk rests before it is done again" {
+    assert !rests_still(3_000, 1_000, 1_001)
+    assert rests_still(300_000, 1_000, 6_000) && !rests_still(300_000, 1_000, 7_001)
+    // A clock that was set back, and numbers that cannot be.
+    assert !rests_still(300_000, 5_000, 1_000) && rests_still(18_446_744_073_709_551_615, 0, 1)
+}

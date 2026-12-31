@@ -120,7 +120,7 @@ fn run_mcp_stdio(home: str, path_list: str, env_vars: Vec<(str, str)>, srv: McpS
 }
 
 /// Runs Vein as a headless stdio MCP server (`vein --mcp`, `AI-28`): exposes only safe read-only & pure Vein tools.
-fn run_mcp_server() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+fn run_mcp_server() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, Native } {
     let home = user_home(std.sys.Env.var("HOME") ?? "", std.sys.Env.var("USERPROFILE") ?? "")
     let pending = std.bytes.Bytes.new()
     let zone = read_zone()
@@ -156,7 +156,7 @@ fn extract_line(mut buf: std.bytes.Bytes) -> Option<str> {
 }
 
 fn handle_mcp_server_line(line: str, home: str, prefs: Prefs, links: Vec<Link>, snippets: Vec<Snippet>, find_idx: FindIndex, now_s: u64, zone: LocalZone) -> str
-    needs { std.sys.Clock, std.sys.Fs } {
+    needs { std.sys.Clock, std.sys.Fs, Native } {
     let req = parse_mcp_server_req(line)
     if req.bad { return mcp_server_err("", -32700, "Parse error") }
     if !req.has_id { return "" }

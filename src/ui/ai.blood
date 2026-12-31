@@ -15,6 +15,7 @@ pub fn draw_ai_panel_page(s: State, p: Pal, mut v: ui.View<Msg>) {
     })
     v.row("follow", ui.Box { w: .Fill, h: .Fixed(s.composer_h()), pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
         v.field("input", "Ask a follow-up…", s.ai.panel_draft, ui.FieldSpec { h: .Fixed(40.0), style: st }) { move text => .Ai { msg: .PanelTyped { text } } }
+        bind_field(s, mut v)
     }
 }
 
@@ -27,7 +28,7 @@ fn draw_answer(s: State, p: Pal, mut v: ui.View<Msg>) {
         }
         return
     }
-    let gliding = glide(s, "ai_md", s.offset, ui.motion.SWIFT, mut v)
+    let gliding = glide(s, "ai_md", s.offset, motion.SWIFT, mut v)
     let offset = if s.wheel { s.offset } else { gliding }
     let ys: Vec<f32> = []
     let y: f32 = 14.0

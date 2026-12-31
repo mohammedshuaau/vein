@@ -1,0 +1,225 @@
+/// The walk through the user's folders that makes the file index (`FIND-01`..`FIND-04`). It has threads of its own, because a folder can take as
+/// long as it likes to answer: one in a cloud, on a network, or behind a question of the system that nobody has answered yet.
+namespace vein
+
+const FIND_WALK_MAX_DEPTH: u64 = 16
+const FIND_WORKERS: u64 = 4
+/// Folders so near to the beginning are shared out among the threads, so that one large folder does not keep three of them idle.
+const FIND_SHARED_DEPTH: u64 = 2
+/// Added to the number of a walk, among the numbers of everything else that can be stopped.
+pub const FIND_WALKS: u64 = 2_305_843_009_213_693_952
+/// After this the index is made of what was found. Even a slow disk needs less for all that fits into it.
+const FIND_TIME_MAX: u64 = 300_000_000_000
+/// How much later a thread that still waits for a folder is left behind.
+const FIND_GRACE: u64 = 5_000_000_000
+const FIND_TELL_EVERY: u64 = 1_000_000_000
+
+struct WalkRules { excludes: Vec<str>, gitignore: bool, clouds: Clouds, deadline: u64, most: u64 = FIND_MAX_ENTRIES }
+
+struct WalkEntryRec { dir_idx: u32, name: str, size: u64, mtime: i64, flags: u8 }
+
+/// A folder to look into. `at` is its place among the entries. A folder with which the walk begins has none.
+struct WalkItem { path: str, rules: Vec<IgnoreRule> = [], depth: u64 = 0, at: u64 = 0 }
+
+/// What the threads share. It is locked for moments, and never while a folder is read, so that what was found can be taken even when one hangs.
+struct WalkYard {
+    queue: Vec<WalkItem> = []
+    next: u64 = 0
+    /// Threads that may still add to the queue.
+    adding: u64 = 0
+    dirs: Vec<(str, i64)> = []
+    entries: Vec<WalkEntryRec> = []
+    /// Where each thread is, and since when. Empty when it has ended.
+    places: Vec<(str, u64)>
+    ended: u64 = 0
+    cut: FindCut = .No
+    stopped: bool = false
+}
+
+fn no_places() -> Vec<(str, u64)> { [("", 0) for _ in 0..FIND_WORKERS] }
+
+/// Takes plans one after the other until Vein quits. There are two, so that one that hangs does not keep the next from being tried.
+fn run_walkers(home: str, walks: std.sync.Channel<FindPlan>, jobs: std.sync.Channel<Job>, stops: std.sync.Mutex<Vec<u64>>, answers: std.sync.Channel<Answer>, gone: std.sync.WaitFlag)
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, Native } {
+    scope {
+        let a = fork { run_walker(home, walks, jobs, stops, answers) }
+        let b = fork { run_walker(home, walks, jobs, stops, answers) }
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+    }
+    gone.notify_all()
+}
+
+fn run_walker(home: str, walks: std.sync.Channel<FindPlan>, jobs: std.sync.Channel<Job>, stops: std.sync.Mutex<Vec<u64>>, answers: std.sync.Channel<Answer>)
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, Native } {
+    loop {
+        let next: Option<FindPlan> = try walks.recv()
+        let .Some(plan) = move next else { return }
+        if was_stopped(stops, FIND_WALKS + plan.run) { continue }
+        if walk_all(home, plan, FIND_TIME_MAX, stops, answers, jobs) is .Some(idx) { let _ = jobs.send(.Indexed { run: plan.run, roots: plan.roots.clone(), idx }) }
+    }
+}
+
+/// The folders of clouds and networks, as the system names them now.
+fn clouds_here(home: str) -> Clouds needs { Native } {
+    let buf: Vec<u8> = [0u8 for _ in 0..65_536u64]
+    let got = Native.cloud_folders(std.bytes.of_str(home), mut buf.view_of_mut())
+    if got > buf.len() {
+        buf = [0u8 for _ in 0..std.num.min<u64>(got, 1_048_576)]
+        got = Native.cloud_folders(std.bytes.of_str(home), mut buf.view_of_mut())
+    }
+    if got > buf.len() { Clouds {} } else { read_clouds(std.text.from_utf8_lossy(buf.view_of()[0..got])) }
+}
+
+/// Walks through everything that the plan names. Nothing when it was stopped, or when the index was handed over already because a folder did not answer.
+fn walk_all(home: str, plan: FindPlan, limit_ns: u64, stops: std.sync.Mutex<Vec<u64>>, answers: std.sync.Channel<Answer>, jobs: std.sync.Channel<Job>) -> Option<FindIndex>
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, Native } {
+    let began = std.sys.Clock.now()
+    let excludes = [expand(home, plain_folder(e)) for e in plan.excludes if !e.trim().is_empty()]
+    let clouds = clouds_here(home)
+    let rules = WalkRules { excludes: excludes.clone(), gitignore: plan.gitignore, clouds: if plan.clouds { Clouds {} } else { clouds.clone() }, deadline: began + limit_ns }
+    let queue = [WalkItem { path: r.clone() } for r in walk_roots(home, plan.roots, excludes, rules.clouds) if !is_unc_path(r)]
+    let yard = std.sync.Mutex.new<WalkYard>(WalkYard { queue, places: no_places() })
+    let done = std.sync.WaitFlag.new()
+    let handed = false
+    scope {
+        let a = fork { walk_queue(0, rules, yard, done) }
+        let b = fork { walk_queue(1, rules, yard, done) }
+        let c = fork { walk_queue(2, rules, yard, done) }
+        let d = fork { walk_queue(3, rules, yard, done) }
+        while !done.wait_timeout(FIND_TELL_EVERY) {
+            let now = std.sys.Clock.now()
+            if was_stopped(stops, FIND_WALKS + plan.run) { yard.with { mut y => y.stopped = true } }
+            let gone = yard.with { y => y.stopped }
+            if gone || handed { continue }
+            tell_walk(home, plan.run, now, yard, answers)
+            if now > began + limit_ns + FIND_GRACE {
+                handed = true
+                let _ = jobs.send(.Indexed { run: plan.run, roots: plan.roots.clone(), idx: yard.with { mut y => y.cut = .Time; made_index(y, plan.now_s, now - began) } })
+            }
+        }
+        std.tasks.Task.join_ok(move a); std.tasks.Task.join_ok(move b); std.tasks.Task.join_ok(move c); std.tasks.Task.join_ok(move d)
+    }
+    std.sync.WaitFlag.close(move done)
+    let y = std.sync.Mutex.into_inner(move yard)
+    if handed || y.stopped || was_stopped(stops, FIND_WALKS + plan.run) { return .None }
+    .Some(made_index(y, plan.now_s, std.sys.Clock.now() - began))
+}
+
+/// Says how many were found, and the folder in which a thread has been for the longest time.
+fn tell_walk(home: str, run: u64, now: u64, yard: std.sync.Mutex<WalkYard>, answers: std.sync.Channel<Answer>) needs { Native } {
+    let (found, place, since) = yard.with { y =>
+        let oldest = ("", now)
+        for p in y.places { if !p.0.is_empty() && p.1 < oldest.1 { oldest = p.clone() } }
+        (y.entries.len(), oldest.0, oldest.1)
+    }
+    if answers.send(.Told { msg: .Find { msg: .Walking { run, found, place: shorten_home(home, place), waits_s: (now - since) / 1_000_000_000 } } }) is .Ok(_) { Native.post(EV_WORK) }
+}
+
+fn walk_queue(me: u64, rules: WalkRules, yard: std.sync.Mutex<WalkYard>, done: std.sync.WaitFlag) needs { std.sys.Clock, std.sys.Fs, Native } {
+    loop {
+        let (item, more) = yard.with { mut y => y.take_next() }
+        if item is .Some(it) {
+            let _ = walk_folder(it, me, rules, yard)
+            yard.with { mut y => y.adding -= 1 }
+        } else if more { std.sys.Clock.sleep(std.time.millis(2)) } else { break }
+    }
+    let last = yard.with { mut y => y.places[me] = ("", 0); y.ended += 1; y.ended == FIND_WORKERS }
+    if last { done.notify_all() }
+}
+
+/// The next folder, and whether there can be another one later when there is none now.
+fn WalkYard.take_next(mut y: WalkYard) -> (Option<WalkItem>, bool) {
+    if y.stopped || y.next >= y.queue.len() { return (.None, !y.stopped && y.adding > 0) }
+    let it = y.queue[y.next].clone()
+    y.next += 1
+    y.adding += 1
+    (.Some(it), true)
+}
+
+/// Reads one folder and what lies in it, without following links. Returns the time of the newest file, which is the time of a Git folder.
+/// Nothing is asked about the folders in it: each is asked when its own turn comes. So one that never answers holds up only itself, and not its neighbours.
+fn walk_folder(item: WalkItem, me: u64, rules: WalkRules, yard: std.sync.Mutex<WalkYard>) -> i64 needs { std.sys.Clock, std.sys.Fs, Native } {
+    let now = std.sys.Clock.now()
+    let (over, full) = yard.with { mut y => y.arrive(item.path, me, now, now >= rules.deadline) }
+    if over { return 0 }
+    let (size, own_time) = entry_stat(item.path)
+    // What is only in a cloud stays there. Listing it would fetch the list.
+    let here = Native.folder_here(std.bytes.of_str(item.path)) == 1
+    let git = item.depth > 0 && here && has_git_dir(item.path)
+    if item.depth > 0 { yard.with { mut y => y.describe(item.at, size, own_time, git) } }
+    if full || !here || item.depth > FIND_WALK_MAX_DEPTH { return own_time }
+    let latest = own_time
+    let own_rules = item.rules.clone()
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(item.path)
+    let names = listed ?? []
+    if rules.gitignore && (for e in names { if e.name == ".gitignore" { break true } } else { false }) { for r in read_dir_gitignore(item.path) { own_rules.push(r.clone()) } }
+    let found: Vec<WalkEntryRec> = []
+    let inner: Vec<WalkItem> = []
+    for e in names {
+        if e.name.is_empty() || e.kind == .Symlink { continue }
+        let is_dir = e.kind == .Dir
+        if is_dir && (is_default_excluded_dir(e.name) || (e.name.starts_with(".") && !(item.depth == 0 && e.name == ".config"))) { continue }
+        let full_path = join_path(item.path, e.name)
+        if is_dir && rules.clouds.begins_at(full_path) { continue }
+        if is_path_ignored(full_path, e.name, is_dir, own_rules, rules.excludes) { continue }
+        if is_dir {
+            inner.push(WalkItem { path: full_path, rules: own_rules.clone(), depth: item.depth + 1, at: found.len() })
+            found.push(WalkEntryRec { dir_idx: 0, name: e.name.clone(), size: 0, mtime: 0, flags: FIND_FLAG_DIR })
+            continue
+        }
+        let (file_size, mtime) = entry_stat(full_path)
+        if mtime > latest { latest = mtime }
+        found.push(WalkEntryRec { dir_idx: 0, name: e.name.clone(), size: file_size, mtime, flags: 0 })
+    }
+    let shares = item.depth < FIND_SHARED_DEPTH && !git
+    yard.with { mut y => y.take_in(item.path, own_time, found, mut inner, rules.most, shares) }
+    if shares { return latest }
+    for sub in inner {
+        let newest = walk_folder(sub, me, rules, yard)
+        if newest > latest { latest = newest }
+    }
+    if git { yard.with { mut y => y.describe(item.at, size, latest, true) } }
+    latest
+}
+
+/// Notes where a thread is. The first answer says that the walk is over, the second that nothing more fits, so that folders are only described.
+fn WalkYard.arrive(mut y: WalkYard, path: str, me: u64, now: u64, late: bool) -> (bool, bool) {
+    if late && y.cut == .No { y.cut = .Time }
+    y.places[me] = (path.clone(), now)
+    (y.stopped || y.cut == .Time, y.cut == .Full)
+}
+
+/// What a folder is like is known only once it was asked.
+fn WalkYard.describe(mut y: WalkYard, at: u64, size: u64, mtime: i64, git: bool) {
+    y.entries[at].size = size
+    y.entries[at].mtime = mtime
+    if git { y.entries[at].flags = FIND_FLAG_DIR | FIND_FLAG_GIT }
+}
+
+/// Adds a folder with its entries, as far as there is room. `inner` keeps the folders that found a place.
+fn WalkYard.take_in(mut y: WalkYard, dir: str, mtime: i64, found: Vec<WalkEntryRec>, mut inner: Vec<WalkItem>, most: u64, shares: bool) {
+    let id = y.dirs.len().to_u32()
+    y.dirs.push((dir.clone(), mtime))
+    let base = y.entries.len()
+    for f in found {
+        if y.entries.len() >= most { y.cut = .Full; break }
+        y.entries.push(WalkEntryRec { dir_idx: id, ..f.clone() })
+    }
+    for i in mut inner { i.at += base }
+    let end = y.entries.len()
+    inner.retain({ i => i.at < end })
+    if shares { for i in inner { y.queue.push(i.clone()) } }
+}
+
+/// Packs what was found so far.
+fn made_index(y: WalkYard, now_s: u64, took_ns: u64) -> FindIndex {
+    let idx = FindIndex.new()
+    idx.updated_at = now_s
+    idx.cut = y.cut
+    let ids: Vec<u32> = Vec.with_capacity(y.dirs.len())
+    for d in y.dirs { ids.push(idx.add_dir(d.0, d.1)) }
+    for e in y.entries { if !idx.add_entry(ids[e.dir_idx.to_u64()], e.name, e.size, e.mtime, e.flags) && idx.len() >= FIND_MAX_ENTRIES { idx.cut = .Full; break } }
+    idx.build_ms = took_ns / 1_000_000
+    idx
+}

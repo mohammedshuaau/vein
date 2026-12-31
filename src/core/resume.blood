@@ -106,7 +106,5 @@ fn State.summon(mut s: State) {
     // Nothing is read from the disk before the panel stands.
     s.effects.push(.Moment { work: .Front {} }); s.effects.push(.Place); s.effects.push(.ReadSkins); s.effects.push(.ReadLinks); s.effects.push(.ReadSnippets)
     s.effects.push(.ScanApps); s.effects.push(.ScanScripts); s.effects.push(.Ext { work: .Scan })
-    if s.prefs.find_index {
-        s.effects.push(.Find { work: .RefreshIfStale { roots: s.prefs.find_roots.clone(), excludes: s.prefs.find_excludes.clone(), gitignore: s.prefs.find_gitignore, now_s: s.now } })
-    }
+    s.refresh_index()
 }

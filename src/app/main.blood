@@ -156,6 +156,7 @@ fn live(start: Start, query: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.
     let talks = std.sync.Channel.new<AiEffect>(0); defer std.sync.Channel.release(move talks)
     let desk = std.sync.Channel.new<DeskJob>(0); defer std.sync.Channel.release(move desk)
     let controls = std.sync.Channel.new<DeskJob>(0); defer std.sync.Channel.release(move controls)
+    let walks = std.sync.Channel.new<FindPlan>(0); defer std.sync.Channel.release(move walks); let walked = std.sync.WaitFlag.new(); defer std.sync.WaitFlag.close(move walked)
     let jobs = std.sync.Channel.new<Job>(0)
     defer std.sync.Channel.release(move jobs)
     let runs = std.sync.Channel.new<Chore>(0); defer std.sync.Channel.release(move runs)
@@ -203,8 +204,8 @@ fn live(start: Start, query: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.
     let env_vars = std.sys.Env.vars()
     s.reach.bare_windows = bare_windows(env_value(env_vars, "WAYLAND_DISPLAY"), env_value(env_vars, "XDG_CURRENT_DESKTOP"))
     scope {
-        let worker = fork { work(home, path_list, env_vars, jobs, errands, false, answers, find_idx, start == .SelfTest || start == .SelfTestSettings) }
-        let messenger = fork { work(home, path_list, env_vars, errands, errands, true, answers, find_idx, false) }
+        let worker = fork { work(home, path_list, env_vars, jobs, errands, false, answers, find_idx, start == .SelfTest || start == .SelfTestSettings, walks, stops) }
+        let messenger = fork { work(home, path_list, env_vars, errands, errands, true, answers, find_idx, false, walks, stops) }; let indexer = fork { run_walkers(home, walks, jobs, stops, answers, walked) }
         let minder = fork { think(home, path_list, env_vars, minds, answers, find_idx, stops) }
         // A question in the launcher does not wait for one in the Chat window.
         let talker_a = fork { think(home, path_list, env_vars, talks, answers, find_idx, stops) }
@@ -304,8 +305,7 @@ fn live(start: Start, query: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.
         hand_over(saves, mut s)
         std.sync.Channel.close(saves)
         let _ = Native.show_icon(0)
-        std.sync.Channel.close(jobs)
-        std.sync.Channel.close(errands)
+        std.sync.Channel.close(jobs); std.sync.Channel.close(walks); std.sync.Channel.close(errands)
         // Answers that are on their way end now.
         stop_run(stops, ALL_STOPPED)
         std.sync.Channel.close(minds); std.sync.Channel.close(talks); std.sync.Channel.close(desk)
@@ -342,6 +342,9 @@ fn live(start: Start, query: str) -> u8 needs { std.sys.Clock, std.sys.Dns, std.
         std.tasks.Task.join_ok(move looker); std.tasks.Task.join_ok(move syncer); std.tasks.Task.join_ok(move reader)
         std.tasks.Task.join_ok(move filmer)
         keep_last_words(home, answers, mut s)
+        // Everything is written. A folder that never answers must not keep Vein from quitting.
+        if !walked.wait_timeout(2_000_000_000) { Native.leave(code.to_u32()) }
+        std.tasks.Task.join_ok(move indexer)
     }
     code
 }

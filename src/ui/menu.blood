@@ -7,7 +7,7 @@ pub fn draw_menu(s: State, p: Pal, mut v: ui.View<Msg>) {
         v.col("none", ui.Box { h: .Fixed(view_h), align: .Center, justify: .Center }) { mut v => v.text("t", "No action has that name", v.style(type_of(13.0, ui.FACE_REGULAR, p.soft))) }
         return
     }
-    let gliding = glide(s, "menu", s.offset, ui.motion.SWIFT, mut v)
+    let gliding = glide(s, "menu", s.offset, motion.SWIFT, mut v)
     let offset = if s.wheel { s.offset } else { gliding }
     let first = std.num.min<u64>((offset / ACTION_H).to_u64(), s.menu.len() - 1)
     let end = std.num.min<u64>(first + (view_h / ACTION_H).to_u64() + 2, s.menu.len())

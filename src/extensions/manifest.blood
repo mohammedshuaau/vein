@@ -113,7 +113,7 @@ pub fn parse_manifest(folder: str, text: str) -> Option<ExtManifest> {
     }
     .Some(ExtManifest {
         name: name.clone()
-        title: if title.is_empty() { name } else { title }
+        title: if title.is_empty() { name.clone() } else { title }
         version: m.version.trim()
         protocol: m.protocol
         icon: m.icon.trim()

@@ -1,0 +1,117 @@
+/// The walk on a real disk: what it leaves out, how it ends, and what it hands over.
+namespace vein
+
+struct Walked { idx: Option<FindIndex>, told: u64 }
+
+/// Walks as the app does, with a list of walks that are stopped.
+fn walk_with(home: str, plan: FindPlan, limit_ns: u64, stopped: Vec<u64>) -> Walked needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, Native } {
+    let stops = std.sync.Mutex.new<Vec<u64>>(stopped.clone())
+    let answers = std.sync.Channel.new<Answer>(0)
+    let jobs = std.sync.Channel.new<Job>(0)
+    let idx = walk_all(home, plan, limit_ns, stops, answers, jobs)
+    let _ = std.sync.Mutex.into_inner(move stops)
+    std.sync.Channel.release(move jobs)
+    let told: u64 = 0
+    while answers.try_recv() is .Ok(_) { told += 1 }
+    std.sync.Channel.release(move answers)
+    Walked { idx, told }
+}
+
+fn walked(home: str, plan: FindPlan) -> FindIndex needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, Native } { walk_with(home, plan, FIND_TIME_MAX, []).idx ?? FindIndex.new() }
+
+fn holds(idx: FindIndex, name: str) -> bool { for i in 0..idx.len() { if idx.name_str(i) == name { return true } }; false }
+
+test "a folder deep inside is found once, whichever thread comes to it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-walk")?
+        defer { let _ = try dir.close() }
+        let d = dir.path()
+        for a in 0..6u64 { for b in 0..5u64 { std.sys.Fs.make_dir_all("$d/a$a/b$b/c/d")?; for f in 0..4u64 { assert put("$d/a$a/b$b/c/d", "f${a}_${b}_$f.txt", "x") } } }
+        let idx = walked(d, FindPlan { now_s: 1 })
+        assert idx.len() == 6 + 6 * 5 * 3 + 6 * 5 * 4 && idx.cut == .No
+        let seen: Map<str, bool> = Map.new()
+        for i in 0..idx.len() { assert !seen.contains(idx.full_path(i)); seen.insert(idx.full_path(i), true); assert std.sys.Fs.exists(idx.full_path(i)) ?? false }
+    }
+}
+
+test "a Git folder has the time of its newest file, also when it lies at the top" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-walk")?
+        defer { let _ = try dir.close() }
+        let d = dir.path()
+        std.sys.Fs.make_dir_all("$d/repo/.git")?
+        std.sys.Fs.make_dir_all("$d/repo/deep/er")?
+        assert put("$d/repo/deep/er", "new.txt", "x")
+        let idx = walked(d, FindPlan { now_s: 1 })
+        for i in 0..idx.len() { if idx.name_str(i) == "repo" { assert idx.flags[i] & FIND_FLAG_GIT != 0 && idx.mtime[i] >= entry_stat("$d/repo/deep/er/new.txt").1 } }
+        assert holds(idx, "repo") && holds(idx, "new.txt") && !holds(idx, ".git")
+    }
+}
+
+test "a walk without time ends at once and says that it is not complete" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-walk")?
+        defer { let _ = try dir.close() }
+        assert put(dir.path(), "a.txt", "x")
+        let .Some(idx) = walk_with(dir.path(), FindPlan { now_s: 1 }, 0, []).idx else { assert false; return }
+        assert idx.cut == .Time && idx.stats().cut == .Time
+    }
+}
+
+test "a walk that was stopped hands over nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-walk")?
+        defer { let _ = try dir.close() }
+        assert put(dir.path(), "a.txt", "x")
+        assert walk_with(dir.path(), FindPlan { run: 3, now_s: 1 }, FIND_TIME_MAX, [FIND_WALKS + 3]).idx is .None
+        assert walk_with(dir.path(), FindPlan { run: 3, now_s: 1 }, FIND_TIME_MAX, [ALL_STOPPED]).idx is .None
+        // The numbers of other things that can be stopped are not meant.
+        assert walk_with(dir.path(), FindPlan { run: 3, now_s: 1 }, FIND_TIME_MAX, [3, FIND_WALKS + 2, EXT_CALLS + 3]).idx is .Some(_)
+    }
+}
+
+test "folders that are gone or empty end the walk like any other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-walk")?
+        defer { let _ = try dir.close() }
+        let d = dir.path()
+        assert walked(d, FindPlan { now_s: 1 }).len() == 0
+        assert walked(d, FindPlan { roots: ["$d/gone"], now_s: 1 }).len() == 0 && walked("", FindPlan { now_s: 1 }).len() == 0
+    }
+}
+
+test "the system names its clouds, and a folder that is here is here" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-walk")?
+        defer { let _ = try dir.close() }
+        let d = dir.path()
+        assert put(d, "a.txt", "x")
+        assert Native.folder_here(std.bytes.of_str(d)) == 1
+        for no in ["$d/a.txt", "$d/gone", "", "x".repeat(70_000)] { assert Native.folder_here(std.bytes.of_str(no)) == 0 }
+        for a in clouds_here(d).away { assert is_abs_path(a) }
+        // Too little room gives the length and writes nothing beyond it.
+        let small: [u8; 0] = []
+        let all = Native.cloud_folders(std.bytes.of_str(d), mut small)
+        let buf: Vec<u8> = [7u8 for _ in 0..all + 8]
+        assert Native.cloud_folders(std.bytes.of_str(d), mut buf.view_of_mut()) == all
+        for i in all..all + 8 { assert buf[i] == 7 }
+    }
+}
+
+test "folders have their size and time, also when the index is full" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let dir = std.r#test.TempDir.with_prefix("vein-walk")?
+        defer { let _ = try dir.close() }
+        let d = dir.path()
+        for i in 0..8u64 { std.sys.Fs.make_dir_all("$d/a$i/b/c/d")?; assert put("$d/a$i/b", "x.txt", "x") }
+        for most in [FIND_MAX_ENTRIES, 12u64] {
+            let yard = std.sync.Mutex.new<WalkYard>(WalkYard { queue: [WalkItem { path: d.clone() }], places: no_places() })
+            let done = std.sync.WaitFlag.new()
+            walk_queue(0, WalkRules { excludes: [], gitignore: true, clouds: Clouds {}, deadline: std.sys.Clock.now() + FIND_TIME_MAX, most }, yard, done)
+            std.sync.WaitFlag.close(move done)
+            let y = std.sync.Mutex.into_inner(move yard)
+            assert y.entries.len() == std.num.min<u64>(most, 8 * 5) && (y.cut == .Full) == (most == 12)
+            for e in y.entries { assert e.mtime > 0 }
+        }
+    }
+}

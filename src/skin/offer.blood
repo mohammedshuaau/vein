@@ -40,7 +40,7 @@ fn tidy_offer(o: SkinOffer) -> SkinOffer {
     SkinOffer {
         version: one_line(shorten(o.version.trim(), 40)), description: description.clone(), author: author.clone()
         keywords: [one_line(shorten(o.keywords[i], 40)) for i in 0..std.num.min<u64>(o.keywords.len(), 16)], digest: lower(o.digest), commit: lower(o.commit)
-        preview: .Some(Skin { name: o.name.clone(), author, description, ..o.preview ?? Skin {} }.sane()), ..o.clone()
+        preview: .Some(Skin { name: o.name.clone(), author, description, ..o.preview.clone() ?? Skin {} }.sane()), ..o.clone()
     }
 }
 

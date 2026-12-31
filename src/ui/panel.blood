@@ -20,7 +20,7 @@ pub fn draw_panel(s: State, glass: bool, mut v: ui.View<Msg>) {
             border_w: rim_w, border: .Some(rim_c), ..base
         }
     })
-    let glided = glide(s, "height", s.panel_h(), ui.motion.GLIDE, mut v)
+    let glided = glide(s, "height", s.panel_h(), motion.GLIDE, mut v)
     let h = if s.hugs_panel() || glided > s.frame_h() { s.frame_h() } else { glided }
     let bottom_bar = k.bar_position == "bottom" && s.open()
     v.col("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -41,60 +41,73 @@ pub fn draw_panel(s: State, glass: bool, mut v: ui.View<Msg>) {
     bind(s, mut v)
 }
 
-/// Every key the panel knows. Those that depend on what shows are bound only then.
-fn bind(s: State, mut v: ui.View<Msg>) {
-    v.key(.Hotkey { id: 1 }, ui.Mods {}, .Summon)
-    v.key(.Escape, ui.Mods {}, .Escape)
-    v.key(.Enter, ui.Mods {}, .Run)
-    v.key(.Enter, ui.Mods { cmd: true }, .RunAlt)
-    v.key(.Down, ui.Mods {}, .Move { by: 1 })
-    v.key(.Up, ui.Mods {}, .Move { by: -1 })
-    v.key(.Down, ui.Mods { opt: true }, .Polish { msg: .JumpSection { by: 1 } })
-    v.key(.Up, ui.Mods { opt: true }, .Polish { msg: .JumpSection { by: -1 } })
-    v.key(.PageDown, ui.Mods {}, .Polish { msg: .PageBy { by: 1 } })
-    v.key(.PageUp, ui.Mods {}, .Polish { msg: .PageBy { by: -1 } })
-    v.key(.Down, ui.Mods { cmd: true }, .Jump { last: true })
-    v.key(.Up, ui.Mods { cmd: true }, .Jump { last: false })
-    v.key(.Tab, ui.Mods {}, if s.page == .List && is_path(s.query) { .Complete } else { .Move { by: 1 } })
-    v.key(.Tab, ui.Mods { shift: true }, .Move { by: -1 })
-    v.key(.Char { ch: 'n' }, ui.Mods { ctrl: true }, .Move { by: 1 })
-    v.key(.Char { ch: 'p' }, ui.Mods { ctrl: true }, .Move { by: -1 })
+/// A key of the panel and what it does.
+struct PanelKey { key: ui.KeyIn, mods: ui.Mods, msg: Msg }
+
+fn add(mut out: Vec<PanelKey>, key: ui.KeyIn, mods: ui.Mods, move msg: Msg) { out.push(PanelKey { key, mods, msg }) }
+
+/// Every key the panel knows. Those that depend on what shows are there only then.
+fn panel_keys(s: State) -> Vec<PanelKey> {
+    let out: Vec<PanelKey> = []
+    add(mut out, .Hotkey { id: 1 }, ui.Mods {}, .Summon)
+    add(mut out, .Escape, ui.Mods {}, .Escape)
+    add(mut out, .Enter, ui.Mods {}, .Run)
+    add(mut out, .Enter, ui.Mods { cmd: true }, .RunAlt)
+    add(mut out, .Down, ui.Mods {}, .Move { by: 1 })
+    add(mut out, .Up, ui.Mods {}, .Move { by: -1 })
+    add(mut out, .Down, ui.Mods { opt: true }, .Polish { msg: .JumpSection { by: 1 } })
+    add(mut out, .Up, ui.Mods { opt: true }, .Polish { msg: .JumpSection { by: -1 } })
+    add(mut out, .PageDown, ui.Mods {}, .Polish { msg: .PageBy { by: 1 } })
+    add(mut out, .PageUp, ui.Mods {}, .Polish { msg: .PageBy { by: -1 } })
+    add(mut out, .Down, ui.Mods { cmd: true }, .Jump { last: true })
+    add(mut out, .Up, ui.Mods { cmd: true }, .Jump { last: false })
+    add(mut out, .Tab, ui.Mods {}, if s.page == .List && is_path(s.query) { .Complete } else { .Move { by: 1 } })
+    add(mut out, .Tab, ui.Mods { shift: true }, .Move { by: -1 })
+    add(mut out, .Char { ch: 'n' }, ui.Mods { ctrl: true }, .Move { by: 1 })
+    add(mut out, .Char { ch: 'p' }, ui.Mods { ctrl: true }, .Move { by: -1 })
     if s.prefs.key_mode == "emacs" {
-        v.key(.Char { ch: 'a' }, ui.Mods { ctrl: true }, .Jump { last: false })
-        v.key(.Char { ch: 'e' }, ui.Mods { ctrl: true }, .Jump { last: true })
+        add(mut out, .Char { ch: 'a' }, ui.Mods { ctrl: true }, .Jump { last: false })
+        add(mut out, .Char { ch: 'e' }, ui.Mods { ctrl: true }, .Jump { last: true })
     } else if s.prefs.key_mode == "vim" {
-        v.key(.Char { ch: 'j' }, letter_mods(), .Move { by: 1 })
-        v.key(.Char { ch: 'k' }, letter_mods(), .Move { by: -1 })
-        v.key(.Char { ch: 'h' }, letter_mods(), .Step { by: -1 })
-        v.key(.Char { ch: 'l' }, letter_mods(), .Step { by: 1 })
+        add(mut out, .Char { ch: 'j' }, letter_mods(), .Move { by: 1 })
+        add(mut out, .Char { ch: 'k' }, letter_mods(), .Move { by: -1 })
+        add(mut out, .Char { ch: 'h' }, letter_mods(), .Step { by: -1 })
+        add(mut out, .Char { ch: 'l' }, letter_mods(), .Step { by: 1 })
     }
     let ext_lr = s.page == .Ext && (s.ext_top_view() is .Some(.Grid { .. }) || s.ext_top_view() is .Some(.Form { .. }))
     if s.day.month is .Some(_) || (s.at_home() && (s.tile is .Some(_) || s.widget is .Some(_))) || ext_lr || (s.page == .Arguments && choosing(s)) || (s.page == .List && s.skin.layout == "grid" && s.query.is_empty()) {
-        v.key(.Left, ui.Mods {}, .Step { by: -1 })
-        v.key(.Right, ui.Mods {}, .Step { by: 1 })
+        add(mut out, .Left, ui.Mods {}, .Step { by: -1 })
+        add(mut out, .Right, ui.Mods {}, .Step { by: 1 })
     }
-    if s.page == .List && s.place != .Home && s.query.is_empty() { v.key(.Backspace, ui.Mods {}, .Back) }
-    if s.page == .Output || (s.page == .Ai && !s.can_follow_up() && !s.ai.panel_waiting) || (s.page == .Picture && !s.output.is_empty()) { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyOutput) }
-    if s.page == .Ext && s.ext_top_view() is .Some(.Detail { .. }) { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Ext { msg: .CopyDetail }) }
+    if s.page == .List && s.place != .Home && s.query.is_empty() { add(mut out, .Backspace, ui.Mods {}, .Back) }
+    if s.page == .Output || (s.page == .Ai && !s.can_follow_up() && !s.ai.panel_waiting) || (s.page == .Picture && !s.output.is_empty()) { add(mut out, .Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyOutput) }
+    if s.page == .Ext && s.ext_top_view() is .Some(.Detail { .. }) { add(mut out, .Char { ch: 'c' }, ui.Mods { cmd: true }, .Ext { msg: .CopyDetail }) }
     let digits: [u32; 9] = ['1', '2', '3', '4', '5', '6', '7', '8', '9']
     let tiles = s.tiles()
-    for i in 0..std.num.min<u64>(tiles.len(), 9) { v.key(.Char { ch: digits[i] }, ui.Mods { cmd: true }, .Go { place: tiles[i] }) }
-    v.key(.Char { ch: '0' }, ui.Mods { cmd: true }, .Panel { msg: .Reset })
-    v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .OpenSettings)
-    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true, shift: true }, .Quick { deed: .Favour })
-    for i in 0..s.prefs.shortcuts.len() { v.key(.Hotkey { id: SHORTCUT_ID + i.to_u32() }, ui.Mods {}, .HotKey { at: i }) }
+    for i in 0..std.num.min<u64>(tiles.len(), 9) { add(mut out, .Char { ch: digits[i] }, ui.Mods { cmd: true }, .Go { place: tiles[i] }) }
+    add(mut out, .Char { ch: '0' }, ui.Mods { cmd: true }, .Panel { msg: .Reset })
+    add(mut out, .Char { ch: ',' }, ui.Mods { cmd: true }, .OpenSettings)
+    add(mut out, .Char { ch: 'f' }, ui.Mods { cmd: true, shift: true }, .Quick { deed: .Favour })
+    for i in 0..s.prefs.shortcuts.len() { add(mut out, .Hotkey { id: SHORTCUT_ID + i.to_u32() }, ui.Mods {}, .HotKey { at: i }) }
     if s.place == .Clipboard {
-        v.key(.Char { ch: 'y' }, ui.Mods { cmd: true }, .Quick { deed: .Preview })
-        v.key(.Char { ch: '.' }, ui.Mods { cmd: true }, .Quick { deed: .Pin })
-        v.key(.Char { ch: 'x' }, ui.Mods { ctrl: true }, .Quick { deed: .DeleteClip })
+        add(mut out, .Char { ch: 'y' }, ui.Mods { cmd: true }, .Quick { deed: .Preview })
+        add(mut out, .Char { ch: '.' }, ui.Mods { cmd: true }, .Quick { deed: .Pin })
+        add(mut out, .Char { ch: 'x' }, ui.Mods { ctrl: true }, .Quick { deed: .DeleteClip })
     } else {
-        v.key(.Char { ch: 'y' }, ui.Mods { cmd: true }, .Quick { deed: .PreviewFile })
+        add(mut out, .Char { ch: 'y' }, ui.Mods { cmd: true }, .Quick { deed: .PreviewFile })
     }
-    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Menu)
-    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true, opt: true }, .Quick { deed: .CopyPath })
-    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true }, .Quick { deed: .CopyName })
-    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Hide)
+    add(mut out, .Char { ch: 'k' }, ui.Mods { cmd: true }, .Menu)
+    add(mut out, .Char { ch: 'c' }, ui.Mods { cmd: true, opt: true }, .Quick { deed: .CopyPath })
+    add(mut out, .Char { ch: 'c' }, ui.Mods { cmd: true, shift: true }, .Quick { deed: .CopyName })
+    add(mut out, .Char { ch: 'w' }, ui.Mods { cmd: true }, .Hide)
+    out
 }
+
+fn bind(s: State, mut v: ui.View<Msg>) { for k in panel_keys(s) { v.key(k.key, k.mods, k.msg.clone()) } }
+
+/// The same keys for the field that was drawn just before. Without this a field with the cursor in it keeps the arrows, Backspace and others to itself,
+/// and the list cannot be reached any more. Every field of the panel needs it.
+fn bind_field(s: State, mut v: ui.View<Msg>) { for k in panel_keys(s) { v.on_key(k.key, k.mods, k.msg.clone()) } }
 
 fn rule(mut v: ui.View<Msg>, key: str, k: Skin, p: Pal) {
     if !k.lines { return }
@@ -148,6 +161,7 @@ fn draw_head(s: State, p: Pal, mut v: ui.View<Msg>) {
         })
         v.field("query", sign.hint, s.query, ui.FieldSpec { h: .Fixed(k.query * 1.3), style: st }) { move text => .Typed { text } }
         name_field(mut v, sayable(sign.hint))
+        bind_field(s, mut v)
         if !s.open() {
             v.text("browse", "Browse", v.style(type_of(12.5, k.face(ui.FACE_MEDIUM), p.faint)))
             caps(mut v, "down", "", ["↓"], 4.0, p)
@@ -184,6 +198,7 @@ fn draw_menu_field(s: State, p: Pal, mut v: ui.View<Msg>) {
         caret_ink: .Some(p.accent), bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 2.0, top: 0.0, right: 0.0, bottom: 0.0 }, border: .Some(ui.Color.clear())
     })
     v.field("action", "Find an action", s.menu_query, ui.FieldSpec { h: .Fixed(k.query * 1.1), style: st }) { move text => .MenuTyped { text } }
+    bind_field(s, mut v)
 }
 
 fn draw_foot(s: State, p: Pal, mut v: ui.View<Msg>) {

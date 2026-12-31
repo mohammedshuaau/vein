@@ -1,6 +1,6 @@
 # The Blood kit
 
-Write a Vein extension in the language Vein is written in. One file, `vein_ext.blood`, for Blood 0.0.22. It turns lists, grids, forms and "done" into the lines that Vein reads. The loop around it is yours.
+Write a Vein extension in the language Vein is written in. One file, `vein_ext.blood`, for Blood 0.0.28. It turns lists, grids, forms and "done" into the lines that Vein reads. The loop around it is yours.
 
 ## Test
 ```sh

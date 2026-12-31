@@ -9,7 +9,8 @@ fn State.start_over(mut s: State, reason: str) {
     if s.tools.focus.active { s.effects.push(.Tools { work: .SetFocusApps { apps: [] } }) }
     s.effects.push(.WatchClips { on: false })
     s.end_deleting(true)
-    // An index that was being built meanwhile is written at its end, so it goes on the thread that builds it.
+    // One that is being built now must not come back.
+    s.end_walk()
     s.effects.push(.Find { work: .Delete })
     for watch in s.automations.devices.clone() { s.cancel_device(watch.source) }
     s.manager = Manager { gone: s.manager.gone.clone(), gone_count: s.manager.gone_count }

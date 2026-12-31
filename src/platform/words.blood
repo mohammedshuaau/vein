@@ -6,6 +6,15 @@ pub fn show_in_files() -> str {
     match std.os.target() { .MacOs => "Show in Finder", .Windows => "Show in Explorer", _ => "Show in Files" }
 }
 
+/// What the index leaves out until the user wants it, by the names that people know.
+pub fn cloud_words() -> str {
+    match std.os.target() {
+        .MacOs => "iCloud, Google Drive, network disks. No file is downloaded"
+        .Windows => "OneDrive, iCloud and the like. No file is downloaded"
+        _ => "Mounted clouds and network disks. Slow ones take a while"
+    }
+}
+
 /// A held key and a letter in a sentence. Signs stand close together, words need something between.
 pub fn together(k: HeldKey, letter: str) -> str { if std.os.target() is .MacOs { "${held(k)}$letter" } else { "${held(k)}+$letter" } }
 

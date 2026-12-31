@@ -5,9 +5,9 @@ fn draw_list(s: State, p: Pal, mut v: ui.View<Msg>) {
     if s.skin.layout == "grid" { draw_grid(s, p, mut v); return }
     let view_h = s.list_h()
     let k = s.skin.clone()
-    let gliding = glide(s, "offset", s.offset, ui.motion.SWIFT, mut v)
+    let gliding = glide(s, "offset", s.offset, motion.SWIFT, mut v)
     let offset = if s.wheel { s.offset } else { gliding }
-    let pick_y = glide(s, "pick", s.row_y(s.sel), ui.motion.SWIFT, mut v) + LIST_PAD - offset
+    let pick_y = glide(s, "pick", s.row_y(s.sel), motion.SWIFT, mut v) + LIST_PAD - offset
     let clip = v.style(ui.Style { clip_children: true })
     let list_active = s.tile is .None && s.widget is .None
     v.stack("list", ui.Box { w: .Fill, h: .Fixed(view_h), style: clip }) { mut v =>
@@ -64,7 +64,7 @@ fn draw_grid(s: State, p: Pal, mut v: ui.View<Msg>) {
     if lines.is_empty() { return }
     let view_h = s.list_h()
     let k = s.skin.clone()
-    let gliding = glide(s, "offset", s.offset, ui.motion.SWIFT, mut v)
+    let gliding = glide(s, "offset", s.offset, motion.SWIFT, mut v)
     let offset = if s.wheel { s.offset } else { gliding }
     let first = lines.len() - 1
     while first > 0 && lines[first].y + LIST_PAD > offset { first -= 1 }

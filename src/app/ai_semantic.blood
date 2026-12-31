@@ -48,6 +48,8 @@ fn build_semantic_worker(
     for f in texts_to_embed(home, find_idx) {
         if stopped(0) { return .AiKeyStatus { has_key: Map.new() } }
         if next.docs.len() + docs.len() >= SEMANTIC_BUILD_LIMIT { break }
+        // What is only in a cloud stays there.
+        if Native.file_here(std.bytes.of_str(f.0)) != 1 { continue }
         let start = read_start(f.0, SEMANTIC_READ)
         // A letter can be cut at the end of what was read.
         let text = std.text.from_utf8_lossy(start.view_of()).trim()

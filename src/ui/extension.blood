@@ -26,6 +26,7 @@ pub fn draw_ext_head(s: State, p: Pal, mut v: ui.View<Msg>) {
                 caret_ink: .Some(p.accent), bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 2.0, top: 0.0, right: 0.0, bottom: 0.0 }, border: .Some(ui.Color.clear())
             })
             v.field("ext_query", hint, frame.query, ui.FieldSpec { h: .Fixed(s.skin.query * 1.15), style: field_st }) { move text => .Ext { msg: .Typed { text } } }
+            bind_field(s, mut v)
         }
         .Detail { title, .. } | .Form { title, .. } => {
             let shown = if title.is_empty() { sess.ext.title } else { title }
@@ -86,9 +87,9 @@ fn draw_ext_list(s: State, frame: ExtFrame, empty: str, view_h: f32, p: Pal, mut
         return
     }
     let row_h = s.skin.row
-    let gliding = glide(s, "ext_off", frame.offset, ui.motion.SWIFT, mut v)
+    let gliding = glide(s, "ext_off", frame.offset, motion.SWIFT, mut v)
     let offset = if s.wheel { frame.offset } else { gliding }
-    let pick_y = glide(s, "ext_pick", frame.sel.to_f32() * row_h, ui.motion.SWIFT, mut v) + LIST_PAD - offset
+    let pick_y = glide(s, "ext_pick", frame.sel.to_f32() * row_h, motion.SWIFT, mut v) + LIST_PAD - offset
     let clip = v.style(ui.Style { clip_children: true })
     v.stack("ext_list", ui.Box { w: .Fill, h: .Fixed(view_h), style: clip }) { mut v =>
         let pick = v.style(ui.Style { bg: .Some(p.pick), radius: s.skin.pick_radius, corners: .Squircle })
@@ -145,7 +146,7 @@ fn draw_ext_detail(s: State, frame: ExtFrame, view_h: f32, p: Pal, mut v: ui.Vie
         }
         return
     }
-    let gliding = glide(s, "ext_md", frame.offset, ui.motion.SWIFT, mut v)
+    let gliding = glide(s, "ext_md", frame.offset, motion.SWIFT, mut v)
     let offset = if s.wheel { frame.offset } else { gliding }
     let ys: Vec<f32> = []
     let y: f32 = 14.0
@@ -212,7 +213,7 @@ fn draw_ext_grid(s: State, frame: ExtFrame, empty: str, columns: u64, view_h: f3
     let n_rows = (items.len() + cols - 1) / cols
     let card_h: f32 = 108.0
     let row_h = GRID_ROW_H
-    let gliding = glide(s, "ext_goff", frame.offset, ui.motion.SWIFT, mut v)
+    let gliding = glide(s, "ext_goff", frame.offset, motion.SWIFT, mut v)
     let offset = if s.wheel { frame.offset } else { gliding }
     let first = if offset > LIST_PAD { std.num.min<u64>(((offset - LIST_PAD) / row_h).to_u64(), n_rows - 1) } else { 0 }
     let end = std.num.min<u64>(first + (view_h / row_h).to_u64() + 2, n_rows)
@@ -257,7 +258,7 @@ fn draw_ext_form(s: State, frame: ExtFrame, fields: Vec<ExtField>, view_h: f32, 
         bg: .Some(p.chip), radius: 8.0, corners: .Squircle, pad: ui.Insets.xy(10.0, 6.0), border_w: 1.0, border: .Some(p.rim)
     })
     // A long form scrolls to the field in use. All fields stay drawn, so that the next one can take the keyboard at once.
-    let gliding = glide(s, "ext_form", frame.offset, ui.motion.SWIFT, mut v)
+    let gliding = glide(s, "ext_form", frame.offset, motion.SWIFT, mut v)
     let offset = if s.wheel { frame.offset } else { gliding }
     let at = ui.ListAt { first: 0, end: fields.len(), anchor: 0, top: EXT_FORM_PAD - offset, sticky: .None, count: fields.len() }
     v.list("ext_form", ui.Box { w: .Fill, h: .Fixed(view_h), pad: ui.Insets.xy(20.0, 0.0), style: v.style(ui.Style { clip_children: true }) }, at) { mut v =>
@@ -288,6 +289,7 @@ fn draw_ext_form(s: State, frame: ExtFrame, fields: Vec<ExtField>, view_h: f32, 
                     let hint = if f.placeholder.is_empty() { f.title } else { f.placeholder }
                     v.field("ef$i", hint, cur, ui.FieldSpec { h: .Fixed(34.0), style: field_st }) { move text => .Ext { msg: .FormValue { at: i, text } } }
                     name_field(mut v, f.title)
+                    bind_field(s, mut v)
                 }
             }
         }

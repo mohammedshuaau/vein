@@ -188,19 +188,25 @@ static void emoji(void) {
         && nothing("emoji:\xe4\xbd\xa0") && nothing("emoji:\xf0\x9f\x98\x80\xf0\x9f\x98\x80") && nothing("emoji:\xf0\x9f\x98\x80" "a") && nothing("emoji:\xf3\xb0\x80\x80"));
     memset(target, 'x', sizeof target); memcpy(target, "emoji:", 6); check("nor what is too long, or has too little room", vein_app_picture((const uint8_t *)target, 6 + 65, 64, dots, sizeof dots) == 0 && vein_app_picture(T("emoji:\xf0\x9f\x98\x80"), 64, dots, 64 * 64 * 4 - 1) == 0);
     for (int i = 0; i < 100; i++) { snprintf(target, sizeof target, "emoji:%s", faces[i % 3]); picture(target, 64); }
-    // The font cache may grow at first. What still grows in the last round would be a leak.
-    PROCESS_MEMORY_COUNTERS_EX m = { 0 }, m2 = { 0 }; int clean = 1;
-    for (int round = 0; round < 3; round++) {
+    // Memory wanders by some 5 MB as Windows gives it back when it likes: in 40,000 emoji it began at 34 MB, stayed between 31 and 37, and ended at 35. So the
+    // average of the later rounds is compared with that of the earlier ones. One picture forgotten for each emoji would be over 50 MB here. The font
+    // cache may grow in the first round, which does not count. EMOJI_ROUNDS and EMOJI_EACH make it longer.
+    const char *more = getenv("EMOJI_ROUNDS"), *many = getenv("EMOJI_EACH"); int rounds = more ? atoi(more) : 13, each = many ? atoi(many) : 500, clean = 1;
+    double early = 0, late = 0; int early_n = 0, late_n = 0; PROCESS_MEMORY_COUNTERS_EX m = { 0 };
+    for (int round = 0; round < rounds; round++) {
         DWORD handles, later, gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS), user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS); int got = 0;
-        GetProcessHandleCount(GetCurrentProcess(), &handles); GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m); double began = now();
-        for (int i = 0; i < 2000; i++) { snprintf(target, sizeof target, "emoji:%s", faces[i % 3]); got += picture(target, 64) != 0; }
-        double took = now() - began; GetProcessHandleCount(GetCurrentProcess(), &later); GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m2, sizeof m2);
+        GetProcessHandleCount(GetCurrentProcess(), &handles); double began = now();
+        for (int i = 0; i < each; i++) { snprintf(target, sizeof target, "emoji:%s", faces[i % 3]); got += picture(target, 64) != 0; }
+        double took = now() - began; GetProcessHandleCount(GetCurrentProcess(), &later); GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m);
         DWORD gdi2 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS), user2 = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
-        printf("--   2,000 emoji: %d drawn, %.2f ms each, GDI %lu to %lu, USER %lu to %lu, handles %lu to %lu, memory %llu to %llu KB\n",
-            got, took / 2000, gdi, gdi2, user, user2, handles, later, (unsigned long long)m.PrivateUsage / 1024, (unsigned long long)m2.PrivateUsage / 1024);
-        clean &= got == 2000 && gdi2 <= gdi + 2 && user2 <= user + 2 && later <= handles + 20;
+        printf("--   %d emoji: %d drawn, %.2f ms each, GDI %lu to %lu, USER %lu to %lu, handles %lu to %lu, memory %llu KB\n",
+            each, got, took / each, gdi, gdi2, user, user2, handles, later, (unsigned long long)m.PrivateUsage / 1024);
+        clean &= got == each && gdi2 <= gdi + 2 && user2 <= user + 2 && later <= handles + 20;
+        if (round > rounds / 2) { late += (double)m.PrivateUsage; late_n++; } else if (round > 0) { early += (double)m.PrivateUsage; early_n++; }
     }
-    check("2,000 emoji leave nothing behind", clean && m2.PrivateUsage < m.PrivateUsage + (1 << 20));
+    early /= early_n ? early_n : 1; late /= late_n ? late_n : 1;
+    printf("--   memory on average: %.0f KB in the first half, %.0f KB in the second\n", early / 1024, late / 1024);
+    check("thousands of emoji leave nothing behind", clean && early_n && late_n && late < early + 4 * (1 << 20));
 }
 
 // Draws something into `dots`, on the grey of a taskbar.

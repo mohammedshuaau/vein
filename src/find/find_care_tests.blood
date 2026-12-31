@@ -26,8 +26,8 @@ test "only the home folder itself is written short" {
 }
 
 test "a folder inside another one is not indexed twice" {
-    assert resolve_find_roots("/home/u", ["~/Documents", "~/Documents/", "~/Documents/Work", "~/Doc"]) == ["/home/u/Documents", "/home/u/Doc"]
-    assert resolve_find_roots("/home/u", []) == ["/home/u"]
+    assert walk_roots("/home/u", ["~/Documents", "~/Documents/", "~/Documents/Work", "~/Doc"], [], Clouds {}) == ["/home/u/Documents", "/home/u/Doc"]
+    assert walk_roots("/home/u", [], [], Clouds {}) == ["/home/u"]
 }
 
 test "a flight is only the one that was asked for" {
