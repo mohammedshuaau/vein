@@ -2,7 +2,7 @@
 namespace vein
 
 /// The version, as scripts, extensions and themes are told it. Everything else in the app reads it from here.
-pub const VERSION_LINE: str = "VEIN_VERSION=0.53.1"
+pub const VERSION_LINE: str = "VEIN_VERSION=0.53.2"
 
 pub fn vein_version() -> str { VERSION_LINE[13..VERSION_LINE.len()].clone() }
 

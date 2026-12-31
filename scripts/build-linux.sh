@@ -1,11 +1,11 @@
 #!/bin/sh
-# Builds Vein and a portable AppDir bundle on Linux. Needs Blood 0.0.28, Clang 19 or newer, wgpu-native 29 in /usr/local, and on Ubuntu:
+# Builds Vein and a portable AppDir bundle on Linux. Needs Blood 0.0.29, Clang 19 or newer, wgpu-native 29 in /usr/local, and on Ubuntu:
 # libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libharfbuzz-dev libfreetype-dev libfontconfig-dev mesa-vulkan-drivers
 set -eu
 cd "$(dirname "$0")/.."
 rm -f build/Vein.AppDir/usr/share/applications/vein.desktop
 mkdir -p build/Vein.AppDir/usr/bin build/Vein.AppDir/usr/share/applications build/Vein.AppDir/usr/share/doc/vein
-# Blood 0.0.22 could not compile its own windows for Linux without this: it switched off inline assembly, which they need. Blood 0.0.28 builds without it too.
+# Blood 0.0.22 could not compile its own windows for Linux without this: it switched off inline assembly, which they need. Since 0.0.28 it builds without it too.
 real="${BLOOD_CC:-clang}"
 # The tests are run with this very wrapper as BLOOD_CC. Wrapping it again would make it call itself for ever.
 case "$real" in "$PWD/build/cc"|build/cc|./build/cc) real=clang ;; esac

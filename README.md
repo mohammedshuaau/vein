@@ -68,7 +68,7 @@ You need macOS 15 or newer and a Mac with an Apple chip (M1 or later).
    ```sh
    xcode-select --install
    ```
-2. Install [Blood](https://blood-lang.org), the language that Vein is written in. Vein uses version 0.0.28 and fetches it by itself if yours is another one
+2. Install [Blood](https://blood-lang.org), the language that Vein is written in. Vein uses version 0.0.29 and fetches it by itself if yours is another one
    ```sh
    curl -fsSL https://blood-lang.org/install.sh | sh
    export PATH="$HOME/.blood/bin:$PATH"
@@ -94,10 +94,10 @@ You need Windows 11 on an Intel or AMD processor from about 2013 or newer.
    ```
    Not clang 23.1.0 to 23.1.7: Blood warns that they can make mistakes
 2. Install the [Build Tools for Visual Studio 2022](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022) with **Desktop development with C++**
-3. Install [Blood](https://blood-lang.org) 0.0.28. In PowerShell:
+3. Install [Blood](https://blood-lang.org) 0.0.29. In PowerShell:
    ```powershell
-   curl.exe -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.ps1
-   powershell -ExecutionPolicy Bypass -File install.ps1 -Version 0.0.28
+   curl.exe -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.29/tools/install/install.ps1
+   powershell -ExecutionPolicy Bypass -File install.ps1 -Version 0.0.29
    ```
 4. Open a **new** PowerShell window, get Vein and build it
    ```powershell
@@ -125,7 +125,7 @@ You need a release that brings clang 19 or newer, and a processor from about 201
    sudo unzip -o wgpu-linux-x86_64-release.zip 'lib/*' 'include/*' -d /usr/local
    sudo ldconfig
    ```
-3. Install [Blood](https://blood-lang.org). Vein uses version 0.0.28 and fetches it by itself if yours is another one
+3. Install [Blood](https://blood-lang.org). Vein uses version 0.0.29 and fetches it by itself if yours is another one
    ```sh
    curl -fsSL https://blood-lang.org/install.sh | sh
    export PATH="$HOME/.blood/bin:$PATH"

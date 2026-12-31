@@ -1,4 +1,4 @@
-/// Self-tests for the Blood 0.0.28 Vein extension kit (`EXT-30`).
+/// Self-tests for the Blood 0.0.29 Vein extension kit (`EXT-30`).
 namespace vein_ext
 
 test "Blood extension kit encodes list, grid, form, and done replies" {
