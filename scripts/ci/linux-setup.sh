@@ -12,7 +12,10 @@ sudo cp -R "$room/lib" "$room/include" /usr/local/
 sudo ldconfig
 rm -rf "$room"
 python3 scripts/ci/tools.py blood "$blood"
-# Everything here calls it clang.
-sudo update-alternatives --install /usr/local/bin/clang clang /usr/bin/clang-19 100
+# Everything here calls it clang. GitHub's Ubuntu has an older one of that name, and /usr/local/bin comes before it. A plain link, because
+# update-alternatives knows only one clang and would keep the older.
+sudo ln -sf /usr/bin/clang-19 /usr/local/bin/clang
+hash -r
 clang --version | head -1
+case "$(clang -dumpversion)" in 19.*) ;; *) echo "clang is not version 19"; exit 1 ;; esac
 if [ -n "${GITHUB_PATH:-}" ]; then echo "$blood" >> "$GITHUB_PATH"; fi
