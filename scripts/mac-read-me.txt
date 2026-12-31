@@ -1,0 +1,26 @@
+VEIN for Mac
+
+Hello, and thank you for trying it.
+
+HOW TO START
+1. Drag Vein into your Applications folder.
+2. Open it. Your Mac will say that it cannot check Vein, because it is not signed: an account with Apple costs money.
+3. Open System Settings, then Privacy & Security. Scroll down to "Vein was blocked" and choose "Open Anyway".
+   Do that only if you got this file from Vein's own page: https://github.com/mohammedshuaau/vein/releases
+4. From now on, press Option-Shift-Space anywhere. Escape closes it.
+
+THINGS TO TYPE
+  15% of 80             sums, units and money
+  clip:                 what you copied, once you switch it on
+  skin:                 other looks. Try them with the arrow keys
+  tea in 20 minutes     in "day:", a reminder
+  more:                 everything else
+
+GOOD TO KNOW
+- It needs macOS 15 or newer and a Mac with an Apple chip.
+- It is young. Keep copies of what you cannot lose.
+- It does not update itself. After you replace it with a newer one, your Mac may ask for its permissions again. If it does not
+  work then, remove Vein from the list in Privacy & Security, Accessibility, and add it once more.
+- Your data is in Library/Application Support/Vein in your home folder.
+
+What did not work? Tell us: https://github.com/mohammedshuaau/vein/issues

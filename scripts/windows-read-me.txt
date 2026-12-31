@@ -9,7 +9,8 @@ HOW TO START
 
 WINDOWS MAY WARN YOU
 This is not signed, because a certificate costs money. If Windows says that it protected your PC, choose
-"More info" and then "Run anyway". Do that only if you got this zip from somebody you know.
+"More info" and then "Run anyway". Do that only if you got this zip from Vein's own page:
+https://github.com/mohammedshuaau/vein/releases
 Computers with Smart App Control switched on do not run it at all.
 
 THINGS TO TYPE
@@ -28,4 +29,4 @@ GOOD TO KNOW
 - Your data is in %LOCALAPPDATA%\Vein. To remove Vein, switch off "Open at login" in its settings,
   quit it, and delete this folder and that one.
 
-What did not work? Please tell whoever gave you this. That is why you have it.
+What did not work? Tell us: https://github.com/mohammedshuaau/vein/issues
