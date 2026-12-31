@@ -71,7 +71,8 @@ test "a search in pictures shows only pictures, and says when there are none" {
     let s = with_pictures()
     s.files = [Item { kind: .File, title: "report.txt", detail: "", target: "/p/report.txt" }]
     send(mut s, .Typed { text: "image: safari" })
-    // What was found before is no picture, and nothing is claimed before there is an answer.
+    // What was found before is no picture. It does not come here, whatever else draws the page again before there is an answer.
+    s.refresh()
     assert s.results.len() == 1 && s.results[0].target == "find-settings" && s.rows[0].heading == "Searching"
     send(mut s, .Pause { turn: s.turn })
     assert s.effects.contains(.Find { work: .Search { query: "image: safari", turn: s.turn, now_s: s.now } })

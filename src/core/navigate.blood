@@ -107,8 +107,9 @@ fn State.handle_typed(mut s: State, move text: str, mut cmds: ui.Cmds<Msg>) {
     s.turn += 1
     s.note = .None
     s.schedule_file_search(mut cmds)
+    let holds = s.holds_page()
     if s.prefs.calculator && needs_live_rates(s.query) && s.rates_are_old() { s.rates_asked = .Some(s.now); s.effects.push(.FetchRates) }
-    s.refresh()
+    if !holds { s.refresh() }
     // “in 20 minutes” counts from now, and the panel can have been open for a while.
     if s.place == .Day { s.effects.push(.ReadClock) }
     if jumped && s.place == .Skins && s.query.is_empty() { s.select_active_skin() }

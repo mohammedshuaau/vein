@@ -1,0 +1,69 @@
+/// The moment between a key and the answer of a search in files, of whatever kind. What was found stays on the screen until the answer is there.
+/// An empty list in between would flash, and say that nothing was found before anybody looked.
+namespace vein
+
+/// Longer than an answer takes, and short enough that nobody wonders.
+const FILES_LATE: i64 = 200
+
+/// Return was pressed before the answer came. It means the file that will stand on top then, not the one from before.
+@derive(Copy, Eq) pub enum AfterFiles { Nothing, Run, RunAlt }
+
+@derive(Copy, Eq) pub struct FileWait {
+    /// The `State.turn` that was asked for. It goes on with every change, so an older wait ends by itself.
+    turn: u64 = 0
+    waiting: bool = false
+    late: bool = false
+    /// The last answer had no files, and the page says so.
+    none: bool = false
+    then: AfterFiles = .Nothing
+    asks: FileAsk = .Mixed
+}
+
+/// What a search shows: files beside apps and commands, only files of some kinds, or only pictures with these words.
+@derive(Copy, Eq) pub enum FileAsk { Mixed, Kinds, Pictures }
+
+fn file_ask(query: str) -> FileAsk {
+    if picture_query(query.trim()) is .Some(_) { .Pictures } else if is_suffix_search(query) { .Kinds } else { .Mixed }
+}
+
+pub fn State.awaits_files(s: State) -> bool { s.file_wait.waiting && s.file_wait.turn == s.turn && s.prefs.files }
+
+/// Whether the page shows nothing but what was found in files. Then there is nothing new to draw before the answer.
+fn State.holds_page(s: State) -> bool { s.awaits_files() && s.browses() && s.file_wait.asks != .Mixed }
+
+/// Asked right after the index was. What the page says now stays true until then, also that nothing was found.
+fn State.await_files(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let last = s.file_wait
+    let none = last.none && last.turn + 1 >= s.turn
+    let asks = file_ask(s.query)
+    // A text is no picture. The page may stay for the moment, but its files must not come back under another heading.
+    if asks != last.asks && asks != .Mixed { s.files.clear() }
+    s.file_wait = FileWait { turn: s.turn, waiting: true, none, asks }
+    cmds.after(std.time.millis(FILES_LATE), .Find { msg: .Late { turn: s.turn } })
+}
+
+/// The index is busy. What was found for other words has stood there long enough.
+fn State.files_are_late(mut s: State, turn: u64) {
+    if turn != s.turn || !s.awaits_files() { return }
+    s.file_wait.late = true
+    // Beside apps and commands they are only a part of the page, and stand under their own heading.
+    if s.holds_page() { s.files.clear() }
+    s.refresh_kept()
+}
+
+fn State.take_files(mut s: State, move found: Vec<Item>, mut cmds: ui.Cmds<Msg>) {
+    let then = if s.holds_page() { s.file_wait.then } else { AfterFiles.Nothing }
+    s.files = found
+    s.pictures.answered = s.turn
+    s.file_wait = FileWait { turn: s.turn, none: s.files.is_empty(), asks: file_ask(s.query) }
+    s.refresh_kept()
+    if s.files.is_empty() || !s.shown || s.page != .List { return }
+    match then { .Nothing => {}, .Run => s.act(mut cmds), .RunAlt => s.act_alt(mut cmds) }
+}
+
+/// Whether Return has to wait. Beside files, the first line is mostly an app or a command, and that is known at once. Who has moved to a line of the list means that one.
+fn State.runs_later(mut s: State, then: AfterFiles) -> bool {
+    if s.page != .List || s.sel != 0 || !s.holds_page() { return false }
+    s.file_wait.then = then
+    true
+}

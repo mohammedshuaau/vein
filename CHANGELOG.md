@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.53.1
+- Results of a file search stay on the screen while you type, and change once when the new ones are there. "No matching files" no longer flashes in between
+
 ## 0.53.0
 - The file index leaves out cloud and network folders, such as Google Drive, iCloud Drive and OneDrive. One switch in **Settings › Search** brings them in, and no file is ever downloaded for it
 - See how far indexing is, and stop it. A folder that does not answer no longer holds up anything else
